@@ -5,6 +5,49 @@
 
 export type AgentSessionStatus = 'IDLE' | 'BUSY' | 'PAUSED' | 'TERMINATED' | 'ERROR';
 
+export type AgentActivityType =
+  | 'thinking'
+  | 'tool'
+  | 'terminal'
+  | 'file'
+  | 'search'
+  | 'lifecycle';
+
+export interface AgentActivityRecord {
+  id: string;
+  sessionId: string;
+  timestamp: number;
+  type: AgentActivityType;
+  summary: string;
+  details?: string;
+  status: 'pending' | 'success' | 'error';
+  thoughtDurationSeconds?: number;
+  executionId?: string;
+  toolCallId?: string;
+  planId?: string;
+  toolName?: string;
+  filePath?: string;
+  command?: string;
+}
+
+export type AgentExecutionStatus = 'running' | 'success' | 'error' | 'aborted' | 'timeout';
+
+export interface AgentExecutionRecord {
+  executionId: string;
+  sessionId: string;
+  workspaceId?: string;
+  command: string;
+  cwd?: string;
+  stdout: string;
+  stderr: string;
+  exitCode?: number;
+  status: AgentExecutionStatus;
+  durationMs?: number;
+  startedAt: number;
+  completedAt?: number;
+  timestamp: number;
+}
+
 export interface ModelProviderRef {
   modelId: string;
   provider?: string;
@@ -17,6 +60,8 @@ export interface AgentSessionMetadata {
   tags?: string[];
   userId?: string;
   customInstructions?: string;
+  activities?: AgentActivityRecord[];
+  executions?: AgentExecutionRecord[];
   [key: string]: unknown;
 }
 

@@ -569,6 +569,17 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
                                  errorMsg.includes('not supported') ||
                                  errorMsg.includes('not be found');
           const isUnavailable = errorMsg.includes('503') || errorMsg.includes('UNAVAILABLE') || errorMsg.includes('experiencing high demand');
+          const isTimeoutOrNetwork =
+            errLower.includes('fetch failed') ||
+            errLower.includes('headers timeout') ||
+            errLower.includes('headerstimeouterror') ||
+            errLower.includes('connecttimeout') ||
+            errLower.includes('timeout') ||
+            errLower.includes('socket') ||
+            errLower.includes('econnreset') ||
+            errLower.includes('etimedout') ||
+            errLower.includes('und_err') ||
+            errLower.includes('network');
           const isThoughtSignatureError =
             errLower.includes('thought_signature') ||
             errLower.includes('thoughtsignature') ||
@@ -621,7 +632,7 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
           }
 
           const isIncompleteJson = errorMsg.includes('Incomplete JSON segment at the end');
-          const needsFallback = isQuotaExceeded || isModelNotFound || isUnavailable || isThoughtSignatureError || isIncompleteJson;
+          const needsFallback = isQuotaExceeded || isModelNotFound || isUnavailable || isThoughtSignatureError || isIncompleteJson || isTimeoutOrNetwork;
           const normalizedModel = finalModelUsed.replace('models/', '');
           
           const isOpenRouterUpstreamError = loopProvider === 'openrouter' && (errorMsg.includes('API key not valid') || errorMsg.includes('400') && errorMsg.includes('type.googleapis.com'));
@@ -632,28 +643,28 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
           let fb3 = loopProvider === 'openrouter' ? 'google/gemini-2.0-flash-exp:free' : 'gemini-2.5-flash';
           let fb4 = loopProvider === 'openrouter' ? 'google/gemini-2.0-pro-exp-02-05:free' : 'gemini-3.1-pro-preview';
           
-          const failureReason = isModelNotFound ? '404 Not Found' : isQuotaExceeded ? '429 Quota Exceeded' : isUnavailable ? '503 High Demand' : isThoughtSignatureError ? 'Thought Signature Mismatch' : 'Endpoint Error';
+          const failureReason = isTimeoutOrNetwork ? 'Network / Headers Timeout' : isModelNotFound ? '404 Not Found' : isQuotaExceeded ? '429 Quota Exceeded' : isUnavailable ? '503 High Demand' : isThoughtSignatureError ? 'Thought Signature Mismatch' : 'Endpoint Error';
 
           if (reallyNeedsFallback && normalizedModel !== fb1 && normalizedModel !== fb2 && normalizedModel !== fb3 && normalizedModel !== fb4) {
-            console.warn(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb1}'...`);
+            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb1}'...`);
             sendEvent('status', { message: `⚠️ Selected model '${finalModelUsed}' hit limits. Cascading to '${fb1}'.` });
             finalModelUsed = fb1;
             formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
             sendEvent('model_switch', { model: finalModelUsed, isFallback: true });
           } else if (reallyNeedsFallback && normalizedModel === fb1) {
-            console.warn(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb2}'...`);
+            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb2}'...`);
             sendEvent('status', { message: `⚠️ Cascading to alternative fallback model '${fb2}'...` });
             finalModelUsed = fb2;
             formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
             sendEvent('model_switch', { model: finalModelUsed, isFallback: true });
           } else if (reallyNeedsFallback && normalizedModel === fb2) {
-            console.warn(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb3}'...`);
+            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb3}'...`);
             sendEvent('status', { message: `⚠️ Cascading to alternative fallback model '${fb3}'...` });
             finalModelUsed = fb3;
             formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
             sendEvent('model_switch', { model: finalModelUsed, isFallback: true });
           } else if (reallyNeedsFallback && normalizedModel === fb3) {
-            console.warn(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb4}'...`);
+            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb4}'...`);
             sendEvent('status', { message: `⚠️ Cascading to alternative fallback model '${fb4}'...` });
             finalModelUsed = fb4;
             formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);

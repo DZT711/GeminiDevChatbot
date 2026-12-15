@@ -5,6 +5,8 @@ import type {
   AgentSessionEvent, 
   AgentSessionStatus, 
   AgentSessionInitOptions,
+  AgentActivityRecord,
+  AgentExecutionRecord,
   SurfaceContextRequest,
   AgentContextHandoff
 } from '../../agent/session/index.js';
@@ -43,6 +45,76 @@ class ClientAgentSessionService {
   }
 
   /**
+   * Retrieves canonical persisted agent activities for a session.
+   */
+  async getSessionActivities(sessionId: string): Promise<AgentActivityRecord[]> {
+    try {
+      const res = await apiClient.request<{ success: boolean; activities: AgentActivityRecord[] }>(
+        `/api/agent/session/${encodeURIComponent(sessionId)}/activities`,
+        { method: 'GET' }
+      );
+      return res.activities || [];
+    } catch (err) {
+      console.warn(`[agentSessionService] Failed to get session activities for ${sessionId}:`, err);
+      return [];
+    }
+  }
+
+  /**
+   * Records a safe agent activity for a session.
+   */
+  async recordActivity(sessionId: string, activity: Partial<AgentActivityRecord>): Promise<AgentActivityRecord | null> {
+    try {
+      const res = await apiClient.request<{ success: boolean; activity: AgentActivityRecord }>(
+        `/api/agent/session/${encodeURIComponent(sessionId)}/activities`,
+        {
+          method: 'POST',
+          body: JSON.stringify(activity)
+        }
+      );
+      return res.activity || null;
+    } catch (err) {
+      console.warn(`[agentSessionService] Failed to record activity for ${sessionId}:`, err);
+      return null;
+    }
+  }
+
+  /**
+   * Retrieves canonical persisted execution records for a session.
+   */
+  async getSessionExecutions(sessionId: string): Promise<AgentExecutionRecord[]> {
+    try {
+      const res = await apiClient.request<{ success: boolean; executions: AgentExecutionRecord[] }>(
+        `/api/agent/session/${encodeURIComponent(sessionId)}/executions`,
+        { method: 'GET' }
+      );
+      return res.executions || [];
+    } catch (err) {
+      console.warn(`[agentSessionService] Failed to get session executions for ${sessionId}:`, err);
+      return [];
+    }
+  }
+
+  /**
+   * Records or updates a terminal execution record for a session.
+   */
+  async recordExecution(sessionId: string, execution: Partial<AgentExecutionRecord> & { executionId: string; command: string }): Promise<AgentExecutionRecord | null> {
+    try {
+      const res = await apiClient.request<{ success: boolean; execution: AgentExecutionRecord }>(
+        `/api/agent/session/${encodeURIComponent(sessionId)}/executions`,
+        {
+          method: 'POST',
+          body: JSON.stringify(execution)
+        }
+      );
+      return res.execution || null;
+    } catch (err) {
+      console.warn(`[agentSessionService] Failed to record execution for ${sessionId}:`, err);
+      return null;
+    }
+  }
+
+  /**
    * Finds an active or persisted session associated with a workspace ID.
    */
   async findSessionForWorkspace(workspaceId: string): Promise<AgentSessionContext | null> {
@@ -65,50 +137,122 @@ class ClientAgentSessionService {
     sessionId?: string,
     initialConfig: Partial<AgentSessionInitOptions> = {}
   ): Promise<AgentSessionContext> {
-    const res = await apiClient.request<{ success: boolean; session: AgentSessionContext }>(
-      '/api/agent/session',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          sessionId,
-          workspaceId: initialConfig.workspaceId,
-          executionId: initialConfig.executionId,
-          goalId: initialConfig.goalId,
-          planId: initialConfig.planId,
-          activeModel: initialConfig.activeModel,
-          metadata: initialConfig.metadata
-        })
+    const targetSessionId = sessionId || `session_agent_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    try {
+      const res = await apiClient.request<{ success: boolean; session: AgentSessionContext }>(
+        '/api/agent/session',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            sessionId: targetSessionId,
+            workspaceId: initialConfig.workspaceId,
+            executionId: initialConfig.executionId,
+            goalId: initialConfig.goalId,
+            planId: initialConfig.planId,
+            activeModel: initialConfig.activeModel,
+            metadata: initialConfig.metadata
+          })
+        }
+      );
+      if (res && res.session && res.session.sessionId) {
+        return {
+          ...res.session,
+          status: res.session.status || 'IDLE'
+        };
       }
-    );
-    return res.session;
+    } catch (err) {
+      console.warn(`[agentSessionService] Failed to create/get session ${targetSessionId}:`, err);
+    }
+    return {
+      sessionId: targetSessionId,
+      workspaceId: initialConfig.workspaceId,
+      status: 'IDLE',
+      metadata: initialConfig.metadata || {},
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      lastActivityAt: Date.now()
+    };
   }
 
   /**
    * Attaches a workspace to an existing Agent Session.
    */
   async attachWorkspace(sessionId: string, workspaceId: string): Promise<AgentSessionContext> {
-    const res = await apiClient.request<{ success: boolean; session: AgentSessionContext }>(
-      `/api/agent/session/${encodeURIComponent(sessionId)}/workspace`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ workspaceId, detach: false })
+    try {
+      const res = await apiClient.request<{ success: boolean; session: AgentSessionContext }>(
+        `/api/agent/session/${encodeURIComponent(sessionId)}/workspace`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ workspaceId, detach: false })
+        }
+      );
+      if (res && res.session && res.session.sessionId) {
+        return {
+          ...res.session,
+          status: res.session.status || 'IDLE',
+          workspaceId
+        };
       }
-    );
-    return res.session;
+    } catch (err) {
+      console.warn(`[agentSessionService] Failed to attach workspace ${workspaceId} to ${sessionId}:`, err);
+    }
+    const existing = await this.getSession(sessionId);
+    if (existing) {
+      return {
+        ...existing,
+        workspaceId,
+        status: existing.status || 'IDLE'
+      };
+    }
+    return {
+      sessionId,
+      workspaceId,
+      status: 'IDLE',
+      metadata: {},
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      lastActivityAt: Date.now()
+    };
   }
 
   /**
    * Detaches workspace from an Agent Session.
    */
   async detachWorkspace(sessionId: string): Promise<AgentSessionContext> {
-    const res = await apiClient.request<{ success: boolean; session: AgentSessionContext }>(
-      `/api/agent/session/${encodeURIComponent(sessionId)}/workspace`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ detach: true })
+    try {
+      const res = await apiClient.request<{ success: boolean; session: AgentSessionContext }>(
+        `/api/agent/session/${encodeURIComponent(sessionId)}/workspace`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ detach: true })
+        }
+      );
+      if (res && res.session && res.session.sessionId) {
+        return {
+          ...res.session,
+          status: res.session.status || 'IDLE'
+        };
       }
-    );
-    return res.session;
+    } catch (err) {
+      console.warn(`[agentSessionService] Failed to detach workspace from ${sessionId}:`, err);
+    }
+    const existing = await this.getSession(sessionId);
+    if (existing) {
+      return {
+        ...existing,
+        workspaceId: undefined,
+        status: existing.status || 'IDLE'
+      };
+    }
+    return {
+      sessionId,
+      workspaceId: undefined,
+      status: 'IDLE',
+      metadata: {},
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      lastActivityAt: Date.now()
+    };
   }
 
   /**

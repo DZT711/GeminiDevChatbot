@@ -3,6 +3,8 @@ import {
   AgentSessionContext,
   AgentSessionInitOptions,
   AgentSessionMetadata,
+  AgentActivityRecord,
+  AgentExecutionRecord,
   ModelProviderRef
 } from './AgentSessionTypes.js';
 
@@ -83,6 +85,48 @@ export class AgentSession {
 
   public get metadata(): Readonly<AgentSessionMetadata> {
     return { ...this._metadata };
+  }
+
+  public get activities(): AgentActivityRecord[] {
+    return Array.isArray(this._metadata.activities) ? [...this._metadata.activities] : [];
+  }
+
+  public recordActivity(activity: AgentActivityRecord): void {
+    if (!activity || !activity.id) return;
+    const current = this.activities;
+    const existingIndex = current.findIndex((a) => a.id === activity.id);
+    if (existingIndex >= 0) {
+      current[existingIndex] = { ...current[existingIndex], ...activity };
+    } else {
+      current.push({ ...activity });
+    }
+    current.sort((a, b) => a.timestamp - b.timestamp);
+    if (current.length > 150) {
+      current.splice(0, current.length - 150);
+    }
+    this._metadata.activities = current;
+    this.touch();
+  }
+
+  public get executions(): AgentExecutionRecord[] {
+    return Array.isArray(this._metadata.executions) ? [...this._metadata.executions] : [];
+  }
+
+  public recordExecution(execution: AgentExecutionRecord): void {
+    if (!execution || !execution.executionId) return;
+    const current = this.executions;
+    const existingIndex = current.findIndex((e) => e.executionId === execution.executionId);
+    if (existingIndex >= 0) {
+      current[existingIndex] = { ...current[existingIndex], ...execution };
+    } else {
+      current.push({ ...execution });
+    }
+    current.sort((a, b) => a.timestamp - b.timestamp);
+    if (current.length > 100) {
+      current.splice(0, current.length - 100);
+    }
+    this._metadata.executions = current;
+    this.touch();
   }
 
   public get createdAt(): number {

@@ -38,7 +38,11 @@ import {
   ExternalLink,
   History,
   RotateCcw,
-  Loader2
+  Loader2,
+  ArrowDown,
+  ArrowUp,
+  Columns,
+  Rows
 } from 'lucide-react';
 import { AiSparkIcon } from '../AiSparkIcon';
 import ReactMarkdown from 'react-markdown';
@@ -68,11 +72,12 @@ import type {
   AgentSessionContext,
   AgentSessionStatus,
   AgentSessionEvent,
+  AgentActivityRecord,
   AgentContextHandoff
 } from '../../../agent/session/index.js';
 import { useChatContext } from '../../contexts/ChatProvider.js';
 import type { ChatSession, Message, Attachment } from '../../services/chatSessionManager.js';
-import { useThinkingStore, thinkingStore } from '../../utils/transparencyLogger.js';
+import { useThinkingStore, thinkingStore, type ModelAction } from '../../utils/transparencyLogger.js';
 import { ThinkingProcessDrawer } from '../ThinkingProcessDrawer.js';
 
 export interface AgentPanelMessage {
@@ -150,6 +155,8 @@ export interface AgentPanelProps {
   onRefreshWorkspace?: () => void;
   onViewInTerminal?: (executionId?: string) => void;
   onClearHandoff?: () => void;
+  isMaximized?: boolean;
+  onToggleMaximize?: () => void;
 }
 
 export const AgentPanel: React.FC<AgentPanelProps> = ({
@@ -174,8 +181,33 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   onExecutePlan,
   onRejectPlan,
   onRefreshWorkspace,
-  onViewInTerminal
+  onViewInTerminal,
+  isMaximized: propIsMaximized,
+  onToggleMaximize
 }) => {
+  const [internalIsMaximized, setInternalIsMaximized] = useState<boolean>(false);
+  const isMaximized = propIsMaximized !== undefined ? propIsMaximized : internalIsMaximized;
+  const handleToggleMaximize = useCallback(() => {
+    if (onToggleMaximize) {
+      onToggleMaximize();
+    } else {
+      setInternalIsMaximized((prev) => !prev);
+    }
+  }, [onToggleMaximize]);
+
+  const [scriptLayoutMode, setScriptLayoutMode] = useState<'after' | 'beside'>('after');
+
+  useEffect(() => {
+    if (!isMaximized) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleToggleMaximize();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isMaximized, handleToggleMaximize]);
+
   const [sessionContext, setSessionContext] = useState<AgentSessionContext | null>(null);
   const [sessionStatus, setSessionStatus] = useState<AgentSessionStatus>('IDLE');
   const [activeModel, setActiveModel] = useState<string>(DEFAULT_CHAT_MODEL);
@@ -233,13 +265,27 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   // Real-time Thinking Store hook
   const { text: thinkingText, isThinking } = useThinkingStore();
 
+  const convertedActions = useMemo<ModelAction[]>(() => {
+    return activities
+      .filter((a) => a.type !== 'thinking')
+      .map((a) => ({
+        id: a.id,
+        timestamp: a.timestamp,
+        category: a.type === 'terminal' ? ('Task Execution' as const) : a.type === 'search' ? ('Research/Retrieval' as const) : ('Analysis' as const),
+        description: a.title,
+        status: a.status === 'success' ? ('completed' as const) : a.status === 'error' ? ('failed' as const) : ('active' as const),
+        metadata: a.toolData ? { tool: a.toolData.tool, ...a.toolData } : undefined
+      }));
+  }, [activities]);
+
   useEffect(() => {
     if (isThinking && !thinkingStartRef.current) {
       thinkingStartRef.current = Date.now();
     } else if (!isThinking && thinkingStartRef.current && thinkingText.length > 0) {
       const durationSeconds = Math.max(1, Math.round((Date.now() - thinkingStartRef.current) / 1000));
+      const stableThoughtId = `thought-${sessionContext?.sessionId || 'active'}-${Date.now()}`;
       const thoughtAct: AgentActivityItem = {
-        id: `thought-${Date.now()}`,
+        id: stableThoughtId,
         type: 'thinking',
         title: `Thought for ${durationSeconds}s`,
         thinkingContent: thinkingText,
@@ -247,7 +293,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         status: 'success',
         timestamp: Date.now()
       };
-      setActivities((prev) => [thoughtAct, ...prev]);
+      setActivities((prev) => [thoughtAct, ...prev.filter((a) => a.id !== stableThoughtId)]);
+      // Persist safe summary only - NEVER store raw chain-of-thought or model reasoning
+      if (sessionContext?.sessionId) {
+        agentSessionService.recordActivity(sessionContext.sessionId, {
+          id: stableThoughtId,
+          type: 'thinking',
+          summary: `Thought for ${durationSeconds}s`,
+          details: `Thought process completed in ${durationSeconds}s.`,
+          status: 'success',
+          thoughtDurationSeconds: durationSeconds,
+          timestamp: thoughtAct.timestamp
+        }).catch((err) => console.warn('[AgentPanel] Failed to persist thought activity:', err));
+      }
       setMessages((prev) => {
         const lastIdx = prev.length - 1;
         if (lastIdx >= 0 && prev[lastIdx].role === 'assistant') {
@@ -263,7 +321,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       });
       thinkingStartRef.current = null;
     }
-  }, [isThinking, thinkingText]);
+  }, [isThinking, thinkingText, sessionContext?.sessionId]);
 
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -276,8 +334,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   const syncToChatSession = useCallback((updatedAgentMessages: AgentPanelMessage[], customSessionId?: string): void => {
     // Schedule asynchronously to prevent updating ChatProvider while AgentPanel is rendering
     setTimeout(() => {
-      const targetId = customSessionId || sessionContext?.sessionId || currentSessionId;
-      if (!targetId) return;
+      const targetId = customSessionId || sessionContext?.sessionId;
+      if (!targetId || targetId === 'default-chat-session') return;
 
       const validTurns: Message[] = updatedAgentMessages
         .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0 && (m.role === 'user' || m.role === 'assistant' || (m.role as string) === 'model'))
@@ -302,7 +360,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       if (validTurns.length === 0) return;
 
       setGlobalChatMessages(validTurns);
-      setCurrentSessionId(targetId);
 
       setSessions((prev: ChatSession[]) => {
         const idx = prev.findIndex((s) => s.id === targetId);
@@ -331,7 +388,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }
       });
     }, 0);
-  }, [sessionContext?.sessionId, currentSessionId, setGlobalChatMessages, setCurrentSessionId, setSessions]);
+  }, [sessionContext?.sessionId, setGlobalChatMessages, setSessions]);
 
   // Only proposed or conflict changesets requiring user review are kept in the pending action area
   const pendingChangeSets = useMemo(() => {
@@ -473,12 +530,38 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     [handleRejectChangeSet]
   );
 
-  // Auto-scroll messages internally without scrolling the browser window
+  // Smart auto-scroll messages: scroll on new message or text streaming, but NOT on pure terminal output stream!
+  // Ensures long-running terminal executions remain bounded without pushing the outer viewport away from the Agent response.
+  const prevMessagesCountRef = useRef<number>(messages.length);
+  const prevLastContentRef = useRef<string>('');
+  const [isUserScrolledUpChat, setIsUserScrolledUpChat] = useState<boolean>(false);
+
+  const handleChatScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const isNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    setIsUserScrolledUpChat(!isNearBottom);
+  }, []);
+
   useEffect(() => {
-    if (messagesContainerRef.current) {
-      messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
+    const el = messagesContainerRef.current;
+    if (!el) return;
+
+    const countChanged = messages.length !== prevMessagesCountRef.current;
+    prevMessagesCountRef.current = messages.length;
+
+    const lastMsg = messages[messages.length - 1];
+    const lastContent = lastMsg?.content || '';
+    const contentChanged = lastContent !== prevLastContentRef.current;
+    prevLastContentRef.current = lastContent;
+
+    // Do NOT scroll chat container when only terminal execution stdout/stderr chunks arrive!
+    // Terminal output scrolls independently within its bounded TerminalCommandRecord.
+    // Scroll the chat container only when message count changes or agent text content streams.
+    if (!isUserScrolledUpChat && (countChanged || contentChanged)) {
+      el.scrollTop = el.scrollHeight;
     }
-  }, [messages, activities]);
+  }, [messages, activities, isUserScrolledUpChat]);
 
   // Track plan execution completion events to immediately dismiss the plan card once implemented
   useEffect(() => {
@@ -561,7 +644,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       const explicitInitSessId = initialSessionIdRef.current;
 
       // 1. Explicit handoff from Chat, or explicit initialSessionId takes precedence
-      const targetSessionId = activeHandoff?.sessionId || explicitInitSessId;
+      // Reject legacy 'default-chat-session'
+      const targetSessionId = (activeHandoff?.sessionId && activeHandoff.sessionId !== 'default-chat-session')
+        ? activeHandoff.sessionId
+        : (explicitInitSessId && explicitInitSessId !== 'default-chat-session')
+          ? explicitInitSessId
+          : null;
 
       if (targetSessionId) {
         resolvedSession = await agentSessionService.getSession(targetSessionId);
@@ -574,15 +662,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         }, 150);
       }
 
-      // 2. Otherwise find the MOST RECENT (nearest time) session for this workspace to continue work
+      // 2. Otherwise check if there is an active session in sessionStorage for this workspace
       if (!resolvedSession && workspaceId) {
-        const latestWsSession = await agentSessionService.findSessionForWorkspace(workspaceId);
-        if (latestWsSession) {
-          resolvedSession = latestWsSession;
+        const storedSessId = sessionStorage.getItem(`devgenie_agent_sess_${workspaceId}`);
+        if (storedSessId && storedSessId !== 'default-chat-session') {
+          resolvedSession = await agentSessionService.getSession(storedSessId);
         }
       }
 
-      // 3. Otherwise create a fresh, clean blank dedicated Workspace Agent session
+      // 3. If no active session, create a fresh, clean blank dedicated Workspace Agent session
       if (!resolvedSession) {
         const title = `Workspace Agent - ${workspaceName || workspaceId || 'Default'}`;
         const newSessionId = `session_agent_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -593,8 +681,24 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
 
       // If workspaceId was provided but session had a different or empty workspace, attach it
-      if (workspaceId && resolvedSession.workspaceId !== workspaceId) {
-        resolvedSession = await agentSessionService.attachWorkspace(resolvedSession.sessionId, workspaceId);
+      if (workspaceId && resolvedSession?.sessionId && resolvedSession.workspaceId !== workspaceId) {
+        const attached = await agentSessionService.attachWorkspace(resolvedSession.sessionId, workspaceId);
+        if (attached) {
+          resolvedSession = attached;
+        }
+      }
+
+      // Safe fallback if resolvedSession is somehow missing
+      if (!resolvedSession) {
+        resolvedSession = {
+          sessionId: `session_agent_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+          workspaceId,
+          status: 'IDLE',
+          metadata: { title: `Workspace Agent - ${workspaceName || workspaceId || 'Default'}` },
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          lastActivityAt: Date.now()
+        };
       }
 
       if (workspaceId && resolvedSession?.sessionId) {
@@ -604,14 +708,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
 
       setSessionContext(resolvedSession);
-      setSessionStatus(resolvedSession.status || 'IDLE');
+      setSessionStatus(resolvedSession?.status || 'IDLE');
       if (onSessionResolvedRef.current && resolvedSession.sessionId !== lastResolvedSessionIdRef.current) {
         lastResolvedSessionIdRef.current = resolvedSession.sessionId;
         setTimeout(() => {
           onSessionResolvedRef.current?.(resolvedSession);
         }, 0);
       }
-      if (resolvedSession.sessionId && currentSessId !== resolvedSession.sessionId) {
+      // Only sync currentSessionId if explicitly handed off from chat
+      if (activeHandoff && resolvedSession.sessionId && currentSessId !== resolvedSession.sessionId) {
         setTimeout(() => {
           setCurrentSessionId(resolvedSession.sessionId);
         }, 0);
@@ -639,42 +744,15 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           }));
         }
 
-        // Priority 2: Check matching ChatSession in shared state only if ID matches this resolved session
-        const matchedChatSession = sessList.find((s) => s.id === resolvedSession!.sessionId);
-        if (matchedChatSession && matchedChatSession.messages && matchedChatSession.messages.length > 0) {
-          return matchedChatSession.messages.map((m) => ({
-            id: m.id,
-            role: (m.role === 'model' || (m.role as string) === 'assistant') ? ('assistant' as const) : ('user' as const),
-            content: m.content || '',
-            timestamp: Date.now(),
-            interactionType: m.interactionType || 'AGENT',
-            messageRole: m.messageRole || (m.role === 'model' ? 'ASSISTANT' : 'USER'),
-            messageKind: m.messageKind || (m.role === 'model' ? 'AGENT_RESPONSE' : 'USER_INPUT'),
-            responseCode: m.responseCode || (m.role === 'model' ? 'AGENT_FINAL' : 'USER_INPUT'),
-            surface: m.surface || 'AGENT',
-            executionId: m.executionId,
-            planId: m.planId,
-            toolCallId: m.toolCallId,
-            parentMessageId: m.parentMessageId,
-            modelName: m.modelName
-          }));
-        }
-
-        return [];
-      });
-
-      // Canonical Database Persistence: hydrate persisted messages from DB for this session
-      if (resolvedSession.sessionId) {
-        try {
-          const persistedMessages = await agentSessionService.getSessionMessages(resolvedSession.sessionId);
-          if (Array.isArray(persistedMessages) && persistedMessages.length > 0) {
-            const loadedAgentMessages: AgentPanelMessage[] = persistedMessages.map((m: any) => ({
+        // Priority 2: Check matching ChatSession in shared state only if explicitly handed off and not default-chat-session
+        if (activeHandoff?.sessionId && activeHandoff.sessionId !== 'default-chat-session') {
+          const matchedChatSession = sessList.find((s) => s.id === activeHandoff.sessionId);
+          if (matchedChatSession && matchedChatSession.messages && matchedChatSession.messages.length > 0) {
+            return matchedChatSession.messages.map((m) => ({
               id: m.id,
-              role: (m.messageRole === 'ASSISTANT' || m.role === 'model' || m.role === 'assistant') ? ('assistant' as const) : m.messageRole === 'SYSTEM' || m.role === 'system' ? ('system' as const) : ('user' as const),
+              role: (m.role === 'model' || (m.role as string) === 'assistant') ? ('assistant' as const) : ('user' as const),
               content: m.content || '',
-              timestamp: m.createdAt ? new Date(m.createdAt).getTime() : Date.now(),
-              rating: typeof m.rating === 'number' ? m.rating : undefined,
-              attachments: Array.isArray(m.attachments) ? m.attachments : undefined,
+              timestamp: (m as any).timestamp || ((m as any).createdAt ? new Date((m as any).createdAt).getTime() : Date.now()),
               interactionType: m.interactionType || 'AGENT',
               messageRole: m.messageRole || (m.role === 'model' ? 'ASSISTANT' : 'USER'),
               messageKind: m.messageKind || (m.role === 'model' ? 'AGENT_RESPONSE' : 'USER_INPUT'),
@@ -684,31 +762,385 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               planId: m.planId,
               toolCallId: m.toolCallId,
               parentMessageId: m.parentMessageId,
-              modelName: m.modelUsed
+              modelName: m.modelName
             }));
+          }
+        }
 
-            setMessages((prev) => {
-              const existingMap = new Map(prev.map((msg) => [msg.id, msg]));
-              for (const lm of loadedAgentMessages) {
-                if (!existingMap.has(lm.id)) {
-                  existingMap.set(lm.id, lm);
+        return [];
+      });
+
+      // Canonical Database Persistence: hydrate persisted messages & activities from DB for this session
+      if (resolvedSession.sessionId) {
+        try {
+          const [persistedMessages, persistedActivities, persistedExecutions] = await Promise.all([
+            agentSessionService.getSessionMessages(resolvedSession.sessionId),
+            agentSessionService.getSessionActivities(resolvedSession.sessionId),
+            agentSessionService.getSessionExecutions(resolvedSession.sessionId)
+          ]);
+
+          // 1. Hydrate activities into activities state (stable ID deduplication, chronological ordering)
+          const loadedActivities: AgentActivityItem[] = [];
+          if (Array.isArray(persistedActivities) && persistedActivities.length > 0) {
+            for (const act of persistedActivities) {
+              loadedActivities.push({
+                id: act.id,
+                type: act.type,
+                title: act.summary,
+                details: act.details,
+                thoughtDurationSeconds: act.thoughtDurationSeconds,
+                status: act.status,
+                timestamp: act.timestamp,
+                toolData: act.toolName ? {
+                  tool: act.toolName,
+                  filePath: act.filePath,
+                  command: act.command,
+                  executionId: act.executionId,
+                  stdout: act.details
+                } : undefined
+              });
+            }
+          }
+
+          // Ensure executions are also visible in activities drawer/card if not already present
+          if (Array.isArray(persistedExecutions) && persistedExecutions.length > 0) {
+            for (const exec of persistedExecutions) {
+              const matchingAct = loadedActivities.find(
+                (a) => a.id === `act_term_${exec.executionId}` ||
+                       a.id === `term-${exec.executionId}` ||
+                       a.toolData?.executionId === exec.executionId ||
+                       (exec.command && a.toolData?.command === exec.command)
+              );
+              if (!matchingAct) {
+                loadedActivities.push({
+                  id: `act_term_${exec.executionId}`,
+                  type: 'terminal',
+                  title: exec.command ? `Terminal: ${exec.command} (${exec.status})` : 'Terminal execution',
+                  details: exec.stdout ? `Result: ${exec.stdout.slice(0, 200)}` : undefined,
+                  status: exec.status === 'running' ? 'pending' : exec.status === 'success' ? 'success' : 'error',
+                  timestamp: exec.timestamp || exec.startedAt,
+                  toolData: {
+                    tool: 'run_command',
+                    command: exec.command,
+                    executionId: exec.executionId,
+                    exitCode: exec.exitCode,
+                    stdout: exec.stdout,
+                    stderr: exec.stderr
+                  }
+                });
+              } else if (matchingAct && matchingAct.toolData) {
+                matchingAct.status = exec.status === 'running' ? 'pending' : exec.status === 'success' ? 'success' : 'error';
+                matchingAct.toolData.executionId = exec.executionId;
+                matchingAct.toolData.exitCode = exec.exitCode;
+                matchingAct.toolData.stdout = exec.stdout;
+                matchingAct.toolData.stderr = exec.stderr;
+              }
+            }
+          }
+
+          if (loadedActivities.length > 0) {
+            setActivities((prev) => {
+              const existingMap = new Map(prev.map((a) => [a.id, a]));
+              for (const act of loadedActivities) {
+                if (!existingMap.has(act.id)) {
+                  existingMap.set(act.id, act);
                 } else {
-                  const existing = existingMap.get(lm.id)!;
-                  existingMap.set(lm.id, {
-                    ...existing,
-                    ...lm,
-                    content: existing.isStreaming ? (existing.content || lm.content) : lm.content,
-                    isStreaming: existing.isStreaming
-                  });
+                  existingMap.set(act.id, { ...existingMap.get(act.id)!, ...act });
                 }
               }
+              return Array.from(existingMap.values()).sort((a, b) => b.timestamp - a.timestamp);
+            });
+          }
+
+          // 2. Hydrate messages into message stream, correlating thought duration & summaries
+          const hasAnyPersistedRecords = (Array.isArray(persistedMessages) && persistedMessages.length > 0) ||
+            (Array.isArray(persistedExecutions) && persistedExecutions.length > 0) ||
+            (Array.isArray(persistedActivities) && persistedActivities.length > 0);
+
+          if (hasAnyPersistedRecords) {
+            const thoughtActivities = (persistedActivities || []).filter((a) => a.type === 'thinking');
+
+            const loadedExecutionIds = new Set<string>();
+            const loadedCommands = new Set<string>();
+
+            const loadedAgentMessages: AgentPanelMessage[] = [];
+            for (const m of persistedMessages || []) {
+              const isAssistant = (m.messageRole === 'ASSISTANT' || m.role === 'model' || m.role === 'assistant');
+              const isTool = (m.messageRole === 'TOOL' || m.role === 'tool' || m.messageKind === 'TERMINAL_EXECUTION');
+              const termAttachment = Array.isArray(m.attachments) ? m.attachments.find((a: any) => a?.type === 'terminal') : undefined;
+
+              if (isTool || termAttachment) {
+                const cmd = termAttachment?.command || m.content || 'terminal command';
+                const stdout = termAttachment?.stdout !== undefined ? termAttachment.stdout : m.content;
+                const stderr = termAttachment?.stderr || '';
+                const exitCode = termAttachment?.exitCode ?? (termAttachment?.status === 'error' ? 1 : 0);
+                const execId = m.executionId || termAttachment?.executionId || m.id.replace(/^term-msg-/, '');
+
+                loadedExecutionIds.add(execId);
+                if (cmd) loadedCommands.add(cmd.trim());
+
+                loadedAgentMessages.push({
+                  id: `term-msg-${execId}`,
+                  role: 'assistant' as const,
+                  content: '',
+                  timestamp: m.createdAt ? new Date(m.createdAt).getTime() : Date.now(),
+                  executionId: execId,
+                  terminalCommand: {
+                    id: execId,
+                    executionId: execId,
+                    command: cmd,
+                    stdout: stdout || '',
+                    stderr: stderr || '',
+                    exitCode: exitCode,
+                    durationMs: termAttachment?.durationMs,
+                    isRunning: termAttachment?.status === 'running',
+                    isTimeout: termAttachment?.status === 'timeout',
+                    isAborted: termAttachment?.status === 'aborted',
+                    cwd: termAttachment?.cwd,
+                    timestamp: m.createdAt ? new Date(m.createdAt).getTime() : Date.now()
+                  }
+                });
+                continue;
+              }
+
+              let thoughtDurationSeconds: number | undefined = undefined;
+              let thinkingContent: string | undefined = undefined;
+
+              if (isAssistant && thoughtActivities.length > 0) {
+                const msgTime = m.createdAt ? new Date(m.createdAt).getTime() : Date.now();
+                const matchedThought = thoughtActivities.find((t) => Math.abs(t.timestamp - msgTime) < 300000) || thoughtActivities[thoughtActivities.length - 1];
+                if (matchedThought) {
+                  thoughtDurationSeconds = matchedThought.thoughtDurationSeconds || 1;
+                  thinkingContent = matchedThought.summary || `Thought for ${thoughtDurationSeconds}s`;
+                }
+              }
+
+              loadedAgentMessages.push({
+                id: m.id,
+                role: isAssistant ? ('assistant' as const) : m.messageRole === 'SYSTEM' || m.role === 'system' ? ('system' as const) : ('user' as const),
+                content: m.content || '',
+                timestamp: m.createdAt ? new Date(m.createdAt).getTime() : Date.now(),
+                rating: typeof m.rating === 'number' ? m.rating : undefined,
+                attachments: Array.isArray(m.attachments) ? m.attachments : undefined,
+                interactionType: m.interactionType || 'AGENT',
+                messageRole: m.messageRole || (m.role === 'model' ? 'ASSISTANT' : 'USER'),
+                messageKind: m.messageKind || (m.role === 'model' ? 'AGENT_RESPONSE' : 'USER_INPUT'),
+                responseCode: m.responseCode || (m.role === 'model' ? 'AGENT_FINAL' : 'USER_INPUT'),
+                surface: m.surface || 'AGENT',
+                executionId: m.executionId,
+                planId: m.planId,
+                toolCallId: m.toolCallId,
+                parentMessageId: m.parentMessageId,
+                modelName: m.modelUsed,
+                thinkingContent,
+                thoughtDurationSeconds
+              });
+            }
+
+            // Hydrate durable terminal execution records into independent execution UI messages
+            const executionMessages: AgentPanelMessage[] = [];
+            for (const exec of persistedExecutions || []) {
+              if (!exec.executionId || loadedExecutionIds.has(exec.executionId)) {
+                if (exec.executionId) {
+                  const existing = loadedAgentMessages.find(
+                    (m) => m.terminalCommand && (m.terminalCommand.executionId === exec.executionId || m.id === `term-msg-${exec.executionId}`)
+                  );
+                  if (existing && existing.terminalCommand) {
+                    existing.terminalCommand.stdout = exec.stdout || existing.terminalCommand.stdout;
+                    existing.terminalCommand.stderr = exec.stderr || existing.terminalCommand.stderr;
+                    existing.terminalCommand.exitCode = exec.exitCode ?? existing.terminalCommand.exitCode;
+                    existing.terminalCommand.durationMs = exec.durationMs ?? existing.terminalCommand.durationMs;
+                    existing.terminalCommand.isRunning = exec.status === 'running';
+                  }
+                }
+                continue;
+              }
+              loadedExecutionIds.add(exec.executionId);
+              if (exec.command) loadedCommands.add(exec.command.trim());
+
+              executionMessages.push({
+                id: `term-msg-${exec.executionId}`,
+                role: 'assistant' as const,
+                content: '',
+                timestamp: exec.timestamp || exec.startedAt,
+                executionId: exec.executionId,
+                terminalCommand: {
+                  id: exec.executionId,
+                  executionId: exec.executionId,
+                  command: exec.command,
+                  stdout: exec.stdout || '',
+                  stderr: exec.stderr || '',
+                  exitCode: exec.exitCode,
+                  durationMs: exec.durationMs,
+                  isRunning: exec.status === 'running',
+                  isTimeout: exec.status === 'timeout',
+                  isAborted: exec.status === 'aborted',
+                  cwd: exec.cwd,
+                  timestamp: exec.timestamp || exec.startedAt
+                }
+              });
+            }
+
+            // Backward compatibility fallback: ONLY if there are no persisted execution records at all
+            if (executionMessages.length === 0 && Array.isArray(persistedActivities)) {
+              for (const hAct of persistedActivities) {
+                if (hAct.type === 'terminal' && hAct.command && !hAct.id.startsWith('act_tool_') && !hAct.id.startsWith('tool-')) {
+                  const fallbackExecId = hAct.executionId || hAct.id.replace(/^act_term_/, '').replace(/^term-/, '');
+                  const cmdKey = hAct.command.trim();
+                  if (!loadedExecutionIds.has(fallbackExecId) && !loadedCommands.has(cmdKey)) {
+                    loadedExecutionIds.add(fallbackExecId);
+                    loadedCommands.add(cmdKey);
+                    const rawResultMatch = hAct.details?.startsWith('Result: ') ? hAct.details.slice(8) : hAct.details;
+                    executionMessages.push({
+                      id: `term-msg-${fallbackExecId}`,
+                      role: 'assistant' as const,
+                      content: '',
+                      timestamp: hAct.timestamp,
+                      executionId: fallbackExecId,
+                      terminalCommand: {
+                        id: fallbackExecId,
+                        executionId: fallbackExecId,
+                        command: hAct.command,
+                        stdout: rawResultMatch || '',
+                        stderr: hAct.status === 'error' ? (hAct.details || '') : '',
+                        exitCode: hAct.status === 'error' ? 1 : 0,
+                        isRunning: hAct.status === 'pending',
+                        timestamp: hAct.timestamp
+                      }
+                    });
+                  }
+                }
+              }
+            }
+
+            // Hydrate standalone non-terminal tool activities (e.g. file operations, search explorations)
+            const activityMessages: AgentPanelMessage[] = (persistedActivities || [])
+              .filter((a) => (a.type === 'file' || a.type === 'search' || a.type === 'tool') && !a.toolName?.includes('run_command') && !a.toolName?.includes('execute_code') && !a.command)
+              .map((act) => ({
+                id: `act-msg-${act.id}`,
+                role: 'assistant' as const,
+                content: '',
+                timestamp: act.timestamp,
+                activity: {
+                  id: act.id,
+                  type: act.type,
+                  title: act.summary,
+                  details: act.details,
+                  status: act.status,
+                  timestamp: act.timestamp,
+                  toolData: act.toolName ? {
+                    tool: act.toolName,
+                    filePath: act.filePath,
+                    command: act.command,
+                    executionId: act.executionId,
+                    stdout: act.details
+                  } : undefined
+                }
+              }));
+
+            const allLoaded = [...loadedAgentMessages, ...executionMessages, ...activityMessages];
+
+            setMessages((prev) => {
+              const existingMap = new Map<string, AgentPanelMessage>();
+              const seenExecIds = new Set<string>();
+              const seenCommands = new Set<string>();
+
+              // 1. Add canonical database/storage messages
+              for (const lm of allLoaded) {
+                if (lm.terminalCommand) {
+                  const execId = lm.terminalCommand.executionId || lm.executionId;
+                  const cmd = lm.terminalCommand.command?.trim();
+                  if (execId && seenExecIds.has(execId)) continue;
+                  if (cmd && seenCommands.has(cmd)) {
+                    const existingMsg = Array.from(existingMap.values()).find(
+                      (m) => m.terminalCommand && m.terminalCommand.command?.trim() === cmd
+                    );
+                    if (existingMsg && existingMsg.terminalCommand) {
+                      if (!lm.terminalCommand.isRunning && existingMsg.terminalCommand.isRunning) {
+                        existingMap.delete(existingMsg.id);
+                        existingMap.set(lm.id, lm);
+                      }
+                    }
+                    continue;
+                  }
+                  if (execId) seenExecIds.add(execId);
+                  if (cmd) seenCommands.add(cmd);
+                }
+                existingMap.set(lm.id, lm);
+              }
+
+              // 2. Merge existing/streaming messages from prev with strict semantic deduplication
+              for (const pm of prev) {
+                if (pm.terminalCommand) {
+                  const execId = pm.terminalCommand.executionId || pm.executionId;
+                  const cmd = pm.terminalCommand.command?.trim();
+                  if (execId && seenExecIds.has(execId)) {
+                    continue;
+                  }
+                  if (cmd && seenCommands.has(cmd)) {
+                    continue;
+                  }
+                  if (execId) seenExecIds.add(execId);
+                  if (cmd) seenCommands.add(cmd);
+                }
+
+                // Deduplicate by ID
+                if (existingMap.has(pm.id)) {
+                  const existing = existingMap.get(pm.id)!;
+                  existingMap.set(pm.id, {
+                    ...existing,
+                    ...pm,
+                    content: existing.content || pm.content,
+                    terminalCommand: pm.terminalCommand ? {
+                      ...pm.terminalCommand,
+                      stdout: existing.terminalCommand?.stdout || pm.terminalCommand.stdout,
+                      stderr: existing.terminalCommand?.stderr || pm.terminalCommand.stderr,
+                      exitCode: existing.terminalCommand?.exitCode ?? pm.terminalCommand.exitCode,
+                      isRunning: existing.terminalCommand?.isRunning ?? pm.terminalCommand.isRunning
+                    } : existing.terminalCommand
+                  });
+                  continue;
+                }
+
+                // Deduplicate by executionId
+                if (pm.executionId) {
+                  const matchingByExec = Array.from(existingMap.values()).find(
+                    (m) => m.executionId === pm.executionId || m.terminalCommand?.executionId === pm.executionId
+                  );
+                  if (matchingByExec) {
+                    continue;
+                  }
+                }
+
+                // Deduplicate by content & role (eliminates duplication between localStorage/ChatSession and DB canonical messages)
+                if (pm.content && pm.content.trim().length > 0) {
+                  const pmTrimmed = pm.content.trim();
+                  const matchingByContent = Array.from(existingMap.values()).find(
+                    (m) => m.role === pm.role && m.content && m.content.trim() === pmTrimmed
+                  );
+                  if (matchingByContent) {
+                    if (pm.isStreaming && !matchingByContent.content) {
+                      existingMap.set(matchingByContent.id, {
+                        ...matchingByContent,
+                        content: pm.content,
+                        isStreaming: pm.isStreaming
+                      });
+                    }
+                    continue;
+                  }
+                }
+
+                // If no duplicate found, keep in transcript
+                existingMap.set(pm.id, pm);
+              }
+
               const merged = Array.from(existingMap.values()).sort((a, b) => a.timestamp - b.timestamp);
               syncToChatSession(merged, resolvedSession.sessionId);
               return merged;
             });
           }
         } catch (err) {
-          console.warn('[AgentPanel] Could not load persisted canonical messages:', err);
+          console.warn('[AgentPanel] Could not load persisted canonical messages/activities:', err);
         }
       }
 
@@ -774,7 +1206,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setActivities([]);
       setChangeSets([]);
       setGlobalChatMessages([]);
-      setCurrentSessionId(newSession.sessionId);
+      window.dispatchEvent(new CustomEvent('terminal:clear-logs'));
       if (onRejectPlan) {
         onRejectPlan();
       }
@@ -803,6 +1235,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       setIsCreatingNewSession(false);
     }
   };
+
+  useEffect(() => {
+    const handleChatNewSession = () => {
+      handleNewSession();
+    };
+    window.addEventListener('chat:new-session', handleChatNewSession);
+    return () => window.removeEventListener('chat:new-session', handleChatNewSession);
+  }, [handleNewSession]);
 
   // Handle incoming session events from SSE
   const handleSessionEvent = useCallback((event: AgentSessionEvent) => {
@@ -894,29 +1334,46 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             ? `Tool '${toolName}' ${data.success ? 'completed' : 'failed'}`
             : `Invoking tool '${toolName}'`;
 
-          setActivities((prev) => [
-            {
-              id: `tool-${Date.now()}-${Math.random()}`,
-              type: actType,
-              title: customTitle,
-              details: detailStr,
-              toolData: {
-                tool: toolName,
-                filePath,
-                command,
-                query,
-                additions,
-                deletions,
-                diff: diffStr,
-                stdout: typeof data.result === 'string' ? data.result : undefined,
-                success: data.success,
-                args: data.args
-              },
-              status: isResult ? (data.success ? 'success' : 'error') : 'pending',
-              timestamp: Date.now()
+          const toolCallId = (data.args?.toolCallId as string) || (data.args?.callId as string) || undefined;
+          const stableId = toolCallId
+            ? `tool-${toolCallId}`
+            : (event.executionId ? `tool-${event.executionId}-${toolName}` : `tool-${toolName}-${event.timestamp || Date.now()}`);
+
+          const newActivityItem: AgentActivityItem = {
+            id: stableId,
+            type: actType,
+            title: customTitle,
+            details: detailStr,
+            toolData: {
+              tool: toolName,
+              filePath,
+              command,
+              query,
+              additions,
+              deletions,
+              diff: diffStr,
+              stdout: typeof data.result === 'string' ? data.result : undefined,
+              success: data.success,
+              args: data.args
             },
-            ...prev.slice(0, 49) // Keep last 50 activities
-          ]);
+            status: isResult ? (data.success ? 'success' : 'error') : 'pending',
+            timestamp: event.timestamp || Date.now()
+          };
+
+          setActivities((prev) => {
+            const existingIdx = prev.findIndex((a) => a.id === stableId);
+            if (existingIdx >= 0) {
+              const updated = [...prev];
+              updated[existingIdx] = {
+                ...updated[existingIdx],
+                ...newActivityItem,
+                details: detailStr || updated[existingIdx].details,
+                status: isResult ? (data.success ? 'success' : 'error') : updated[existingIdx].status
+              };
+              return updated;
+            }
+            return [newActivityItem, ...prev.slice(0, 49)];
+          });
 
           if (isResult && data.success) {
             onRefreshWorkspace?.();
@@ -997,9 +1454,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               return next;
             }
             const lastIdx = prev.length - 1;
-            if (lastIdx >= 0 && prev[lastIdx].role === 'assistant' && prev[lastIdx].isStreaming && !prev[lastIdx].content) {
+            if (lastIdx >= 0 && prev[lastIdx].role === 'assistant' && prev[lastIdx].isStreaming) {
               const next = [...prev];
-              next.splice(lastIdx, 0, cmdMsg);
+              next[lastIdx] = {
+                ...next[lastIdx],
+                terminalCommand: cmdMsg.terminalCommand
+              };
               return next;
             }
             return [...prev, cmdMsg];
@@ -1030,6 +1490,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           const isTimeout = Boolean((data as any)?.isTimeout || data.exitCode === 124);
           const isAborted = Boolean(data.isAborted || data.exitCode === 130);
           const isSuccess = data.exitCode === 0 && !data.error && !isAborted && !isTimeout;
+          const finalExitCode = data.exitCode ?? (eventType === 'terminal_error' ? 1 : 0);
           const status: 'success' | 'error' = isSuccess ? 'success' : 'error';
           const title = data.command
             ? `Terminal: ${data.command} (${isSuccess ? 'exited 0' : isTimeout ? 'timeout' : isAborted ? 'aborted' : `exited ${data.exitCode ?? 1}`})`
@@ -1091,7 +1552,6 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             const idx = prev.findIndex(
               (m) => m.terminalCommand?.executionId === execId || m.id === `term-msg-${execId}`
             );
-            const finalExitCode = data.exitCode ?? (eventType === 'terminal_error' ? 1 : 0);
             if (idx >= 0 && prev[idx].terminalCommand) {
               const next = [...prev];
               const tc = next[idx].terminalCommand!;
@@ -1133,6 +1593,23 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               }
             ];
           });
+
+          // Ensure client also registers execution record with session service
+          const effSessionId = sessionContext?.sessionId || currentSessionId;
+          if (effSessionId && execId) {
+            const finalStdout = (data as any)?.stdout !== undefined ? (data as any).stdout : (data.line || '');
+            const finalStderr = (data as any)?.stderr !== undefined ? (data as any).stderr : (data.error || '');
+            agentSessionService.recordExecution(effSessionId, {
+              executionId: execId,
+              command: data.command || 'terminal command',
+              stdout: finalStdout,
+              stderr: finalStderr,
+              exitCode: finalExitCode,
+              status: isTimeout ? 'timeout' : isAborted ? 'aborted' : isSuccess ? 'success' : 'error',
+              durationMs: data.durationMs,
+              timestamp: Date.now()
+            }).catch(() => {});
+          }
         }
         break;
       }
@@ -1966,7 +2443,11 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
 
   return (
     <div
-      className={`w-80 md:w-96 h-full flex flex-col border-l shrink-0 overflow-hidden ${
+      className={`${
+        isMaximized
+          ? 'fixed md:absolute inset-0 z-40 w-full h-full'
+          : 'w-80 md:w-96 h-full'
+      } flex flex-col border-l shrink-0 overflow-hidden transition-all duration-200 ${
         isDark ? 'bg-zinc-950 border-zinc-800 text-zinc-100' : 'bg-white border-slate-200 text-slate-900'
       }`}
     >
@@ -2023,6 +2504,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             >
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
+            <button
+              type="button"
+              onClick={handleToggleMaximize}
+              title={isMaximized ? "Minimize Agent Panel (Esc)" : "Maximize Agent View"}
+              className={`p-1 rounded transition-colors flex items-center gap-1 ${
+                isMaximized
+                  ? 'bg-indigo-600 text-white hover:bg-indigo-500 shadow-xs'
+                  : 'hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              {isMaximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              <span className="hidden lg:inline text-[10px] font-medium">{isMaximized ? 'Minimize' : 'Maximize'}</span>
+            </button>
             {onToggleCollapse && (
               <button
                 type="button"
@@ -2076,6 +2570,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             </span>
           )}
 
+          {/* Script layout toggle pill */}
+          <button
+            type="button"
+            onClick={() => setScriptLayoutMode((prev) => (prev === 'beside' ? 'after' : 'beside'))}
+            className={`px-1.5 py-0.5 rounded font-mono text-[10px] flex items-center gap-1 border transition-colors cursor-pointer ${
+              scriptLayoutMode === 'beside'
+                ? 'bg-indigo-950/60 text-indigo-300 border-indigo-700/60 hover:bg-indigo-900/60'
+                : 'bg-zinc-800/80 text-zinc-400 border-zinc-700/60 hover:text-zinc-200'
+            }`}
+            title={
+              scriptLayoutMode === 'beside'
+                ? 'Script result: Beside response (Split View). Click to stack below.'
+                : 'Script result: Below response (Stacked View). Click to view beside.'
+            }
+          >
+            {scriptLayoutMode === 'beside' ? (
+              <>
+                <Columns className="w-2.5 h-2.5 text-indigo-400" />
+                <span>Script: Beside</span>
+              </>
+            ) : (
+              <>
+                <Rows className="w-2.5 h-2.5 text-zinc-400" />
+                <span>Script: Below</span>
+              </>
+            )}
+          </button>
+
           {/* Active Plan Pill */}
           {(attachedPlan?.planId || activePlanContext?.planId) && (
             <span
@@ -2118,7 +2640,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       )}
 
       {/* Messages Scroll Area */}
-      <div ref={messagesContainerRef} className="flex-1 overflow-y-auto p-3 space-y-3">
+      <div
+        ref={messagesContainerRef}
+        onScroll={handleChatScroll}
+        className={`flex-1 overflow-y-auto p-3 space-y-3 relative ${
+          isMaximized ? 'px-4 md:px-12 max-w-7xl mx-auto w-full' : ''
+        }`}
+      >
         {isLoadingSession && messages.length === 0 ? (
           <div className="p-4 space-y-4">
             <AgentChatSkeleton theme={theme} showCodeBlock={true} />
@@ -2136,9 +2664,58 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         ) : (
           messages.map((msg, msgIdx) => {
             const isLatest = msgIdx === messages.length - 1;
+            const hasAgentResponseBelow = Boolean(
+              messages.slice(msgIdx + 1).some(
+                (m) => m.role === 'assistant' && ((m.content && m.content.trim().length > 0) || m.isStreaming)
+              )
+            );
+            const hasAgentResponseAbove = Boolean(
+              msg.content?.trim() ||
+              messages.slice(0, msgIdx).some(
+                (m) => m.role === 'assistant' && ((m.content && m.content.trim().length > 0) || m.isStreaming)
+              )
+            );
+
+            const handleScrollToAgentResponse = () => {
+              if (msg.content?.trim()) {
+                const textEl = document.getElementById(`agent-text-${msg.id}`);
+                if (textEl) {
+                  textEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  return;
+                }
+              }
+              const nextAssistant = messages.slice(msgIdx + 1).find(
+                (m) => m.role === 'assistant' && ((m.content && m.content.trim().length > 0) || m.isStreaming)
+              );
+              if (nextAssistant) {
+                const el = document.getElementById(`agent-msg-${nextAssistant.id}`);
+                if (el) {
+                  el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  return;
+                }
+              }
+              const prevAssistant = [...messages.slice(0, msgIdx)].reverse().find(
+                (m) => m.role === 'assistant' && ((m.content && m.content.trim().length > 0) || m.isStreaming)
+              );
+              if (prevAssistant) {
+                const el = document.getElementById(`agent-msg-${prevAssistant.id}`);
+                if (el) {
+                  el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  return;
+                }
+              }
+              if (messagesContainerRef.current) {
+                messagesContainerRef.current.scrollTo({
+                  top: messagesContainerRef.current.scrollHeight,
+                  behavior: 'smooth'
+                });
+              }
+            };
+
             return (
             <div
               key={msg.id}
+              id={`agent-msg-${msg.id}`}
               className={`flex flex-col group/msg ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
             >
               {msg.changeSet ? (
@@ -2172,29 +2749,87 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                 </div>
               ) : msg.terminalCommand ? (
                 <div className="w-full">
-                  {msg.content && (
-                    <div
-                      className={`mb-1.5 max-w-[92%] rounded-xl px-3 py-2 text-xs leading-relaxed ${
-                        isDark
-                          ? 'bg-zinc-900 border border-zinc-800 text-zinc-200 rounded-bl-none'
-                          : 'bg-slate-100 border border-slate-200 text-slate-800 rounded-bl-none'
-                      }`}
-                    >
-                      <div className="markdown-body">
-                        <ReactMarkdown
-                          remarkPlugins={activeRemarkPlugins}
-                          rehypePlugins={activeRehypePlugins}
+                  {msg.content ? (
+                    scriptLayoutMode === 'beside' ? (
+                      /* Beside response: Side-by-side model response + script execution result */
+                      <div className="w-full flex flex-col lg:flex-row gap-3 items-start">
+                        <div
+                          id={`agent-text-${msg.id}`}
+                          className={`flex-1 w-full min-w-0 rounded-xl px-3.5 py-2.5 text-xs leading-relaxed border ${
+                            isDark
+                              ? 'bg-zinc-900 border-zinc-800 text-zinc-200'
+                              : 'bg-slate-100 border border-slate-200 text-slate-800'
+                          }`}
                         >
-                          {preprocessMath(msg.content)}
-                        </ReactMarkdown>
+                          <div className="markdown-body">
+                            <ReactMarkdown
+                              remarkPlugins={activeRemarkPlugins}
+                              rehypePlugins={activeRehypePlugins}
+                            >
+                              {preprocessMath(msg.content)}
+                            </ReactMarkdown>
+                          </div>
+                        </div>
+                        <div className="flex-1 w-full min-w-0">
+                          <TerminalCommandRecord
+                            commandData={msg.terminalCommand}
+                            onViewInTerminal={onViewInTerminal}
+                            theme={theme}
+                            hasAgentResponseBelow={hasAgentResponseBelow}
+                            hasAgentResponseAbove={hasAgentResponseAbove}
+                            onScrollToAgentResponse={handleScrollToAgentResponse}
+                            layoutMode="beside"
+                            onToggleLayoutMode={() => setScriptLayoutMode('after')}
+                          />
+                        </div>
                       </div>
-                    </div>
+                    ) : (
+                      /* After response: Model response FIRST, Script execution result below it */
+                      <div className="w-full flex flex-col gap-1.5">
+                        <div
+                          id={`agent-text-${msg.id}`}
+                          className={`max-w-[92%] rounded-xl px-3 py-2 text-xs leading-relaxed ${
+                            isDark
+                              ? 'bg-zinc-900 border border-zinc-800 text-zinc-200 rounded-bl-none'
+                              : 'bg-slate-100 border border-slate-200 text-slate-800 rounded-bl-none'
+                          }`}
+                        >
+                          <div className="markdown-body">
+                            <ReactMarkdown
+                              remarkPlugins={activeRemarkPlugins}
+                              rehypePlugins={activeRehypePlugins}
+                            >
+                              {preprocessMath(msg.content)}
+                            </ReactMarkdown>
+                          </div>
+                        </div>
+                        <div className="w-full">
+                          <TerminalCommandRecord
+                            commandData={msg.terminalCommand}
+                            onViewInTerminal={onViewInTerminal}
+                            theme={theme}
+                            hasAgentResponseBelow={hasAgentResponseBelow}
+                            hasAgentResponseAbove={hasAgentResponseAbove}
+                            onScrollToAgentResponse={handleScrollToAgentResponse}
+                            layoutMode="after"
+                            onToggleLayoutMode={() => setScriptLayoutMode('beside')}
+                          />
+                        </div>
+                      </div>
+                    )
+                  ) : (
+                    /* Standalone terminal command */
+                    <TerminalCommandRecord
+                      commandData={msg.terminalCommand}
+                      onViewInTerminal={onViewInTerminal}
+                      theme={theme}
+                      hasAgentResponseBelow={hasAgentResponseBelow}
+                      hasAgentResponseAbove={hasAgentResponseAbove}
+                      onScrollToAgentResponse={handleScrollToAgentResponse}
+                      layoutMode={scriptLayoutMode}
+                      onToggleLayoutMode={() => setScriptLayoutMode((prev) => (prev === 'beside' ? 'after' : 'beside'))}
+                    />
                   )}
-                  <TerminalCommandRecord
-                    commandData={msg.terminalCommand}
-                    onViewInTerminal={onViewInTerminal}
-                    theme={theme}
-                  />
                 </div>
               ) : msg.activity ? (
                 <div className="w-full">
@@ -2300,6 +2935,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
                             thinkingContent={msg.thinkingContent || (isLatest && thinkingText ? thinkingText : undefined)}
                             thoughtDurationSeconds={msg.thoughtDurationSeconds}
                             isStreaming={msg.isStreaming && isStreaming}
+                            actions={convertedActions}
                           />
                         </div>
                       )}
@@ -2463,6 +3099,28 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           </div>
         )}
 
+        {/* Floating Jump to Latest Response button when scrolled up */}
+        {isUserScrolledUpChat && (
+          <div className="sticky bottom-2 left-0 right-0 flex justify-center pointer-events-none z-20">
+            <button
+              type="button"
+              onClick={() => {
+                if (messagesContainerRef.current) {
+                  messagesContainerRef.current.scrollTo({
+                    top: messagesContainerRef.current.scrollHeight,
+                    behavior: 'smooth'
+                  });
+                }
+                setIsUserScrolledUpChat(false);
+              }}
+              className="pointer-events-auto px-3 py-1 rounded-full bg-indigo-600/90 hover:bg-indigo-500 text-white text-[11px] font-medium shadow-lg backdrop-blur-xs flex items-center gap-1.5 transition-all cursor-pointer border border-indigo-400/40"
+            >
+              <span>Jump to Latest Response</span>
+              <ArrowDown className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+
         <div ref={messagesEndRef} />
       </div>
 
@@ -2608,6 +3266,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           isDark ? 'bg-zinc-900/60 border-zinc-800' : 'bg-slate-50 border-slate-200'
         }`}
       >
+        <div className={`w-full flex flex-col gap-1.5 ${isMaximized ? 'max-w-7xl mx-auto px-2 md:px-8' : ''}`}>
         {/* Attachment preview strip */}
         {attachments.length > 0 && (
           <div className="flex items-center gap-1.5 flex-wrap px-1 pb-1">
@@ -2862,6 +3521,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               <span>Compact</span>
             </button>
           </div>
+        </div>
         </div>
       </div>
     </div>

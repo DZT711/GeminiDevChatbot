@@ -14,6 +14,7 @@ interface Props {
   thoughtDurationSeconds?: number;
   isStreaming?: boolean;
   defaultOpen?: boolean;
+  actions?: ModelAction[];
 }
 
 // ─── Tool icon mapper ───────────────────────────────────────────────────────
@@ -62,8 +63,10 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
   thoughtDurationSeconds,
   isStreaming,
   defaultOpen = false,
+  actions: propActions,
 }) => {
-  const allActions     = useTransparencyLog();
+  const loggedActions  = useTransparencyLog();
+  const allActions     = propActions && propActions.length > 0 ? propActions : loggedActions;
   const { text: storeThinkingText, isThinking: storeIsThinking } = useThinkingStore();
 
   const isThinking = isStreaming !== undefined ? isStreaming : storeIsThinking;
@@ -78,7 +81,7 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
   const prevIsThinking                  = useRef(false);
 
   const hasActive   = allActions.some(a => a.status === 'active' || a.status === 'pending');
-  const hasThoughts = thinkingText.length > 0;
+  const hasThoughts = Boolean(thinkingText.length > 0 || (thoughtDurationSeconds && thoughtDurationSeconds > 0));
   const isAnyActive = isThinking || hasActive;
 
   useEffect(() => {
@@ -321,7 +324,7 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
                     <Brain size={10} className="text-violet-500" />
                     <span className="text-[9px] uppercase tracking-[0.15em] font-bold text-violet-500">Internal Monologue</span>
                   </div>
-                  {thinkingText || (isThinking ? 'Analyzing query and planning implementation steps...' : '')}
+                  {thinkingText || (thoughtDurationSeconds ? `Thought process completed in ${thoughtDurationSeconds}s.` : isThinking ? 'Analyzing query and planning implementation steps...' : '')}
                   {isThinking && (
                     <motion.span className="inline-block w-1.5 h-3 bg-violet-400 ml-0.5 align-middle rounded-sm"
                       animate={{ opacity: [1, 0] }} transition={{ repeat: Infinity, duration: 0.7 }} />

@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import { BrainProvider, BrainQueryOptions } from '../../../agent/brain/BrainProvider.js';
 
 export class NotionBrainProvider implements BrainProvider {

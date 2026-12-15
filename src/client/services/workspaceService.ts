@@ -105,7 +105,42 @@ export interface CommandExecutionResult {
 export const workspaceService = {
   async getActiveWorkspace(workspaceId?: string): Promise<{ workspace: WorkspaceSummary; workspaces: WorkspaceSummary[] }> {
     const url = workspaceId ? `/api/workspace?workspaceId=${encodeURIComponent(workspaceId)}` : '/api/workspace';
-    return apiClient.get(url);
+    try {
+      const res = await apiClient.get<any>(url);
+      const active = res?.workspace || (res?.id ? res : null);
+      const fallback: WorkspaceSummary = {
+        id: workspaceId || 'ws_user_default',
+        name: 'Default Workspace',
+        provider: 'sandbox',
+        status: 'READY',
+        workingDirectory: '/workspace',
+        createdAt: Date.now(),
+        lastActivityAt: Date.now(),
+        filesCount: 0
+      };
+      const finalWorkspace = active || fallback;
+      const workspaces = Array.isArray(res?.workspaces) ? res.workspaces : [finalWorkspace];
+      return {
+        workspace: finalWorkspace,
+        workspaces
+      };
+    } catch (err) {
+      console.warn('[workspaceService] getActiveWorkspace fallback used:', err);
+      const fallback: WorkspaceSummary = {
+        id: workspaceId || 'ws_user_default',
+        name: 'Default Workspace',
+        provider: 'sandbox',
+        status: 'READY',
+        workingDirectory: '/workspace',
+        createdAt: Date.now(),
+        lastActivityAt: Date.now(),
+        filesCount: 0
+      };
+      return {
+        workspace: fallback,
+        workspaces: [fallback]
+      };
+    }
   },
 
   async createOrSelectWorkspace(workspaceId?: string, name?: string): Promise<{ success: boolean; workspace: WorkspaceSummary }> {

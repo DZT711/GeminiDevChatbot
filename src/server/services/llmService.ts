@@ -89,7 +89,8 @@ export class LLMService {
     const httpOptions: any = {
       headers: {
         'User-Agent': 'aistudio-build',
-      }
+      },
+      timeout: 300000,
     };
     if (baseUrl && baseUrl.trim() !== '' && !baseUrl.includes('googleapis.com')) {
       httpOptions.baseUrl = baseUrl.trim();

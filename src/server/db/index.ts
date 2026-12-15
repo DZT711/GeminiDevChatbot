@@ -44,6 +44,7 @@ export const pool = new Pool({
   ssl: isLocal ? undefined : { rejectUnauthorized: false },
   max: 10,
   idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 1500,
 });
 
 pool.on('error', (err, client) => {

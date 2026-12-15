@@ -151,6 +151,16 @@ var init_schema = __esm({
       videoUrl: text("video_url"),
       attachments: jsonb("attachments").default("[]"),
       rating: integer("rating"),
+      // Canonical classification & correlation fields
+      interactionType: varchar("interaction_type", { length: 50 }).notNull().default("UNKNOWN"),
+      messageRole: varchar("message_role", { length: 50 }).notNull().default("UNKNOWN"),
+      messageKind: varchar("message_kind", { length: 50 }).notNull().default("UNKNOWN"),
+      responseCode: varchar("response_code", { length: 50 }).default("UNKNOWN"),
+      surface: varchar("surface", { length: 50 }).default("UNKNOWN"),
+      executionId: varchar("execution_id", { length: 255 }),
+      planId: varchar("plan_id", { length: 255 }),
+      toolCallId: varchar("tool_call_id", { length: 255 }),
+      parentMessageId: varchar("parent_message_id", { length: 255 }),
       createdAt: timestamp("created_at").defaultNow().notNull()
     }, (t) => [
       pgPolicy("users can view messages in their sessions", {
@@ -487,17 +497,94 @@ var init_agent_config2 = __esm({
   }
 });
 
+// src/server/utils/genAiStreamPatch.ts
+import { GoogleGenAI } from "@google/genai";
+function ensureGenAiStreamPatched() {
+  if (isPatched) return;
+  try {
+    const dummy = new GoogleGenAI({ apiKey: "patch_init_key" });
+    const proto = Object.getPrototypeOf(dummy.apiClient);
+    if (!proto || typeof proto.processStreamResponse !== "function") {
+      return;
+    }
+    const originalProcessStreamResponse = proto.processStreamResponse;
+    proto.processStreamResponse = async function* (response) {
+      if (!response || !response.body) {
+        return;
+      }
+      const originalReader = response.body.getReader();
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder("utf-8");
+      let trailingBuffer = "";
+      const sanitizedStream = new ReadableStream({
+        async pull(controller) {
+          try {
+            const { done, value } = await originalReader.read();
+            if (done) {
+              const trimmed = trailingBuffer.trim();
+              if (trimmed.length > 0 && (trimmed.endsWith("}") || trimmed.endsWith("}\n") || !trimmed.endsWith("\n\n"))) {
+                controller.enqueue(encoder.encode("\n\n\n\n"));
+              }
+              controller.close();
+              return;
+            }
+            let text2 = decoder.decode(value, { stream: true });
+            trailingBuffer += text2;
+            if (text2.includes("[DONE]")) {
+              text2 = text2.replace(/data:\s*\[DONE\]/g, ": done");
+            }
+            controller.enqueue(encoder.encode(text2));
+          } catch (readErr) {
+            controller.error(readErr);
+          }
+        },
+        cancel(reason) {
+          return originalReader.cancel(reason);
+        }
+      });
+      const sanitizedResponse = new Response(sanitizedStream, {
+        headers: response.headers,
+        status: response.status,
+        statusText: response.statusText
+      });
+      try {
+        for await (const chunk of originalProcessStreamResponse.call(this, sanitizedResponse)) {
+          yield chunk;
+        }
+      } catch (streamErr) {
+        const errMsg = streamErr instanceof Error ? streamErr.message : String(streamErr);
+        if (errMsg.includes("Incomplete JSON segment at the end")) {
+          console.warn("[GenAI Stream Patch] Handled and gracefully completed trailing Incomplete JSON segment in SSE stream.");
+          return;
+        }
+        throw streamErr;
+      }
+    };
+    isPatched = true;
+  } catch (patchErr) {
+    console.warn("[GenAI Stream Patch] Could not apply stream patch:", patchErr);
+  }
+}
+var isPatched;
+var init_genAiStreamPatch = __esm({
+  "src/server/utils/genAiStreamPatch.ts"() {
+    isPatched = false;
+  }
+});
+
 // src/server/services/llmService.ts
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI as GoogleGenAI2, Type } from "@google/genai";
 import OpenAI from "openai";
 var LLMService;
 var init_llmService = __esm({
   "src/server/services/llmService.ts"() {
+    init_genAiStreamPatch();
     LLMService = class {
       getTypeEnum() {
         return Type;
       }
       getClient(apiKey, baseUrl, provider) {
+        ensureGenAiStreamPatched();
         if (provider === "openrouter" || provider === "openai" || baseUrl && baseUrl.includes("openrouter")) {
           const openai = new OpenAI({
             apiKey,
@@ -575,12 +662,13 @@ var init_llmService = __esm({
         const httpOptions = {
           headers: {
             "User-Agent": "aistudio-build"
-          }
+          },
+          timeout: 3e5
         };
         if (baseUrl && baseUrl.trim() !== "" && !baseUrl.includes("googleapis.com")) {
           httpOptions.baseUrl = baseUrl.trim();
         }
-        return new GoogleGenAI({
+        return new GoogleGenAI2({
           apiKey,
           httpOptions
         });
@@ -608,6 +696,36 @@ async function runDatabaseMigrations(pool2) {
       ALTER TABLE sessions ADD COLUMN IF NOT EXISTS active_model varchar(255);
       ALTER TABLE sessions ADD COLUMN IF NOT EXISTS status varchar(50) DEFAULT 'IDLE';
       ALTER TABLE sessions ADD COLUMN IF NOT EXISTS metadata jsonb DEFAULT '{}';
+    `);
+    await pool2.query(`
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS interaction_type varchar(50) NOT NULL DEFAULT 'UNKNOWN';
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_role varchar(50) NOT NULL DEFAULT 'UNKNOWN';
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS message_kind varchar(50) NOT NULL DEFAULT 'UNKNOWN';
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS response_code varchar(50) DEFAULT 'UNKNOWN';
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS surface varchar(50) DEFAULT 'UNKNOWN';
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS execution_id varchar(255);
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS plan_id varchar(255);
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS tool_call_id varchar(255);
+      ALTER TABLE messages ADD COLUMN IF NOT EXISTS parent_message_id varchar(255);
+    `);
+    await pool2.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'chk_interaction_response_compatibility'
+        ) THEN
+          ALTER TABLE messages ADD CONSTRAINT chk_interaction_response_compatibility CHECK (
+            NOT (interaction_type = 'CHAT' AND response_code IN ('AGENT_FINAL', 'AGENT_TOOL_RESULT', 'AGENT_PLAN_UPDATE', 'AGENT_ERROR'))
+            AND
+            NOT (interaction_type = 'AGENT' AND response_code IN ('CHAT_FINAL', 'CHAT_ERROR'))
+          );
+        END IF;
+      END $$;
+    `);
+    await pool2.query(`
+      INSERT INTO users (id, email, password_hash, role)
+      VALUES ('00000000-0000-0000-0000-000000000000', 'system_guest@devgenie.local', '$2a$10$defaultguestfallbackhash0000000000000000000000000000', 'USER')
+      ON CONFLICT (id) DO NOTHING;
     `);
     console.log("[Migration] Database schema verified successfully.");
   } catch (err) {
@@ -678,7 +796,8 @@ var init_db = __esm({
       connectionString: getSafeDbUrl(dbUrl),
       ssl: isLocal ? void 0 : { rejectUnauthorized: false },
       max: 10,
-      idleTimeoutMillis: 3e4
+      idleTimeoutMillis: 3e4,
+      connectionTimeoutMillis: 1500
     });
     pool.on("error", (err, client) => {
       console.error("Unexpected error on idle client", err);
@@ -752,6 +871,44 @@ var init_AgentSession = __esm({
       }
       get metadata() {
         return { ...this._metadata };
+      }
+      get activities() {
+        return Array.isArray(this._metadata.activities) ? [...this._metadata.activities] : [];
+      }
+      recordActivity(activity) {
+        if (!activity || !activity.id) return;
+        const current = this.activities;
+        const existingIndex = current.findIndex((a) => a.id === activity.id);
+        if (existingIndex >= 0) {
+          current[existingIndex] = { ...current[existingIndex], ...activity };
+        } else {
+          current.push({ ...activity });
+        }
+        current.sort((a, b) => a.timestamp - b.timestamp);
+        if (current.length > 150) {
+          current.splice(0, current.length - 150);
+        }
+        this._metadata.activities = current;
+        this.touch();
+      }
+      get executions() {
+        return Array.isArray(this._metadata.executions) ? [...this._metadata.executions] : [];
+      }
+      recordExecution(execution) {
+        if (!execution || !execution.executionId) return;
+        const current = this.executions;
+        const existingIndex = current.findIndex((e) => e.executionId === execution.executionId);
+        if (existingIndex >= 0) {
+          current[existingIndex] = { ...current[existingIndex], ...execution };
+        } else {
+          current.push({ ...execution });
+        }
+        current.sort((a, b) => a.timestamp - b.timestamp);
+        if (current.length > 100) {
+          current.splice(0, current.length - 100);
+        }
+        this._metadata.executions = current;
+        this.touch();
       }
       get createdAt() {
         return this._createdAt;
@@ -2641,12 +2798,12 @@ var init_TaskGraphErrors = __esm({
 function findCycle(edges, nodeIds) {
   const visited = /* @__PURE__ */ new Set();
   const recursionStack = /* @__PURE__ */ new Set();
-  const path4 = [];
+  const path5 = [];
   const dfs = (nodeId) => {
     if (recursionStack.has(nodeId)) {
-      const cycleStartIdx = path4.indexOf(nodeId);
+      const cycleStartIdx = path5.indexOf(nodeId);
       if (cycleStartIdx >= 0) {
-        return [...path4.slice(cycleStartIdx), nodeId];
+        return [...path5.slice(cycleStartIdx), nodeId];
       }
       return [nodeId, nodeId];
     }
@@ -2655,7 +2812,7 @@ function findCycle(edges, nodeIds) {
     }
     visited.add(nodeId);
     recursionStack.add(nodeId);
-    path4.push(nodeId);
+    path5.push(nodeId);
     const deps = edges.get(nodeId) || [];
     for (const dep of deps) {
       const cycle = dfs(dep);
@@ -2663,7 +2820,7 @@ function findCycle(edges, nodeIds) {
         return cycle;
       }
     }
-    path4.pop();
+    path5.pop();
     recursionStack.delete(nodeId);
     return null;
   };
@@ -3435,19 +3592,19 @@ var init_PlanningValidator = __esm({
         } else {
           const visited = /* @__PURE__ */ new Set();
           const recStack = /* @__PURE__ */ new Set();
-          const checkCycle = (nodeId, path4) => {
+          const checkCycle = (nodeId, path5) => {
             visited.add(nodeId);
             recStack.add(nodeId);
             const step = stepMap.get(nodeId);
             if (step && step.dependencies) {
               for (const depId of step.dependencies) {
                 if (!visited.has(depId)) {
-                  if (checkCycle(depId, [...path4, depId])) return true;
+                  if (checkCycle(depId, [...path5, depId])) return true;
                 } else if (recStack.has(depId)) {
                   errors.push({
                     code: "CYCLE_DETECTED" /* CYCLE_DETECTED */,
                     stepId: nodeId,
-                    message: `Circular dependency detected between '${nodeId}' and '${depId}' (Cycle path: ${[...path4, depId].join(" -> ")}).`,
+                    message: `Circular dependency detected between '${nodeId}' and '${depId}' (Cycle path: ${[...path5, depId].join(" -> ")}).`,
                     repairable: true,
                     suggestedPatch: { brokenEdge: { from: nodeId, to: depId } }
                   });
@@ -6342,9 +6499,44 @@ var init_ToolExecutionAdapter = __esm({
           permissions: [],
           capabilities: []
         };
-        return new BaseToolAdapter(descriptor, async (args) => {
+        return new BaseToolAdapter(descriptor, async (args, context) => {
           const { code, language } = args;
           const langDisp = language || "javascript";
+          const targetLang = (langDisp || "javascript").toLowerCase();
+          const executionId = context?.executionId || this.payload?.executionId || `cmd_${Date.now()}`;
+          const sessionId = context?.sessionId || this.payload?.sessionId;
+          const wsId = context?.workspaceId || (typeof this.payload === "string" ? this.payload : this.payload?.workspaceId);
+          const userId = this.payload?.id || "default_user";
+          const cmdDisplay = targetLang === "bash" || targetLang === "sh" ? code : `${targetLang === "python" || targetLang === "py" ? "python3" : "node"} (${code.slice(0, 40).replace(/\n/g, " ")})`;
+          const emitTerminal = (data) => {
+            const termPayload = {
+              ...data,
+              command: cmdDisplay,
+              executionId
+            };
+            try {
+              this.sendEvent("terminal_event", termPayload);
+            } catch {
+            }
+            if (sessionId) {
+              try {
+                di.agentSessionService.emitSessionEvent({
+                  type: "terminal_event",
+                  sessionId,
+                  executionId,
+                  workspaceId: wsId,
+                  timestamp: Date.now(),
+                  data: termPayload
+                });
+              } catch {
+              }
+            }
+          };
+          emitTerminal({
+            type: "terminal_started",
+            command: cmdDisplay,
+            executionId
+          });
           this.sendEvent("status", { message: `\u{1F680} Sandbox Executing ${langDisp}...` });
           this.sendEvent("text", `
 
@@ -6354,15 +6546,15 @@ ${code}
 
 \`\`\`ansi
 `);
-          const targetLang = (langDisp || "javascript").toLowerCase();
+          const startTime = Date.now();
           if (targetLang === "python" || targetLang === "py" || targetLang === "javascript" || targetLang === "js" || targetLang === "bash" || targetLang === "sh") {
             try {
               const os2 = await import("os");
-              const fs4 = await import("fs");
-              const path4 = await import("path");
+              const fs5 = await import("fs");
+              const path5 = await import("path");
               const { exec: exec3 } = await import("child_process");
-              const tempDir = path4.join(os2.tmpdir(), `devgenie_exec_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
-              fs4.mkdirSync(tempDir, { recursive: true });
+              const tempDir = path5.join(os2.tmpdir(), `devgenie_exec_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
+              fs5.mkdirSync(tempDir, { recursive: true });
               let filename = "script.js";
               let runCmd = `node "${filename}"`;
               if (targetLang === "python" || targetLang === "py") {
@@ -6372,12 +6564,12 @@ ${code}
                 filename = "script.sh";
                 runCmd = `bash "${filename}"`;
               }
-              const scriptPath = path4.join(tempDir, filename);
-              fs4.writeFileSync(scriptPath, code, "utf-8");
+              const scriptPath = path5.join(tempDir, filename);
+              fs5.writeFileSync(scriptPath, code, "utf-8");
               const execPromise = new Promise((resolve2) => {
-                exec3(runCmd, { cwd: tempDir, timeout: 2e4, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+                const child = exec3(runCmd, { cwd: tempDir, timeout: 2e4, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
                   try {
-                    fs4.rmSync(tempDir, { recursive: true, force: true });
+                    fs5.rmSync(tempDir, { recursive: true, force: true });
                   } catch {
                   }
                   resolve2({
@@ -6385,6 +6577,22 @@ ${code}
                     stderr: stderr || (error && !stdout ? `Error: ${error.message}
 ` : ""),
                     exitCode: error ? error.code ?? 1 : 0
+                  });
+                });
+                child.stdout?.on("data", (chunk) => {
+                  emitTerminal({
+                    type: "terminal_output",
+                    stream: "stdout",
+                    chunk: chunk.toString(),
+                    line: chunk.toString()
+                  });
+                });
+                child.stderr?.on("data", (chunk) => {
+                  emitTerminal({
+                    type: "terminal_output",
+                    stream: "stderr",
+                    chunk: chunk.toString(),
+                    line: chunk.toString()
                   });
                 });
               });
@@ -6395,6 +6603,33 @@ ${code}
               }
               if (!fullOutput2.trim()) {
                 fullOutput2 = "Code executed successfully with no output.";
+              }
+              const durationMs = Date.now() - startTime;
+              const isSuccess = res.exitCode === 0;
+              emitTerminal({
+                type: isSuccess ? "terminal_exit" : "terminal_error",
+                exitCode: res.exitCode,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                durationMs,
+                error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
+              });
+              if (sessionId && executionId) {
+                di.agentSessionService.recordExecution(sessionId, {
+                  executionId,
+                  command: cmdDisplay,
+                  cwd: wsId,
+                  workspaceId: wsId,
+                  stdout: res.stdout,
+                  stderr: res.stderr,
+                  exitCode: res.exitCode,
+                  status: isSuccess ? "success" : "error",
+                  durationMs,
+                  startedAt: startTime,
+                  completedAt: Date.now(),
+                  timestamp: Date.now()
+                }, userId).catch(() => {
+                });
               }
               this.sendEvent("text", fullOutput2);
               this.sendEvent("text", `
@@ -7030,13 +7265,22 @@ ${execution.error.traceback}
             return { status: "error", error: "Missing CommandLine or command parameter" };
           }
           const wsId = workspaceId || context.workspaceId || context.workspaceRef?.id;
-          const userId = this.payload?.id || "default_user";
           const cwd = args?.Cwd || args?.cwd;
           const timeoutMs = args?.WaitMsBeforeAsync || args?.timeoutMs || 3e4;
-          const executionId = context.executionId || context?.id || this.payload?.executionId;
+          const executionId = context.executionId || context?.id || this.payload?.executionId || `cmd_${Date.now()}`;
           const sessionId = context?.sessionId || this.payload?.sessionId;
+          const userId = this.payload?.id || context?.userId || "default_user";
           this.sendEvent("status", { message: `\u{1F4BB} Running command: ${command}` });
           const emitTerminal = (data) => {
+            const termPayload = {
+              ...data,
+              command,
+              executionId
+            };
+            try {
+              this.sendEvent("terminal_event", termPayload);
+            } catch {
+            }
             if (sessionId) {
               try {
                 di.agentSessionService.emitSessionEvent({
@@ -7045,11 +7289,7 @@ ${execution.error.traceback}
                   executionId,
                   workspaceId: wsId,
                   timestamp: Date.now(),
-                  data: {
-                    ...data,
-                    command,
-                    executionId
-                  }
+                  data: termPayload
                 });
               } catch {
               }
@@ -7181,6 +7421,23 @@ Error: ${err.message}
                 isTimeout: res.exitCode === 124 || res.isTimeout,
                 error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
               });
+              if (sessionId && executionId) {
+                di.agentSessionService.recordExecution(sessionId, {
+                  executionId,
+                  command,
+                  cwd: cwd || wsId,
+                  workspaceId: wsId,
+                  stdout: res.stdout,
+                  stderr: res.stderr,
+                  exitCode: res.exitCode,
+                  status: res.exitCode === 124 || res.isTimeout ? "timeout" : res.exitCode === 130 || res.isAborted ? "aborted" : isSuccess ? "success" : "error",
+                  durationMs,
+                  startedAt: startTime,
+                  completedAt: Date.now(),
+                  timestamp: Date.now()
+                }, userId).catch(() => {
+                });
+              }
               return {
                 status: isSuccess ? "success" : "error",
                 exitCode: res.exitCode,
@@ -7236,6 +7493,23 @@ Error: ${err.message}
               isTimeout,
               error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
             });
+            if (sessionId && executionId) {
+              di.agentSessionService.recordExecution(sessionId, {
+                executionId,
+                command,
+                cwd: cwd || wsId,
+                workspaceId: wsId,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                exitCode: res.exitCode,
+                status: isTimeout ? "timeout" : isAborted ? "aborted" : isSuccess ? "success" : "error",
+                durationMs,
+                startedAt: startTime,
+                completedAt: Date.now(),
+                timestamp: Date.now()
+              }, userId).catch(() => {
+              });
+            }
             return {
               status: isSuccess ? "success" : "error",
               exitCode: res.exitCode,
@@ -7933,6 +8207,47 @@ var init_PlanExecutionService = __esm({
         if (!goal || !plan) {
           throw new Error("Cannot execute plan: Goal or Plan is missing from PlanningResult.");
         }
+        const replanningEvents = [];
+        const repairedStepIds = [];
+        const extractModifiedFiles = () => {
+          const modifiedFilesSet = /* @__PURE__ */ new Set();
+          for (const r of Object.values(taskResults)) {
+            const d = r?.data;
+            if (d) {
+              if (Array.isArray(d.createdFiles)) d.createdFiles.forEach((f) => modifiedFilesSet.add(f));
+              if (Array.isArray(d.modifiedFiles)) d.modifiedFiles.forEach((f) => modifiedFilesSet.add(f));
+              if (Array.isArray(d.deletedFiles)) d.deletedFiles.forEach((f) => modifiedFilesSet.add(f));
+            }
+          }
+          return Array.from(modifiedFilesSet);
+        };
+        const buildPlanObservation = (outcome, err, customBlocked) => {
+          return {
+            planId: plan.id,
+            goalId: goal.id,
+            goalDescription: goal.description || goal.rawPrompt,
+            executionId,
+            sessionId: options.sessionId,
+            workspaceId: workspaceRef?.id,
+            finalOutcome: outcome,
+            completedStepIds: [...completedTasks],
+            failedStepIds: [...failedTasks],
+            repairedStepIds: Array.from(new Set(repairedStepIds)),
+            replanningEvents: [...replanningEvents],
+            modifiedFiles: extractModifiedFiles(),
+            durationMs: Date.now() - startTime,
+            error: err
+          };
+        };
+        const emitObservationHook = async (obs) => {
+          if (options.onPlanObservation) {
+            try {
+              await options.onPlanObservation(obs);
+            } catch (obsErr) {
+              console.warn("[PlanExecutionService] Non-fatal error in onPlanObservation:", obsErr);
+            }
+          }
+        };
         if (this.activePlanExecutions.has(plan.id)) {
           const existing = this.activePlanExecutions.get(plan.id);
           throw new Error(`Duplicate execution rejected: Plan ${plan.id} is already actively running under execution ${existing}.`);
@@ -8478,6 +8793,13 @@ var init_PlanExecutionService = __esm({
                     constraints: goal.constraints,
                     executionContext
                   });
+                  replanningEvents.push({
+                    stepId: step.id,
+                    failureCategory: classification.category,
+                    action: replanDecision.action,
+                    reason: replanDecision.reason,
+                    recommendedAction: classification.recommendedAction
+                  });
                   if (replanDecision.action === "ABORT") {
                     console.error(`[PlanExecutionService] Replanning aborted: ${replanDecision.reason}`);
                     await this.runtime.failExecution(executionId, stepError || new Error(replanDecision.reason));
@@ -8487,6 +8809,8 @@ var init_PlanExecutionService = __esm({
                       planId: plan.id,
                       error: replanDecision.reason
                     });
+                    const obs = buildPlanObservation("FAILED", replanDecision.reason);
+                    await emitObservationHook(obs);
                     return {
                       executionId,
                       planId: plan.id,
@@ -8500,11 +8824,13 @@ var init_PlanExecutionService = __esm({
                       blockedTasks: Array.from(taskGraph.statuses.entries()).filter(([_, s]) => s === "BLOCKED" /* BLOCKED */).map(([t]) => t),
                       taskResults,
                       durationMs: Date.now() - startTime,
-                      error: replanDecision.reason
+                      error: replanDecision.reason,
+                      observation: obs
                     };
                   }
                   if (replanDecision.action === "REPLAN" || replanDecision.action === "REPAIR") {
                     replanAttempts++;
+                    repairedStepIds.push(step.id);
                     const revisedPlan = replanDecision.revision?.newPlan || replanDecision.repairedPlan;
                     if (revisedPlan) {
                       plan = revisedPlan;
@@ -8544,6 +8870,8 @@ var init_PlanExecutionService = __esm({
               totalTasks: plan.steps.length,
               completedTasks: completedTasks.length
             });
+            const obs = buildPlanObservation("COMPLETED");
+            await emitObservationHook(obs);
             return {
               executionId,
               planId: plan.id,
@@ -8557,7 +8885,8 @@ var init_PlanExecutionService = __esm({
               failedTasks: [],
               blockedTasks: [],
               taskResults,
-              durationMs: Date.now() - startTime
+              durationMs: Date.now() - startTime,
+              observation: obs
             };
           } else {
             const firstFailedId = failedTasks[0];
@@ -8573,6 +8902,8 @@ var init_PlanExecutionService = __esm({
               planId: plan.id,
               error: failureReason
             });
+            const obs = buildPlanObservation("FAILED", failureReason, remainingBlocked);
+            await emitObservationHook(obs);
             return {
               executionId,
               planId: plan.id,
@@ -8587,7 +8918,8 @@ var init_PlanExecutionService = __esm({
               blockedTasks: remainingBlocked,
               taskResults,
               durationMs: Date.now() - startTime,
-              error: failureReason
+              error: failureReason,
+              observation: obs
             };
           }
         } catch (err) {
@@ -8600,12 +8932,34 @@ var init_PlanExecutionService = __esm({
             planId: plan.id,
             error: `${diag.title}: ${diag.message}`
           });
+          const failedObs = {
+            planId: plan.id,
+            goalId: goal.id,
+            goalDescription: goal.description || goal.rawPrompt,
+            executionId,
+            sessionId: options.sessionId,
+            workspaceId: void 0,
+            finalOutcome: "FAILED",
+            completedStepIds: [],
+            failedStepIds: [],
+            repairedStepIds: [],
+            replanningEvents: [],
+            modifiedFiles: [],
+            durationMs: Date.now() - startTime,
+            error: `${diag.title}: ${diag.message}`
+          };
+          if (options.onPlanObservation) {
+            try {
+              await options.onPlanObservation(failedObs);
+            } catch {
+            }
+          }
           return {
             executionId,
             planId: plan.id,
             goalId: goal.id,
             sessionId: options.sessionId,
-            workspaceId: workspaceRef.id,
+            workspaceId: void 0,
             success: false,
             status: "FAILED",
             totalTasks: plan.steps.length,
@@ -8614,7 +8968,8 @@ var init_PlanExecutionService = __esm({
             blockedTasks: [],
             taskResults,
             durationMs: Date.now() - startTime,
-            error: `${diag.title}: ${diag.message}`
+            error: `${diag.title}: ${diag.message}`,
+            observation: failedObs
           };
         } finally {
           this.activeExecutions.delete(executionId);
@@ -8653,6 +9008,2037 @@ var init_PlanExecutionService = __esm({
   }
 });
 
+// src/server/services/agentIntegration/AgentFeatureFlags.ts
+var AgentFeatureFlags;
+var init_AgentFeatureFlags = __esm({
+  "src/server/services/agentIntegration/AgentFeatureFlags.ts"() {
+    AgentFeatureFlags = {
+      USE_AGENT_RUNTIME: true,
+      USE_AGENT_RETRIEVER: true,
+      USE_AGENT_CONTEXT_BUILDER: true,
+      USE_EXECUTION_PIPELINE: true,
+      USE_REFLECTION: true,
+      USE_LEARNING: true,
+      USE_KNOWLEDGE_PROMOTION: true,
+      USE_GOAL_PLANNING: true,
+      USE_NOTION_BRAIN_LEARNING: true
+    };
+  }
+});
+
+// src/agent/reflection/ReflectionTypes.ts
+var init_ReflectionTypes = __esm({
+  "src/agent/reflection/ReflectionTypes.ts"() {
+  }
+});
+
+// src/agent/reflection/RuleBasedReflection.ts
+var RuleBasedReflection;
+var init_RuleBasedReflection = __esm({
+  "src/agent/reflection/RuleBasedReflection.ts"() {
+    init_ReflectionTypes();
+    RuleBasedReflection = class {
+      async reflect(request) {
+        const scores = {};
+        const suggestions = [];
+        const detectedMistakes = [];
+        const potentialImprovements = [];
+        let overallScore = 100;
+        let success = true;
+        let failureReason;
+        if (!request.result.success || request.errors && request.errors.length > 0) {
+          success = false;
+          overallScore -= 40;
+          failureReason = request.result.error?.message || (request.errors ? request.errors[0]?.message : "Unknown execution failure");
+          scores["EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */] = { score: 0, confidence: 1 };
+          detectedMistakes.push("Execution completed with errors or unsuccessful status.");
+          suggestions.push({
+            category: "EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */,
+            description: "Investigate the root cause of the execution failure.",
+            severity: "high",
+            actionable: true
+          });
+        } else {
+          scores["EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */] = { score: 100, confidence: 1 };
+        }
+        if (request.toolResults && request.toolResults.length > 0) {
+          const failedTools = request.toolResults.filter((tr) => !tr.success);
+          if (failedTools.length > 0) {
+            overallScore -= 20;
+            const failedToolIds = failedTools.map((tr) => tr.metadata?.toolName || "Unknown Tool").join(", ");
+            detectedMistakes.push(`Tool execution failed for: ${failedToolIds}`);
+            scores["TOOL_QUALITY" /* TOOL_QUALITY */] = { score: 50, confidence: 0.9 };
+            suggestions.push({
+              category: "TOOL_QUALITY" /* TOOL_QUALITY */,
+              description: `Ensure proper arguments and permissions for tools: ${failedToolIds}`,
+              severity: "medium",
+              actionable: true
+            });
+          } else {
+            scores["TOOL_QUALITY" /* TOOL_QUALITY */] = { score: 100, confidence: 0.9 };
+            potentialImprovements.push("Tool usage was successful, consider optimizing sequential tool calls to parallel if possible.");
+          }
+        }
+        if (request.context) {
+          if (request.context.statistics.truncatedSections.length > 0) {
+            overallScore -= 10;
+            detectedMistakes.push("Some context sections were truncated due to token budget limits.");
+            scores["CONTEXT_QUALITY" /* CONTEXT_QUALITY */] = { score: 70, confidence: 0.8 };
+            suggestions.push({
+              category: "CONTEXT_QUALITY" /* CONTEXT_QUALITY */,
+              description: "Summarize memory or knowledge prior to context assembly to avoid truncation.",
+              severity: "medium",
+              actionable: true
+            });
+          } else {
+            scores["CONTEXT_QUALITY" /* CONTEXT_QUALITY */] = { score: 100, confidence: 0.8 };
+          }
+        }
+        overallScore = Math.max(0, Math.min(100, overallScore));
+        const record = {
+          id: crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2),
+          timestamp: Date.now(),
+          executionId: request.executionId,
+          summary: {
+            overallScore,
+            success,
+            failureReason,
+            detectedMistakes,
+            potentialImprovements
+          },
+          scores,
+          suggestions,
+          metadata: request.metadata
+        };
+        return structuredClone(record);
+      }
+    };
+  }
+});
+
+// src/agent/learning/LearningTypes.ts
+var init_LearningTypes = __esm({
+  "src/agent/learning/LearningTypes.ts"() {
+  }
+});
+
+// src/agent/learning/RuleBasedLearningEngine.ts
+function sanitizePlanEvidence(text2) {
+  if (!text2) return "";
+  return text2.replace(/(bearer\s+[a-zA-Z0-9_\-.]+)/gi, "[REDACTED_TOKEN]").replace(/(api[_-]?key["':\s=]+)([a-zA-Z0-9_\-.]+)/gi, "$1[REDACTED_KEY]").replace(/(token["':\s=]+)([a-zA-Z0-9_\-.]+)/gi, "$1[REDACTED_TOKEN]").replace(/(password["':\s=]+)([^\s"',}]+)/gi, "$1[REDACTED_PASS]").replace(/\s+/g, " ").trim().substring(0, 500);
+}
+var RuleBasedLearningEngine;
+var init_RuleBasedLearningEngine = __esm({
+  "src/agent/learning/RuleBasedLearningEngine.ts"() {
+    init_LearningTypes();
+    RuleBasedLearningEngine = class {
+      async learn(request) {
+        const { reflection } = request;
+        const knowledgePromotions = [];
+        const memoryPromotions = [];
+        const hasMistakes = reflection.summary.detectedMistakes.length > 0;
+        const hasImprovements = reflection.summary.potentialImprovements.length > 0;
+        const importance = reflection.summary.overallScore;
+        const confidence = importance / 100 * 0.9;
+        if (!hasMistakes && hasImprovements) {
+          for (let i = 0; i < reflection.summary.potentialImprovements.length; i++) {
+            knowledgePromotions.push({
+              id: `kp-${reflection.executionId}-${i}`,
+              content: reflection.summary.potentialImprovements[i],
+              confidence,
+              tags: ["improvement", "heuristic"]
+            });
+          }
+        }
+        if (hasMistakes) {
+          for (let i = 0; i < reflection.summary.detectedMistakes.length; i++) {
+            memoryPromotions.push({
+              id: `mp-${reflection.executionId}-${i}`,
+              content: `Mistake to avoid: ${reflection.summary.detectedMistakes[i]}`,
+              importance: 100 - importance
+              // Higher importance for lower score
+            });
+          }
+        }
+        let decision = "DISCARD" /* DISCARD */;
+        if (knowledgePromotions.length > 0 && memoryPromotions.length > 0) {
+          decision = "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */;
+        } else if (knowledgePromotions.length > 0) {
+          decision = "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */;
+        } else if (memoryPromotions.length > 0) {
+          decision = "PROMOTE_TO_MEMORY" /* PROMOTE_TO_MEMORY */;
+        }
+        if (importance < 30) {
+          decision = "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */;
+        }
+        let reasoning = "No promotions derived from reflection.";
+        if (decision === "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */) {
+          reasoning = "Derived actionable improvements for future general execution.";
+        } else if (decision === "PROMOTE_TO_MEMORY" /* PROMOTE_TO_MEMORY */) {
+          reasoning = "Derived specific context mistakes that should be remembered.";
+        } else if (decision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
+          reasoning = "Execution score is critically low. Human approval required before learning.";
+        }
+        return {
+          decision,
+          knowledgePromotions,
+          memoryPromotions,
+          reasoning
+        };
+      }
+      /**
+       * Plan-Level Learning: Extracts durable knowledge from multi-step plan execution observations.
+       * STRICT POLICY: Does NOT promote trivial or routine successful plan completions.
+       * Only promotes when durable replanning/repair patterns, dependency order rules,
+       * or failure lessons are discovered.
+       */
+      async learnFromPlan(observation) {
+        const knowledgePromotions = [];
+        const memoryPromotions = [];
+        const hasReplans = observation.replanningEvents && observation.replanningEvents.length > 0;
+        const hasRepairs = observation.repairedStepIds && observation.repairedStepIds.length > 0;
+        const hasFailures = observation.failedStepIds && observation.failedStepIds.length > 0;
+        const isFailed = observation.finalOutcome === "FAILED" || observation.finalOutcome === "ABORTED";
+        if (!hasReplans && !hasRepairs && !hasFailures && !isFailed) {
+          return {
+            decision: "DISCARD" /* DISCARD */,
+            knowledgePromotions: [],
+            memoryPromotions: [],
+            reasoning: "Trivial or normal plan completion with no durable failure, repair, or architectural lesson."
+          };
+        }
+        if (hasReplans) {
+          for (let i = 0; i < observation.replanningEvents.length; i++) {
+            const event = observation.replanningEvents[i];
+            const isRepaired = observation.repairedStepIds.includes(event.stepId) || observation.finalOutcome === "COMPLETED";
+            const isDependencyIssue = event.failureCategory.toUpperCase().includes("DEPENDENCY") || event.failureCategory.toUpperCase().includes("PREREQUISITE") || event.reason && event.reason.toLowerCase().includes("order") || event.reason && event.reason.toLowerCase().includes("prerequisite");
+            if (isDependencyIssue) {
+              const content = sanitizePlanEvidence(
+                `Dependency ordering constraint verified for step '${event.stepId}': prerequisites must be verified prior to step execution. Category: ${event.failureCategory}.${event.reason ? ` Reason: ${event.reason}` : ""}`
+              );
+              knowledgePromotions.push({
+                id: `kp-plan-dep-${observation.planId}-${i}`,
+                content,
+                confidence: 0.92,
+                tags: ["plan_learning", "dependency_order", "invariant", "workflow_optimization"],
+                metadata: {
+                  planId: observation.planId,
+                  executionId: observation.executionId,
+                  stepId: event.stepId,
+                  failureCategory: event.failureCategory,
+                  action: event.action,
+                  isPlanLevel: true
+                }
+              });
+            } else if (isRepaired) {
+              const content = sanitizePlanEvidence(
+                `Verified repair pattern for category '${event.failureCategory}': action '${event.action}' successfully resolved failure on step '${event.stepId}'.${event.reason ? ` Strategy: ${event.reason}` : ""}`
+              );
+              knowledgePromotions.push({
+                id: `kp-plan-repair-${observation.planId}-${i}`,
+                content,
+                confidence: 0.9,
+                tags: ["plan_learning", "replan_repair", event.failureCategory.toLowerCase(), "heuristic"],
+                metadata: {
+                  planId: observation.planId,
+                  executionId: observation.executionId,
+                  stepId: event.stepId,
+                  failureCategory: event.failureCategory,
+                  action: event.action,
+                  isPlanLevel: true
+                }
+              });
+            }
+          }
+        }
+        if (isFailed && hasFailures) {
+          const sanitizedError = sanitizePlanEvidence(observation.error || "Plan execution failed during task execution.");
+          const content = sanitizePlanEvidence(
+            `Plan execution failure lesson: task execution failed on steps [${observation.failedStepIds.join(", ")}]. ${sanitizedError} Ensure prerequisite validation and recovery constraints are addressed.`
+          );
+          knowledgePromotions.push({
+            id: `kp-plan-fail-${observation.planId}`,
+            content,
+            confidence: 0.85,
+            tags: ["plan_learning", "error_avoidance", "failure_lesson"],
+            metadata: {
+              planId: observation.planId,
+              executionId: observation.executionId,
+              failedStepIds: observation.failedStepIds,
+              error: sanitizedError,
+              isPlanLevel: true
+            }
+          });
+        }
+        if (knowledgePromotions.length === 0) {
+          return {
+            decision: "DISCARD" /* DISCARD */,
+            knowledgePromotions: [],
+            memoryPromotions: [],
+            reasoning: "Plan execution observation contained no durable architectural lessons or verified repair patterns."
+          };
+        }
+        return {
+          decision: "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */,
+          knowledgePromotions,
+          memoryPromotions,
+          reasoning: `Extracted ${knowledgePromotions.length} durable plan-level learning item(s) from plan lifecycle observation.`
+        };
+      }
+    };
+  }
+});
+
+// src/server/services/experience/DurableExperienceStore.ts
+import { desc, eq as eq2, and, gte, sql as sql3 } from "drizzle-orm";
+var DurableExperienceStore;
+var init_DurableExperienceStore = __esm({
+  "src/server/services/experience/DurableExperienceStore.ts"() {
+    init_db();
+    init_schema();
+    DurableExperienceStore = class {
+      async append(event) {
+        try {
+          const newRecord = {
+            sessionId: event.sessionId,
+            taskId: event.taskId,
+            type: event.type,
+            payload: event.payload,
+            metadata: event.metadata
+          };
+          const [inserted] = await db.insert(experienceRecords).values(newRecord).returning();
+          return {
+            id: inserted.id,
+            sessionId: inserted.sessionId,
+            taskId: inserted.taskId || void 0,
+            timestamp: inserted.timestamp.getTime(),
+            type: inserted.type,
+            payload: inserted.payload,
+            metadata: inserted.metadata
+          };
+        } catch (e) {
+          console.error("[DurableExperienceStore] Error appending record:", e);
+          return {
+            id: crypto.randomUUID(),
+            timestamp: Date.now(),
+            ...event
+          };
+        }
+      }
+      async query(filter) {
+        try {
+          const conditions = [];
+          if (filter.sessionId) conditions.push(eq2(experienceRecords.sessionId, filter.sessionId));
+          if (filter.taskId) conditions.push(eq2(experienceRecords.taskId, filter.taskId));
+          if (filter.type) conditions.push(eq2(experienceRecords.type, filter.type));
+          if (filter.since !== void 0) {
+            conditions.push(gte(experienceRecords.timestamp, new Date(filter.since)));
+          }
+          let queryBase = db.select().from(experienceRecords);
+          if (conditions.length > 0) {
+            queryBase = queryBase.where(and(...conditions));
+          }
+          queryBase = queryBase.orderBy(desc(experienceRecords.timestamp));
+          if (filter.limit) {
+            queryBase = queryBase.limit(filter.limit);
+          }
+          const results = await queryBase;
+          let events = results.map((row) => ({
+            id: row.id,
+            sessionId: row.sessionId,
+            taskId: row.taskId || void 0,
+            timestamp: row.timestamp.getTime(),
+            type: row.type,
+            payload: row.payload,
+            metadata: row.metadata
+          }));
+          if (filter.successOnly !== void 0) {
+            events = events.filter((e) => e.metadata?.success === filter.successOnly);
+          }
+          return events.reverse();
+        } catch (e) {
+          console.error("[DurableExperienceStore] Error querying records:", e);
+          return [];
+        }
+      }
+      async getSessionEvents(sessionId) {
+        return this.query({ sessionId });
+      }
+      async prune(olderThanMs) {
+        try {
+          const threshold = new Date(Date.now() - olderThanMs);
+          const res = await db.delete(experienceRecords).where(sql3`${experienceRecords.timestamp} < ${threshold.toISOString()}`).returning({ id: experienceRecords.id });
+          return res.length;
+        } catch (e) {
+          console.error("[DurableExperienceStore] Error pruning records:", e);
+          return 0;
+        }
+      }
+    };
+  }
+});
+
+// src/agent/promotion/PromotionTypes.ts
+var init_PromotionTypes = __esm({
+  "src/agent/promotion/PromotionTypes.ts"() {
+  }
+});
+
+// src/agent/promotion/PromotionPolicy.ts
+var DEFAULT_PROMOTION_POLICY_CONFIG, RuleBasedPromotionPolicy;
+var init_PromotionPolicy = __esm({
+  "src/agent/promotion/PromotionPolicy.ts"() {
+    init_LearningTypes();
+    DEFAULT_PROMOTION_POLICY_CONFIG = {
+      minConfidence: 0.7,
+      minOverallScore: 60,
+      minOccurrences: 1,
+      minContentLength: 10,
+      disallowedTags: ["draft", "temporary", "unverified", "broken", "deprecated"]
+    };
+    RuleBasedPromotionPolicy = class {
+      constructor(config = {}) {
+        this.config = {
+          ...DEFAULT_PROMOTION_POLICY_CONFIG,
+          ...config
+        };
+      }
+      evaluate(candidate) {
+        const evaluatedCriteria = {
+          minConfidencePassed: false,
+          minScorePassed: false,
+          minOccurrencesPassed: false,
+          contentValid: false,
+          notExplicitlyRejected: false
+        };
+        const content = candidate.proposedContent ? candidate.proposedContent.trim() : "";
+        if (content.length >= this.config.minContentLength) {
+          evaluatedCriteria.contentValid = true;
+        } else {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: `Proposed content length (${content.length}) is below minimum required (${this.config.minContentLength}).`,
+            evaluatedCriteria
+          };
+        }
+        if (candidate.sourceLearningDecision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: "Candidate requires human approval before knowledge promotion.",
+            evaluatedCriteria
+          };
+        }
+        if (candidate.sourceLearningDecision === "DISCARD" /* DISCARD */) {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: "Source learning decision is DISCARD.",
+            evaluatedCriteria
+          };
+        }
+        const hasDisallowedTag = candidate.tags.some(
+          (tag) => this.config.disallowedTags.includes(tag.toLowerCase())
+        );
+        if (hasDisallowedTag) {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: "Candidate contains one or more disallowed tags.",
+            evaluatedCriteria
+          };
+        }
+        evaluatedCriteria.notExplicitlyRejected = true;
+        if (candidate.confidence >= this.config.minConfidence) {
+          evaluatedCriteria.minConfidencePassed = true;
+        } else {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: `Confidence (${candidate.confidence.toFixed(2)}) is below threshold (${this.config.minConfidence.toFixed(2)}).`,
+            evaluatedCriteria
+          };
+        }
+        const overallScore = candidate.evidence.overallScore;
+        if (candidate.category === "ERROR_AVOIDANCE") {
+          const hasMistakeEvidence = Array.isArray(candidate.evidence.detectedMistakes) && candidate.evidence.detectedMistakes.length > 0;
+          if (hasMistakeEvidence || overallScore !== void 0 && overallScore >= this.config.minOverallScore) {
+            evaluatedCriteria.minScorePassed = true;
+          } else {
+            return {
+              approved: false,
+              status: "REJECTED",
+              reason: "Error avoidance candidate lacks detected mistakes or sufficient evidence.",
+              evaluatedCriteria
+            };
+          }
+        } else {
+          if (overallScore === void 0 || overallScore >= this.config.minOverallScore) {
+            evaluatedCriteria.minScorePassed = true;
+          } else {
+            return {
+              approved: false,
+              status: "REJECTED",
+              reason: `Execution reflection score (${overallScore}) is below minimum required (${this.config.minOverallScore}).`,
+              evaluatedCriteria
+            };
+          }
+        }
+        const occurrences = candidate.occurrenceCount ?? 1;
+        if (occurrences >= this.config.minOccurrences) {
+          evaluatedCriteria.minOccurrencesPassed = true;
+        } else {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: `Occurrence count (${occurrences}) is below threshold (${this.config.minOccurrences}).`,
+            evaluatedCriteria
+          };
+        }
+        return {
+          approved: true,
+          status: "APPROVED",
+          reason: "Candidate satisfies all policy evaluation criteria.",
+          evaluatedCriteria,
+          adjustedConfidence: candidate.confidence
+        };
+      }
+    };
+  }
+});
+
+// src/agent/promotion/PromotionService.ts
+var DefaultPromotionService;
+var init_PromotionService = __esm({
+  "src/agent/promotion/PromotionService.ts"() {
+    init_LearningTypes();
+    init_PromotionPolicy();
+    DefaultPromotionService = class {
+      constructor(knowledgeStore, policy = new RuleBasedPromotionPolicy(), experienceStore, brainDestination) {
+        this.knowledgeStore = knowledgeStore;
+        this.policy = policy;
+        this.experienceStore = experienceStore;
+        this.brainDestination = brainDestination;
+      }
+      evaluateCandidate(candidate) {
+        try {
+          return this.policy.evaluate(candidate);
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : String(error);
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: `Policy evaluation error: ${errorMessage}`,
+            evaluatedCriteria: {
+              minConfidencePassed: false,
+              minScorePassed: false,
+              minOccurrencesPassed: false,
+              contentValid: false,
+              notExplicitlyRejected: false
+            }
+          };
+        }
+      }
+      async promoteCandidate(candidate) {
+        try {
+          candidate.status = "EVALUATING";
+          const decision = this.evaluateCandidate(candidate);
+          if (!decision.approved) {
+            candidate.status = "REJECTED";
+            candidate.rejectionReason = decision.reason;
+            if (this.brainDestination?.recordRejection) {
+              await this.brainDestination.recordRejection(candidate, decision).catch((err) => {
+                console.warn("[PromotionService] Non-fatal rejection record error:", err);
+              });
+            }
+            return {
+              candidateId: candidate.id,
+              status: "REJECTED",
+              decision
+            };
+          }
+          candidate.status = "APPROVED";
+          const isDuplicate = await this.checkDuplicate(candidate);
+          if (isDuplicate) {
+            candidate.status = "REJECTED";
+            candidate.rejectionReason = "Equivalent knowledge record already exists in KnowledgeStore.";
+            return {
+              candidateId: candidate.id,
+              status: "REJECTED",
+              decision: {
+                ...decision,
+                approved: false,
+                status: "REJECTED",
+                reason: "Duplicate knowledge: an identical or equivalent heuristic is already stored."
+              }
+            };
+          }
+          const tags = Array.from(
+            /* @__PURE__ */ new Set(["promoted_knowledge", "heuristic", candidate.category.toLowerCase(), ...candidate.tags])
+          );
+          const recordId = `kn_${candidate.id}_${Date.now().toString(36)}`;
+          const record = await this.knowledgeStore.createRecord({
+            id: recordId,
+            content: candidate.proposedContent,
+            namespace: candidate.targetNamespace || "default",
+            collection: candidate.targetCollection || "heuristics",
+            metadata: {
+              candidateId: candidate.id,
+              category: candidate.category,
+              confidence: decision.adjustedConfidence ?? candidate.confidence,
+              sourceTaskId: candidate.sourceTaskId,
+              sourceExperienceIds: candidate.sourceExperienceIds,
+              rationale: candidate.rationale,
+              evidence: candidate.evidence,
+              promotedAt: Date.now(),
+              ...candidate.metadata || {}
+            },
+            tags,
+            relationships: [],
+            confidence: decision.adjustedConfidence ?? candidate.confidence,
+            source: candidate.sourceTaskId ? `task:${candidate.sourceTaskId}` : "learning_engine"
+          });
+          let brainDestinationResult;
+          if (this.brainDestination) {
+            try {
+              brainDestinationResult = await this.brainDestination.persistCandidate(candidate, decision);
+            } catch (destErr) {
+              console.warn("[PromotionService] Non-fatal error persisting to durable brain destination:", destErr);
+            }
+          }
+          candidate.status = "PROMOTED";
+          return {
+            candidateId: candidate.id,
+            status: "PROMOTED",
+            decision,
+            promotedRecordId: record.id,
+            brainDestinationResult
+          };
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : String(error);
+          candidate.status = "REJECTED";
+          candidate.rejectionReason = `Persistence failure: ${errorMessage}`;
+          return {
+            candidateId: candidate.id,
+            status: "REJECTED",
+            decision: {
+              approved: false,
+              status: "REJECTED",
+              reason: `Persistence failure: ${errorMessage}`,
+              evaluatedCriteria: {
+                minConfidencePassed: false,
+                minScorePassed: false,
+                minOccurrencesPassed: false,
+                contentValid: false,
+                notExplicitlyRejected: false
+              }
+            },
+            error: errorMessage
+          };
+        }
+      }
+      async processLearningResult(learningResult, context = {}) {
+        const results = [];
+        try {
+          if (learningResult.decision === "DISCARD" /* DISCARD */ || learningResult.decision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
+            return results;
+          }
+          const candidates = this.buildCandidates(learningResult, context);
+          for (const candidate of candidates) {
+            const result = await this.promoteCandidate(candidate);
+            results.push(result);
+          }
+        } catch (error) {
+          console.error("[PromotionService] Error processing learning result:", error);
+        }
+        return results;
+      }
+      async getPromotedKnowledge(namespace) {
+        try {
+          return await this.knowledgeStore.queryRecords({
+            namespace,
+            tags: ["promoted_knowledge"],
+            sortBy: "confidence",
+            sortDirection: "desc"
+          });
+        } catch (error) {
+          console.error("[PromotionService] Error querying promoted knowledge:", error);
+          return [];
+        }
+      }
+      buildCandidates(learningResult, context) {
+        const candidates = [];
+        const now = Date.now();
+        for (let i = 0; i < learningResult.knowledgePromotions.length; i++) {
+          const kp = learningResult.knowledgePromotions[i];
+          const category = this.categorizeKnowledge(kp, context);
+          const evidence = {
+            sourceTool: context.toolName,
+            overallScore: context.overallScore,
+            detectedMistakes: context.detectedMistakes,
+            potentialImprovements: context.potentialImprovements,
+            durationMs: context.durationMs,
+            occurrences: 1,
+            ...context.metadata || {}
+          };
+          const candidate = {
+            id: kp.id || `promo_cand_${now}_${i}`,
+            sourceExperienceIds: context.executionId ? [context.executionId] : [],
+            sourceTaskId: context.taskId,
+            sourceLearningDecision: learningResult.decision,
+            proposedContent: kp.content,
+            category,
+            confidence: kp.confidence ?? 0.8,
+            occurrenceCount: 1,
+            evidence,
+            rationale: learningResult.reasoning || "Derived from execution reflection.",
+            tags: kp.tags || [],
+            status: "PENDING",
+            createdAt: now,
+            metadata: kp.metadata
+          };
+          candidates.push(candidate);
+        }
+        return candidates;
+      }
+      categorizeKnowledge(kp, context) {
+        const tags = (kp.tags || []).map((t) => t.toLowerCase());
+        const content = kp.content.toLowerCase();
+        if (tags.includes("error") || tags.includes("mistake") || tags.includes("failure_lesson") || content.includes("mistake") || content.includes("avoid") || content.includes("failure lesson")) {
+          return "ERROR_AVOIDANCE";
+        }
+        if (tags.includes("tool") || context.toolName || content.includes("tool")) {
+          return "TOOL_SELECTION";
+        }
+        if (tags.includes("parameter") || tags.includes("tuning") || content.includes("parameter") || content.includes("timeout")) {
+          return "PARAMETER_TUNING";
+        }
+        if (tags.includes("framework") || content.includes("react") || content.includes("typescript") || content.includes("node")) {
+          return "FRAMEWORK_SPECIFIC";
+        }
+        if (tags.includes("dependency_order") || tags.includes("workflow") || tags.includes("replan_repair") || content.includes("pipeline") || content.includes("step") || content.includes("repair pattern") || content.includes("dependency ordering")) {
+          return "WORKFLOW_OPTIMIZATION";
+        }
+        return "GENERAL_HEURISTIC";
+      }
+      async checkDuplicate(candidate) {
+        try {
+          const records = await this.knowledgeStore.queryRecords({
+            namespace: candidate.targetNamespace || "default",
+            tags: ["promoted_knowledge"]
+          });
+          const normalizedProposed = candidate.proposedContent.trim().toLowerCase();
+          for (const record of records) {
+            if (typeof record.content === "string") {
+              const normalizedExisting = record.content.trim().toLowerCase();
+              if (normalizedExisting === normalizedProposed) {
+                return true;
+              }
+            }
+            if (record.metadata) {
+              if (record.metadata.candidateId === candidate.id) {
+                return true;
+              }
+              const candPlanId = candidate.metadata?.planId;
+              const candExecId = candidate.metadata?.executionId;
+              if (candPlanId && record.metadata.planId === candPlanId) {
+                if (candExecId && record.metadata.executionId === candExecId) {
+                  return true;
+                }
+              }
+            }
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      }
+    };
+  }
+});
+
+// src/agent/promotion/index.ts
+var init_promotion = __esm({
+  "src/agent/promotion/index.ts"() {
+    init_PromotionTypes();
+    init_PromotionPolicy();
+    init_PromotionService();
+  }
+});
+
+// src/agent/knowledge/KnowledgeTypes.ts
+var init_KnowledgeTypes = __esm({
+  "src/agent/knowledge/KnowledgeTypes.ts"() {
+  }
+});
+
+// src/agent/knowledge/KnowledgeErrors.ts
+var KnowledgeError, KnowledgeNotFoundError, KnowledgeUnsupportedCapabilityError;
+var init_KnowledgeErrors = __esm({
+  "src/agent/knowledge/KnowledgeErrors.ts"() {
+    KnowledgeError = class extends Error {
+      constructor(message, code, details) {
+        super(message);
+        this.code = code;
+        this.details = details;
+        this.name = "KnowledgeError";
+      }
+    };
+    KnowledgeNotFoundError = class extends KnowledgeError {
+      constructor(id, type = "Record") {
+        super(`${type} with ID '${id}' not found.`, "KNOWLEDGE_NOT_FOUND", { id, type });
+        this.name = "KnowledgeNotFoundError";
+      }
+    };
+    KnowledgeUnsupportedCapabilityError = class extends KnowledgeError {
+      constructor(capability) {
+        super(`Capability '${capability}' is not supported by this knowledge store.`, "UNSUPPORTED_CAPABILITY", { capability });
+        this.name = "KnowledgeUnsupportedCapabilityError";
+      }
+    };
+  }
+});
+
+// src/agent/knowledge/InMemoryKnowledgeStore.ts
+var generateId, InMemoryKnowledgeStore;
+var init_InMemoryKnowledgeStore = __esm({
+  "src/agent/knowledge/InMemoryKnowledgeStore.ts"() {
+    init_KnowledgeTypes();
+    init_KnowledgeErrors();
+    generateId = () => Math.random().toString(36).substring(2, 9) + Date.now().toString(36);
+    InMemoryKnowledgeStore = class {
+      constructor() {
+        this.records = /* @__PURE__ */ new Map();
+        this.collections = /* @__PURE__ */ new Map();
+      }
+      getCapabilities() {
+        return [
+          "NAMESPACES" /* NAMESPACES */,
+          "COLLECTIONS" /* COLLECTIONS */,
+          "RELATIONSHIPS" /* RELATIONSHIPS */,
+          "VERSIONING" /* VERSIONING */,
+          "METADATA" /* METADATA */,
+          "SEARCH" /* SEARCH */
+        ];
+      }
+      async initialize() {
+      }
+      async close() {
+        this.records.clear();
+        this.collections.clear();
+      }
+      async createRecord(recordData) {
+        const now = Date.now();
+        const id = recordData.id || generateId();
+        const record = {
+          ...recordData,
+          id,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          tags: recordData.tags || [],
+          relationships: recordData.relationships || [],
+          metadata: recordData.metadata || {}
+        };
+        this.records.set(record.id, record);
+        return structuredClone(record);
+      }
+      async readRecord(id, namespace) {
+        const record = this.records.get(id);
+        if (!record) return null;
+        if (namespace && record.namespace !== namespace) return null;
+        return structuredClone(record);
+      }
+      async updateRecord(id, updates, namespace) {
+        const record = this.records.get(id);
+        if (!record) {
+          throw new KnowledgeNotFoundError(id, "Record");
+        }
+        if (namespace && record.namespace !== namespace) {
+          throw new KnowledgeNotFoundError(id, "Record");
+        }
+        const updatedRecord = {
+          ...record,
+          ...updates,
+          tags: updates.tags ? [...updates.tags] : record.tags,
+          relationships: updates.relationships ? [...updates.relationships] : record.relationships,
+          metadata: updates.metadata ? { ...record.metadata, ...updates.metadata } : record.metadata,
+          version: record.version + 1,
+          updatedAt: Date.now()
+        };
+        this.records.set(id, updatedRecord);
+        return structuredClone(updatedRecord);
+      }
+      async deleteRecord(id, namespace) {
+        const record = this.records.get(id);
+        if (record) {
+          if (namespace && record.namespace !== namespace) {
+            return;
+          }
+          this.records.delete(id);
+        }
+      }
+      async queryRecords(query) {
+        let results = Array.from(this.records.values());
+        if (query.namespace) {
+          results = results.filter((r) => r.namespace === query.namespace);
+        }
+        if (query.collection) {
+          results = results.filter((r) => r.collection === query.collection);
+        }
+        if (query.tags && query.tags.length > 0) {
+          results = results.filter((r) => query.tags.every((tag) => r.tags.includes(tag)));
+        }
+        if (query.filters && query.filters.length > 0) {
+          for (const filter of query.filters) {
+            results = results.filter((r) => {
+              let value = r;
+              const parts = filter.field.split(".");
+              for (const part of parts) {
+                if (value === void 0 || value === null) break;
+                value = value[part];
+              }
+              switch (filter.operator) {
+                case "eq":
+                  return value === filter.value;
+                case "neq":
+                  return value !== filter.value;
+                case "gt":
+                  return value > filter.value;
+                case "gte":
+                  return value >= filter.value;
+                case "lt":
+                  return value < filter.value;
+                case "lte":
+                  return value <= filter.value;
+                case "in":
+                  return Array.isArray(filter.value) && filter.value.includes(value);
+                case "contains":
+                  return Array.isArray(value) && value.includes(filter.value);
+                case "hasTag":
+                  return r.tags.includes(filter.value);
+                case "hasRelationship":
+                  return r.relationships.some((rel) => rel.targetId === filter.value || rel.type === filter.value);
+                default:
+                  return true;
+              }
+            });
+          }
+        }
+        if (query.sortBy) {
+          const field = query.sortBy;
+          const dir = query.sortDirection === "desc" ? -1 : 1;
+          results.sort((a, b) => {
+            const valA = a[field];
+            const valB = b[field];
+            return (valA > valB ? 1 : valA < valB ? -1 : 0) * dir;
+          });
+        }
+        if (query.offset) {
+          results = results.slice(query.offset);
+        }
+        if (query.limit) {
+          results = results.slice(0, query.limit);
+        }
+        return results.map((r) => structuredClone(r));
+      }
+      async createCollection(collectionData) {
+        const now = Date.now();
+        const id = collectionData.id || generateId();
+        const collection = {
+          ...collectionData,
+          id,
+          createdAt: now,
+          updatedAt: now,
+          metadata: collectionData.metadata || {}
+        };
+        this.collections.set(collection.id, collection);
+        return structuredClone(collection);
+      }
+      async getCollection(id, namespace) {
+        const collection = this.collections.get(id);
+        if (!collection) return null;
+        if (namespace && collection.namespace !== namespace) return null;
+        return structuredClone(collection);
+      }
+      async updateCollection(id, updates, namespace) {
+        const collection = this.collections.get(id);
+        if (!collection) {
+          throw new KnowledgeNotFoundError(id, "Collection");
+        }
+        if (namespace && collection.namespace !== namespace) {
+          throw new KnowledgeNotFoundError(id, "Collection");
+        }
+        const updatedCollection = {
+          ...collection,
+          ...updates,
+          metadata: updates.metadata ? { ...collection.metadata, ...updates.metadata } : collection.metadata,
+          updatedAt: Date.now()
+        };
+        this.collections.set(id, updatedCollection);
+        return structuredClone(updatedCollection);
+      }
+      async deleteCollection(id, namespace) {
+        const collection = this.collections.get(id);
+        if (collection) {
+          if (namespace && collection.namespace !== namespace) {
+            return;
+          }
+          this.collections.delete(id);
+        }
+      }
+      async beginTransaction() {
+        throw new KnowledgeUnsupportedCapabilityError("TRANSACTIONS" /* TRANSACTIONS */);
+      }
+    };
+  }
+});
+
+// src/agent/brain/BrainGovernance.ts
+var BrainGovernance;
+var init_BrainGovernance = __esm({
+  "src/agent/brain/BrainGovernance.ts"() {
+    BrainGovernance = class _BrainGovernance {
+      /**
+       * Identifies the task profile based on the user's objective and affected file paths.
+       */
+      static detectTaskProfile(prompt, activeFiles = []) {
+        const lower = prompt.toLowerCase();
+        const filesStr = activeFiles.join(" ").toLowerCase();
+        if (lower.includes("architecture") || lower.includes("adr") || lower.includes("invariant") || lower.includes("decompose") || lower.includes("boundary") || filesStr.includes("runtime") || filesStr.includes("pipeline")) {
+          return "ARCHITECTURE_CHANGE";
+        }
+        if (lower.includes("bug") || lower.includes("fix") || lower.includes("error") || lower.includes("crash") || lower.includes("fail") || lower.includes("exception")) {
+          return "DEBUGGING";
+        }
+        if (lower.includes("refactor") || lower.includes("cleanup") || lower.includes("rename") || lower.includes("reorganize") || lower.includes("extract")) {
+          return "REFACTORING";
+        }
+        return "ROUTINE_CODING";
+      }
+      /**
+       * Sanitizes text to guarantee no sensitive data or token-heavy dumps are persisted.
+       */
+      static sanitizeForBrain(text2) {
+        if (!text2) return "";
+        let sanitized = text2;
+        sanitized = sanitized.replace(/ntn_[a-zA-Z0-9_\-]+/g, "[REDACTED_NOTION_TOKEN]");
+        sanitized = sanitized.replace(/secret_[a-zA-Z0-9_\-]+/g, "[REDACTED_SECRET]");
+        sanitized = sanitized.replace(/AIzaSy[a-zA-Z0-9_\-]{33}/g, "[REDACTED_API_KEY]");
+        sanitized = sanitized.replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, "Bearer [REDACTED_TOKEN]");
+        sanitized = sanitized.replace(/password\s*[:=]\s*['"][^'"]+['"]/gi, "password=[REDACTED]");
+        sanitized = sanitized.replace(/api[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi, "api_key=[REDACTED]");
+        if (sanitized.length > 2e3) {
+          sanitized = sanitized.substring(0, 1950) + "... [truncated for token efficiency]";
+        }
+        return sanitized;
+      }
+      /**
+       * Evaluates whether a candidate learning item meets durability and evidence criteria.
+       */
+      static evaluateCandidate(candidate) {
+        if (!candidate.isDurable) {
+          return {
+            approved: false,
+            reason: "Candidate is marked non-durable (trivial edit or temporary artifact).",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        if (!candidate.evidence || candidate.evidence.trim().length < 10) {
+          return {
+            approved: false,
+            reason: "Candidate rejected: Missing concrete source/test/compiler evidence.",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        if (candidate.confidence !== "High" && candidate.confidence !== "Medium") {
+          return {
+            approved: false,
+            reason: "Candidate rejected: Insufficient confidence level.",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        if (!candidate.summary || candidate.summary.trim().length < 5) {
+          return {
+            approved: false,
+            reason: "Candidate rejected: Summary is empty or insufficient.",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        return {
+          approved: true,
+          reason: "Candidate meets all governance criteria: durable, verified evidence, and high/medium confidence.",
+          learningType: candidate.learningType,
+          action: candidate.learningType === "Corrected Knowledge" ? "Updated" : "Created"
+        };
+      }
+      /**
+       * Generates a candidate learning record from completed task execution metadata.
+       */
+      static generateCandidateFromExecution(params) {
+        const {
+          task,
+          filesModified,
+          reusableRule,
+          detectedMistakes,
+          potentialImprovements,
+          isRefactoringOrArch,
+          evidenceText,
+          moduleName
+        } = params;
+        if (filesModified.length === 0 && !reusableRule && !isRefactoringOrArch) {
+          return null;
+        }
+        if (reusableRule && reusableRule.trim().length > 10) {
+          return {
+            id: `candidate_lesson_${Date.now()}`,
+            title: `Lesson: ${task.substring(0, 50)}`,
+            learningType: "Updated Lesson",
+            targetDatabase: "Lessons & Bug Memory",
+            summary: reusableRule,
+            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            confidence: "High",
+            moduleName: moduleName || "Agent Panel",
+            reusableRule: _BrainGovernance.sanitizeForBrain(reusableRule),
+            sourceFiles: filesModified,
+            isDurable: true
+          };
+        }
+        if (isRefactoringOrArch) {
+          return {
+            id: `candidate_arch_${Date.now()}`,
+            title: `Architecture Invariant: ${task.substring(0, 50)}`,
+            learningType: "New Knowledge",
+            targetDatabase: "Knowledge & Concepts",
+            summary: potentialImprovements?.[0] || `Verified architectural boundary in ${filesModified.join(", ")}`,
+            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            confidence: "High",
+            moduleName,
+            sourceFiles: filesModified,
+            isDurable: true
+          };
+        }
+        if (potentialImprovements && potentialImprovements.length > 0) {
+          return {
+            id: `candidate_improvement_${Date.now()}`,
+            title: `Best Practice: ${potentialImprovements[0].substring(0, 50)}`,
+            learningType: "New Knowledge",
+            targetDatabase: "Knowledge & Concepts",
+            summary: potentialImprovements[0],
+            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            confidence: "Medium",
+            sourceFiles: filesModified,
+            isDurable: true
+          };
+        }
+        return null;
+      }
+      /**
+       * Constructs the audit log entry corresponding to a durable Brain write or audit decision.
+       */
+      static createAuditLog(candidate, decision, targetPage) {
+        const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+        return {
+          name: `[Audit] ${decision.learningType}: ${candidate.title.substring(0, 60)}`,
+          date: today,
+          task: candidate.title,
+          learningType: decision.learningType,
+          action: decision.action,
+          targetPage,
+          summary: candidate.summary,
+          evidence: candidate.evidence,
+          confidence: candidate.confidence,
+          agentIdentity: "DevGenie Coding Agent"
+        };
+      }
+      /**
+       * Formats compact context summary text to inject into the system/context prompt.
+       */
+      static formatCompactContext(summary) {
+        const lines = [];
+        lines.push(`### DevGenie Brain Context [Profile: ${summary.taskProfile}]`);
+        lines.push(`*Use as contextual guidance, not implementation truth. Source code remains current truth.*`);
+        if (summary.relevantModules.length > 0) {
+          lines.push("\n**Relevant Architecture & Modules**:");
+          for (const m of summary.relevantModules) {
+            lines.push(`- **${m.name}** (${m.layer}) - \`${m.path}\`: ${m.summary}`);
+          }
+        }
+        if (summary.relevantDecisions.length > 0) {
+          lines.push("\n**Architectural Decisions (ADRs)**:");
+          for (const d of summary.relevantDecisions) {
+            lines.push(`- [${d.status}] **${d.title}**: ${d.summary}`);
+          }
+        }
+        if (summary.relevantLessons.length > 0) {
+          lines.push("\n**Verified Bug Lessons & Rules to Follow**:");
+          for (const l of summary.relevantLessons) {
+            lines.push(`- **${l.title}**: *${l.rule}*`);
+          }
+        }
+        if (summary.relevantFlows.length > 0) {
+          lines.push("\n**Associated Execution Flows**:");
+          for (const f of summary.relevantFlows) {
+            lines.push(`- **${f.title}**: Triggered by ${f.trigger}`);
+          }
+        }
+        if (summary.invariants.length > 0) {
+          lines.push("\n**Core Architecture Invariants**:");
+          for (const inv of summary.invariants) {
+            lines.push(`- ${inv}`);
+          }
+        }
+        return lines.join("\n");
+      }
+    };
+  }
+});
+
+// src/server/services/brain/NotionBrainProvider.ts
+import "dotenv/config";
+var NotionBrainProvider;
+var init_NotionBrainProvider = __esm({
+  "src/server/services/brain/NotionBrainProvider.ts"() {
+    NotionBrainProvider = class {
+      constructor(tokenProvider = () => process.env.NOTION_PAT || null) {
+        this.tokenProvider = tokenProvider;
+        this.apiBase = "https://api.notion.com/v1";
+      }
+      isAvailable() {
+        return Boolean(this.tokenProvider());
+      }
+      getHeaders() {
+        const token = this.tokenProvider();
+        if (!token) {
+          throw new Error("NOTION_PAT environment variable is not configured.");
+        }
+        return {
+          "Authorization": `Bearer ${token}`,
+          "Notion-Version": "2022-06-28",
+          "Content-Type": "application/json"
+        };
+      }
+      async search(query, filter) {
+        const res = await fetch(`${this.apiBase}/search`, {
+          method: "POST",
+          headers: this.getHeaders(),
+          body: JSON.stringify({
+            query: query || "",
+            ...filter ? { filter } : {}
+          })
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider search error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async fetchRecord(id, recordType) {
+        if (!id) throw new Error('NotionBrainProvider fetchRecord: missing required argument "id"');
+        const url = recordType === "database" ? `${this.apiBase}/databases/${id}` : `${this.apiBase}/pages/${id}`;
+        const res = await fetch(url, { headers: this.getHeaders() });
+        if (!res.ok) {
+          const fallbackRes = await fetch(`${this.apiBase}/databases/${id}`, { headers: this.getHeaders() });
+          if (fallbackRes.ok) return await fallbackRes.json();
+          throw new Error(`NotionBrainProvider fetchRecord error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async queryDatabase(databaseId, options) {
+        if (!databaseId) throw new Error('NotionBrainProvider queryDatabase: missing required argument "databaseId"');
+        const body = {
+          page_size: options?.pageSize || 10
+        };
+        if (options?.filter) body.filter = options.filter;
+        if (options?.sorts) body.sorts = options.sorts;
+        const res = await fetch(`${this.apiBase}/databases/${databaseId}/query`, {
+          method: "POST",
+          headers: this.getHeaders(),
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider queryDatabase error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async createRecord(databaseId, properties, children) {
+        if (!databaseId || !properties) {
+          throw new Error('NotionBrainProvider createRecord: missing required arguments "databaseId" and "properties"');
+        }
+        const res = await fetch(`${this.apiBase}/pages`, {
+          method: "POST",
+          headers: this.getHeaders(),
+          body: JSON.stringify({
+            parent: { database_id: databaseId },
+            properties,
+            ...children ? { children } : {}
+          })
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider createRecord error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async updateRecord(recordId, properties, archived) {
+        if (!recordId) throw new Error('NotionBrainProvider updateRecord: missing required argument "recordId"');
+        const body = {};
+        if (properties) body.properties = properties;
+        if (typeof archived === "boolean") body.archived = archived;
+        const res = await fetch(`${this.apiBase}/pages/${recordId}`, {
+          method: "PATCH",
+          headers: this.getHeaders(),
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider updateRecord error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async appendContent(recordId, children) {
+        if (!recordId || !children) {
+          throw new Error('NotionBrainProvider appendContent: missing required arguments "recordId" and "children"');
+        }
+        const res = await fetch(`${this.apiBase}/blocks/${recordId}/children`, {
+          method: "PATCH",
+          headers: this.getHeaders(),
+          body: JSON.stringify({ children })
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider appendContent error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+    };
+  }
+});
+
+// src/server/services/brain/NotionBrainService.ts
+import fs3 from "fs";
+import path3 from "path";
+var NotionBrainService;
+var init_NotionBrainService = __esm({
+  "src/server/services/brain/NotionBrainService.ts"() {
+    init_BrainGovernance();
+    init_NotionBrainProvider();
+    NotionBrainService = class _NotionBrainService {
+      // 5 minutes
+      constructor(brainProvider = new NotionBrainProvider()) {
+        this.brainProvider = brainProvider;
+        this.dbMap = null;
+        // Session-local memory cache to avoid redundant queries and excessive token consumption
+        this.cache = /* @__PURE__ */ new Map();
+        this.CACHE_TTL_MS = 5 * 60 * 1e3;
+        this.loadDatabaseMap();
+      }
+      static {
+        this.instance = null;
+      }
+      static getInstance(brainProvider) {
+        if (!_NotionBrainService.instance) {
+          _NotionBrainService.instance = new _NotionBrainService(brainProvider);
+        }
+        return _NotionBrainService.instance;
+      }
+      getBrainProvider() {
+        return this.brainProvider;
+      }
+      loadDatabaseMap() {
+        try {
+          const candidates = [
+            path3.join(process.cwd(), "test_db_map.json"),
+            path3.join(process.cwd(), "db_map.json")
+          ];
+          for (const p of candidates) {
+            if (fs3.existsSync(p)) {
+              this.dbMap = JSON.parse(fs3.readFileSync(p, "utf8"));
+              return;
+            }
+          }
+        } catch (e) {
+          console.warn("[NotionBrainService] Could not load database map file:", e);
+        }
+      }
+      isConfigured() {
+        return Boolean(this.brainProvider.isAvailable() && this.dbMap && this.dbMap.archDbId);
+      }
+      /**
+       * Reads compact, targeted Brain context before non-trivial tasks via BrainProvider.
+       */
+      async readContextForTask(prompt, activeFiles = []) {
+        if (!this.isConfigured()) {
+          return null;
+        }
+        try {
+          const taskProfile = BrainGovernance.detectTaskProfile(prompt, activeFiles);
+          const cacheKey = `read_${taskProfile}_${prompt.substring(0, 30)}_${activeFiles.join(",")}`;
+          const cached = this.cache.get(cacheKey);
+          if (cached && Date.now() - cached.timestamp < this.CACHE_TTL_MS) {
+            return cached.data;
+          }
+          const relevantModules = [];
+          const relevantLessons = [];
+          const relevantDecisions = [];
+          const relevantFlows = [];
+          const invariants = [
+            "src/agent/ core must remain provider-agnostic with zero vendor SDK imports.",
+            "AgentRuntime is the sole execution authority for lifecycle transitions.",
+            "All tool calls must pass through ExecutionPipeline; planners never execute tools.",
+            "Canonical AgentSession is shared across all surfaces without split-brain sessions."
+          ];
+          if (this.dbMap?.archDbId) {
+            try {
+              const archData = await this.brainProvider.queryDatabase(this.dbMap.archDbId, {
+                pageSize: 10
+              });
+              const results = archData?.results || [];
+              for (const item of results) {
+                const name = item.properties?.Name?.title?.[0]?.plain_text || "";
+                const layer = item.properties?.Layer?.select?.name || "";
+                const pathVal = item.properties?.["Source Path"]?.rich_text?.[0]?.plain_text || "";
+                const matches = prompt.toLowerCase().includes(name.toLowerCase()) || activeFiles.some((f) => f.includes(pathVal) || pathVal.includes(f));
+                if (matches || relevantModules.length < 2) {
+                  relevantModules.push({
+                    name,
+                    layer,
+                    path: pathVal,
+                    summary: `Layer: ${layer}, Path: ${pathVal}`
+                  });
+                  if (relevantModules.length >= 3) break;
+                }
+              }
+            } catch (e) {
+              console.warn("[NotionBrainService] Non-fatal error reading Architecture DB:", e);
+            }
+          }
+          if (this.dbMap?.lessonsDbId && (taskProfile === "DEBUGGING" || taskProfile === "ROUTINE_CODING" || taskProfile === "ARCHITECTURE_CHANGE")) {
+            try {
+              const lessonsData = await this.brainProvider.queryDatabase(this.dbMap.lessonsDbId, {
+                pageSize: 5
+              });
+              for (const item of lessonsData?.results || []) {
+                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
+                const rule = item.properties?.["Reusable Rule"]?.rich_text?.[0]?.plain_text || "";
+                if (rule) {
+                  relevantLessons.push({ title, rule });
+                  if (relevantLessons.length >= 2) break;
+                }
+              }
+            } catch (e) {
+              console.warn("[NotionBrainService] Non-fatal error reading Lessons DB:", e);
+            }
+          }
+          if (this.dbMap?.decisionsDbId && (taskProfile === "REFACTORING" || taskProfile === "ARCHITECTURE_CHANGE")) {
+            try {
+              const adrData = await this.brainProvider.queryDatabase(this.dbMap.decisionsDbId, {
+                pageSize: 5
+              });
+              for (const item of adrData?.results || []) {
+                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
+                const status = item.properties?.Status?.select?.name || "";
+                const evidence = item.properties?.Evidence?.rich_text?.[0]?.plain_text || "";
+                if (title) {
+                  relevantDecisions.push({ title, status, summary: evidence || "Accepted architectural decision." });
+                  if (relevantDecisions.length >= 2) break;
+                }
+              }
+            } catch (e) {
+              console.warn("[NotionBrainService] Non-fatal error reading Decisions DB:", e);
+            }
+          }
+          if (this.dbMap?.flowsDbId && (taskProfile === "DEBUGGING" || taskProfile === "REFACTORING")) {
+            try {
+              const flowsData = await this.brainProvider.queryDatabase(this.dbMap.flowsDbId, {
+                pageSize: 5
+              });
+              for (const item of flowsData?.results || []) {
+                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
+                const trigger = item.properties?.Trigger?.rich_text?.[0]?.plain_text || "";
+                if (title) {
+                  relevantFlows.push({ title, trigger });
+                  if (relevantFlows.length >= 2) break;
+                }
+              }
+            } catch (e) {
+              console.warn("[NotionBrainService] Non-fatal error reading Flows DB:", e);
+            }
+          }
+          if (relevantModules.length === 0 && relevantLessons.length === 0 && relevantDecisions.length === 0 && relevantFlows.length === 0) {
+            return null;
+          }
+          const summary = {
+            taskProfile,
+            relevantModules,
+            relevantLessons,
+            relevantDecisions,
+            relevantFlows,
+            invariants,
+            formattedContext: "",
+            tokenEstimate: 0
+          };
+          summary.formattedContext = BrainGovernance.formatCompactContext(summary);
+          summary.tokenEstimate = Math.ceil(summary.formattedContext.length / 4);
+          this.cache.set(cacheKey, { data: summary, timestamp: Date.now() });
+          return summary;
+        } catch (error) {
+          console.warn("[NotionBrainService] Non-fatal error reading Brain context:", error);
+          return null;
+        }
+      }
+      /**
+       * Promotes and persists a candidate learning item to the appropriate Notion database via BrainProvider,
+       * then appends the mandatory audit record into Agent Learning Log.
+       */
+      async writeCandidateLearning(candidate) {
+        if (!this.isConfigured()) {
+          return {
+            success: false,
+            targetDatabase: candidate.targetDatabase,
+            error: "Notion Brain is not configured."
+          };
+        }
+        try {
+          const decision = BrainGovernance.evaluateCandidate(candidate);
+          if (!decision.approved) {
+            console.log(`[NotionBrainService] Candidate learning rejected: ${decision.reason}`);
+            const auditLog2 = BrainGovernance.createAuditLog(candidate, decision, candidate.targetDatabase);
+            const auditId2 = await this.recordAuditLog(auditLog2);
+            return {
+              success: false,
+              targetDatabase: candidate.targetDatabase,
+              auditLogId: auditId2 || void 0,
+              error: decision.reason
+            };
+          }
+          const targetDbId = this.resolveDatabaseId(candidate.targetDatabase);
+          if (!targetDbId) {
+            throw new Error(`Target database "${candidate.targetDatabase}" not found in database map.`);
+          }
+          const sanitizedSummary = BrainGovernance.sanitizeForBrain(candidate.summary);
+          const sanitizedEvidence = BrainGovernance.sanitizeForBrain(candidate.evidence);
+          let pageProperties = {};
+          if (candidate.targetDatabase === "Lessons & Bug Memory") {
+            pageProperties = {
+              Name: { title: [{ text: { content: candidate.title } }] },
+              Status: { select: { name: "Resolved" } },
+              Date: { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } },
+              "Reusable Rule": { rich_text: [{ text: { content: candidate.reusableRule || sanitizedSummary } }] },
+              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
+            };
+          } else if (candidate.targetDatabase === "Knowledge & Concepts") {
+            pageProperties = {
+              Name: { title: [{ text: { content: candidate.title } }] },
+              Type: { select: { name: "Invariant" } },
+              Confidence: { select: { name: candidate.confidence } },
+              Source: { rich_text: [{ text: { content: candidate.sourceFiles?.join(", ") || "Source verification" } }] },
+              "Last Verified": { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } }
+            };
+          } else if (candidate.targetDatabase === "Decisions") {
+            pageProperties = {
+              Name: { title: [{ text: { content: candidate.title } }] },
+              Status: { select: { name: "Accepted" } },
+              Importance: { select: { name: candidate.decisionDetails?.importance || "High" } },
+              Date: { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } },
+              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
+            };
+          } else {
+            pageProperties = {
+              Name: { title: [{ text: { content: candidate.title } }] }
+            };
+          }
+          const createdRecord = await this.brainProvider.createRecord(
+            targetDbId,
+            pageProperties,
+            [
+              {
+                object: "block",
+                type: "paragraph",
+                paragraph: {
+                  rich_text: [{ text: { content: sanitizedSummary } }]
+                }
+              }
+            ]
+          );
+          console.log(`[NotionBrainService] Persisted durable learning item "${candidate.title}" (ID: ${createdRecord.id}) in ${candidate.targetDatabase}`);
+          const auditLog = BrainGovernance.createAuditLog(candidate, decision, `${candidate.targetDatabase} (${createdRecord.id})`);
+          const auditId = await this.recordAuditLog(auditLog);
+          this.cache.clear();
+          return {
+            success: true,
+            targetDatabase: candidate.targetDatabase,
+            recordId: createdRecord.id,
+            auditLogId: auditId || void 0
+          };
+        } catch (error) {
+          console.warn("[NotionBrainService] Non-fatal error persisting durable learning:", error);
+          return {
+            success: false,
+            targetDatabase: candidate.targetDatabase,
+            error: error instanceof Error ? error.message : String(error)
+          };
+        }
+      }
+      /**
+       * Appends an audit entry into Agent Learning Log database via BrainProvider.
+       */
+      async recordAuditLog(audit) {
+        if (!this.dbMap?.learningLogDbId) {
+          return null;
+        }
+        try {
+          const sanitizedSummary = BrainGovernance.sanitizeForBrain(audit.summary);
+          const sanitizedEvidence = BrainGovernance.sanitizeForBrain(audit.evidence);
+          const logRecord = await this.brainProvider.createRecord(
+            this.dbMap.learningLogDbId,
+            {
+              Name: { title: [{ text: { content: audit.name } }] },
+              Date: { date: { start: audit.date } },
+              Task: { rich_text: [{ text: { content: audit.task } }] },
+              "Learning Type": { select: { name: audit.learningType } },
+              Action: { select: { name: audit.action } },
+              "Target Page": { rich_text: [{ text: { content: audit.targetPage } }] },
+              Summary: { rich_text: [{ text: { content: sanitizedSummary } }] },
+              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] },
+              Confidence: { select: { name: audit.confidence } },
+              "Agent Identity": { select: { name: audit.agentIdentity } }
+            }
+          );
+          console.log(`[NotionBrainService] Recorded Agent Learning Log audit entry (ID: ${logRecord.id}): ${audit.name}`);
+          return logRecord.id;
+        } catch (e) {
+          console.warn("[NotionBrainService] Non-fatal error recording Agent Learning Log:", e);
+          return null;
+        }
+      }
+      resolveDatabaseId(target) {
+        if (!this.dbMap) return null;
+        switch (target) {
+          case "Architecture & Modules":
+            return this.dbMap.archDbId;
+          case "Decisions":
+            return this.dbMap.decisionsDbId;
+          case "Knowledge & Concepts":
+            return this.dbMap.knowledgeDbId;
+          case "Lessons & Bug Memory":
+            return this.dbMap.lessonsDbId;
+          case "Execution Flows":
+            return this.dbMap.flowsDbId;
+          case "Agent Learning Log":
+            return this.dbMap.learningLogDbId;
+          case "Tasks":
+            return this.dbMap.tasksDbId;
+          case "Experiments":
+            return this.dbMap.experimentsDbId;
+          default:
+            return null;
+        }
+      }
+      getActivityLogPageInfo() {
+        const pageId = this.dbMap?.activityLogPageId || null;
+        const url = this.dbMap?.activityLogUrl || (pageId ? `https://app.notion.com/p/${pageId.replace(/-/g, "")}` : null);
+        return {
+          pageId,
+          url,
+          isConfigured: Boolean(this.isConfigured() && pageId)
+        };
+      }
+      async appendActivityLogBlock(title, details = []) {
+        const pageId = this.dbMap?.activityLogPageId;
+        if (!pageId || !this.isConfigured()) {
+          return false;
+        }
+        try {
+          const sanitizedTitle = BrainGovernance.sanitizeForBrain(title);
+          const childParagraphs = details.map((d) => ({
+            object: "block",
+            type: "paragraph",
+            paragraph: {
+              rich_text: [{ text: { content: BrainGovernance.sanitizeForBrain(d) } }]
+            }
+          }));
+          await this.brainProvider.appendContent(pageId, [
+            {
+              object: "block",
+              type: "toggle",
+              toggle: {
+                rich_text: [{ text: { content: sanitizedTitle } }],
+                ...childParagraphs.length > 0 ? { children: childParagraphs } : {}
+              }
+            }
+          ]);
+          return true;
+        } catch (err) {
+          console.warn("[NotionBrainService] Non-fatal error appending activity log block:", err);
+          return false;
+        }
+      }
+    };
+  }
+});
+
+// src/server/services/brain/NotionBrainDestination.ts
+var NotionBrainDestination;
+var init_NotionBrainDestination = __esm({
+  "src/server/services/brain/NotionBrainDestination.ts"() {
+    init_NotionBrainService();
+    init_BrainGovernance();
+    init_AgentFeatureFlags();
+    NotionBrainDestination = class {
+      constructor(notionBrainService = NotionBrainService.getInstance()) {
+        this.notionBrainService = notionBrainService;
+      }
+      async persistCandidate(candidate, decision) {
+        if (!AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING) {
+          return {
+            persisted: false,
+            destination: "Notion DevGenie Brain",
+            error: "Disabled by feature flag USE_NOTION_BRAIN_LEARNING"
+          };
+        }
+        if (!this.notionBrainService.isConfigured()) {
+          return {
+            persisted: false,
+            destination: "Notion DevGenie Brain",
+            error: "Notion Brain is not configured"
+          };
+        }
+        try {
+          let targetDatabase = "Knowledge & Concepts";
+          let learningType = "New Knowledge";
+          if (candidate.category === "ERROR_AVOIDANCE") {
+            targetDatabase = "Lessons & Bug Memory";
+            learningType = "Updated Lesson";
+          } else if (candidate.category === "FRAMEWORK_SPECIFIC" || candidate.category === "WORKFLOW_OPTIMIZATION") {
+            targetDatabase = "Knowledge & Concepts";
+            learningType = "New Knowledge";
+          } else if (candidate.category === "TOOL_SELECTION") {
+            targetDatabase = "Knowledge & Concepts";
+            learningType = "New Knowledge";
+          }
+          const evidenceText = candidate.evidence?.sourceTool ? `Source tool: ${candidate.evidence.sourceTool}. Score: ${candidate.evidence.overallScore || "N/A"}. Rationale: ${candidate.rationale}` : candidate.rationale || "Verified via execution evidence.";
+          const brainCandidate = {
+            id: candidate.id,
+            title: candidate.proposedContent.substring(0, 60),
+            learningType,
+            targetDatabase,
+            summary: candidate.proposedContent,
+            evidence: BrainGovernance.sanitizeForBrain(evidenceText),
+            confidence: candidate.confidence >= 0.7 ? "High" : "Medium",
+            moduleName: candidate.evidence?.sourceTool ? String(candidate.evidence.sourceTool) : void 0,
+            reusableRule: candidate.category === "ERROR_AVOIDANCE" ? candidate.proposedContent : void 0,
+            isDurable: true,
+            metadata: candidate.metadata
+          };
+          const writeResult = await this.notionBrainService.writeCandidateLearning(brainCandidate);
+          return {
+            persisted: writeResult.success,
+            destination: `Notion DevGenie Brain (${targetDatabase})`,
+            recordId: writeResult.recordId,
+            auditLogId: writeResult.auditLogId,
+            error: writeResult.error
+          };
+        } catch (error) {
+          console.warn("[NotionBrainDestination] Non-fatal error persisting to Notion Cloud Brain:", error);
+          return {
+            persisted: false,
+            destination: "Notion DevGenie Brain",
+            error: error instanceof Error ? error.message : String(error)
+          };
+        }
+      }
+      async recordRejection(candidate, decision) {
+        if (!AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING || !this.notionBrainService.isConfigured()) {
+          return;
+        }
+        try {
+          const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+          const auditLog = {
+            name: `[Audit] Rejected Proposal: ${candidate.proposedContent.substring(0, 50)}`,
+            date: today,
+            task: candidate.proposedContent.substring(0, 50),
+            learningType: "Rejected Proposal",
+            action: "Audited",
+            targetPage: "Promotion Policy Gate",
+            summary: `Rejected by policy: ${decision.reason}`,
+            evidence: `Confidence: ${candidate.confidence}, Occurrences: ${candidate.occurrenceCount}`,
+            confidence: "Medium",
+            agentIdentity: "DevGenie Coding Agent"
+          };
+          await this.notionBrainService.recordAuditLog(auditLog);
+        } catch (e) {
+          console.warn("[NotionBrainDestination] Non-fatal error recording rejection audit log:", e);
+        }
+      }
+    };
+  }
+});
+
+// src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts
+var ExecutionIntegrationService;
+var init_ExecutionIntegrationService = __esm({
+  "src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts"() {
+    init_ExecutionPipeline();
+    init_ToolRegistry();
+    init_ToolResolver();
+    init_PermissionValidator();
+    init_InputValidator();
+    init_ResultNormalizer();
+    init_CheckpointStore();
+    init_Restore();
+    init_ExecutionContext();
+    init_ToolExecutionAdapter();
+    init_AgentFeatureFlags();
+    init_RuleBasedReflection();
+    init_ExecutionState();
+    init_RuleBasedLearningEngine();
+    init_LearningTypes();
+    init_DurableExperienceStore();
+    init_promotion();
+    init_InMemoryKnowledgeStore();
+    init_NotionBrainDestination();
+    init_NotionBrainService();
+    ExecutionIntegrationService = class _ExecutionIntegrationService {
+      // In-memory store
+      constructor(knowledgeStore) {
+        this.reflectionEngine = new RuleBasedReflection();
+        this.learningEngine = new RuleBasedLearningEngine();
+        this.knowledgeStore = new InMemoryKnowledgeStore();
+        if (knowledgeStore) {
+          this.knowledgeStore = knowledgeStore;
+        }
+        const brainDestination = new NotionBrainDestination(NotionBrainService.getInstance());
+        this.promotionService = new DefaultPromotionService(
+          this.knowledgeStore,
+          void 0,
+          _ExecutionIntegrationService.experienceStore,
+          brainDestination
+        );
+        this.registry = new DefaultToolRegistry();
+        const resolver = new ToolResolver(this.registry);
+        const permissionValidator = new PermissionValidator();
+        const inputValidator = new InputValidator();
+        const normalizer = new ResultNormalizer();
+        const checkpointStore = new InMemoryCheckpointStore();
+        const restoreStrategy = new DefaultRestoreStrategy();
+        this.pipeline = new ExecutionPipeline(
+          resolver,
+          permissionValidator,
+          inputValidator,
+          normalizer,
+          checkpointStore,
+          restoreStrategy
+        );
+      }
+      static {
+        // M05 Durable Store replacing in-memory arrays (imported dynamically or require later)
+        this.experienceStore = new DurableExperienceStore();
+      }
+      static {
+        this.reflectionLogs = [];
+      }
+      static {
+        // In-memory store
+        this.learningLogs = [];
+      }
+      async registerProductionTools(payload, sendEvent, workspaceId) {
+        const adapter = new ToolExecutionAdapter(payload, sendEvent);
+        await this.registry.register(adapter.createProposeKnowledgeTool());
+        await this.registry.register(adapter.createExecuteCodeTool());
+        await this.registry.register(adapter.createReadGithubRepoTool());
+        await this.registry.register(adapter.createViewFileTool(workspaceId));
+        const readFileTool = adapter.createViewFileTool(workspaceId);
+        readFileTool.getDescriptor().metadata.name = "read_file";
+        await this.registry.register(readFileTool);
+        await this.registry.register(adapter.createCreateFileTool(workspaceId));
+        await this.registry.register(adapter.createEditFileTool(workspaceId));
+        await this.registry.register(adapter.createDeleteFileTool(workspaceId));
+        await this.registry.register(adapter.createListDirTool(workspaceId));
+        await this.registry.register(adapter.createRunCommandTool(workspaceId));
+      }
+      async registerWorkspaceTools(workspaceDirOrId) {
+        const adapter = new ToolExecutionAdapter({}, () => {
+        });
+        await this.registry.register(adapter.createViewFileTool(workspaceDirOrId));
+        const readFileTool = adapter.createViewFileTool(workspaceDirOrId);
+        readFileTool.getDescriptor().metadata.name = "read_file";
+        await this.registry.register(readFileTool);
+        await this.registry.register(adapter.createCreateFileTool(workspaceDirOrId));
+        await this.registry.register(adapter.createEditFileTool(workspaceDirOrId));
+        await this.registry.register(adapter.createDeleteFileTool(workspaceDirOrId));
+        await this.registry.register(adapter.createListDirTool(workspaceDirOrId));
+        await this.registry.register(adapter.createRunCommandTool(workspaceDirOrId));
+      }
+      getRegisteredTools() {
+        const result = [];
+        for (const [name, versionMap] of this.registry.tools.entries()) {
+          for (const tool of versionMap.values()) {
+            result.push({
+              name,
+              description: tool.getDescriptor()?.metadata?.description
+            });
+          }
+        }
+        return result;
+      }
+      async executeTool(name, args, options) {
+        const execId = options?.executionId || `exec_${Date.now()}`;
+        const taskId = options?.taskId || `task_${Date.now()}`;
+        const context = createInitialContext(
+          execId,
+          taskId,
+          {
+            scope: {
+              permissions: [],
+              allowedTools: ["*"]
+            }
+          }
+        );
+        if (options?.workspaceId) {
+          context.workspaceId = options.workspaceId;
+        }
+        if (options?.sessionId) {
+          context.sessionId = options.sessionId;
+        }
+        const result = await this.pipeline.execute(name, args, context);
+        if (AgentFeatureFlags.USE_REFLECTION) {
+          try {
+            const reflectionReq = {
+              executionId: context.executionId,
+              result: {
+                executionId: context.executionId,
+                success: result.success,
+                finalState: result.success ? "COMPLETED" /* COMPLETED */ : "FAILED" /* FAILED */,
+                completedAt: Date.now(),
+                error: result.error
+              },
+              toolResults: [result],
+              errors: result.error ? [result.error] : void 0
+            };
+            const reflectionRecord = await this.reflectionEngine.reflect(reflectionReq);
+            _ExecutionIntegrationService.reflectionLogs.push(reflectionRecord);
+            console.log(`[Reflection] Generated record for ${name}: Score ${reflectionRecord.summary.overallScore}`);
+            await _ExecutionIntegrationService.experienceStore.append({
+              sessionId: context.workspaceId || "unknown_session",
+              taskId: context.executionId,
+              type: "REFLECTION",
+              payload: reflectionRecord,
+              metadata: {
+                success: true
+                // reflection generation succeeded
+              }
+            }).catch((e) => console.error("[Reflection] ExperienceStore error:", e));
+            if (AgentFeatureFlags.USE_LEARNING) {
+              try {
+                const learningReq = {
+                  reflection: reflectionRecord
+                };
+                const learningResult = await this.learningEngine.learn(learningReq);
+                _ExecutionIntegrationService.learningLogs.push(learningResult);
+                console.log(`[Learning] Generated decision for ${name}: ${learningResult.decision}`);
+                await _ExecutionIntegrationService.experienceStore.append({
+                  sessionId: context.workspaceId || "unknown_session",
+                  taskId: context.executionId,
+                  type: "LEARNING",
+                  payload: learningResult,
+                  metadata: {
+                    success: true
+                  }
+                }).catch((e) => console.error("[Learning] ExperienceStore error:", e));
+                if (AgentFeatureFlags.USE_KNOWLEDGE_PROMOTION) {
+                  try {
+                    const promotionResults = await this.promotionService.processLearningResult(learningResult, {
+                      sessionId: context.workspaceId || "unknown_session",
+                      taskId: context.taskId || context.executionId,
+                      executionId: context.executionId,
+                      toolName: name,
+                      overallScore: reflectionRecord.summary.overallScore,
+                      detectedMistakes: reflectionRecord.summary.detectedMistakes,
+                      potentialImprovements: reflectionRecord.summary.potentialImprovements,
+                      durationMs: typeof result.metadata?.durationMs === "number" ? result.metadata.durationMs : void 0
+                    });
+                    console.log(`[Promotion] Processed ${promotionResults.length} promotion candidates for ${name}`);
+                  } catch (promoErr) {
+                    console.error("[Promotion] Failed to process promotion:", promoErr);
+                  }
+                }
+              } catch (err) {
+                console.error("[Learning] Failed to generate learning result:", err);
+              }
+            }
+          } catch (err) {
+            console.error("[Reflection] Failed to generate reflection:", err);
+          }
+        }
+        if (!result.success) {
+          return { status: "error", error: result.error?.message || String(result.error) };
+        }
+        return result.data;
+      }
+      getLearningEngine() {
+        return this.learningEngine;
+      }
+      getPromotionService() {
+        return this.promotionService;
+      }
+      /**
+       * Plan-Level Learning Observation:
+       * Passive observation hook for completed/failed multi-step plan executions.
+       * Evaluates whether durable plan-level knowledge exists via RuleBasedLearningEngine,
+       * and dispatches approved candidates through the single canonical DefaultPromotionService.
+       */
+      async observePlanExecution(observation) {
+        if (!AgentFeatureFlags.USE_LEARNING) {
+          return [];
+        }
+        try {
+          const learningResult = await this.learningEngine.learnFromPlan(observation);
+          _ExecutionIntegrationService.learningLogs.push(learningResult);
+          if (learningResult.decision === "DISCARD" /* DISCARD */ || learningResult.knowledgePromotions.length === 0) {
+            return [];
+          }
+          console.log(`[PlanLearning] Generated plan decision for plan ${observation.planId}: ${learningResult.decision} (${learningResult.knowledgePromotions.length} candidate(s))`);
+          await _ExecutionIntegrationService.experienceStore.append({
+            sessionId: observation.workspaceId || observation.sessionId || "unknown_session",
+            taskId: observation.executionId,
+            type: "LEARNING",
+            payload: learningResult,
+            metadata: {
+              success: observation.finalOutcome === "COMPLETED",
+              durationMs: observation.durationMs,
+              errorType: observation.error ? "PLAN_FAILURE" : void 0
+            }
+          }).catch((e) => console.error("[PlanLearning] ExperienceStore error:", e));
+          if (AgentFeatureFlags.USE_KNOWLEDGE_PROMOTION) {
+            const promotionResults = await this.promotionService.processLearningResult(learningResult, {
+              sessionId: observation.workspaceId || observation.sessionId || "unknown_session",
+              taskId: observation.executionId,
+              executionId: observation.executionId,
+              toolName: "PlanExecutionService",
+              overallScore: observation.finalOutcome === "COMPLETED" ? 95 : 40,
+              detectedMistakes: observation.failedStepIds.length > 0 ? observation.failedStepIds.map((s) => `Step ${s} failed`) : void 0,
+              potentialImprovements: observation.repairedStepIds.length > 0 ? observation.repairedStepIds.map((s) => `Repaired step ${s} via replanning`) : void 0,
+              durationMs: observation.durationMs,
+              metadata: {
+                planId: observation.planId,
+                executionId: observation.executionId,
+                isPlanLevel: true
+              }
+            });
+            console.log(`[PlanLearning] Processed ${promotionResults.length} promotion candidates for plan ${observation.planId}`);
+            return promotionResults;
+          }
+        } catch (err) {
+          console.error("[PlanLearning] Failed to process plan learning:", err);
+        }
+        return [];
+      }
+    };
+  }
+});
+
 // src/server/services/workspace/WorkspaceService.ts
 import { EventEmitter as EventEmitter2 } from "events";
 var WorkspaceService, globalWorkspaceService;
@@ -8662,6 +11048,7 @@ var init_WorkspaceService = __esm({
     init_activeCommandRegistry();
     init_E2BWorkspaceProvider();
     init_PlanExecutionService();
+    init_ExecutionIntegrationService();
     init_di();
     WorkspaceService = class {
       constructor(workspaceProvider) {
@@ -9041,6 +11428,14 @@ var init_WorkspaceService = __esm({
           this.executionSummaries.set(summary.executionId, summary);
           this.workspaceStatuses.set(wsId, summary.success ? "READY" : "STOPPED");
           this.workspaceActiveExecution.delete(wsId);
+          if (summary.observation) {
+            try {
+              const execIntegration = new ExecutionIntegrationService();
+              await execIntegration.observePlanExecution(summary.observation);
+            } catch (learnErr) {
+              console.warn("[WorkspaceService] Non-fatal plan learning observation error:", learnErr);
+            }
+          }
           return summary;
         } catch (err) {
           this.workspaceStatuses.set(wsId, "ERROR");
@@ -9106,9 +11501,356 @@ var init_WorkspaceService = __esm({
   }
 });
 
+// src/server/services/message/ConversationMessageService.ts
+import { eq as eq3, and as and2, sql as sql4, asc } from "drizzle-orm";
+function toCanonicalEnvelope(msg) {
+  return {
+    messageId: msg.id,
+    sessionId: msg.sessionId,
+    interactionType: msg.interactionType,
+    role: msg.messageRole,
+    kind: msg.messageKind,
+    responseCode: msg.responseCode,
+    surface: msg.surface,
+    content: msg.content,
+    modelUsed: msg.modelUsed,
+    executionId: msg.executionId,
+    planId: msg.planId,
+    toolCallId: msg.toolCallId,
+    parentMessageId: msg.parentMessageId,
+    createdAt: msg.createdAt instanceof Date ? msg.createdAt.toISOString() : new Date(msg.createdAt).toISOString()
+  };
+}
+var ConversationMessageService, globalConversationMessageService;
+var init_ConversationMessageService = __esm({
+  "src/server/services/message/ConversationMessageService.ts"() {
+    init_db();
+    init_schema();
+    ConversationMessageService = class {
+      constructor() {
+        this.inMemoryMessages = /* @__PURE__ */ new Map();
+        this.dbAvailable = true;
+        this.lastDbCheck = 0;
+      }
+      isDbUsable() {
+        if (!this.dbAvailable && Date.now() - this.lastDbCheck < 3e4) {
+          return false;
+        }
+        return true;
+      }
+      /**
+       * Persists a canonical message idempotently with durable in-memory caching and database sync.
+       */
+      async saveMessage(input) {
+        if (!input.sessionId) {
+          throw new Error("sessionId is required to persist a conversation message");
+        }
+        const messageId = input.id || `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        let role = "user";
+        if (input.role === "model" || input.role === "assistant" || input.messageRole === "ASSISTANT") {
+          role = "model";
+        } else if (input.role === "system" || input.messageRole === "SYSTEM") {
+          role = "system";
+        } else if (input.role === "tool" || input.messageRole === "TOOL") {
+          role = "tool";
+        } else {
+          role = "user";
+        }
+        const interactionType = input.interactionType || "UNKNOWN";
+        const messageRole = input.messageRole || (role === "model" ? "ASSISTANT" : "USER");
+        const messageKind = input.messageKind || (messageRole === "USER" ? "USER_INPUT" : interactionType === "AGENT" ? "AGENT_RESPONSE" : "CHAT_RESPONSE");
+        let responseCode = input.responseCode || (messageRole === "USER" ? "USER_INPUT" : interactionType === "AGENT" ? "AGENT_FINAL" : "CHAT_FINAL");
+        if (interactionType === "CHAT" && (responseCode === "AGENT_FINAL" || responseCode === "AGENT_TOOL_RESULT" || responseCode === "AGENT_PLAN_UPDATE" || responseCode === "AGENT_ERROR")) {
+          responseCode = responseCode === "AGENT_ERROR" ? "CHAT_ERROR" : "CHAT_FINAL";
+        } else if (interactionType === "AGENT" && (responseCode === "CHAT_FINAL" || responseCode === "CHAT_ERROR")) {
+          responseCode = responseCode === "CHAT_ERROR" ? "AGENT_ERROR" : "AGENT_FINAL";
+        }
+        const surface = input.surface || (interactionType === "AGENT" ? "AGENT" : "CHAT");
+        const createdAt = input.createdAt || /* @__PURE__ */ new Date();
+        const canonicalMsg = {
+          id: messageId,
+          sessionId: input.sessionId,
+          role,
+          content: input.content || "",
+          modelUsed: input.modelUsed || null,
+          imageUrl: input.imageUrl || null,
+          videoUrl: input.videoUrl || null,
+          attachments: input.attachments || [],
+          rating: typeof input.rating === "number" ? input.rating : null,
+          interactionType,
+          messageRole,
+          messageKind,
+          responseCode,
+          surface,
+          executionId: input.executionId || null,
+          planId: input.planId || null,
+          toolCallId: input.toolCallId || null,
+          parentMessageId: input.parentMessageId || null,
+          createdAt
+        };
+        const sessionList = this.inMemoryMessages.get(input.sessionId) || [];
+        const existingIndex = sessionList.findIndex((m) => m.id === messageId);
+        if (existingIndex >= 0) {
+          sessionList[existingIndex] = { ...sessionList[existingIndex], ...canonicalMsg };
+        } else {
+          sessionList.push(canonicalMsg);
+        }
+        this.inMemoryMessages.set(input.sessionId, sessionList);
+        if (this.isDbUsable()) {
+          const rowValues = {
+            id: messageId,
+            sessionId: input.sessionId,
+            role,
+            content: input.content || "",
+            modelUsed: input.modelUsed || null,
+            imageUrl: input.imageUrl || null,
+            videoUrl: input.videoUrl || null,
+            attachments: input.attachments || [],
+            rating: typeof input.rating === "number" ? input.rating : null,
+            interactionType,
+            messageRole,
+            messageKind,
+            responseCode,
+            surface,
+            executionId: input.executionId || null,
+            planId: input.planId || null,
+            toolCallId: input.toolCallId || null,
+            parentMessageId: input.parentMessageId || null,
+            createdAt
+          };
+          try {
+            await this.ensureSessionExists(input.sessionId, input.userId);
+            await db.insert(messages).values(rowValues).onConflictDoUpdate({
+              target: messages.id,
+              set: {
+                content: sql4`excluded.content`,
+                modelUsed: sql4`COALESCE(excluded.model_used, messages.model_used)`,
+                imageUrl: sql4`COALESCE(excluded.image_url, messages.image_url)`,
+                videoUrl: sql4`COALESCE(excluded.video_url, messages.video_url)`,
+                attachments: sql4`COALESCE(excluded.attachments, messages.attachments)`,
+                rating: sql4`COALESCE(excluded.rating, messages.rating)`,
+                interactionType: sql4`excluded.interaction_type`,
+                messageRole: sql4`excluded.message_role`,
+                messageKind: sql4`excluded.message_kind`,
+                responseCode: sql4`excluded.response_code`,
+                surface: sql4`COALESCE(excluded.surface, messages.surface)`,
+                executionId: sql4`COALESCE(excluded.execution_id, messages.execution_id)`,
+                planId: sql4`COALESCE(excluded.plan_id, messages.plan_id)`,
+                toolCallId: sql4`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
+                parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
+              }
+            });
+            this.dbAvailable = true;
+          } catch (insertErr) {
+            if (insertErr?.code === "23503" && String(insertErr?.detail || insertErr?.message).includes("sessions")) {
+              try {
+                await this.ensureSessionExists(input.sessionId, input.userId);
+                await db.insert(messages).values(rowValues).onConflictDoUpdate({
+                  target: messages.id,
+                  set: {
+                    content: sql4`excluded.content`,
+                    modelUsed: sql4`COALESCE(excluded.model_used, messages.model_used)`,
+                    interactionType: sql4`excluded.interaction_type`,
+                    messageRole: sql4`excluded.message_role`,
+                    messageKind: sql4`excluded.message_kind`,
+                    responseCode: sql4`excluded.response_code`
+                  }
+                });
+                this.dbAvailable = true;
+              } catch (retryErr) {
+                this.dbAvailable = false;
+                this.lastDbCheck = Date.now();
+                console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErr?.message || retryErr);
+              }
+            } else {
+              this.dbAvailable = false;
+              this.lastDbCheck = Date.now();
+              console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErr?.message || insertErr);
+            }
+          }
+        }
+        return canonicalMsg;
+      }
+      /**
+       * Retrieves messages for a session in chronological order, with optional user scoping.
+       */
+      async getSessionMessages(sessionId, userId, options) {
+        if (!sessionId) return [];
+        let dbMessages = [];
+        if (this.isDbUsable()) {
+          try {
+            if (userId && userId !== "default_user") {
+              const sessionRow = await db.select({ userId: sessions.userId }).from(sessions).where(eq3(sessions.id, sessionId)).limit(1);
+              if (sessionRow.length > 0 && sessionRow[0].userId !== userId && sessionRow[0].userId !== "00000000-0000-0000-0000-000000000000") {
+                console.warn(`[ConversationMessageService] Unauthorized session access attempt for ${sessionId} by user ${userId}`);
+                return [];
+              }
+            }
+            const conditions = [eq3(messages.sessionId, sessionId)];
+            if (options?.interactionType) {
+              conditions.push(eq3(messages.interactionType, options.interactionType));
+            }
+            if (options?.surface) {
+              conditions.push(eq3(messages.surface, options.surface));
+            }
+            let query = db.select().from(messages).where(and2(...conditions)).orderBy(asc(messages.createdAt));
+            if (options?.limit && options.limit > 0) {
+              query = query.limit(options.limit);
+            }
+            const rows = await query;
+            this.dbAvailable = true;
+            dbMessages = rows.map((r) => ({
+              id: r.id,
+              sessionId: r.sessionId,
+              role: r.role,
+              content: r.content,
+              modelUsed: r.modelUsed,
+              imageUrl: r.imageUrl,
+              videoUrl: r.videoUrl,
+              attachments: r.attachments,
+              rating: r.rating,
+              interactionType: r.interactionType || "UNKNOWN",
+              messageRole: r.messageRole || (r.role === "model" ? "ASSISTANT" : "USER"),
+              messageKind: r.messageKind || "UNKNOWN",
+              responseCode: r.responseCode || "UNKNOWN",
+              surface: r.surface || "UNKNOWN",
+              executionId: r.executionId,
+              planId: r.planId,
+              toolCallId: r.toolCallId,
+              parentMessageId: r.parentMessageId,
+              createdAt: r.createdAt ? new Date(r.createdAt) : /* @__PURE__ */ new Date()
+            }));
+          } catch (dbErr) {
+            this.dbAvailable = false;
+            this.lastDbCheck = Date.now();
+            console.warn(`[ConversationMessageService] DB message query fallback for ${sessionId}:`, dbErr instanceof Error ? dbErr.message : dbErr);
+          }
+        }
+        const memList = this.inMemoryMessages.get(sessionId) || [];
+        const mergedMap = /* @__PURE__ */ new Map();
+        for (const m of dbMessages) {
+          mergedMap.set(m.id, m);
+        }
+        for (const m of memList) {
+          if (!mergedMap.has(m.id)) {
+            mergedMap.set(m.id, m);
+          } else {
+            mergedMap.set(m.id, { ...mergedMap.get(m.id), ...m });
+          }
+        }
+        let allMessages = Array.from(mergedMap.values()).sort(
+          (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+        );
+        if (options?.interactionType) {
+          allMessages = allMessages.filter((m) => m.interactionType === options.interactionType);
+        }
+        if (options?.surface) {
+          allMessages = allMessages.filter((m) => m.surface === options.surface);
+        }
+        if (options?.limit && options.limit > 0) {
+          allMessages = allMessages.slice(0, options.limit);
+        }
+        return allMessages;
+      }
+      /**
+       * Ensures that a session record exists in the database to satisfy foreign key constraints.
+       */
+      async ensureSessionExists(sessionId, userId) {
+        if (!sessionId) return "00000000-0000-0000-0000-000000000000";
+        try {
+          const existingSession = await db.select({ id: sessions.id, userId: sessions.userId }).from(sessions).where(eq3(sessions.id, sessionId)).limit(1);
+          if (existingSession.length > 0) {
+            return existingSession[0].userId;
+          }
+          let validUserId = "00000000-0000-0000-0000-000000000000";
+          const isCandidateUuid = userId && typeof userId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId);
+          if (isCandidateUuid) {
+            try {
+              const userFound = await db.select({ id: users.id }).from(users).where(eq3(users.id, userId)).limit(1);
+              if (userFound.length > 0) {
+                validUserId = userId;
+              } else {
+                await db.insert(users).values({
+                  id: userId,
+                  email: `user_${userId.slice(0, 8)}@devgenie.local`,
+                  passwordHash: "$2a$10$defaultguestfallbackhash0000000000000000000000000000",
+                  role: "USER"
+                }).onConflictDoNothing();
+                validUserId = userId;
+              }
+            } catch {
+            }
+          }
+          if (validUserId === "00000000-0000-0000-0000-000000000000") {
+            try {
+              const guestFound = await db.select({ id: users.id }).from(users).where(eq3(users.id, "00000000-0000-0000-0000-000000000000")).limit(1);
+              if (guestFound.length > 0) {
+                validUserId = guestFound[0].id;
+              } else {
+                const anyUser = await db.select({ id: users.id }).from(users).limit(1);
+                if (anyUser.length > 0) {
+                  validUserId = anyUser[0].id;
+                } else {
+                  await db.insert(users).values({
+                    id: "00000000-0000-0000-0000-000000000000",
+                    email: "system_guest@devgenie.local",
+                    passwordHash: "$2a$10$defaultguestfallbackhash0000000000000000000000000000",
+                    role: "USER"
+                  }).onConflictDoNothing();
+                }
+              }
+            } catch {
+              try {
+                const anyUser = await db.select({ id: users.id }).from(users).limit(1);
+                if (anyUser.length > 0) {
+                  validUserId = anyUser[0].id;
+                }
+              } catch {
+              }
+            }
+          }
+          await db.insert(sessions).values({
+            id: sessionId,
+            userId: validUserId,
+            title: "Agent Session",
+            status: "IDLE",
+            createdAt: /* @__PURE__ */ new Date(),
+            updatedAt: /* @__PURE__ */ new Date()
+          }).onConflictDoNothing();
+          return validUserId;
+        } catch (sessionCheckErr) {
+          console.warn(`[ConversationMessageService] Session check notice for ${sessionId}:`, sessionCheckErr);
+          return "00000000-0000-0000-0000-000000000000";
+        }
+      }
+      /**
+       * Deletes all messages belonging to a session.
+       */
+      async deleteSessionMessages(sessionId, userId) {
+        if (!sessionId) return;
+        this.inMemoryMessages.delete(sessionId);
+        if (this.isDbUsable()) {
+          try {
+            if (userId && userId !== "default_user") {
+              const sessionRow = await db.select({ userId: sessions.userId }).from(sessions).where(eq3(sessions.id, sessionId)).limit(1);
+              if (sessionRow.length > 0 && sessionRow[0].userId !== userId) {
+                return;
+              }
+            }
+            await db.delete(messages).where(eq3(messages.sessionId, sessionId));
+          } catch (err) {
+            console.warn(`[ConversationMessageService] DB delete messages notice for ${sessionId}:`, err);
+          }
+        }
+      }
+    };
+    globalConversationMessageService = new ConversationMessageService();
+  }
+});
+
 // src/server/services/session/AgentSessionService.ts
 import { EventEmitter as EventEmitter3 } from "events";
-import { eq as eq2, desc } from "drizzle-orm";
+import { eq as eq4, desc as desc2 } from "drizzle-orm";
 var AgentSessionService, globalAgentSessionService;
 var init_AgentSessionService = __esm({
   "src/server/services/session/AgentSessionService.ts"() {
@@ -9116,6 +11858,7 @@ var init_AgentSessionService = __esm({
     init_schema();
     init_session();
     init_WorkspaceService();
+    init_ConversationMessageService();
     AgentSessionService = class {
       constructor() {
         this.activeSessions = /* @__PURE__ */ new Map();
@@ -9136,8 +11879,8 @@ var init_AgentSessionService = __esm({
         if (cached) {
           if (initialConfig?.workspaceId && !cached.workspaceId) {
             cached.attachWorkspace(initialConfig.workspaceId);
-            await this.persistSession(cached, userId);
           }
+          await this.persistSession(cached, userId);
           return cached;
         }
         const persisted = await this.loadFromDb(sessionId);
@@ -9366,7 +12109,7 @@ var init_AgentSessionService = __esm({
           return matchingActive[0];
         }
         try {
-          const records = await db.select().from(sessions).where(eq2(sessions.workspaceId, workspaceId)).orderBy(desc(sessions.updatedAt)).limit(1);
+          const records = await db.select().from(sessions).where(eq4(sessions.workspaceId, workspaceId)).orderBy(desc2(sessions.updatedAt)).limit(1);
           if (records && records.length > 0) {
             return await this.loadSession(records[0].id, userId);
           }
@@ -9493,8 +12236,304 @@ var init_AgentSessionService = __esm({
        * Emits an event to all subscribers of the session.
        */
       emitSessionEvent(event) {
+        if (event.sessionId) {
+          this.handleAutomaticActivityRecording(event);
+        }
         this.eventEmitter.emit(`session:${event.sessionId}`, event);
         this.eventEmitter.emit("session_all", event);
+      }
+      /**
+       * Records a safe, durable Agent Activity summary for the session.
+       * Strips raw chain-of-thought, private model reasoning, and secrets.
+       */
+      async recordActivity(sessionId, activityInput, userId = "default_user") {
+        if (!sessionId) return null;
+        const session = await this.getOrCreateSession(sessionId, userId);
+        const safeSummary = (activityInput.summary || "Agent activity").replace(/[\r\n]+/g, " ").trim().slice(0, 300);
+        let safeDetails = void 0;
+        if (activityInput.details && typeof activityInput.details === "string") {
+          safeDetails = activityInput.details.replace(/(?:Bearer\s+|api[_-]?key[:=\s]+)[A-Za-z0-9_\-\.]{8,}/gi, "[REDACTED]").slice(0, 500);
+        }
+        const safeRecord = {
+          id: activityInput.id || `act_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          sessionId: session.sessionId,
+          timestamp: typeof activityInput.timestamp === "number" ? activityInput.timestamp : Date.now(),
+          type: activityInput.type || "tool",
+          summary: safeSummary,
+          details: safeDetails,
+          status: activityInput.status || "success",
+          thoughtDurationSeconds: typeof activityInput.thoughtDurationSeconds === "number" ? activityInput.thoughtDurationSeconds : void 0,
+          executionId: activityInput.executionId || session.executionId,
+          toolCallId: activityInput.toolCallId,
+          planId: activityInput.planId || session.planId,
+          toolName: activityInput.toolName,
+          filePath: activityInput.filePath,
+          command: activityInput.command
+        };
+        session.recordActivity(safeRecord);
+        await this.persistSession(session, userId);
+        return safeRecord;
+      }
+      /**
+       * Retrieves durable persisted activities for a session in chronological order.
+       */
+      async getSessionActivities(sessionId, userId = "default_user") {
+        if (!sessionId) return [];
+        const session = await this.loadSession(sessionId, userId);
+        if (!session) return [];
+        return session.activities;
+      }
+      /**
+       * Records a durable terminal execution record for the session.
+       * Preserves full command, stdout, stderr, exitCode, status, timestamps.
+       */
+      async recordExecution(sessionId, executionInput, userId = "default_user") {
+        if (!sessionId || !executionInput.executionId) return null;
+        const session = await this.getOrCreateSession(sessionId, userId);
+        const now = Date.now();
+        const existing = session.executions.find((e) => e.executionId === executionInput.executionId);
+        const status = executionInput.status || (executionInput.exitCode !== void 0 ? executionInput.exitCode === 0 ? "success" : "error" : "running");
+        const execRecord = {
+          executionId: executionInput.executionId,
+          sessionId: session.sessionId,
+          workspaceId: executionInput.workspaceId || session.workspaceId,
+          command: executionInput.command,
+          cwd: executionInput.cwd,
+          stdout: executionInput.stdout !== void 0 ? executionInput.stdout : existing?.stdout || "",
+          stderr: executionInput.stderr !== void 0 ? executionInput.stderr : existing?.stderr || "",
+          exitCode: executionInput.exitCode !== void 0 ? executionInput.exitCode : existing?.exitCode,
+          status,
+          durationMs: typeof executionInput.durationMs === "number" ? executionInput.durationMs : existing?.durationMs,
+          startedAt: typeof executionInput.startedAt === "number" ? executionInput.startedAt : existing?.startedAt || now,
+          completedAt: typeof executionInput.completedAt === "number" ? executionInput.completedAt : status !== "running" ? now : void 0,
+          timestamp: typeof executionInput.timestamp === "number" ? executionInput.timestamp : now
+        };
+        session.recordExecution(execRecord);
+        await this.persistSession(session, userId);
+        try {
+          await globalConversationMessageService.saveMessage({
+            id: `term-msg-${execRecord.executionId}`,
+            sessionId: session.sessionId,
+            userId: userId || "default_user",
+            role: "tool",
+            messageRole: "TOOL",
+            interactionType: "AGENT",
+            messageKind: "TOOL_RESULT",
+            responseCode: "AGENT_TOOL_RESULT",
+            surface: "AGENT",
+            content: execRecord.stdout || (execRecord.stderr ? `Error: ${execRecord.stderr}` : `Command executed with exit code ${execRecord.exitCode ?? 0}`),
+            executionId: execRecord.executionId,
+            attachments: [{
+              type: "terminal",
+              command: execRecord.command,
+              stdout: execRecord.stdout,
+              stderr: execRecord.stderr,
+              exitCode: execRecord.exitCode,
+              durationMs: execRecord.durationMs,
+              cwd: execRecord.cwd,
+              status: execRecord.status,
+              startedAt: execRecord.startedAt,
+              completedAt: execRecord.completedAt
+            }]
+          });
+        } catch (saveErr) {
+          console.warn("[AgentSessionService] Execution message persistence notice:", saveErr);
+        }
+        return execRecord;
+      }
+      /**
+       * Retrieves durable persisted execution records for a session in chronological order.
+       */
+      async getSessionExecutions(sessionId, userId = "default_user") {
+        if (!sessionId) return [];
+        const session = await this.loadSession(sessionId, userId);
+        if (!session) return [];
+        return session.executions;
+      }
+      /**
+       * Automatically derives and records safe, user-visible activity summaries
+       * from session events (tools, terminal, lifecycle) without storing raw CoT.
+       */
+      handleAutomaticActivityRecording(event) {
+        try {
+          const session = this.activeSessions.get(event.sessionId);
+          if (!session) return;
+          if (event.type === "tool_activity") {
+            const data = event.data;
+            if (data?.tool) {
+              const isResult = data.phase === "result";
+              const toolName = data.tool;
+              const toolCallId = data.args?.toolCallId || data.args?.callId || void 0;
+              const stableId = toolCallId ? `act_tool_${toolCallId}` : event.executionId ? `act_tool_${event.executionId}_${toolName}` : `act_tool_${toolName}_${event.timestamp}`;
+              let safeSummary = isResult ? data.success ? `Tool '${toolName}' completed successfully` : `Tool '${toolName}' failed` : `Invoking tool '${toolName}'`;
+              let command = void 0;
+              let filePath = void 0;
+              if (toolName === "run_command") {
+                command = data.args?.CommandLine || data.args?.command;
+                safeSummary = isResult ? data.success ? "Command completed successfully" : "Command failed" : command ? `Decided to run ${command.slice(0, 80)}` : "Started terminal execution";
+              } else if (toolName === "create_file") {
+                filePath = data.args?.TargetFile || data.args?.targetFile;
+                const baseName = filePath ? filePath.split("/").pop() || filePath : "file";
+                safeSummary = isResult ? `Created ${baseName}` : `Creating ${baseName}`;
+              } else if (toolName === "edit_file" || toolName === "multi_edit_file") {
+                filePath = data.args?.TargetFile || data.args?.targetFile;
+                const baseName = filePath ? filePath.split("/").pop() || filePath : "file";
+                safeSummary = isResult ? `Edited ${baseName}` : `Editing ${baseName}`;
+              } else if (toolName === "delete_file") {
+                filePath = data.args?.TargetFile || data.args?.targetFile;
+                const baseName = filePath ? filePath.split("/").pop() || filePath : "file";
+                safeSummary = isResult ? `Deleted ${baseName}` : `Deleting ${baseName}`;
+              } else if (toolName === "view_file" || toolName === "read_file") {
+                filePath = data.args?.AbsolutePath || data.args?.filePath || data.args?.targetFile;
+                const baseName = filePath ? filePath.split("/").pop() || filePath : "file";
+                safeSummary = isResult ? `Read ${baseName}` : `Reading ${baseName}`;
+              } else if (toolName === "search_web") {
+                const q = data.args?.query || "web";
+                safeSummary = isResult ? `Explored search "${q.slice(0, 50)}"` : `Searching "${q.slice(0, 50)}"`;
+              }
+              let safeDetails = void 0;
+              if (isResult) {
+                if (data.error) {
+                  safeDetails = String(data.error).slice(0, 300);
+                } else if (typeof data.result === "string") {
+                  safeDetails = data.result.length > 200 ? `${data.result.slice(0, 200)}...` : data.result;
+                } else if (data.result) {
+                  const str = JSON.stringify(data.result);
+                  safeDetails = str.length > 200 ? `${str.slice(0, 200)}...` : str;
+                }
+              }
+              session.recordActivity({
+                id: stableId,
+                sessionId: event.sessionId,
+                timestamp: event.timestamp || Date.now(),
+                type: toolName === "run_command" ? "tool" : toolName.includes("file") ? "file" : toolName === "search_web" ? "search" : "tool",
+                summary: safeSummary,
+                details: safeDetails,
+                status: isResult ? data.success ? "success" : "error" : "pending",
+                executionId: event.executionId,
+                toolCallId,
+                planId: event.planId || session.planId,
+                toolName,
+                filePath,
+                command
+              });
+              this.persistSession(session, session.metadata?.userId || "default_user").catch(() => {
+              });
+            }
+          } else if (event.type === "terminal_event") {
+            const data = event.data;
+            if (data && event.executionId) {
+              const execId = event.executionId;
+              const stableId = `act_term_${execId}`;
+              const cmd = data.command || "terminal command";
+              const eventType = data.type || (data.action === "stop" ? "terminal_exit" : void 0);
+              const existingExec = session.executions.find((e) => e.executionId === execId);
+              if (eventType === "terminal_started" || !existingExec && data.command) {
+                session.recordExecution({
+                  executionId: execId,
+                  sessionId: event.sessionId,
+                  workspaceId: event.workspaceId || session.workspaceId,
+                  command: cmd,
+                  cwd: data.cwd,
+                  stdout: data.stdout || data.line || "",
+                  stderr: data.stderr || "",
+                  status: "running",
+                  startedAt: event.timestamp || Date.now(),
+                  timestamp: event.timestamp || Date.now()
+                });
+              } else if (eventType === "terminal_output" && existingExec) {
+                const chunk = data.chunk || data.line || "";
+                const isStderr = data.stream === "stderr";
+                session.recordExecution({
+                  ...existingExec,
+                  stdout: !isStderr ? existingExec.stdout + chunk : existingExec.stdout,
+                  stderr: isStderr ? existingExec.stderr + chunk : existingExec.stderr,
+                  timestamp: Date.now()
+                });
+              } else if (eventType === "terminal_exit" || eventType === "terminal_error" || data.exitCode !== void 0) {
+                const isTimeout = Boolean(data.isTimeout || data.exitCode === 124);
+                const isAborted = Boolean(data.isAborted || data.exitCode === 130);
+                const isSuccess = data.exitCode === 0 && !data.error && !isAborted && !isTimeout;
+                const finalExitCode = data.exitCode ?? (isSuccess ? 0 : 1);
+                const finalStatus = isTimeout ? "timeout" : isAborted ? "aborted" : isSuccess ? "success" : "error";
+                const stdoutStr = data.stdout !== void 0 ? data.stdout : data.line || existingExec?.stdout || "";
+                const stderrStr = data.stderr !== void 0 ? data.stderr : data.error || existingExec?.stderr || "";
+                session.recordExecution({
+                  executionId: execId,
+                  sessionId: event.sessionId,
+                  workspaceId: event.workspaceId || session.workspaceId,
+                  command: existingExec?.command || cmd,
+                  cwd: data.cwd || existingExec?.cwd,
+                  stdout: stdoutStr,
+                  stderr: stderrStr,
+                  exitCode: finalExitCode,
+                  status: finalStatus,
+                  durationMs: typeof data.durationMs === "number" ? data.durationMs : existingExec?.durationMs,
+                  startedAt: existingExec?.startedAt || event.timestamp || Date.now(),
+                  completedAt: Date.now(),
+                  timestamp: event.timestamp || Date.now()
+                });
+                globalConversationMessageService.saveMessage({
+                  id: `term-msg-${execId}`,
+                  sessionId: event.sessionId,
+                  userId: session.metadata?.userId || "default_user",
+                  role: "tool",
+                  messageRole: "TOOL",
+                  interactionType: "AGENT",
+                  messageKind: "TOOL_RESULT",
+                  responseCode: "AGENT_TOOL_RESULT",
+                  surface: "AGENT",
+                  content: stdoutStr || (stderrStr ? `Error: ${stderrStr}` : `Command executed with exit code ${finalExitCode}`),
+                  executionId: execId,
+                  attachments: [{
+                    type: "terminal",
+                    command: existingExec?.command || cmd,
+                    stdout: stdoutStr,
+                    stderr: stderrStr,
+                    exitCode: finalExitCode,
+                    durationMs: typeof data.durationMs === "number" ? data.durationMs : existingExec?.durationMs,
+                    cwd: data.cwd || existingExec?.cwd,
+                    status: finalStatus,
+                    startedAt: existingExec?.startedAt || event.timestamp || Date.now(),
+                    completedAt: Date.now()
+                  }]
+                }).catch(() => {
+                });
+              }
+              if (eventType === "terminal_started" || data.command) {
+                session.recordActivity({
+                  id: stableId,
+                  sessionId: event.sessionId,
+                  timestamp: event.timestamp || Date.now(),
+                  type: "terminal",
+                  summary: "Started terminal execution",
+                  details: cmd ? `$ ${cmd.slice(0, 100)}` : void 0,
+                  status: "pending",
+                  executionId: execId,
+                  command: cmd
+                });
+              } else if (eventType === "terminal_exit" || eventType === "terminal_error" || data.exitCode !== void 0) {
+                const isSuccess = data.exitCode === 0 && !data.error;
+                const outputSnippet = data.stdout || data.line || data.output || "";
+                session.recordActivity({
+                  id: stableId,
+                  sessionId: event.sessionId,
+                  timestamp: event.timestamp || Date.now(),
+                  type: "terminal",
+                  summary: isSuccess ? "Command completed successfully" : `Command failed with exit code ${data.exitCode ?? 1}`,
+                  details: outputSnippet ? `Result: ${String(outputSnippet).slice(0, 200)}` : void 0,
+                  status: isSuccess ? "success" : "error",
+                  executionId: execId,
+                  command: cmd
+                });
+              }
+              this.persistSession(session, session.metadata?.userId || "default_user").catch(() => {
+              });
+            }
+          }
+        } catch (err) {
+          console.warn("[AgentSessionService] Error in automatic activity recording:", err);
+        }
       }
       /**
        * Bridges execution events from globalWorkspaceService into session events.
@@ -9531,7 +12570,7 @@ var init_AgentSessionService = __esm({
           return null;
         }
         try {
-          const records = await db.select().from(sessions).where(eq2(sessions.id, sessionId)).limit(1);
+          const records = await db.select().from(sessions).where(eq4(sessions.id, sessionId)).limit(1);
           this.dbAvailable = true;
           if (!records || records.length === 0) {
             return null;
@@ -9578,8 +12617,55 @@ var init_AgentSessionService = __esm({
           const context = session.getContext();
           const activeModelStr = context.activeModel ? JSON.stringify(context.activeModel) : null;
           const metadataObj = { ...context.metadata };
-          const existing = await db.select().from(sessions).where(eq2(sessions.id, session.sessionId)).limit(1);
+          const existing = await db.select().from(sessions).where(eq4(sessions.id, session.sessionId)).limit(1);
           this.dbAvailable = true;
+          let targetUserId = "00000000-0000-0000-0000-000000000000";
+          if (userId && typeof userId === "string" && userId.length === 36) {
+            try {
+              const u = await db.select({ id: users.id }).from(users).where(eq4(users.id, userId)).limit(1);
+              if (u.length > 0) {
+                targetUserId = userId;
+              } else {
+                await db.insert(users).values({
+                  id: userId,
+                  email: `user_${userId.slice(0, 8)}@devgenie.local`,
+                  passwordHash: "$2a$10$defaultguestfallbackhash0000000000000000000000000000",
+                  role: "USER"
+                }).onConflictDoNothing();
+                targetUserId = userId;
+              }
+            } catch {
+              targetUserId = "00000000-0000-0000-0000-000000000000";
+            }
+          }
+          if (targetUserId === "00000000-0000-0000-0000-000000000000") {
+            try {
+              const guestFound = await db.select({ id: users.id }).from(users).where(eq4(users.id, "00000000-0000-0000-0000-000000000000")).limit(1);
+              if (guestFound.length > 0) {
+                targetUserId = guestFound[0].id;
+              } else {
+                const anyUser = await db.select({ id: users.id }).from(users).limit(1);
+                if (anyUser.length > 0) {
+                  targetUserId = anyUser[0].id;
+                } else {
+                  await db.insert(users).values({
+                    id: "00000000-0000-0000-0000-000000000000",
+                    email: "system_guest@devgenie.local",
+                    passwordHash: "$2a$10$defaultguestfallbackhash0000000000000000000000000000",
+                    role: "USER"
+                  }).onConflictDoNothing();
+                }
+              }
+            } catch {
+              try {
+                const anyUser = await db.select({ id: users.id }).from(users).limit(1);
+                if (anyUser.length > 0) {
+                  targetUserId = anyUser[0].id;
+                }
+              } catch {
+              }
+            }
+          }
           if (existing && existing.length > 0) {
             await db.update(sessions).set({
               workspaceId: context.workspaceId || null,
@@ -9590,11 +12676,11 @@ var init_AgentSessionService = __esm({
               status: context.status,
               metadata: metadataObj,
               updatedAt: /* @__PURE__ */ new Date()
-            }).where(eq2(sessions.id, session.sessionId));
+            }).where(eq4(sessions.id, session.sessionId));
           } else {
             await db.insert(sessions).values({
               id: session.sessionId,
-              userId: userId && userId.length === 36 ? userId : "00000000-0000-0000-0000-000000000000",
+              userId: targetUserId,
               title: metadataObj.title || "New Session",
               pinned: false,
               summary: metadataObj.summary || null,
@@ -9605,6 +12691,18 @@ var init_AgentSessionService = __esm({
               activeModel: activeModelStr,
               status: context.status,
               metadata: metadataObj
+            }).onConflictDoUpdate({
+              target: sessions.id,
+              set: {
+                workspaceId: context.workspaceId || null,
+                executionId: context.executionId || null,
+                goalId: context.goalId || null,
+                planId: context.planId || null,
+                activeModel: activeModelStr,
+                status: context.status,
+                metadata: metadataObj,
+                updatedAt: /* @__PURE__ */ new Date()
+              }
             });
           }
         } catch (err) {
@@ -9775,8 +12873,8 @@ var init_DiffGenerator = __esm({
 });
 
 // src/server/services/changes/ChangeSetService.ts
-import fs3 from "fs";
-import path3 from "path";
+import fs4 from "fs";
+import path4 from "path";
 var ChangeSetService, globalChangeSetService;
 var init_ChangeSetService = __esm({
   "src/server/services/changes/ChangeSetService.ts"() {
@@ -9834,14 +12932,14 @@ var init_ChangeSetService = __esm({
         if (!filePath || typeof filePath !== "string") {
           throw new Error("File path must be a non-empty string");
         }
-        const normalized = path3.normalize(filePath);
+        const normalized = path4.normalize(filePath);
         if (normalized.startsWith("..") || normalized.includes("/../") || normalized.includes("\\..\\")) {
           throw new Error(`Path traversal rejected: ${filePath}`);
         }
         if (workspaceRoot) {
-          const resolved = path3.isAbsolute(filePath) ? filePath : path3.resolve(workspaceRoot, filePath);
-          const relative3 = path3.relative(workspaceRoot, resolved);
-          if (relative3.startsWith("..") || path3.isAbsolute(relative3)) {
+          const resolved = path4.isAbsolute(filePath) ? filePath : path4.resolve(workspaceRoot, filePath);
+          const relative3 = path4.relative(workspaceRoot, resolved);
+          if (relative3.startsWith("..") || path4.isAbsolute(relative3)) {
             throw new Error(`File path escapes workspace root: ${filePath}`);
           }
         }
@@ -9983,15 +13081,15 @@ var init_ChangeSetService = __esm({
        */
       async validateChangeSetState(changeSet, options) {
         const conflicts = [];
-        const isLocal2 = fs3.existsSync(changeSet.workspaceId);
+        const isLocal2 = fs4.existsSync(changeSet.workspaceId);
         for (const file of changeSet.files) {
           _ChangeSetService.validatePath(file.path, isLocal2 ? changeSet.workspaceId : void 0);
           let currentContent = null;
           if (isLocal2) {
-            const resolved = path3.isAbsolute(file.path) ? file.path : path3.resolve(changeSet.workspaceId, file.path);
-            if (fs3.existsSync(resolved)) {
+            const resolved = path4.isAbsolute(file.path) ? file.path : path4.resolve(changeSet.workspaceId, file.path);
+            if (fs4.existsSync(resolved)) {
               try {
-                currentContent = fs3.readFileSync(resolved, "utf-8");
+                currentContent = fs4.readFileSync(resolved, "utf-8");
               } catch {
                 currentContent = null;
               }
@@ -10095,19 +13193,19 @@ var init_ChangeSetService = __esm({
             });
             throw new Error(`Conflict detected while applying change set: ${changeSet.conflictReason}`);
           }
-          const isLocal2 = fs3.existsSync(changeSet.workspaceId);
+          const isLocal2 = fs4.existsSync(changeSet.workspaceId);
           try {
             for (const file of changeSet.files) {
               _ChangeSetService.validatePath(file.path, isLocal2 ? changeSet.workspaceId : void 0);
               if (isLocal2) {
-                const resolved = path3.isAbsolute(file.path) ? file.path : path3.resolve(changeSet.workspaceId, file.path);
+                const resolved = path4.isAbsolute(file.path) ? file.path : path4.resolve(changeSet.workspaceId, file.path);
                 if (file.operation === "DELETE") {
-                  if (fs3.existsSync(resolved)) {
-                    fs3.unlinkSync(resolved);
+                  if (fs4.existsSync(resolved)) {
+                    fs4.unlinkSync(resolved);
                   }
                 } else {
-                  fs3.mkdirSync(path3.dirname(resolved), { recursive: true });
-                  fs3.writeFileSync(resolved, file.after ?? "", "utf-8");
+                  fs4.mkdirSync(path4.dirname(resolved), { recursive: true });
+                  fs4.writeFileSync(resolved, file.after ?? "", "utf-8");
                 }
               } else if (options.workspaceService) {
                 if (file.operation === "DELETE") {
@@ -10211,21 +13309,21 @@ var init_ChangeSetService = __esm({
             });
             throw new Error(`Conflict detected while rejecting change set: ${changeSet.conflictReason}`);
           }
-          const isLocal2 = fs3.existsSync(changeSet.workspaceId);
+          const isLocal2 = fs4.existsSync(changeSet.workspaceId);
           try {
             for (const file of changeSet.files) {
               _ChangeSetService.validatePath(file.path, isLocal2 ? changeSet.workspaceId : void 0);
               if (isLocal2) {
-                const resolved = path3.isAbsolute(file.path) ? file.path : path3.resolve(changeSet.workspaceId, file.path);
+                const resolved = path4.isAbsolute(file.path) ? file.path : path4.resolve(changeSet.workspaceId, file.path);
                 if (file.operation === "CREATE") {
-                  if (fs3.existsSync(resolved)) {
-                    fs3.unlinkSync(resolved);
+                  if (fs4.existsSync(resolved)) {
+                    fs4.unlinkSync(resolved);
                   }
                 } else if (file.operation === "MODIFY") {
-                  fs3.writeFileSync(resolved, file.before ?? "", "utf-8");
+                  fs4.writeFileSync(resolved, file.before ?? "", "utf-8");
                 } else if (file.operation === "DELETE") {
-                  fs3.mkdirSync(path3.dirname(resolved), { recursive: true });
-                  fs3.writeFileSync(resolved, file.before ?? "", "utf-8");
+                  fs4.mkdirSync(path4.dirname(resolved), { recursive: true });
+                  fs4.writeFileSync(resolved, file.before ?? "", "utf-8");
                 }
               } else if (options.workspaceService) {
                 if (file.operation === "CREATE") {
@@ -10292,6 +13390,7 @@ var init_di = __esm({
     init_llmService();
     init_session2();
     init_ChangeSetService();
+    init_ConversationMessageService();
     DIContainer = class {
       get llmService() {
         if (!this._llmService) {
@@ -10312,12 +13411,19 @@ var init_di = __esm({
         }
         return this._changeSetService;
       }
+      get conversationMessageService() {
+        if (!this._conversationMessageService) {
+          this._conversationMessageService = globalConversationMessageService;
+        }
+        return this._conversationMessageService;
+      }
     };
     di = new DIContainer();
   }
 });
 
 // src/server/serverless.ts
+import "dotenv/config";
 import express10 from "express";
 
 // src/server/api.ts
@@ -10329,24 +13435,16 @@ init_schema();
 init_agent_config2();
 init_di();
 init_utils();
+init_AgentFeatureFlags();
 import express from "express";
 import * as jose from "jose";
-import { eq as eq5, sql as sql4 } from "drizzle-orm";
-
-// src/server/services/agentIntegration/AgentFeatureFlags.ts
-var AgentFeatureFlags = {
-  USE_AGENT_RUNTIME: true,
-  USE_AGENT_RETRIEVER: true,
-  USE_AGENT_CONTEXT_BUILDER: true,
-  USE_EXECUTION_PIPELINE: true,
-  USE_REFLECTION: true,
-  USE_LEARNING: true,
-  USE_KNOWLEDGE_PROMOTION: true,
-  USE_GOAL_PLANNING: true
-};
+import { eq as eq6, sql as sql5 } from "drizzle-orm";
 
 // src/server/services/agentIntegration/AgentAdapter.ts
 init_agent_config();
+
+// src/server/services/agentIntegration/AgentIntegrationService.ts
+init_AgentFeatureFlags();
 
 // src/agent/retrieval/SimpleRetriever.ts
 var SimpleRetriever = class {
@@ -10452,7 +13550,7 @@ var DrizzleVectorStore = class {
 // src/server/services/agentIntegration/retrieval/DrizzleKnowledgeStore.ts
 init_utils();
 init_schema();
-import { eq as eq3 } from "drizzle-orm";
+import { eq as eq5 } from "drizzle-orm";
 var DrizzleKnowledgeStore = class {
   constructor(userId) {
     this.userId = userId;
@@ -10496,7 +13594,7 @@ var DrizzleKnowledgeStore = class {
   }
   async readRecord(id, namespace) {
     return await txWithUser(this.userId, async (tx) => {
-      const results = await tx.select().from(knowledgeNodes).where(eq3(knowledgeNodes.id, id)).limit(1);
+      const results = await tx.select().from(knowledgeNodes).where(eq5(knowledgeNodes.id, id)).limit(1);
       if (results.length === 0) return null;
       const res = results[0];
       const meta = res.metadata || {};
@@ -10897,965 +13995,8 @@ ${knowledge}`;
   }
 };
 
-// src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts
-init_ExecutionPipeline();
-init_ToolRegistry();
-init_ToolResolver();
-init_PermissionValidator();
-init_InputValidator();
-init_ResultNormalizer();
-init_CheckpointStore();
-init_Restore();
-init_ExecutionContext();
-init_ToolExecutionAdapter();
-
-// src/agent/reflection/RuleBasedReflection.ts
-var RuleBasedReflection = class {
-  async reflect(request) {
-    const scores = {};
-    const suggestions = [];
-    const detectedMistakes = [];
-    const potentialImprovements = [];
-    let overallScore = 100;
-    let success = true;
-    let failureReason;
-    if (!request.result.success || request.errors && request.errors.length > 0) {
-      success = false;
-      overallScore -= 40;
-      failureReason = request.result.error?.message || (request.errors ? request.errors[0]?.message : "Unknown execution failure");
-      scores["EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */] = { score: 0, confidence: 1 };
-      detectedMistakes.push("Execution completed with errors or unsuccessful status.");
-      suggestions.push({
-        category: "EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */,
-        description: "Investigate the root cause of the execution failure.",
-        severity: "high",
-        actionable: true
-      });
-    } else {
-      scores["EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */] = { score: 100, confidence: 1 };
-    }
-    if (request.toolResults && request.toolResults.length > 0) {
-      const failedTools = request.toolResults.filter((tr) => !tr.success);
-      if (failedTools.length > 0) {
-        overallScore -= 20;
-        const failedToolIds = failedTools.map((tr) => tr.metadata?.toolName || "Unknown Tool").join(", ");
-        detectedMistakes.push(`Tool execution failed for: ${failedToolIds}`);
-        scores["TOOL_QUALITY" /* TOOL_QUALITY */] = { score: 50, confidence: 0.9 };
-        suggestions.push({
-          category: "TOOL_QUALITY" /* TOOL_QUALITY */,
-          description: `Ensure proper arguments and permissions for tools: ${failedToolIds}`,
-          severity: "medium",
-          actionable: true
-        });
-      } else {
-        scores["TOOL_QUALITY" /* TOOL_QUALITY */] = { score: 100, confidence: 0.9 };
-        potentialImprovements.push("Tool usage was successful, consider optimizing sequential tool calls to parallel if possible.");
-      }
-    }
-    if (request.context) {
-      if (request.context.statistics.truncatedSections.length > 0) {
-        overallScore -= 10;
-        detectedMistakes.push("Some context sections were truncated due to token budget limits.");
-        scores["CONTEXT_QUALITY" /* CONTEXT_QUALITY */] = { score: 70, confidence: 0.8 };
-        suggestions.push({
-          category: "CONTEXT_QUALITY" /* CONTEXT_QUALITY */,
-          description: "Summarize memory or knowledge prior to context assembly to avoid truncation.",
-          severity: "medium",
-          actionable: true
-        });
-      } else {
-        scores["CONTEXT_QUALITY" /* CONTEXT_QUALITY */] = { score: 100, confidence: 0.8 };
-      }
-    }
-    overallScore = Math.max(0, Math.min(100, overallScore));
-    const record = {
-      id: crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2),
-      timestamp: Date.now(),
-      executionId: request.executionId,
-      summary: {
-        overallScore,
-        success,
-        failureReason,
-        detectedMistakes,
-        potentialImprovements
-      },
-      scores,
-      suggestions,
-      metadata: request.metadata
-    };
-    return structuredClone(record);
-  }
-};
-
-// src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts
-init_ExecutionState();
-
-// src/agent/learning/RuleBasedLearningEngine.ts
-var RuleBasedLearningEngine = class {
-  async learn(request) {
-    const { reflection } = request;
-    const knowledgePromotions = [];
-    const memoryPromotions = [];
-    const hasMistakes = reflection.summary.detectedMistakes.length > 0;
-    const hasImprovements = reflection.summary.potentialImprovements.length > 0;
-    const importance = reflection.summary.overallScore;
-    const confidence = importance / 100 * 0.9;
-    if (!hasMistakes && hasImprovements) {
-      for (let i = 0; i < reflection.summary.potentialImprovements.length; i++) {
-        knowledgePromotions.push({
-          id: `kp-${reflection.executionId}-${i}`,
-          content: reflection.summary.potentialImprovements[i],
-          confidence,
-          tags: ["improvement", "heuristic"]
-        });
-      }
-    }
-    if (hasMistakes) {
-      for (let i = 0; i < reflection.summary.detectedMistakes.length; i++) {
-        memoryPromotions.push({
-          id: `mp-${reflection.executionId}-${i}`,
-          content: `Mistake to avoid: ${reflection.summary.detectedMistakes[i]}`,
-          importance: 100 - importance
-          // Higher importance for lower score
-        });
-      }
-    }
-    let decision = "DISCARD" /* DISCARD */;
-    if (knowledgePromotions.length > 0 && memoryPromotions.length > 0) {
-      decision = "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */;
-    } else if (knowledgePromotions.length > 0) {
-      decision = "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */;
-    } else if (memoryPromotions.length > 0) {
-      decision = "PROMOTE_TO_MEMORY" /* PROMOTE_TO_MEMORY */;
-    }
-    if (importance < 30) {
-      decision = "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */;
-    }
-    let reasoning = "No promotions derived from reflection.";
-    if (decision === "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */) {
-      reasoning = "Derived actionable improvements for future general execution.";
-    } else if (decision === "PROMOTE_TO_MEMORY" /* PROMOTE_TO_MEMORY */) {
-      reasoning = "Derived specific context mistakes that should be remembered.";
-    } else if (decision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
-      reasoning = "Execution score is critically low. Human approval required before learning.";
-    }
-    return {
-      decision,
-      knowledgePromotions,
-      memoryPromotions,
-      reasoning
-    };
-  }
-};
-
-// src/server/services/experience/DurableExperienceStore.ts
-init_db();
-init_schema();
-import { desc as desc2, eq as eq4, and, gte, sql as sql3 } from "drizzle-orm";
-var DurableExperienceStore = class {
-  async append(event) {
-    try {
-      const newRecord = {
-        sessionId: event.sessionId,
-        taskId: event.taskId,
-        type: event.type,
-        payload: event.payload,
-        metadata: event.metadata
-      };
-      const [inserted] = await db.insert(experienceRecords).values(newRecord).returning();
-      return {
-        id: inserted.id,
-        sessionId: inserted.sessionId,
-        taskId: inserted.taskId || void 0,
-        timestamp: inserted.timestamp.getTime(),
-        type: inserted.type,
-        payload: inserted.payload,
-        metadata: inserted.metadata
-      };
-    } catch (e) {
-      console.error("[DurableExperienceStore] Error appending record:", e);
-      return {
-        id: crypto.randomUUID(),
-        timestamp: Date.now(),
-        ...event
-      };
-    }
-  }
-  async query(filter) {
-    try {
-      const conditions = [];
-      if (filter.sessionId) conditions.push(eq4(experienceRecords.sessionId, filter.sessionId));
-      if (filter.taskId) conditions.push(eq4(experienceRecords.taskId, filter.taskId));
-      if (filter.type) conditions.push(eq4(experienceRecords.type, filter.type));
-      if (filter.since !== void 0) {
-        conditions.push(gte(experienceRecords.timestamp, new Date(filter.since)));
-      }
-      let queryBase = db.select().from(experienceRecords);
-      if (conditions.length > 0) {
-        queryBase = queryBase.where(and(...conditions));
-      }
-      queryBase = queryBase.orderBy(desc2(experienceRecords.timestamp));
-      if (filter.limit) {
-        queryBase = queryBase.limit(filter.limit);
-      }
-      const results = await queryBase;
-      let events = results.map((row) => ({
-        id: row.id,
-        sessionId: row.sessionId,
-        taskId: row.taskId || void 0,
-        timestamp: row.timestamp.getTime(),
-        type: row.type,
-        payload: row.payload,
-        metadata: row.metadata
-      }));
-      if (filter.successOnly !== void 0) {
-        events = events.filter((e) => e.metadata?.success === filter.successOnly);
-      }
-      return events.reverse();
-    } catch (e) {
-      console.error("[DurableExperienceStore] Error querying records:", e);
-      return [];
-    }
-  }
-  async getSessionEvents(sessionId) {
-    return this.query({ sessionId });
-  }
-  async prune(olderThanMs) {
-    try {
-      const threshold = new Date(Date.now() - olderThanMs);
-      const res = await db.delete(experienceRecords).where(sql3`${experienceRecords.timestamp} < ${threshold.toISOString()}`).returning({ id: experienceRecords.id });
-      return res.length;
-    } catch (e) {
-      console.error("[DurableExperienceStore] Error pruning records:", e);
-      return 0;
-    }
-  }
-};
-
-// src/agent/promotion/PromotionPolicy.ts
-var DEFAULT_PROMOTION_POLICY_CONFIG = {
-  minConfidence: 0.7,
-  minOverallScore: 60,
-  minOccurrences: 1,
-  minContentLength: 10,
-  disallowedTags: ["draft", "temporary", "unverified", "broken", "deprecated"]
-};
-var RuleBasedPromotionPolicy = class {
-  constructor(config = {}) {
-    this.config = {
-      ...DEFAULT_PROMOTION_POLICY_CONFIG,
-      ...config
-    };
-  }
-  evaluate(candidate) {
-    const evaluatedCriteria = {
-      minConfidencePassed: false,
-      minScorePassed: false,
-      minOccurrencesPassed: false,
-      contentValid: false,
-      notExplicitlyRejected: false
-    };
-    const content = candidate.proposedContent ? candidate.proposedContent.trim() : "";
-    if (content.length >= this.config.minContentLength) {
-      evaluatedCriteria.contentValid = true;
-    } else {
-      return {
-        approved: false,
-        status: "REJECTED",
-        reason: `Proposed content length (${content.length}) is below minimum required (${this.config.minContentLength}).`,
-        evaluatedCriteria
-      };
-    }
-    if (candidate.sourceLearningDecision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
-      return {
-        approved: false,
-        status: "REJECTED",
-        reason: "Candidate requires human approval before knowledge promotion.",
-        evaluatedCriteria
-      };
-    }
-    if (candidate.sourceLearningDecision === "DISCARD" /* DISCARD */) {
-      return {
-        approved: false,
-        status: "REJECTED",
-        reason: "Source learning decision is DISCARD.",
-        evaluatedCriteria
-      };
-    }
-    const hasDisallowedTag = candidate.tags.some(
-      (tag) => this.config.disallowedTags.includes(tag.toLowerCase())
-    );
-    if (hasDisallowedTag) {
-      return {
-        approved: false,
-        status: "REJECTED",
-        reason: "Candidate contains one or more disallowed tags.",
-        evaluatedCriteria
-      };
-    }
-    evaluatedCriteria.notExplicitlyRejected = true;
-    if (candidate.confidence >= this.config.minConfidence) {
-      evaluatedCriteria.minConfidencePassed = true;
-    } else {
-      return {
-        approved: false,
-        status: "REJECTED",
-        reason: `Confidence (${candidate.confidence.toFixed(2)}) is below threshold (${this.config.minConfidence.toFixed(2)}).`,
-        evaluatedCriteria
-      };
-    }
-    const overallScore = candidate.evidence.overallScore;
-    if (candidate.category === "ERROR_AVOIDANCE") {
-      const hasMistakeEvidence = Array.isArray(candidate.evidence.detectedMistakes) && candidate.evidence.detectedMistakes.length > 0;
-      if (hasMistakeEvidence || overallScore !== void 0 && overallScore >= this.config.minOverallScore) {
-        evaluatedCriteria.minScorePassed = true;
-      } else {
-        return {
-          approved: false,
-          status: "REJECTED",
-          reason: "Error avoidance candidate lacks detected mistakes or sufficient evidence.",
-          evaluatedCriteria
-        };
-      }
-    } else {
-      if (overallScore === void 0 || overallScore >= this.config.minOverallScore) {
-        evaluatedCriteria.minScorePassed = true;
-      } else {
-        return {
-          approved: false,
-          status: "REJECTED",
-          reason: `Execution reflection score (${overallScore}) is below minimum required (${this.config.minOverallScore}).`,
-          evaluatedCriteria
-        };
-      }
-    }
-    const occurrences = candidate.occurrenceCount ?? 1;
-    if (occurrences >= this.config.minOccurrences) {
-      evaluatedCriteria.minOccurrencesPassed = true;
-    } else {
-      return {
-        approved: false,
-        status: "REJECTED",
-        reason: `Occurrence count (${occurrences}) is below threshold (${this.config.minOccurrences}).`,
-        evaluatedCriteria
-      };
-    }
-    return {
-      approved: true,
-      status: "APPROVED",
-      reason: "Candidate satisfies all policy evaluation criteria.",
-      evaluatedCriteria,
-      adjustedConfidence: candidate.confidence
-    };
-  }
-};
-
-// src/agent/promotion/PromotionService.ts
-var DefaultPromotionService = class {
-  constructor(knowledgeStore, policy = new RuleBasedPromotionPolicy(), experienceStore) {
-    this.knowledgeStore = knowledgeStore;
-    this.policy = policy;
-    this.experienceStore = experienceStore;
-  }
-  evaluateCandidate(candidate) {
-    try {
-      return this.policy.evaluate(candidate);
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      return {
-        approved: false,
-        status: "REJECTED",
-        reason: `Policy evaluation error: ${errorMessage}`,
-        evaluatedCriteria: {
-          minConfidencePassed: false,
-          minScorePassed: false,
-          minOccurrencesPassed: false,
-          contentValid: false,
-          notExplicitlyRejected: false
-        }
-      };
-    }
-  }
-  async promoteCandidate(candidate) {
-    try {
-      candidate.status = "EVALUATING";
-      const decision = this.evaluateCandidate(candidate);
-      if (!decision.approved) {
-        candidate.status = "REJECTED";
-        candidate.rejectionReason = decision.reason;
-        return {
-          candidateId: candidate.id,
-          status: "REJECTED",
-          decision
-        };
-      }
-      candidate.status = "APPROVED";
-      const isDuplicate = await this.checkDuplicate(candidate);
-      if (isDuplicate) {
-        candidate.status = "REJECTED";
-        candidate.rejectionReason = "Equivalent knowledge record already exists in KnowledgeStore.";
-        return {
-          candidateId: candidate.id,
-          status: "REJECTED",
-          decision: {
-            ...decision,
-            approved: false,
-            status: "REJECTED",
-            reason: "Duplicate knowledge: an identical or equivalent heuristic is already stored."
-          }
-        };
-      }
-      const tags = Array.from(
-        /* @__PURE__ */ new Set(["promoted_knowledge", "heuristic", candidate.category.toLowerCase(), ...candidate.tags])
-      );
-      const recordId = `kn_${candidate.id}_${Date.now().toString(36)}`;
-      const record = await this.knowledgeStore.createRecord({
-        id: recordId,
-        content: candidate.proposedContent,
-        namespace: candidate.targetNamespace || "default",
-        collection: candidate.targetCollection || "heuristics",
-        metadata: {
-          candidateId: candidate.id,
-          category: candidate.category,
-          confidence: decision.adjustedConfidence ?? candidate.confidence,
-          sourceTaskId: candidate.sourceTaskId,
-          sourceExperienceIds: candidate.sourceExperienceIds,
-          rationale: candidate.rationale,
-          evidence: candidate.evidence,
-          promotedAt: Date.now(),
-          ...candidate.metadata || {}
-        },
-        tags,
-        relationships: [],
-        confidence: decision.adjustedConfidence ?? candidate.confidence,
-        source: candidate.sourceTaskId ? `task:${candidate.sourceTaskId}` : "learning_engine"
-      });
-      candidate.status = "PROMOTED";
-      return {
-        candidateId: candidate.id,
-        status: "PROMOTED",
-        decision,
-        promotedRecordId: record.id
-      };
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      candidate.status = "REJECTED";
-      candidate.rejectionReason = `Persistence failure: ${errorMessage}`;
-      return {
-        candidateId: candidate.id,
-        status: "REJECTED",
-        decision: {
-          approved: false,
-          status: "REJECTED",
-          reason: `Persistence failure: ${errorMessage}`,
-          evaluatedCriteria: {
-            minConfidencePassed: false,
-            minScorePassed: false,
-            minOccurrencesPassed: false,
-            contentValid: false,
-            notExplicitlyRejected: false
-          }
-        },
-        error: errorMessage
-      };
-    }
-  }
-  async processLearningResult(learningResult, context = {}) {
-    const results = [];
-    try {
-      if (learningResult.decision === "DISCARD" /* DISCARD */ || learningResult.decision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
-        return results;
-      }
-      const candidates = this.buildCandidates(learningResult, context);
-      for (const candidate of candidates) {
-        const result = await this.promoteCandidate(candidate);
-        results.push(result);
-      }
-    } catch (error) {
-      console.error("[PromotionService] Error processing learning result:", error);
-    }
-    return results;
-  }
-  async getPromotedKnowledge(namespace) {
-    try {
-      return await this.knowledgeStore.queryRecords({
-        namespace,
-        tags: ["promoted_knowledge"],
-        sortBy: "confidence",
-        sortDirection: "desc"
-      });
-    } catch (error) {
-      console.error("[PromotionService] Error querying promoted knowledge:", error);
-      return [];
-    }
-  }
-  buildCandidates(learningResult, context) {
-    const candidates = [];
-    const now = Date.now();
-    for (let i = 0; i < learningResult.knowledgePromotions.length; i++) {
-      const kp = learningResult.knowledgePromotions[i];
-      const category = this.categorizeKnowledge(kp, context);
-      const evidence = {
-        sourceTool: context.toolName,
-        overallScore: context.overallScore,
-        detectedMistakes: context.detectedMistakes,
-        potentialImprovements: context.potentialImprovements,
-        durationMs: context.durationMs,
-        occurrences: 1,
-        ...context.metadata || {}
-      };
-      const candidate = {
-        id: kp.id || `promo_cand_${now}_${i}`,
-        sourceExperienceIds: context.executionId ? [context.executionId] : [],
-        sourceTaskId: context.taskId,
-        sourceLearningDecision: learningResult.decision,
-        proposedContent: kp.content,
-        category,
-        confidence: kp.confidence ?? 0.8,
-        occurrenceCount: 1,
-        evidence,
-        rationale: learningResult.reasoning || "Derived from execution reflection.",
-        tags: kp.tags || [],
-        status: "PENDING",
-        createdAt: now,
-        metadata: kp.metadata
-      };
-      candidates.push(candidate);
-    }
-    return candidates;
-  }
-  categorizeKnowledge(kp, context) {
-    const tags = (kp.tags || []).map((t) => t.toLowerCase());
-    const content = kp.content.toLowerCase();
-    if (tags.includes("error") || tags.includes("mistake") || content.includes("mistake") || content.includes("avoid")) {
-      return "ERROR_AVOIDANCE";
-    }
-    if (tags.includes("tool") || context.toolName || content.includes("tool")) {
-      return "TOOL_SELECTION";
-    }
-    if (tags.includes("parameter") || tags.includes("tuning") || content.includes("parameter") || content.includes("timeout")) {
-      return "PARAMETER_TUNING";
-    }
-    if (tags.includes("framework") || content.includes("react") || content.includes("typescript") || content.includes("node")) {
-      return "FRAMEWORK_SPECIFIC";
-    }
-    if (tags.includes("workflow") || content.includes("pipeline") || content.includes("step")) {
-      return "WORKFLOW_OPTIMIZATION";
-    }
-    return "GENERAL_HEURISTIC";
-  }
-  async checkDuplicate(candidate) {
-    try {
-      const records = await this.knowledgeStore.queryRecords({
-        namespace: candidate.targetNamespace || "default",
-        tags: ["promoted_knowledge"]
-      });
-      const normalizedProposed = candidate.proposedContent.trim().toLowerCase();
-      for (const record of records) {
-        if (typeof record.content === "string") {
-          const normalizedExisting = record.content.trim().toLowerCase();
-          if (normalizedExisting === normalizedProposed) {
-            return true;
-          }
-        }
-        if (record.metadata && record.metadata.candidateId === candidate.id) {
-          return true;
-        }
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  }
-};
-
-// src/agent/knowledge/KnowledgeErrors.ts
-var KnowledgeError = class extends Error {
-  constructor(message, code, details) {
-    super(message);
-    this.code = code;
-    this.details = details;
-    this.name = "KnowledgeError";
-  }
-};
-var KnowledgeNotFoundError = class extends KnowledgeError {
-  constructor(id, type = "Record") {
-    super(`${type} with ID '${id}' not found.`, "KNOWLEDGE_NOT_FOUND", { id, type });
-    this.name = "KnowledgeNotFoundError";
-  }
-};
-var KnowledgeUnsupportedCapabilityError = class extends KnowledgeError {
-  constructor(capability) {
-    super(`Capability '${capability}' is not supported by this knowledge store.`, "UNSUPPORTED_CAPABILITY", { capability });
-    this.name = "KnowledgeUnsupportedCapabilityError";
-  }
-};
-
-// src/agent/knowledge/InMemoryKnowledgeStore.ts
-var generateId = () => Math.random().toString(36).substring(2, 9) + Date.now().toString(36);
-var InMemoryKnowledgeStore = class {
-  constructor() {
-    this.records = /* @__PURE__ */ new Map();
-    this.collections = /* @__PURE__ */ new Map();
-  }
-  getCapabilities() {
-    return [
-      "NAMESPACES" /* NAMESPACES */,
-      "COLLECTIONS" /* COLLECTIONS */,
-      "RELATIONSHIPS" /* RELATIONSHIPS */,
-      "VERSIONING" /* VERSIONING */,
-      "METADATA" /* METADATA */,
-      "SEARCH" /* SEARCH */
-    ];
-  }
-  async initialize() {
-  }
-  async close() {
-    this.records.clear();
-    this.collections.clear();
-  }
-  async createRecord(recordData) {
-    const now = Date.now();
-    const id = recordData.id || generateId();
-    const record = {
-      ...recordData,
-      id,
-      version: 1,
-      createdAt: now,
-      updatedAt: now,
-      tags: recordData.tags || [],
-      relationships: recordData.relationships || [],
-      metadata: recordData.metadata || {}
-    };
-    this.records.set(record.id, record);
-    return structuredClone(record);
-  }
-  async readRecord(id, namespace) {
-    const record = this.records.get(id);
-    if (!record) return null;
-    if (namespace && record.namespace !== namespace) return null;
-    return structuredClone(record);
-  }
-  async updateRecord(id, updates, namespace) {
-    const record = this.records.get(id);
-    if (!record) {
-      throw new KnowledgeNotFoundError(id, "Record");
-    }
-    if (namespace && record.namespace !== namespace) {
-      throw new KnowledgeNotFoundError(id, "Record");
-    }
-    const updatedRecord = {
-      ...record,
-      ...updates,
-      tags: updates.tags ? [...updates.tags] : record.tags,
-      relationships: updates.relationships ? [...updates.relationships] : record.relationships,
-      metadata: updates.metadata ? { ...record.metadata, ...updates.metadata } : record.metadata,
-      version: record.version + 1,
-      updatedAt: Date.now()
-    };
-    this.records.set(id, updatedRecord);
-    return structuredClone(updatedRecord);
-  }
-  async deleteRecord(id, namespace) {
-    const record = this.records.get(id);
-    if (record) {
-      if (namespace && record.namespace !== namespace) {
-        return;
-      }
-      this.records.delete(id);
-    }
-  }
-  async queryRecords(query) {
-    let results = Array.from(this.records.values());
-    if (query.namespace) {
-      results = results.filter((r) => r.namespace === query.namespace);
-    }
-    if (query.collection) {
-      results = results.filter((r) => r.collection === query.collection);
-    }
-    if (query.tags && query.tags.length > 0) {
-      results = results.filter((r) => query.tags.every((tag) => r.tags.includes(tag)));
-    }
-    if (query.filters && query.filters.length > 0) {
-      for (const filter of query.filters) {
-        results = results.filter((r) => {
-          let value = r;
-          const parts = filter.field.split(".");
-          for (const part of parts) {
-            if (value === void 0 || value === null) break;
-            value = value[part];
-          }
-          switch (filter.operator) {
-            case "eq":
-              return value === filter.value;
-            case "neq":
-              return value !== filter.value;
-            case "gt":
-              return value > filter.value;
-            case "gte":
-              return value >= filter.value;
-            case "lt":
-              return value < filter.value;
-            case "lte":
-              return value <= filter.value;
-            case "in":
-              return Array.isArray(filter.value) && filter.value.includes(value);
-            case "contains":
-              return Array.isArray(value) && value.includes(filter.value);
-            case "hasTag":
-              return r.tags.includes(filter.value);
-            case "hasRelationship":
-              return r.relationships.some((rel) => rel.targetId === filter.value || rel.type === filter.value);
-            default:
-              return true;
-          }
-        });
-      }
-    }
-    if (query.sortBy) {
-      const field = query.sortBy;
-      const dir = query.sortDirection === "desc" ? -1 : 1;
-      results.sort((a, b) => {
-        const valA = a[field];
-        const valB = b[field];
-        return (valA > valB ? 1 : valA < valB ? -1 : 0) * dir;
-      });
-    }
-    if (query.offset) {
-      results = results.slice(query.offset);
-    }
-    if (query.limit) {
-      results = results.slice(0, query.limit);
-    }
-    return results.map((r) => structuredClone(r));
-  }
-  async createCollection(collectionData) {
-    const now = Date.now();
-    const id = collectionData.id || generateId();
-    const collection = {
-      ...collectionData,
-      id,
-      createdAt: now,
-      updatedAt: now,
-      metadata: collectionData.metadata || {}
-    };
-    this.collections.set(collection.id, collection);
-    return structuredClone(collection);
-  }
-  async getCollection(id, namespace) {
-    const collection = this.collections.get(id);
-    if (!collection) return null;
-    if (namespace && collection.namespace !== namespace) return null;
-    return structuredClone(collection);
-  }
-  async updateCollection(id, updates, namespace) {
-    const collection = this.collections.get(id);
-    if (!collection) {
-      throw new KnowledgeNotFoundError(id, "Collection");
-    }
-    if (namespace && collection.namespace !== namespace) {
-      throw new KnowledgeNotFoundError(id, "Collection");
-    }
-    const updatedCollection = {
-      ...collection,
-      ...updates,
-      metadata: updates.metadata ? { ...collection.metadata, ...updates.metadata } : collection.metadata,
-      updatedAt: Date.now()
-    };
-    this.collections.set(id, updatedCollection);
-    return structuredClone(updatedCollection);
-  }
-  async deleteCollection(id, namespace) {
-    const collection = this.collections.get(id);
-    if (collection) {
-      if (namespace && collection.namespace !== namespace) {
-        return;
-      }
-      this.collections.delete(id);
-    }
-  }
-  async beginTransaction() {
-    throw new KnowledgeUnsupportedCapabilityError("TRANSACTIONS" /* TRANSACTIONS */);
-  }
-};
-
-// src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts
-var ExecutionIntegrationService = class _ExecutionIntegrationService {
-  // In-memory store
-  constructor(knowledgeStore) {
-    this.reflectionEngine = new RuleBasedReflection();
-    this.learningEngine = new RuleBasedLearningEngine();
-    this.knowledgeStore = new InMemoryKnowledgeStore();
-    if (knowledgeStore) {
-      this.knowledgeStore = knowledgeStore;
-    }
-    this.promotionService = new DefaultPromotionService(
-      this.knowledgeStore,
-      void 0,
-      _ExecutionIntegrationService.experienceStore
-    );
-    this.registry = new DefaultToolRegistry();
-    const resolver = new ToolResolver(this.registry);
-    const permissionValidator = new PermissionValidator();
-    const inputValidator = new InputValidator();
-    const normalizer = new ResultNormalizer();
-    const checkpointStore = new InMemoryCheckpointStore();
-    const restoreStrategy = new DefaultRestoreStrategy();
-    this.pipeline = new ExecutionPipeline(
-      resolver,
-      permissionValidator,
-      inputValidator,
-      normalizer,
-      checkpointStore,
-      restoreStrategy
-    );
-  }
-  static {
-    // M05 Durable Store replacing in-memory arrays (imported dynamically or require later)
-    this.experienceStore = new DurableExperienceStore();
-  }
-  static {
-    this.reflectionLogs = [];
-  }
-  static {
-    // In-memory store
-    this.learningLogs = [];
-  }
-  async registerProductionTools(payload, sendEvent, workspaceId) {
-    const adapter = new ToolExecutionAdapter(payload, sendEvent);
-    await this.registry.register(adapter.createProposeKnowledgeTool());
-    await this.registry.register(adapter.createExecuteCodeTool());
-    await this.registry.register(adapter.createReadGithubRepoTool());
-    await this.registry.register(adapter.createViewFileTool(workspaceId));
-    const readFileTool = adapter.createViewFileTool(workspaceId);
-    readFileTool.getDescriptor().metadata.name = "read_file";
-    await this.registry.register(readFileTool);
-    await this.registry.register(adapter.createCreateFileTool(workspaceId));
-    await this.registry.register(adapter.createEditFileTool(workspaceId));
-    await this.registry.register(adapter.createDeleteFileTool(workspaceId));
-    await this.registry.register(adapter.createListDirTool(workspaceId));
-    await this.registry.register(adapter.createRunCommandTool(workspaceId));
-  }
-  async registerWorkspaceTools(workspaceDirOrId) {
-    const adapter = new ToolExecutionAdapter({}, () => {
-    });
-    await this.registry.register(adapter.createViewFileTool(workspaceDirOrId));
-    const readFileTool = adapter.createViewFileTool(workspaceDirOrId);
-    readFileTool.getDescriptor().metadata.name = "read_file";
-    await this.registry.register(readFileTool);
-    await this.registry.register(adapter.createCreateFileTool(workspaceDirOrId));
-    await this.registry.register(adapter.createEditFileTool(workspaceDirOrId));
-    await this.registry.register(adapter.createDeleteFileTool(workspaceDirOrId));
-    await this.registry.register(adapter.createListDirTool(workspaceDirOrId));
-    await this.registry.register(adapter.createRunCommandTool(workspaceDirOrId));
-  }
-  getRegisteredTools() {
-    const result = [];
-    for (const [name, versionMap] of this.registry.tools.entries()) {
-      for (const tool of versionMap.values()) {
-        result.push({
-          name,
-          description: tool.getDescriptor()?.metadata?.description
-        });
-      }
-    }
-    return result;
-  }
-  async executeTool(name, args, options) {
-    const execId = options?.executionId || `exec_${Date.now()}`;
-    const taskId = options?.taskId || `task_${Date.now()}`;
-    const context = createInitialContext(
-      execId,
-      taskId,
-      {
-        scope: {
-          permissions: [],
-          allowedTools: ["*"]
-        }
-      }
-    );
-    if (options?.workspaceId) {
-      context.workspaceId = options.workspaceId;
-    }
-    if (options?.sessionId) {
-      context.sessionId = options.sessionId;
-    }
-    const result = await this.pipeline.execute(name, args, context);
-    if (AgentFeatureFlags.USE_REFLECTION) {
-      try {
-        const reflectionReq = {
-          executionId: context.executionId,
-          result: {
-            executionId: context.executionId,
-            success: result.success,
-            finalState: result.success ? "COMPLETED" /* COMPLETED */ : "FAILED" /* FAILED */,
-            completedAt: Date.now(),
-            error: result.error
-          },
-          toolResults: [result],
-          errors: result.error ? [result.error] : void 0
-        };
-        const reflectionRecord = await this.reflectionEngine.reflect(reflectionReq);
-        _ExecutionIntegrationService.reflectionLogs.push(reflectionRecord);
-        console.log(`[Reflection] Generated record for ${name}: Score ${reflectionRecord.summary.overallScore}`);
-        await _ExecutionIntegrationService.experienceStore.append({
-          sessionId: context.workspaceId || "unknown_session",
-          taskId: context.executionId,
-          type: "REFLECTION",
-          payload: reflectionRecord,
-          metadata: {
-            success: true
-            // reflection generation succeeded
-          }
-        }).catch((e) => console.error("[Reflection] ExperienceStore error:", e));
-        if (AgentFeatureFlags.USE_LEARNING) {
-          try {
-            const learningReq = {
-              reflection: reflectionRecord
-            };
-            const learningResult = await this.learningEngine.learn(learningReq);
-            _ExecutionIntegrationService.learningLogs.push(learningResult);
-            console.log(`[Learning] Generated decision for ${name}: ${learningResult.decision}`);
-            await _ExecutionIntegrationService.experienceStore.append({
-              sessionId: context.workspaceId || "unknown_session",
-              taskId: context.executionId,
-              type: "LEARNING",
-              payload: learningResult,
-              metadata: {
-                success: true
-              }
-            }).catch((e) => console.error("[Learning] ExperienceStore error:", e));
-            if (AgentFeatureFlags.USE_KNOWLEDGE_PROMOTION) {
-              try {
-                const promotionResults = await this.promotionService.processLearningResult(learningResult, {
-                  sessionId: context.workspaceId || "unknown_session",
-                  taskId: context.taskId || context.executionId,
-                  executionId: context.executionId,
-                  toolName: name,
-                  overallScore: reflectionRecord.summary.overallScore,
-                  detectedMistakes: reflectionRecord.summary.detectedMistakes,
-                  potentialImprovements: reflectionRecord.summary.potentialImprovements,
-                  durationMs: typeof result.metadata?.durationMs === "number" ? result.metadata.durationMs : void 0
-                });
-                console.log(`[Promotion] Processed ${promotionResults.length} promotion candidates for ${name}`);
-              } catch (promoErr) {
-                console.error("[Promotion] Failed to process promotion:", promoErr);
-              }
-            }
-          } catch (err) {
-            console.error("[Learning] Failed to generate learning result:", err);
-          }
-        }
-      } catch (err) {
-        console.error("[Reflection] Failed to generate reflection:", err);
-      }
-    }
-    if (!result.success) {
-      return { status: "error", error: result.error?.message || String(result.error) };
-    }
-    return result.data;
-  }
-};
+// src/server/services/agentIntegration/AgentIntegrationService.ts
+init_ExecutionIntegrationService();
 
 // src/agent/context/InteractivePlanContext.ts
 function formatInteractivePlanContextPrompt(ctx) {
@@ -11888,6 +14029,70 @@ ${JSON.stringify(ctx.relevantTaskOutputs, null, 2)}
   lines.push("Keep your actions aligned with this active plan and focused on advancing the current task objective.");
   return lines.join("\n");
 }
+
+// src/server/services/brain/BrainIntegrationBridge.ts
+init_NotionBrainService();
+init_BrainGovernance();
+init_AgentFeatureFlags();
+var BrainIntegrationBridge = class {
+  /**
+   * Pre-task hook: Retrieves compact, targeted Brain context for the user's prompt.
+   * If feature flag is OFF or Notion is unavailable, returns empty string safely without error.
+   */
+  static async getBrainContextForPrompt(prompt, activeFiles = []) {
+    if (!AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING) {
+      return "";
+    }
+    try {
+      const brainService = NotionBrainService.getInstance();
+      if (!brainService.isConfigured()) {
+        return "";
+      }
+      const summary = await brainService.readContextForTask(prompt, activeFiles);
+      if (!summary || !summary.formattedContext) {
+        return "";
+      }
+      return `
+
+${summary.formattedContext}`;
+    } catch (error) {
+      console.warn("[BrainIntegrationBridge] Non-fatal error retrieving Brain context:", error);
+      return "";
+    }
+  }
+  /**
+   * Post-task hook: Analyzes completed execution metadata, checks for durable learning,
+   * generates candidate, evaluates criteria, and persists to Notion with audit logging.
+   */
+  static async processPostTaskLearning(params) {
+    if (!AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING) {
+      return null;
+    }
+    try {
+      const candidate = BrainGovernance.generateCandidateFromExecution({
+        task: params.task,
+        filesModified: params.filesModified || [],
+        reusableRule: params.reusableRule,
+        detectedMistakes: params.detectedMistakes,
+        potentialImprovements: params.potentialImprovements,
+        isRefactoringOrArch: params.isRefactoringOrArch,
+        evidenceText: params.evidenceText,
+        moduleName: params.moduleName
+      });
+      if (!candidate) {
+        return null;
+      }
+      const brainService = NotionBrainService.getInstance();
+      if (!brainService.isConfigured()) {
+        return null;
+      }
+      return await brainService.writeCandidateLearning(candidate);
+    } catch (error) {
+      console.warn("[BrainIntegrationBridge] Non-fatal error in post-task Brain learning:", error);
+      return null;
+    }
+  }
+};
 
 // src/server/services/agentIntegration/AgentIntegrationService.ts
 init_agent_config();
@@ -12069,6 +14274,8 @@ var AgentIntegrationService = class _AgentIntegrationService {
         AgentAdapter.handleAgentResponse(res, { type, data });
       }
     };
+    let activeModel = sanitizeModel(request.model || request.rawModel, request.provider);
+    let accumulatedFinalText = "";
     try {
       await runtime.startExecution(executionId);
       const baseSystemPrompt = `You are GeminiDevChatbot, an elite AI Software Engineering Assistant explicitly customized for the development, maintenance, and optimization of this repository.
@@ -12163,6 +14370,13 @@ DO NOT merely answer with speculative or assumed textual output without running 
 
 ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
       }
+      if (AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING) {
+        const activeFiles = request.codingContext?.currentFile ? [request.codingContext.currentFile] : [];
+        const brainContextStr = await BrainIntegrationBridge.getBrainContextForPrompt(cleanPrompt, activeFiles);
+        if (brainContextStr) {
+          finalSystemPrompt += brainContextStr;
+        }
+      }
       let execIntegration;
       if (AgentFeatureFlags.USE_EXECUTION_PIPELINE) {
         execIntegration = new ExecutionIntegrationService();
@@ -12175,7 +14389,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
       const Type2 = di.llmService.getTypeEnum();
       const aiInstance = di.llmService.getClient(request.apiKey, request.customBaseUrl, request.provider);
       const originalRequestedModel = request.rawModel || request.model || DEFAULT_CHAT_MODEL;
-      let activeModel = sanitizeModel(request.model || request.rawModel, request.provider);
+      activeModel = sanitizeModel(request.model || request.rawModel, request.provider);
       let hasEmittedInitialNormalization = false;
       if (activeModel !== originalRequestedModel) {
         console.log(`[MODEL ROUTING] Normalized requested model '${originalRequestedModel}' to Studio format '${activeModel}'`);
@@ -12194,6 +14408,28 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           await di.agentSessionService.setStatus(request.sessionId, "BUSY", request.userId);
         } catch (sessionErr) {
           console.warn("[AgentIntegrationService] Session association notice:", sessionErr);
+        }
+        try {
+          const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
+          const userMsgId = request.userMessageId || `user-${executionId}`;
+          await di.conversationMessageService.saveMessage({
+            id: userMsgId,
+            sessionId: request.sessionId,
+            userId: request.userId,
+            role: "user",
+            messageRole: "USER",
+            interactionType: request.interactionType || (isAgent ? "AGENT" : "CHAT"),
+            messageKind: "USER_INPUT",
+            responseCode: "USER_INPUT",
+            surface: request.surface || (isAgent ? "AGENT" : "CHAT"),
+            content: request.cleanPrompt || request.prompt,
+            modelUsed: activeModel,
+            executionId,
+            planId: request.codingContext?.planContext?.planId,
+            parentMessageId: request.parentMessageId
+          });
+        } catch (userMsgErr) {
+          console.warn("[AgentIntegrationService] User message persistence notice:", userMsgErr);
         }
       }
       const proposeKnowledgeTool = {
@@ -12394,6 +14630,8 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         const uniqueModels = Array.from(new Set(modelsToTry));
         let responseStream = null;
         let lastStreamError = null;
+        const candidate503Retries = /* @__PURE__ */ new Set();
+        const candidateTimeoutRetries = /* @__PURE__ */ new Set();
         for (let mIdx = 0; mIdx < uniqueModels.length; mIdx++) {
           const candidateModel = uniqueModels[mIdx];
           try {
@@ -12404,11 +14642,19 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             } else {
               delete callConfig.thinkingConfig;
             }
-            responseStream = await aiInstance.models.generateContentStream({
+            const initialStream = await aiInstance.models.generateContentStream({
               model: candidateModel,
               contents: safeContents,
               config: callConfig
             });
+            const iterator = initialStream[Symbol.asyncIterator]();
+            const firstResult = await iterator.next();
+            const firstChunk = !firstResult.done ? firstResult.value : null;
+            async function* wrappedStream() {
+              if (firstChunk) yield firstChunk;
+              for await (const chunk of iterator) yield chunk;
+            }
+            responseStream = wrappedStream();
             activeModel = candidateModel;
             if (activeModel !== originalRequestedModel) {
               if (!hasEmittedInitialNormalization || activeModel !== candidateModel) {
@@ -12421,7 +14667,9 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           } catch (streamErr) {
             lastStreamError = streamErr;
             const errText = streamErr?.message || String(streamErr);
-            const errLower = errText.toLowerCase();
+            const causeText = streamErr?.cause?.message || String(streamErr?.cause || "");
+            const combinedErrText = `${errText} ${causeText}`;
+            const errLower = combinedErrText.toLowerCase();
             const isThoughtSigError = errLower.includes("thought_signature") || errLower.includes("thoughtsignature") || errLower.includes("thought signature") || errLower.includes("missing thought") || errLower.includes("invalid thought") || errLower.includes("thought_context");
             if (isThoughtSigError) {
               console.warn(`[AgentRuntime] Detected thought_signature mismatch on model '${candidateModel}'. Converting history tool turns into context transcripts and retrying '${candidateModel}'...`);
@@ -12434,25 +14682,50 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
                 } else {
                   delete callConfig.thinkingConfig;
                 }
-                responseStream = await aiInstance.models.generateContentStream({
+                const retryStream = await aiInstance.models.generateContentStream({
                   model: candidateModel,
                   contents: formattedContents,
                   config: callConfig
                 });
+                const rIter = retryStream[Symbol.asyncIterator]();
+                const rRes = await rIter.next();
+                const rChunk = !rRes.done ? rRes.value : null;
+                async function* wrappedRetryStream() {
+                  if (rChunk) yield rChunk;
+                  for await (const chunk of rIter) yield chunk;
+                }
+                responseStream = wrappedRetryStream();
                 activeModel = candidateModel;
                 break;
               } catch (retryErr) {
                 console.warn(`[AgentRuntime] Retry with sanitized transcripts on '${candidateModel}' also failed:`, retryErr?.message || retryErr);
               }
             }
-            const isRecoverable = errText.includes("404") || errText.includes("503") || errText.includes("429") || errText.includes("Not Found") || errText.includes("UNAVAILABLE") || errText.includes("RESOURCE_EXHAUSTED") || errText.includes("Quota exceeded") || errText.includes("no longer available") || errText.includes("contents are required") || isThoughtSigError;
+            const isTimeoutOrNetwork = errLower.includes("fetch failed") || errLower.includes("headers timeout") || errLower.includes("headerstimeouterror") || errLower.includes("connecttimeout") || errLower.includes("timeout") || errLower.includes("socket") || errLower.includes("econnreset") || errLower.includes("etimedout") || errLower.includes("und_err") || errLower.includes("network");
+            const isRecoverable = errText.includes("404") || errText.includes("503") || errText.includes("429") || errText.includes("Not Found") || errText.includes("UNAVAILABLE") || errText.includes("RESOURCE_EXHAUSTED") || errText.includes("Quota exceeded") || errText.includes("no longer available") || errText.includes("contents are required") || errText.includes("Incomplete JSON segment") || isThoughtSigError || isTimeoutOrNetwork;
             const nextModel = uniqueModels[mIdx + 1];
-            const failureReason = errText.includes("404") || errText.includes("Not Found") ? "404 Not Found" : errText.includes("503") || errText.includes("UNAVAILABLE") ? "503 High Demand" : errText.includes("429") || errText.includes("RESOURCE_EXHAUSTED") || errText.includes("Quota exceeded") ? "429 Quota Exceeded" : isThoughtSigError ? "Thought Signature Mismatch" : "Service Error";
+            const failureReason = isTimeoutOrNetwork ? "Network / Headers Timeout" : errText.includes("404") || errText.includes("Not Found") ? "404 Not Found" : errText.includes("503") || errText.includes("UNAVAILABLE") ? "503 High Demand" : errText.includes("429") || errText.includes("RESOURCE_EXHAUSTED") || errText.includes("Quota exceeded") ? "429 Quota Exceeded" : isThoughtSigError ? "Thought Signature Mismatch" : "Service Error";
+            const is503 = errText.includes("503") || errText.includes("UNAVAILABLE") || errText.includes("High Demand");
+            if (is503 && !candidate503Retries.has(candidateModel)) {
+              candidate503Retries.add(candidateModel);
+              console.log(`[AgentRuntime] Model '${candidateModel}' encountered 503 High Demand. Retrying once after 750ms backoff...`);
+              await new Promise((r) => setTimeout(r, 750));
+              mIdx--;
+              continue;
+            }
+            if (isTimeoutOrNetwork && !candidateTimeoutRetries.has(candidateModel)) {
+              candidateTimeoutRetries.add(candidateModel);
+              console.log(`[AgentRuntime] Model '${candidateModel}' encountered timeout / network failure (${combinedErrText}). Retrying once after 1s backoff...`);
+              await new Promise((r) => setTimeout(r, 1e3));
+              mIdx--;
+              continue;
+            }
             if (isRecoverable && nextModel) {
-              console.warn(`[MODEL FALLBACK] Model '${candidateModel}' encountered error (${failureReason}). Cascading to fallback model '${nextModel}'...`);
+              console.log(`[MODEL FALLBACK] Model '${candidateModel}' encountered error (${failureReason}). Cascading to fallback model '${nextModel}'...`);
+              sendEvent("status", { message: `\u26A0\uFE0F Connection to '${candidateModel}' timed out or hit high demand. Cascading to fallback model '${nextModel}'...` });
               continue;
             } else {
-              console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel}:`, errText);
+              console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel}:`, combinedErrText);
               throw streamErr;
             }
           }
@@ -12466,53 +14739,74 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         let currentModelText = "";
         let currentThoughtText = "";
         let latestThoughtSignature = void 0;
-        for await (const chunk of responseStream) {
-          if (chunk.usageMetadata) {
-            lastUsageMetadata = chunk.usageMetadata;
-          }
-          const candidate = chunk.candidates?.[0];
-          const rawParts = candidate?.content?.parts || [];
-          for (const part of rawParts) {
-            const sig = part.thoughtSignature || part.thought_signature || part.functionCall?.thoughtSignature || part.functionCall?.thought_signature;
-            if (sig) {
-              latestThoughtSignature = sig;
+        try {
+          for await (const chunk of responseStream) {
+            if (chunk.usageMetadata) {
+              lastUsageMetadata = chunk.usageMetadata;
             }
-            if (part.thought === true && typeof part.text === "string") {
-              currentThoughtText += part.text;
-              sendEvent("thinking", part.text);
-            }
-            if (part.functionCall && typeof part.functionCall.name === "string") {
-              loopNeedsToolExecution = true;
-              const fc = part.functionCall;
-              currentFunctionCalls.push(fc);
-              const partSig = sig || latestThoughtSignature;
-              const preservedPart = {
-                functionCall: fc,
-                ...partSig ? { thoughtSignature: partSig, thought_signature: partSig } : {}
-              };
-              currentFunctionCallParts.push(preservedPart);
-            }
-          }
-          if (chunk.functionCalls && chunk.functionCalls.length > 0) {
-            loopNeedsToolExecution = true;
-            for (const fc of chunk.functionCalls) {
-              const alreadyCaptured = currentFunctionCalls.some(
-                (existing) => existing.name === fc.name && JSON.stringify(existing.args) === JSON.stringify(fc.args)
-              );
-              if (!alreadyCaptured) {
+            const candidate = chunk.candidates?.[0];
+            const rawParts = candidate?.content?.parts || [];
+            for (const part of rawParts) {
+              const sig = part.thoughtSignature || part.thought_signature || part.functionCall?.thoughtSignature || part.functionCall?.thought_signature;
+              if (sig) {
+                latestThoughtSignature = sig;
+              }
+              if (part.thought === true && typeof part.text === "string") {
+                currentThoughtText += part.text;
+                sendEvent("thinking", part.text);
+              }
+              if (part.functionCall && typeof part.functionCall.name === "string") {
+                loopNeedsToolExecution = true;
+                const fc = part.functionCall;
                 currentFunctionCalls.push(fc);
-                const sig = fc.thoughtSignature || fc.thought_signature || latestThoughtSignature;
+                const partSig = sig || latestThoughtSignature;
                 const preservedPart = {
                   functionCall: fc,
-                  ...sig ? { thoughtSignature: sig, thought_signature: sig } : {}
+                  ...partSig ? { thoughtSignature: partSig, thought_signature: partSig } : {}
                 };
                 currentFunctionCallParts.push(preservedPart);
               }
             }
+            if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+              loopNeedsToolExecution = true;
+              for (const fc of chunk.functionCalls) {
+                const alreadyCaptured = currentFunctionCalls.some(
+                  (existing) => existing.name === fc.name && JSON.stringify(existing.args) === JSON.stringify(fc.args)
+                );
+                if (!alreadyCaptured) {
+                  currentFunctionCalls.push(fc);
+                  const sig = fc.thoughtSignature || fc.thought_signature || latestThoughtSignature;
+                  const preservedPart = {
+                    functionCall: fc,
+                    ...sig ? { thoughtSignature: sig, thought_signature: sig } : {}
+                  };
+                  currentFunctionCallParts.push(preservedPart);
+                }
+              }
+            }
+            if (chunk.text) {
+              currentModelText += chunk.text;
+              sendEvent("text", chunk.text);
+            }
           }
-          if (chunk.text) {
-            currentModelText += chunk.text;
-            sendEvent("text", chunk.text);
+        } catch (streamIterErr) {
+          const iterErrStr = streamIterErr instanceof Error ? streamIterErr.message : String(streamIterErr);
+          const isIncompleteJson = iterErrStr.includes("Incomplete JSON segment at the end");
+          if (isIncompleteJson) {
+            console.warn(`[AgentRuntime] Handled trailing SSE stream completion artifact (${iterErrStr}).`);
+            if (currentModelText.trim().length > 0 || currentThoughtText.trim().length > 0 || currentFunctionCalls.length > 0) {
+              console.log(`[AgentRuntime] Preserving generated output (${currentModelText.length} text chars, ${currentThoughtText.length} thought chars) prior to trailing SSE delimiter artifact.`);
+            } else {
+              console.warn(`[AgentRuntime] Incomplete JSON encountered before any tokens received.`);
+              currentModelText = "The AI model stream connection closed unexpectedly before returning tokens. Please retry your prompt or switch to another model.";
+              sendEvent("text", currentModelText);
+            }
+          } else {
+            if (currentModelText.trim().length > 0 || currentThoughtText.trim().length > 0 || currentFunctionCalls.length > 0) {
+              console.warn(`[AgentRuntime] Stream iteration interrupted (${iterErrStr}), preserving generated output.`);
+            } else {
+              throw streamIterErr;
+            }
           }
         }
         if (loopNeedsToolExecution) {
@@ -12612,6 +14906,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             });
           }
           if (currentModelText) {
+            accumulatedFinalText = currentModelText;
             modelTurnParts.push({ text: currentModelText });
           }
           for (const fcp of currentFunctionCallParts) {
@@ -12640,6 +14935,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           toolLoops++;
         } else {
           if (currentModelText) {
+            accumulatedFinalText = currentModelText;
             formattedContents.push({
               role: "model",
               parts: [{ text: currentModelText }]
@@ -12662,6 +14958,33 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
       }
       if (request.sessionId && !activeExecution.cancelled) {
         try {
+          const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
+          const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
+          const targetInteractionType = request.interactionType === "AGENT" || request.interactionType === "CHAT" ? request.interactionType : isAgent ? "AGENT" : "CHAT";
+          const targetResponseCode = targetInteractionType === "AGENT" ? "AGENT_FINAL" : "CHAT_FINAL";
+          const savedMessage = await di.conversationMessageService.saveMessage({
+            id: asstMsgId,
+            sessionId: request.sessionId,
+            userId: request.userId,
+            role: "model",
+            messageRole: "ASSISTANT",
+            interactionType: targetInteractionType,
+            messageKind: targetInteractionType === "AGENT" ? "AGENT_RESPONSE" : "CHAT_RESPONSE",
+            responseCode: targetResponseCode,
+            surface: request.surface || targetInteractionType,
+            content: accumulatedFinalText,
+            modelUsed: activeModel,
+            executionId,
+            planId: request.codingContext?.planContext?.planId,
+            parentMessageId: request.userMessageId || `user-${executionId}`
+          });
+          sendEvent("message_saved", savedMessage);
+        } catch (saveErr) {
+          console.warn("[AgentIntegrationService] Assistant message persistence notice:", saveErr);
+        }
+      }
+      if (request.sessionId && !activeExecution.cancelled) {
+        try {
           await di.agentSessionService.setStatus(request.sessionId, "IDLE", request.userId);
         } catch (statusErr) {
           console.warn("[AgentIntegrationService] Failed to set IDLE status:", statusErr);
@@ -12669,7 +14992,13 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
       }
       AgentAdapter.handleAgentResponse(res, { type: "end", data: {} });
     } catch (e) {
-      console.error("[AgentRuntime ERROR]:", e);
+      const errStr = e?.message || String(e) || "";
+      const isIncompleteJson = errStr.includes("Incomplete JSON segment at the end");
+      if (isIncompleteJson) {
+        console.warn("[AgentRuntime] Handled stream completion error gracefully:", errStr);
+      } else {
+        console.error("[AgentRuntime ERROR]:", e);
+      }
       if (request.sessionId && !activeExecution.cancelled) {
         try {
           await di.agentSessionService.setStatus(request.sessionId, "ERROR", request.userId);
@@ -12677,17 +15006,48 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           console.warn("[AgentIntegrationService] Failed to set ERROR status:", statusErr);
         }
       }
-      const errStr = e?.message || String(e) || "";
       const is503 = (errStr.includes("503") || errStr.includes("UNAVAILABLE") || errStr.includes("RESOURCE_EXHAUSTED")) && !errStr.includes("No such file") && !errStr.includes("ENOENT");
+      const isTimeoutOrFetch = errStr.includes("fetch failed") || errStr.includes("HeadersTimeoutError") || errStr.includes("headers timeout") || errStr.includes("connecttimeout") || errStr.includes("timeout") || errStr.includes("ETIMEDOUT") || errStr.includes("ECONNRESET");
       let friendlyError = e.message || "An unexpected error occurred in backend chat pipeline.";
       if (is503) {
         friendlyError = "AI Model cluster is currently experiencing extremely high demand. We cascaded through all fallback models but they are currently unavailable. Please try again shortly.";
+      } else if (isTimeoutOrFetch) {
+        friendlyError = "The upstream AI model connection timed out while processing your request. Please try your request again or select another model in settings.";
+      } else if (isIncompleteJson) {
+        friendlyError = "The model streaming connection closed prematurely or encountered a network drop. Please retry your request.";
       } else if (typeof friendlyError === "string" && friendlyError.includes("Missing Authentication header")) {
         friendlyError = "API Error (401): Missing Authentication header. If you are using Google Gemini natively, please ensure your Custom Base URL in Key Settings is empty. If you are using OpenRouter, ensure your key is valid and Provider is set to OpenRouter.";
       } else if (typeof friendlyError === "string" && friendlyError.includes("User not found")) {
         friendlyError = "API Error (401): User not found. Your OpenRouter API key is invalid.";
       } else if (typeof friendlyError === "string" && friendlyError.includes("API key not valid")) {
         friendlyError = "API Error (400): Google Gemini API key not valid. Please ensure your API key is correct in Settings.";
+      }
+      if (request.sessionId && !activeExecution.cancelled) {
+        try {
+          const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
+          const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
+          const targetInteractionType = request.interactionType === "AGENT" || request.interactionType === "CHAT" ? request.interactionType : isAgent ? "AGENT" : "CHAT";
+          const targetResponseCode = targetInteractionType === "AGENT" ? "AGENT_ERROR" : "CHAT_ERROR";
+          const savedError = await di.conversationMessageService.saveMessage({
+            id: asstMsgId,
+            sessionId: request.sessionId,
+            userId: request.userId,
+            role: "model",
+            messageRole: "ASSISTANT",
+            interactionType: targetInteractionType,
+            messageKind: "ERROR",
+            responseCode: targetResponseCode,
+            surface: request.surface || targetInteractionType,
+            content: friendlyError,
+            modelUsed: activeModel,
+            executionId,
+            planId: request.codingContext?.planContext?.planId,
+            parentMessageId: request.userMessageId || `user-${executionId}`
+          });
+          sendEvent("message_saved", savedError);
+        } catch (saveErr) {
+          console.warn("[AgentIntegrationService] Error message persistence notice:", saveErr);
+        }
       }
       sendEvent("error", friendlyError);
       AgentAdapter.handleAgentResponse(res, { type: "end", data: {} });
@@ -12713,6 +15073,8 @@ var AgentAdapter = class _AgentAdapter {
     }
     const rawProvider = reqBody.provider || "google";
     const normalizedModel = sanitizeModel(reqBody.model, rawProvider);
+    const interactionType = reqBody.interactionType === "AGENT" || reqBody.interactionType === "CHAT" ? reqBody.interactionType : reqBody.workspaceId || reqBody.codingContext ? "AGENT" : "CHAT";
+    const surface = reqBody.surface || (interactionType === "AGENT" ? "AGENT" : "CHAT");
     return {
       prompt: reqBody.prompt,
       cleanPrompt,
@@ -12738,7 +15100,12 @@ var AgentAdapter = class _AgentAdapter {
         selection: reqBody.selection,
         workspaceState: reqBody.workspaceState,
         openFiles: reqBody.openFiles
-      } : void 0)
+      } : void 0),
+      interactionType,
+      surface,
+      userMessageId: reqBody.userMessageId,
+      assistantMessageId: reqBody.assistantMessageId,
+      parentMessageId: reqBody.parentMessageId
     };
   }
   static fromChatRequest(reqBody, model = DEFAULT_CHAT_MODEL, userId = "default_user", apiKey = "default_key") {
@@ -12799,6 +15166,7 @@ data: {}
 };
 
 // src/server/controllers/ChatController.ts
+init_ExecutionIntegrationService();
 var router = express.Router();
 router.post("/summarize-memory", async (req, res) => {
   try {
@@ -13291,6 +15659,7 @@ ${customInstructions}`;
           const isQuotaExceeded = errorMsg.includes("429") || errorMsg.includes("RESOURCE_EXHAUSTED") || errorMsg.toLowerCase().includes("resource_exhausted") || errorMsg.includes("Quota exceeded") || errorMsg.includes("exceeded your current quota") || errorMsg.includes("limit: 0");
           const isModelNotFound = errorMsg.includes("404") || errorMsg.includes("not found") || errorMsg.includes("not supported") || errorMsg.includes("not be found");
           const isUnavailable = errorMsg.includes("503") || errorMsg.includes("UNAVAILABLE") || errorMsg.includes("experiencing high demand");
+          const isTimeoutOrNetwork = errLower.includes("fetch failed") || errLower.includes("headers timeout") || errLower.includes("headerstimeouterror") || errLower.includes("connecttimeout") || errLower.includes("timeout") || errLower.includes("socket") || errLower.includes("econnreset") || errLower.includes("etimedout") || errLower.includes("und_err") || errLower.includes("network");
           const isThoughtSignatureError = errLower.includes("thought_signature") || errLower.includes("thoughtsignature") || errLower.includes("thought signature") || errLower.includes("missing thought") || errLower.includes("invalid thought") || errLower.includes("thought_context");
           if (isThoughtSignatureError) {
             console.warn(`[CHAT] Detected thought_signature mismatch on model '${finalModelUsed}'. Converting history into context transcripts and retrying '${finalModelUsed}'...`);
@@ -13332,7 +15701,8 @@ ${customInstructions}`;
               console.warn(`[CHAT] Direct retry on '${finalModelUsed}' after sanitizing history tool turns failed:`, retryErr?.message || retryErr);
             }
           }
-          const needsFallback = isQuotaExceeded || isModelNotFound || isUnavailable || isThoughtSignatureError;
+          const isIncompleteJson = errorMsg.includes("Incomplete JSON segment at the end");
+          const needsFallback = isQuotaExceeded || isModelNotFound || isUnavailable || isThoughtSignatureError || isIncompleteJson || isTimeoutOrNetwork;
           const normalizedModel = finalModelUsed.replace("models/", "");
           const isOpenRouterUpstreamError = loopProvider === "openrouter" && (errorMsg.includes("API key not valid") || errorMsg.includes("400") && errorMsg.includes("type.googleapis.com"));
           const reallyNeedsFallback = needsFallback || isOpenRouterUpstreamError;
@@ -13340,27 +15710,27 @@ ${customInstructions}`;
           let fb2 = loopProvider === "openrouter" ? "meta-llama/llama-3.3-70b-instruct" : "gemini-3.1-flash-lite";
           let fb3 = loopProvider === "openrouter" ? "google/gemini-2.0-flash-exp:free" : "gemini-2.5-flash";
           let fb4 = loopProvider === "openrouter" ? "google/gemini-2.0-pro-exp-02-05:free" : "gemini-3.1-pro-preview";
-          const failureReason = isModelNotFound ? "404 Not Found" : isQuotaExceeded ? "429 Quota Exceeded" : isUnavailable ? "503 High Demand" : isThoughtSignatureError ? "Thought Signature Mismatch" : "Endpoint Error";
+          const failureReason = isTimeoutOrNetwork ? "Network / Headers Timeout" : isModelNotFound ? "404 Not Found" : isQuotaExceeded ? "429 Quota Exceeded" : isUnavailable ? "503 High Demand" : isThoughtSignatureError ? "Thought Signature Mismatch" : "Endpoint Error";
           if (reallyNeedsFallback && normalizedModel !== fb1 && normalizedModel !== fb2 && normalizedModel !== fb3 && normalizedModel !== fb4) {
-            console.warn(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb1}'...`);
+            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb1}'...`);
             sendEvent("status", { message: `\u26A0\uFE0F Selected model '${finalModelUsed}' hit limits. Cascading to '${fb1}'.` });
             finalModelUsed = fb1;
             formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
             sendEvent("model_switch", { model: finalModelUsed, isFallback: true });
           } else if (reallyNeedsFallback && normalizedModel === fb1) {
-            console.warn(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb2}'...`);
+            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb2}'...`);
             sendEvent("status", { message: `\u26A0\uFE0F Cascading to alternative fallback model '${fb2}'...` });
             finalModelUsed = fb2;
             formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
             sendEvent("model_switch", { model: finalModelUsed, isFallback: true });
           } else if (reallyNeedsFallback && normalizedModel === fb2) {
-            console.warn(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb3}'...`);
+            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb3}'...`);
             sendEvent("status", { message: `\u26A0\uFE0F Cascading to alternative fallback model '${fb3}'...` });
             finalModelUsed = fb3;
             formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
             sendEvent("model_switch", { model: finalModelUsed, isFallback: true });
           } else if (reallyNeedsFallback && normalizedModel === fb3) {
-            console.warn(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb4}'...`);
+            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb4}'...`);
             sendEvent("status", { message: `\u26A0\uFE0F Cascading to alternative fallback model '${fb4}'...` });
             finalModelUsed = fb4;
             formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
@@ -13382,78 +15752,79 @@ ${customInstructions}`;
       const allFunctionCallPartsInStream = [];
       const toolResponses = [];
       let latestThoughtSignature = void 0;
-      for await (const chunk of responseStream) {
-        if (chunk.usageMetadata) {
-          lastUsageMetadata = chunk.usageMetadata;
-        }
-        const candidate = chunk.candidates?.[0];
-        const rawParts = candidate?.content?.parts || [];
-        for (const part of rawParts) {
-          const sig = part.thoughtSignature || part.thought_signature || part.functionCall?.thoughtSignature || part.functionCall?.thought_signature;
-          if (sig) {
-            latestThoughtSignature = sig;
+      try {
+        for await (const chunk of responseStream) {
+          if (chunk.usageMetadata) {
+            lastUsageMetadata = chunk.usageMetadata;
           }
-          if (part.functionCall && part.functionCall.name) {
-            const fc = part.functionCall;
-            const partSig = sig || latestThoughtSignature;
-            allFunctionCallPartsInStream.push({
-              functionCall: fc,
-              ...partSig ? { thoughtSignature: partSig, thought_signature: partSig } : {}
-            });
-          }
-        }
-        if (chunk.functionCalls && chunk.functionCalls.length > 0) {
-          hasFunctionCalls = true;
-          let execIntegration = null;
-          if (AgentFeatureFlags.USE_EXECUTION_PIPELINE) {
-            execIntegration = new ExecutionIntegrationService();
-            await execIntegration.registerProductionTools(payload, sendEvent);
-          }
-          for (const fc of chunk.functionCalls) {
-            allFunctionCallsInStream.push(fc);
-            autoSave_allFunctionCalls.push({ name: fc.name });
-            const sig = fc.thoughtSignature || fc.thought_signature || latestThoughtSignature;
-            if (!allFunctionCallPartsInStream.some((p) => p.functionCall === fc || p.functionCall.name === fc.name && JSON.stringify(p.functionCall.args) === JSON.stringify(fc.args))) {
+          const candidate = chunk.candidates?.[0];
+          const rawParts = candidate?.content?.parts || [];
+          for (const part of rawParts) {
+            const sig = part.thoughtSignature || part.thought_signature || part.functionCall?.thoughtSignature || part.functionCall?.thought_signature;
+            if (sig) {
+              latestThoughtSignature = sig;
+            }
+            if (part.functionCall && part.functionCall.name) {
+              const fc = part.functionCall;
+              const partSig = sig || latestThoughtSignature;
               allFunctionCallPartsInStream.push({
                 functionCall: fc,
-                ...sig ? { thoughtSignature: sig, thought_signature: sig } : {}
+                ...partSig ? { thoughtSignature: partSig, thought_signature: partSig } : {}
               });
             }
+          }
+          if (chunk.functionCalls && chunk.functionCalls.length > 0) {
+            hasFunctionCalls = true;
+            let execIntegration = null;
             if (AgentFeatureFlags.USE_EXECUTION_PIPELINE) {
-              try {
-                const result = await execIntegration.executeTool(fc.name, fc.args);
-                toolResponses.push({ functionResponse: { name: fc.name, response: result } });
-              } catch (err) {
-                console.error(`[ExecutionPipeline] Error executing ${fc.name}:`, err);
-                toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+              execIntegration = new ExecutionIntegrationService();
+              await execIntegration.registerProductionTools(payload, sendEvent);
+            }
+            for (const fc of chunk.functionCalls) {
+              allFunctionCallsInStream.push(fc);
+              autoSave_allFunctionCalls.push({ name: fc.name });
+              const sig = fc.thoughtSignature || fc.thought_signature || latestThoughtSignature;
+              if (!allFunctionCallPartsInStream.some((p) => p.functionCall === fc || p.functionCall.name === fc.name && JSON.stringify(p.functionCall.args) === JSON.stringify(fc.args))) {
+                allFunctionCallPartsInStream.push({
+                  functionCall: fc,
+                  ...sig ? { thoughtSignature: sig, thought_signature: sig } : {}
+                });
               }
-            } else {
-              if (fc.name === "proposeKnowledge") {
-                const { content, reason } = fc.args;
+              if (AgentFeatureFlags.USE_EXECUTION_PIPELINE) {
                 try {
-                  const { knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
-                  await txWithUser(payload.id, async (tx) => {
-                    await tx.insert(knowledgeProposals2).values({
-                      userId: payload.id,
-                      actionType: "INSERT",
-                      proposedContent: content,
-                      reason: reason || "AI Auto-Proposed",
-                      status: "PENDING"
-                    });
-                  });
-                  sendEvent("status", { message: `\u{1F4A1} AI auto-proposed a new knowledge memory! (Content length: ${content?.length || 0})` });
-                  sendEvent("system_event", { type: "knowledge_proposal_created" });
-                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success" } } });
+                  const result = await execIntegration.executeTool(fc.name, fc.args);
+                  toolResponses.push({ functionResponse: { name: fc.name, response: result } });
                 } catch (err) {
-                  console.error("Failed to create AI knowledge proposal:", err);
-                  sendEvent("status", { message: `\u26A0\uFE0F Output failed to propose knowledge memory.` });
+                  console.error(`[ExecutionPipeline] Error executing ${fc.name}:`, err);
                   toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
                 }
-              } else if (fc.name === "execute_code") {
-                const { code, language } = fc.args;
-                const langDisp = language || "javascript";
-                sendEvent("status", { message: `\u{1F680} Sandbox Executing ${langDisp}...` });
-                sendEvent("text", `
+              } else {
+                if (fc.name === "proposeKnowledge") {
+                  const { content, reason } = fc.args;
+                  try {
+                    const { knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+                    await txWithUser(payload.id, async (tx) => {
+                      await tx.insert(knowledgeProposals2).values({
+                        userId: payload.id,
+                        actionType: "INSERT",
+                        proposedContent: content,
+                        reason: reason || "AI Auto-Proposed",
+                        status: "PENDING"
+                      });
+                    });
+                    sendEvent("status", { message: `\u{1F4A1} AI auto-proposed a new knowledge memory! (Content length: ${content?.length || 0})` });
+                    sendEvent("system_event", { type: "knowledge_proposal_created" });
+                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success" } } });
+                  } catch (err) {
+                    console.error("Failed to create AI knowledge proposal:", err);
+                    sendEvent("status", { message: `\u26A0\uFE0F Output failed to propose knowledge memory.` });
+                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+                  }
+                } else if (fc.name === "execute_code") {
+                  const { code, language } = fc.args;
+                  const langDisp = language || "javascript";
+                  sendEvent("status", { message: `\u{1F680} Sandbox Executing ${langDisp}...` });
+                  sendEvent("text", `
 
 \`\`\`${langDisp}
 ${code}
@@ -13461,70 +15832,130 @@ ${code}
 
 \`\`\`ansi
 `);
-                const runCodeInE2BSandbox = async (codeToRun, lang) => {
-                  const targetLang = (lang || "javascript").toLowerCase();
-                  const judge0Langs = ["c", "cpp", "c++", "csharp", "cs", "c#", "rust", "rs", "go", "php", "ruby", "rb", "java", "typescript", "ts"];
-                  const judge0Aliases = {
-                    "c": 103,
-                    "cpp": 105,
-                    "c++": 105,
-                    "csharp": 51,
-                    "cs": 51,
-                    "c#": 51,
-                    "typescript": 101,
-                    "ts": 101,
-                    "rust": 108,
-                    "rs": 108,
-                    "go": 107,
-                    "php": 98,
-                    "ruby": 72,
-                    "rb": 72,
-                    "bash": 46,
-                    "sh": 46,
-                    "javascript": 102,
-                    "js": 102,
-                    "python": 109,
-                    "py": 109,
-                    "java": 91
-                  };
-                  if (judge0Langs.includes(targetLang) || !process.env.E2B_API_KEY) {
-                    try {
-                      const judge0LangId = judge0Aliases[targetLang] || 102;
-                      const judge0Res = await fetch("https://ce.judge0.com/submissions?base64_encoded=false&wait=true", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                          language_id: judge0LangId,
-                          source_code: codeToRun
-                        })
-                      });
-                      const data = await judge0Res.json();
-                      if (!judge0Res.ok) throw new Error(data.error || "Judge0 execution failed");
-                      let output = "";
-                      if (data.compile_output) {
-                        output += `Compilation Error:
+                  const runCodeInE2BSandbox = async (codeToRun, lang) => {
+                    const targetLang = (lang || "javascript").toLowerCase();
+                    const judge0Langs = ["c", "cpp", "c++", "csharp", "cs", "c#", "rust", "rs", "go", "php", "ruby", "rb", "java", "typescript", "ts"];
+                    const judge0Aliases = {
+                      "c": 103,
+                      "cpp": 105,
+                      "c++": 105,
+                      "csharp": 51,
+                      "cs": 51,
+                      "c#": 51,
+                      "typescript": 101,
+                      "ts": 101,
+                      "rust": 108,
+                      "rs": 108,
+                      "go": 107,
+                      "php": 98,
+                      "ruby": 72,
+                      "rb": 72,
+                      "bash": 46,
+                      "sh": 46,
+                      "javascript": 102,
+                      "js": 102,
+                      "python": 109,
+                      "py": 109,
+                      "java": 91
+                    };
+                    if (judge0Langs.includes(targetLang) || !process.env.E2B_API_KEY) {
+                      try {
+                        const judge0LangId = judge0Aliases[targetLang] || 102;
+                        const judge0Res = await fetch("https://ce.judge0.com/submissions?base64_encoded=false&wait=true", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            language_id: judge0LangId,
+                            source_code: codeToRun
+                          })
+                        });
+                        const data = await judge0Res.json();
+                        if (!judge0Res.ok) throw new Error(data.error || "Judge0 execution failed");
+                        let output = "";
+                        if (data.compile_output) {
+                          output += `Compilation Error:
 ${data.compile_output}
 
 `;
+                        }
+                        output += data.stdout || "";
+                        if (data.stderr) {
+                          output += (output ? "\n" : "") + data.stderr;
+                        }
+                        if (data.message) {
+                          output += (output ? "\n" : "") + data.message;
+                        }
+                        if (!output.trim()) {
+                          output = "Code executed successfully with no output.";
+                        }
+                        sendEvent("text", output);
+                        sendEvent("text", `
+\`\`\`
+
+`);
+                        return output;
+                      } catch (e) {
+                        const errorText = `Judge0 execution error: ${e.message}
+`;
+                        sendEvent("text", errorText);
+                        sendEvent("text", `
+\`\`\`
+
+`);
+                        return errorText;
                       }
-                      output += data.stdout || "";
-                      if (data.stderr) {
-                        output += (output ? "\n" : "") + data.stderr;
+                    }
+                    let e2bModule;
+                    try {
+                      e2bModule = await import("@e2b/code-interpreter");
+                    } catch (e) {
+                      return `Error: Sandbox library missing. ${e.message}`;
+                    }
+                    const apiKey2 = process.env.E2B_API_KEY;
+                    if (!apiKey2) return "Error: E2B_API_KEY not configured.";
+                    let sandbox;
+                    let fullOutput = "";
+                    try {
+                      const supportedLanguages = ["python", "javascript", "r", "java", "bash", "c", "cpp", "php", "ruby"];
+                      if (!supportedLanguages.includes(targetLang)) {
+                        const failMsg = `Error: Language '${targetLang}' is not supported in the remote sandbox by default. Supported languages are: ${supportedLanguages.join(", ")}.`;
+                        sendEvent("text", failMsg + "\n");
+                        return failMsg;
                       }
-                      if (data.message) {
-                        output += (output ? "\n" : "") + data.message;
+                      sandbox = await e2bModule.Sandbox.create({ apiKey: apiKey2 });
+                      const execution = await sandbox.runCode(codeToRun, {
+                        language: targetLang,
+                        onStdout: (out) => {
+                          const text2 = out.line || out.text || out.toString();
+                          fullOutput += text2;
+                          sendEvent("text", text2);
+                        },
+                        onStderr: (out) => {
+                          const text2 = out.line || out.text || out.toString();
+                          fullOutput += text2;
+                          sendEvent("text", text2);
+                        },
+                        onResult: (res2) => {
+                          const text2 = res2.text ? res2.text + "\n" : JSON.stringify(res2) + "\n";
+                          fullOutput += text2;
+                          sendEvent("text", text2);
+                        }
+                      });
+                      if (execution.error) {
+                        const errorText = `
+Error: ${execution.error.name} - ${execution.error.value}
+${execution.error.traceback}
+`;
+                        fullOutput += errorText;
+                        sendEvent("text", errorText);
                       }
-                      if (!output.trim()) {
-                        output = "Code executed successfully with no output.";
-                      }
-                      sendEvent("text", output);
                       sendEvent("text", `
 \`\`\`
 
 `);
-                      return output;
+                      return fullOutput || "Code executed successfully with no output.";
                     } catch (e) {
-                      const errorText = `Judge0 execution error: ${e.message}
+                      const errorText = `Sandbox execution error: ${e.message}
 `;
                       sendEvent("text", errorText);
                       sendEvent("text", `
@@ -13532,143 +15963,96 @@ ${data.compile_output}
 
 `);
                       return errorText;
+                    } finally {
+                      if (sandbox) await sandbox.kill();
                     }
-                  }
-                  let e2bModule;
+                  };
                   try {
-                    e2bModule = await import("@e2b/code-interpreter");
-                  } catch (e) {
-                    return `Error: Sandbox library missing. ${e.message}`;
+                    const executionOutput = await runCodeInE2BSandbox(code, langDisp);
+                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success", output: executionOutput } } });
+                  } catch (err) {
+                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
                   }
-                  const apiKey2 = process.env.E2B_API_KEY;
-                  if (!apiKey2) return "Error: E2B_API_KEY not configured.";
-                  let sandbox;
-                  let fullOutput = "";
-                  try {
-                    const supportedLanguages = ["python", "javascript", "r", "java", "bash", "c", "cpp", "php", "ruby"];
-                    if (!supportedLanguages.includes(targetLang)) {
-                      const failMsg = `Error: Language '${targetLang}' is not supported in the remote sandbox by default. Supported languages are: ${supportedLanguages.join(", ")}.`;
-                      sendEvent("text", failMsg + "\n");
-                      return failMsg;
+                } else if (fc.name === "read_github_repo") {
+                  const { repoUrl, filesToRead } = fc.args;
+                  sendEvent("status", { message: `\u{1F50D} Reading GitHub Repository: ${repoUrl}` });
+                  const fetchGithubRepo = async (url, files) => {
+                    const match = url.match(/github\.com\/([^\/]+)\/([^\/\s]+)/i);
+                    if (!match) {
+                      throw new Error("Invalid GitHub URL format.");
                     }
-                    sandbox = await e2bModule.Sandbox.create({ apiKey: apiKey2 });
-                    const execution = await sandbox.runCode(codeToRun, {
-                      language: targetLang,
-                      onStdout: (out) => {
-                        const text2 = out.line || out.text || out.toString();
-                        fullOutput += text2;
-                        sendEvent("text", text2);
-                      },
-                      onStderr: (out) => {
-                        const text2 = out.line || out.text || out.toString();
-                        fullOutput += text2;
-                        sendEvent("text", text2);
-                      },
-                      onResult: (res2) => {
-                        const text2 = res2.text ? res2.text + "\n" : JSON.stringify(res2) + "\n";
-                        fullOutput += text2;
-                        sendEvent("text", text2);
-                      }
-                    });
-                    if (execution.error) {
-                      const errorText = `
-Error: ${execution.error.name} - ${execution.error.value}
-${execution.error.traceback}
-`;
-                      fullOutput += errorText;
-                      sendEvent("text", errorText);
-                    }
-                    sendEvent("text", `
-\`\`\`
-
-`);
-                    return fullOutput || "Code executed successfully with no output.";
-                  } catch (e) {
-                    const errorText = `Sandbox execution error: ${e.message}
-`;
-                    sendEvent("text", errorText);
-                    sendEvent("text", `
-\`\`\`
-
-`);
-                    return errorText;
-                  } finally {
-                    if (sandbox) await sandbox.kill();
-                  }
-                };
-                try {
-                  const executionOutput = await runCodeInE2BSandbox(code, langDisp);
-                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success", output: executionOutput } } });
-                } catch (err) {
-                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
-                }
-              } else if (fc.name === "read_github_repo") {
-                const { repoUrl, filesToRead } = fc.args;
-                sendEvent("status", { message: `\u{1F50D} Reading GitHub Repository: ${repoUrl}` });
-                const fetchGithubRepo = async (url, files) => {
-                  const match = url.match(/github\.com\/([^\/]+)\/([^\/\s]+)/i);
-                  if (!match) {
-                    throw new Error("Invalid GitHub URL format.");
-                  }
-                  const owner = match[1];
-                  const repo = match[2].replace(/\.git$/, "");
-                  try {
-                    const defaultBranchUrl = `https://api.github.com/repos/${owner}/${repo}`;
-                    const repoInfoRes = await fetch(defaultBranchUrl, { headers: { "User-Agent": "DevGenie-AI" } });
-                    if (!repoInfoRes.ok) throw new Error("Could not fetch repo info. Ensure it is public.");
-                    const repoInfo = await repoInfoRes.json();
-                    const defaultBranch = repoInfo.default_branch || "main";
-                    let result = { status: "success", owner, repo, defaultBranch };
-                    if (!files || files.length === 0) {
-                      const treeUrl = `https://api.github.com/repos/${owner}/${repo}/git/trees/${defaultBranch}?recursive=1`;
-                      const treeRes = await fetch(treeUrl, { headers: { "User-Agent": "DevGenie-AI" } });
-                      if (!treeRes.ok) throw new Error("Could not fetch file tree.");
-                      const treeData = await treeRes.json();
-                      result.fileTree = treeData.tree.map((node) => node.path).filter((p) => !p.startsWith(".git/"));
-                    } else {
-                      result.fileContents = {};
-                      for (const file of files) {
-                        const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${defaultBranch}/${file}`;
-                        const rawRes = await fetch(rawUrl, { headers: { "User-Agent": "DevGenie-AI" } });
-                        if (rawRes.ok) {
-                          result.fileContents[file] = await rawRes.text();
-                        } else {
-                          result.fileContents[file] = `Error: Could not read file ${file}. (${rawRes.status})`;
+                    const owner = match[1];
+                    const repo = match[2].replace(/\.git$/, "");
+                    try {
+                      const defaultBranchUrl = `https://api.github.com/repos/${owner}/${repo}`;
+                      const repoInfoRes = await fetch(defaultBranchUrl, { headers: { "User-Agent": "DevGenie-AI" } });
+                      if (!repoInfoRes.ok) throw new Error("Could not fetch repo info. Ensure it is public.");
+                      const repoInfo = await repoInfoRes.json();
+                      const defaultBranch = repoInfo.default_branch || "main";
+                      let result = { status: "success", owner, repo, defaultBranch };
+                      if (!files || files.length === 0) {
+                        const treeUrl = `https://api.github.com/repos/${owner}/${repo}/git/trees/${defaultBranch}?recursive=1`;
+                        const treeRes = await fetch(treeUrl, { headers: { "User-Agent": "DevGenie-AI" } });
+                        if (!treeRes.ok) throw new Error("Could not fetch file tree.");
+                        const treeData = await treeRes.json();
+                        result.fileTree = treeData.tree.map((node) => node.path).filter((p) => !p.startsWith(".git/"));
+                      } else {
+                        result.fileContents = {};
+                        for (const file of files) {
+                          const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${defaultBranch}/${file}`;
+                          const rawRes = await fetch(rawUrl, { headers: { "User-Agent": "DevGenie-AI" } });
+                          if (rawRes.ok) {
+                            result.fileContents[file] = await rawRes.text();
+                          } else {
+                            result.fileContents[file] = `Error: Could not read file ${file}. (${rawRes.status})`;
+                          }
                         }
                       }
+                      return result;
+                    } catch (e) {
+                      return { status: "error", error: e.message };
                     }
-                    return result;
-                  } catch (e) {
-                    return { status: "error", error: e.message };
-                  }
-                };
-                try {
-                  const fetchResult = await fetchGithubRepo(repoUrl, filesToRead);
-                  toolResponses.push({ functionResponse: { name: fc.name, response: fetchResult } });
-                  sendEvent("text", `
+                  };
+                  try {
+                    const fetchResult = await fetchGithubRepo(repoUrl, filesToRead);
+                    toolResponses.push({ functionResponse: { name: fc.name, response: fetchResult } });
+                    sendEvent("text", `
 *Successfully processed GitHub operation for ${repoUrl}*
 `);
-                } catch (err) {
-                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
-                  sendEvent("text", `
+                  } catch (err) {
+                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+                    sendEvent("text", `
 *Failed to read ${repoUrl}: ${err.message}*
 `);
+                  }
+                } else {
+                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success" } } });
                 }
-              } else {
-                toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success" } } });
               }
             }
           }
-        }
-        const candidateParts = chunk.candidates?.[0]?.content?.parts || [];
-        for (const part of candidateParts) {
-          if (part.thought === true && part.text) {
-            sendEvent("thinking", part.text);
+          const candidateParts = chunk.candidates?.[0]?.content?.parts || [];
+          for (const part of candidateParts) {
+            if (part.thought === true && part.text) {
+              sendEvent("thinking", part.text);
+            }
+          }
+          if (chunk.text) {
+            sendEvent("text", chunk.text);
+            autoSave_aiOutputText += chunk.text;
           }
         }
-        if (chunk.text) {
-          sendEvent("text", chunk.text);
-          autoSave_aiOutputText += chunk.text;
+      } catch (streamIterErr) {
+        const iterErrStr = streamIterErr instanceof Error ? streamIterErr.message : String(streamIterErr);
+        if (iterErrStr.includes("Incomplete JSON segment at the end")) {
+          console.warn("[CHAT] Handled trailing Incomplete JSON segment in stream consumption.");
+          if (!autoSave_aiOutputText.trim() && allFunctionCallsInStream.length === 0) {
+            const fallbackMsg = "The AI stream connection closed unexpectedly before returning complete content. Please retry your request.";
+            sendEvent("text", fallbackMsg);
+            autoSave_aiOutputText += fallbackMsg;
+          }
+        } else {
+          throw streamIterErr;
         }
       }
       sendEvent("thinking_done", null);
@@ -13832,17 +16216,17 @@ router.post("/messages/query", async (req, res) => {
     const userId = payload.id;
     const results = await txWithUser(userId, async (tx) => {
       const userObj = await tx.query.users.findFirst({
-        where: eq5(users.id, userId)
+        where: eq6(users.id, userId)
       });
       if (!userObj) {
         throw new Error("User not found");
       }
-      const { and: and2, ilike, desc: desc3 } = await import("drizzle-orm");
+      const { and: and3, ilike, desc: desc3 } = await import("drizzle-orm");
       const conditions = [];
       const shouldScopeToUser = userObj.role !== "ADMIN" || !includeAllUsers;
       let scopedSessionIds = null;
       if (shouldScopeToUser) {
-        const userSessions = await tx.select({ id: sessions.id }).from(sessions).where(eq5(sessions.userId, userId));
+        const userSessions = await tx.select({ id: sessions.id }).from(sessions).where(eq6(sessions.userId, userId));
         scopedSessionIds = userSessions.map((s) => s.id);
         if (scopedSessionIds.length === 0) {
           return [];
@@ -13852,12 +16236,12 @@ router.post("/messages/query", async (req, res) => {
         if (scopedSessionIds && !scopedSessionIds.includes(sessionId)) {
           return [];
         }
-        conditions.push(eq5(messages.sessionId, sessionId));
+        conditions.push(eq6(messages.sessionId, sessionId));
       } else if (scopedSessionIds) {
-        conditions.push(sql4`${messages.sessionId} IN ${scopedSessionIds}`);
+        conditions.push(sql5`${messages.sessionId} IN ${scopedSessionIds}`);
       }
       if (planningOnly) {
-        conditions.push(sql4`(
+        conditions.push(sql5`(
           ${messages.content} ILIKE '%/goal%' OR
           ${messages.content} ILIKE '%M05 Planning%' OR
           ${messages.content} ILIKE '%Planning Complete%' OR
@@ -13876,7 +16260,7 @@ router.post("/messages/query", async (req, res) => {
       }
       if (workspaceId && typeof workspaceId === "string" && workspaceId.trim()) {
         const cleanWsId = workspaceId.trim();
-        conditions.push(sql4`(
+        conditions.push(sql5`(
           ${messages.content} ILIKE ${`%${cleanWsId}%`} OR
           CAST(${messages.attachments} AS TEXT) ILIKE ${`%${cleanWsId}%`} OR
           EXISTS (
@@ -13892,7 +16276,7 @@ router.post("/messages/query", async (req, res) => {
         const cleanQuery = `%${query.trim()}%`;
         conditions.push(ilike(messages.content, cleanQuery));
       }
-      const whereClause = conditions.length > 0 ? and2(...conditions) : void 0;
+      const whereClause = conditions.length > 0 ? and3(...conditions) : void 0;
       return await tx.select().from(messages).where(whereClause).orderBy(desc3(messages.createdAt)).limit(Number(limit) || 50);
     });
     res.json({ results });
@@ -13915,7 +16299,7 @@ router.put("/messages/:id/rating", async (req, res) => {
     const messageId = req.params.id;
     const userId = payload.id;
     await txWithUser(userId, async (tx) => {
-      await tx.update(messages).set({ rating: Number(rating) }).where(eq5(messages.id, messageId));
+      await tx.update(messages).set({ rating: Number(rating) }).where(eq6(messages.id, messageId));
     });
     res.json({ success: true, rating });
   } catch (e) {
@@ -13931,13 +16315,13 @@ import express2 from "express";
 import bcrypt from "bcryptjs";
 import * as jose2 from "jose";
 import crypto3 from "crypto";
-import { eq as eq6 } from "drizzle-orm";
+import { eq as eq7 } from "drizzle-orm";
 var router2 = express2.Router();
 router2.post("/auth/register", async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ error: "Email and password required" });
-    const existing = await db.query.users.findFirst({ where: eq6(users.email, email) });
+    const existing = await db.query.users.findFirst({ where: eq7(users.email, email) });
     if (existing) return res.status(400).json({ error: "Email in use" });
     const hash = await bcrypt.hash(password, 10);
     const isSpecialAdmin = email === "nguyensihuynsh711@gmail.com";
@@ -13956,12 +16340,12 @@ router2.post("/auth/login", async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ error: "Email and password required" });
-    const user = await db.query.users.findFirst({ where: eq6(users.email, email) });
+    const user = await db.query.users.findFirst({ where: eq7(users.email, email) });
     if (!user || !user.passwordHash) return res.status(401).json({ error: "Invalid credentials" });
     const valid = await bcrypt.compare(password, user.passwordHash);
     if (!valid) return res.status(401).json({ error: "Invalid credentials" });
     if (user.email === "nguyensihuynsh711@gmail.com" && user.role !== "ADMIN") {
-      await db.update(users).set({ role: "ADMIN" }).where(eq6(users.id, user.id));
+      await db.update(users).set({ role: "ADMIN" }).where(eq7(users.id, user.id));
       user.role = "ADMIN";
     }
     const token = await new jose2.SignJWT({ id: user.id, email: user.email }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("7d").sign(JWT_SECRET);
@@ -13982,9 +16366,9 @@ router2.put("/auth/me", async (req, res) => {
       return res.status(401).json({ error: "Invalid token" });
     }
     const { name, avatarUrl, customInstructions } = req.body;
-    const [user] = await db.update(users).set({ name, avatarUrl, customInstructions }).where(eq6(users.id, payload.id)).returning();
+    const [user] = await db.update(users).set({ name, avatarUrl, customInstructions }).where(eq7(users.id, payload.id)).returning();
     const currentUser = await db.query.users.findFirst({
-      where: eq6(users.id, payload.id),
+      where: eq7(users.id, payload.id),
       with: { accounts: true }
     });
     const githubToken = currentUser?.accounts?.find((a) => a.provider === "github")?.accessToken;
@@ -14018,13 +16402,13 @@ router2.get("/auth/me", async (req, res) => {
       return res.status(401).json({ error: "Invalid token" });
     }
     const user = await db.query.users.findFirst({
-      where: eq6(users.id, payload.id),
+      where: eq7(users.id, payload.id),
       with: { accounts: true }
     });
     if (!user) return res.status(401).json({ error: "User not found" });
     let userRole = user.role;
     if (user.email === "nguyensihuynsh711@gmail.com" && user.role !== "ADMIN") {
-      await db.update(users).set({ role: "ADMIN" }).where(eq6(users.id, user.id));
+      await db.update(users).set({ role: "ADMIN" }).where(eq7(users.id, user.id));
       userRole = "ADMIN";
     }
     const githubAccount = user.accounts?.find((a) => a.provider === "github");
@@ -14130,7 +16514,7 @@ router2.get(["/auth/github/callback", "/auth/github/callback/"], async (req, res
       email = primaryEmail ? primaryEmail.email : emailsData[0]?.email;
     }
     if (!email) throw new Error("No email found from GitHub");
-    let user = await db.query.users.findFirst({ where: eq6(users.email, email) });
+    let user = await db.query.users.findFirst({ where: eq7(users.email, email) });
     const isSpecialAdmin = email === "nguyensihuynsh711@gmail.com";
     if (!user) {
       [user] = await db.insert(users).values({
@@ -14140,10 +16524,10 @@ router2.get(["/auth/github/callback", "/auth/github/callback/"], async (req, res
         role: isSpecialAdmin ? "ADMIN" : "USER"
       }).returning();
     } else if (isSpecialAdmin && user.role !== "ADMIN") {
-      [user] = await db.update(users).set({ role: "ADMIN" }).where(eq6(users.id, user.id)).returning();
+      [user] = await db.update(users).set({ role: "ADMIN" }).where(eq7(users.id, user.id)).returning();
     }
     const existingAccount = await db.query.accounts.findFirst({
-      where: (accounts6, { eq: eq11, and: and2 }) => and2(eq11(accounts6.provider, "github"), eq11(accounts6.providerAccountId, String(userData.id)))
+      where: (accounts6, { eq: eq12, and: and3 }) => and3(eq12(accounts6.provider, "github"), eq12(accounts6.providerAccountId, String(userData.id)))
     });
     if (!existingAccount) {
       await db.insert(accounts).values({
@@ -14153,7 +16537,7 @@ router2.get(["/auth/github/callback", "/auth/github/callback/"], async (req, res
         accessToken: tokenData.access_token
       });
     } else {
-      await db.update(accounts).set({ accessToken: tokenData.access_token }).where(eq6(accounts.id, existingAccount.id));
+      await db.update(accounts).set({ accessToken: tokenData.access_token }).where(eq7(accounts.id, existingAccount.id));
     }
     const token = await new jose2.SignJWT({ id: user.id, email: user.email }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("7d").sign(JWT_SECRET);
     res.send(`
@@ -14260,7 +16644,7 @@ router2.get(["/auth/google/callback", "/auth/google/callback/"], async (req, res
     });
     const userData = await userResponse.json();
     if (!userData.email) throw new Error("No email found from Google");
-    let user = await db.query.users.findFirst({ where: eq6(users.email, userData.email) });
+    let user = await db.query.users.findFirst({ where: eq7(users.email, userData.email) });
     if (!user) {
       [user] = await db.insert(users).values({
         email: userData.email,
@@ -14269,7 +16653,7 @@ router2.get(["/auth/google/callback", "/auth/google/callback/"], async (req, res
       }).returning();
     }
     const existingAccount = await db.query.accounts.findFirst({
-      where: (accounts6, { eq: eq11, and: and2 }) => and2(eq11(accounts6.provider, "google"), eq11(accounts6.providerAccountId, String(userData.id)))
+      where: (accounts6, { eq: eq12, and: and3 }) => and3(eq12(accounts6.provider, "google"), eq12(accounts6.providerAccountId, String(userData.id)))
     });
     if (!existingAccount) {
       await db.insert(accounts).values({
@@ -14323,7 +16707,7 @@ init_db();
 init_utils();
 import express3 from "express";
 import * as jose3 from "jose";
-import { eq as eq7 } from "drizzle-orm";
+import { eq as eq8 } from "drizzle-orm";
 var router3 = express3.Router();
 router3.get("/admin/logs", async (req, res) => {
   try {
@@ -14336,7 +16720,7 @@ router3.get("/admin/logs", async (req, res) => {
     const { payload } = await jose3.jwtVerify(tokenStr, JWT_SECRET);
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
     const { users: users4 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
-    const [userRecord] = await db.select().from(users4).where(eq7(users4.id, payload.id));
+    const [userRecord] = await db.select().from(users4).where(eq8(users4.id, payload.id));
     if (!userRecord || userRecord.role !== "ADMIN") {
       return res.status(403).json({ error: "Forbidden. Admin only." });
     }
@@ -14430,7 +16814,7 @@ init_di();
 init_utils();
 import express4 from "express";
 import * as jose4 from "jose";
-import { eq as eq8 } from "drizzle-orm";
+import { eq as eq9 } from "drizzle-orm";
 var router4 = express4.Router();
 router4.post("/knowledge/proposals", async (req, res) => {
   try {
@@ -14602,7 +16986,7 @@ router4.put("/knowledge/:id", async (req, res) => {
     }
     const { users: users4, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq8(users4.id, payload.id)
+      where: eq9(users4.id, payload.id)
     });
     if (!userObj || userObj.role !== "ADMIN") {
       return res.status(403).json({ error: "Forbidden: Only administrators can update knowledge nodes directly." });
@@ -14612,7 +16996,7 @@ router4.put("/knowledge/:id", async (req, res) => {
       return res.status(400).json({ error: "Content is required" });
     }
     const [existingNode] = await txWithUser(payload.id, async (tx) => {
-      return await tx.select().from(knowledgeNodes2).where(eq8(knowledgeNodes2.id, req.params.id));
+      return await tx.select().from(knowledgeNodes2).where(eq9(knowledgeNodes2.id, req.params.id));
     });
     if (!existingNode) {
       return res.status(404).json({ error: "Knowledge node not found" });
@@ -14639,7 +17023,7 @@ router4.put("/knowledge/:id", async (req, res) => {
         nodeType: nodeType || existingNode.nodeType,
         metadata: metadata || existingNode.metadata,
         embedding: embeddingVector
-      }).where(eq8(knowledgeNodes2.id, req.params.id)).returning();
+      }).where(eq9(knowledgeNodes2.id, req.params.id)).returning();
     });
     res.json(updatedNode);
   } catch (e) {
@@ -14659,19 +17043,19 @@ router4.delete("/knowledge/:id", async (req, res) => {
     }
     const { users: users4, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq8(users4.id, payload.id)
+      where: eq9(users4.id, payload.id)
     });
     if (!userObj || userObj.role !== "ADMIN") {
       return res.status(403).json({ error: "Forbidden: Only administrators can delete knowledge nodes directly." });
     }
     const [existingNode] = await txWithUser(payload.id, async (tx) => {
-      return await tx.select().from(knowledgeNodes2).where(eq8(knowledgeNodes2.id, req.params.id));
+      return await tx.select().from(knowledgeNodes2).where(eq9(knowledgeNodes2.id, req.params.id));
     });
     if (!existingNode) {
       return res.status(404).json({ error: "Knowledge node not found" });
     }
     await txWithUser(payload.id, async (tx) => {
-      await tx.delete(knowledgeNodes2).where(eq8(knowledgeNodes2.id, req.params.id));
+      await tx.delete(knowledgeNodes2).where(eq9(knowledgeNodes2.id, req.params.id));
     });
     res.json({ message: "Knowledge node deleted successfully" });
   } catch (e) {
@@ -14690,7 +17074,7 @@ router4.get("/knowledge/proposals", async (req, res) => {
       return res.status(401).json({ error: "Invalid token" });
     }
     const userObj = await db.query.users.findFirst({
-      where: eq8(users.id, payload.id)
+      where: eq9(users.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
@@ -14720,13 +17104,13 @@ router4.put("/knowledge/proposals/:id", async (req, res) => {
     const { reason, status } = req.body;
     const { users: users4, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const [proposal] = await txWithUser(payload.id, async (tx) => {
-      return await tx.select().from(knowledgeProposals2).where(eq8(knowledgeProposals2.id, req.params.id));
+      return await tx.select().from(knowledgeProposals2).where(eq9(knowledgeProposals2.id, req.params.id));
     });
     if (!proposal) {
       return res.status(404).json({ error: "Proposal not found" });
     }
     const userObj = await db.query.users.findFirst({
-      where: eq8(users4.id, payload.id)
+      where: eq9(users4.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (proposal.userId !== payload.id && !isAdmin) {
@@ -14737,7 +17121,7 @@ router4.put("/knowledge/proposals/:id", async (req, res) => {
         proposedContent: proposedContent !== void 0 ? proposedContent : proposal.proposedContent,
         reason: reason !== void 0 ? reason : proposal.reason,
         status: status !== void 0 ? status : proposal.status
-      }).where(eq8(knowledgeProposals2.id, req.params.id)).returning();
+      }).where(eq9(knowledgeProposals2.id, req.params.id)).returning();
     });
     res.json(updated);
   } catch (e) {
@@ -14757,14 +17141,14 @@ router4.post("/knowledge/proposals/:id/approve", async (req, res) => {
     }
     const { users: users4, knowledgeProposals: knowledgeProposals2, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq8(users4.id, payload.id)
+      where: eq9(users4.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
       return res.status(403).json({ error: "Forbidden: Only administrators can approve proposals." });
     }
     const [proposal] = await txWithUser(payload.id, async (tx) => {
-      return await tx.select().from(knowledgeProposals2).where(eq8(knowledgeProposals2.id, req.params.id));
+      return await tx.select().from(knowledgeProposals2).where(eq9(knowledgeProposals2.id, req.params.id));
     });
     if (!proposal) {
       return res.status(404).json({ error: "Proposal not found" });
@@ -14805,7 +17189,7 @@ router4.post("/knowledge/proposals/:id/approve", async (req, res) => {
           await tx.update(knowledgeProposals2).set({
             status: "APPROVED",
             targetNodeId: insertedNode.id
-          }).where(eq8(knowledgeProposals2.id, req.params.id));
+          }).where(eq9(knowledgeProposals2.id, req.params.id));
         } else if (proposal.actionType === "UPDATE") {
           if (!proposal.targetNodeId) {
             throw new Error("Update proposal is missing targetNodeId");
@@ -14813,12 +17197,12 @@ router4.post("/knowledge/proposals/:id/approve", async (req, res) => {
           await tx.update(knowledgeNodes2).set({
             content,
             embedding: embeddingVector
-          }).where(eq8(knowledgeNodes2.id, proposal.targetNodeId));
+          }).where(eq9(knowledgeNodes2.id, proposal.targetNodeId));
           await tx.update(knowledgeProposals2).set({
             status: "APPROVED"
-          }).where(eq8(knowledgeProposals2.id, req.params.id));
+          }).where(eq9(knowledgeProposals2.id, req.params.id));
         }
-        const [finalProposal] = await tx.select().from(knowledgeProposals2).where(eq8(knowledgeProposals2.id, req.params.id));
+        const [finalProposal] = await tx.select().from(knowledgeProposals2).where(eq9(knowledgeProposals2.id, req.params.id));
         return finalProposal;
       });
       res.json(updatedProposal);
@@ -14827,11 +17211,11 @@ router4.post("/knowledge/proposals/:id/approve", async (req, res) => {
         return res.status(400).json({ error: "Delete proposal is missing targetNodeId" });
       }
       const updatedProposal = await txWithUser(payload.id, async (tx) => {
-        await tx.delete(knowledgeNodes2).where(eq8(knowledgeNodes2.id, proposal.targetNodeId));
+        await tx.delete(knowledgeNodes2).where(eq9(knowledgeNodes2.id, proposal.targetNodeId));
         await tx.update(knowledgeProposals2).set({
           status: "APPROVED"
-        }).where(eq8(knowledgeProposals2.id, req.params.id));
-        const [finalProposal] = await tx.select().from(knowledgeProposals2).where(eq8(knowledgeProposals2.id, req.params.id));
+        }).where(eq9(knowledgeProposals2.id, req.params.id));
+        const [finalProposal] = await tx.select().from(knowledgeProposals2).where(eq9(knowledgeProposals2.id, req.params.id));
         return finalProposal;
       });
       res.json(updatedProposal);
@@ -14853,14 +17237,14 @@ router4.post("/knowledge/proposals/:id/reject", async (req, res) => {
     }
     const { users: users4, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq8(users4.id, payload.id)
+      where: eq9(users4.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
       return res.status(403).json({ error: "Forbidden: Only administrators can reject proposals." });
     }
     const [proposal] = await txWithUser(payload.id, async (tx) => {
-      return await tx.select().from(knowledgeProposals2).where(eq8(knowledgeProposals2.id, req.params.id));
+      return await tx.select().from(knowledgeProposals2).where(eq9(knowledgeProposals2.id, req.params.id));
     });
     if (!proposal) {
       return res.status(404).json({ error: "Proposal not found" });
@@ -14868,7 +17252,7 @@ router4.post("/knowledge/proposals/:id/reject", async (req, res) => {
     const [updatedProposal] = await txWithUser(payload.id, async (tx) => {
       return await tx.update(knowledgeProposals2).set({
         status: "REJECTED"
-      }).where(eq8(knowledgeProposals2.id, req.params.id)).returning();
+      }).where(eq9(knowledgeProposals2.id, req.params.id)).returning();
     });
     res.json(updatedProposal);
   } catch (e) {
@@ -14888,14 +17272,14 @@ router4.delete("/knowledge/proposals/:id", async (req, res) => {
     }
     const { users: users4, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq8(users4.id, payload.id)
+      where: eq9(users4.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
       return res.status(403).json({ error: "Forbidden: Only administrators can delete proposals." });
     }
     await txWithUser(payload.id, async (tx) => {
-      await tx.delete(knowledgeProposals2).where(eq8(knowledgeProposals2.id, req.params.id));
+      await tx.delete(knowledgeProposals2).where(eq9(knowledgeProposals2.id, req.params.id));
     });
     res.json({ success: true, deletedId: req.params.id });
   } catch (e) {
@@ -14915,7 +17299,7 @@ router4.post("/knowledge/proposals/:id/reset", async (req, res) => {
     }
     const { users: users4, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq8(users4.id, payload.id)
+      where: eq9(users4.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
@@ -14924,7 +17308,7 @@ router4.post("/knowledge/proposals/:id/reset", async (req, res) => {
     const [updatedProposal] = await txWithUser(payload.id, async (tx) => {
       return await tx.update(knowledgeProposals2).set({
         status: "PENDING"
-      }).where(eq8(knowledgeProposals2.id, req.params.id)).returning();
+      }).where(eq9(knowledgeProposals2.id, req.params.id)).returning();
     });
     res.json(updatedProposal);
   } catch (e) {
@@ -14936,7 +17320,7 @@ router4.post("/knowledge/proposals/:id/reset", async (req, res) => {
 init_db();
 init_schema();
 import express5 from "express";
-import { eq as eq9, sql as sql8 } from "drizzle-orm";
+import { eq as eq10, sql as sql9 } from "drizzle-orm";
 
 // src/server/lib/modelReleaseNotices.ts
 var EXACT_RELEASE_NOTICES = [
@@ -15562,7 +17946,7 @@ async function backfillModelDescriptions() {
           contextLength: m.contextLength
         });
         if (fullDesc && fullDesc !== currentDesc) {
-          await db.update(modelInformation).set({ description: fullDesc, updatedAt: /* @__PURE__ */ new Date() }).where(eq9(modelInformation.id, m.id));
+          await db.update(modelInformation).set({ description: fullDesc, updatedAt: /* @__PURE__ */ new Date() }).where(eq10(modelInformation.id, m.id));
         }
       }
     }
@@ -15583,7 +17967,7 @@ async function backfillReleaseNotices() {
       if (!m.releaseNoticeUrl) {
         const url = resolveModelReleaseNoticeUrl(m.id, m.provider);
         if (url) {
-          await db.update(modelInformation).set({ releaseNoticeUrl: url }).where(eq9(modelInformation.id, m.id));
+          await db.update(modelInformation).set({ releaseNoticeUrl: url }).where(eq10(modelInformation.id, m.id));
         }
       }
     }
@@ -15637,14 +18021,14 @@ async function syncOpenRouterModels() {
       await db.insert(modelInformation).values(chunk).onConflictDoUpdate({
         target: modelInformation.id,
         set: {
-          name: sql8`excluded.name`,
-          contextLength: sql8`excluded.context_length`,
-          description: sql8`excluded.description`,
-          pricing: sql8`excluded.pricing`,
-          architecture: sql8`excluded.architecture`,
-          canUseTool: sql8`excluded.can_use_tool`,
-          releaseNoticeUrl: sql8`COALESCE(model_information.release_notice_url, excluded.release_notice_url)`,
-          updatedAt: sql8`excluded.updated_at`
+          name: sql9`excluded.name`,
+          contextLength: sql9`excluded.context_length`,
+          description: sql9`excluded.description`,
+          pricing: sql9`excluded.pricing`,
+          architecture: sql9`excluded.architecture`,
+          canUseTool: sql9`excluded.can_use_tool`,
+          releaseNoticeUrl: sql9`COALESCE(model_information.release_notice_url, excluded.release_notice_url)`,
+          updatedAt: sql9`excluded.updated_at`
         }
       });
     }
@@ -15727,7 +18111,7 @@ router5.post("/models/release-notice", async (req, res) => {
     await db.update(modelInformation).set({
       releaseNoticeUrl: releaseNoticeUrl ? releaseNoticeUrl.trim() : null,
       updatedAt: /* @__PURE__ */ new Date()
-    }).where(eq9(modelInformation.id, modelId));
+    }).where(eq10(modelInformation.id, modelId));
     res.json({ success: true, modelId, releaseNoticeUrl });
   } catch (e) {
     const message = e instanceof Error ? e.message : "Failed to update release notice";
@@ -15742,7 +18126,7 @@ router5.post("/models/description", async (req, res) => {
     await db.update(modelInformation).set({
       description: finalDescription,
       updatedAt: /* @__PURE__ */ new Date()
-    }).where(eq9(modelInformation.id, modelId));
+    }).where(eq10(modelInformation.id, modelId));
     res.json({ success: true, modelId, description: finalDescription });
   } catch (e) {
     const message = e instanceof Error ? e.message : "Failed to update description";
@@ -15757,7 +18141,7 @@ init_encryption();
 init_utils();
 import express6 from "express";
 import * as jose5 from "jose";
-import { eq as eq10, sql as sql9, inArray as inArray6 } from "drizzle-orm";
+import { eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
 var router6 = express6.Router();
 router6.get("/user/state", async (req, res) => {
   try {
@@ -15768,12 +18152,12 @@ router6.get("/user/state", async (req, res) => {
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
     const userId = payload.id;
     const { userPrefs, userKeys, userSkills, formattedSessions } = await txWithUser(userId, async (tx) => {
-      const [prefs] = await tx.select().from(userPreferences).where(eq10(userPreferences.userId, userId));
-      const keys = await tx.select().from(apiKeys).where(eq10(apiKeys.userId, userId));
-      const skills = await tx.select().from(customSkills).where(eq10(customSkills.userId, userId));
-      const sessionsList = await tx.select().from(sessions).where(eq10(sessions.userId, userId));
+      const [prefs] = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
+      const keys = await tx.select().from(apiKeys).where(eq11(apiKeys.userId, userId));
+      const skills = await tx.select().from(customSkills).where(eq11(customSkills.userId, userId));
+      const sessionsList = await tx.select().from(sessions).where(eq11(sessions.userId, userId));
       const ids = sessionsList.map((s) => s.id);
-      const messagesList = ids.length > 0 ? await tx.select().from(messages).where(inArray6(messages.sessionId, ids)) : [];
+      const messagesList = ids.length > 0 ? await tx.select().from(messages).where(inArray7(messages.sessionId, ids)) : [];
       const formatted = sessionsList.map((s) => ({
         ...s,
         updatedAt: s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now(),
@@ -15787,6 +18171,15 @@ router6.get("/user/state", async (req, res) => {
           videoUrl: m.videoUrl,
           attachments: m.attachments,
           rating: m.rating,
+          interactionType: m.interactionType || "UNKNOWN",
+          messageRole: m.messageRole || (m.role === "model" ? "ASSISTANT" : m.role === "user" ? "USER" : "UNKNOWN"),
+          messageKind: m.messageKind || "UNKNOWN",
+          responseCode: m.responseCode || "UNKNOWN",
+          surface: m.surface || "UNKNOWN",
+          executionId: m.executionId,
+          planId: m.planId,
+          toolCallId: m.toolCallId,
+          parentMessageId: m.parentMessageId,
           createdAt: new Date(m.createdAt).getTime()
         })).sort((a, b) => a.createdAt - b.createdAt)
       }));
@@ -15812,17 +18205,17 @@ router6.put("/user/state", async (req, res) => {
     const userId = payload.id;
     const { preferences, apiKeys: newKeys, customSkills: newSkills, sessions: newSessions } = req.body;
     return await db.transaction(async (tx) => {
-      await tx.execute(sql9`SELECT set_config('app.current_user_id', ${userId}, true)`);
+      await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
       if (preferences) {
-        const exist = await tx.select().from(userPreferences).where(eq10(userPreferences.userId, userId));
+        const exist = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
         if (exist.length > 0) {
-          await tx.update(userPreferences).set(preferences).where(eq10(userPreferences.userId, userId));
+          await tx.update(userPreferences).set(preferences).where(eq11(userPreferences.userId, userId));
         } else {
           await tx.insert(userPreferences).values({ userId, ...preferences });
         }
       }
       if (newKeys && Array.isArray(newKeys)) {
-        await tx.delete(apiKeys).where(eq10(apiKeys.userId, userId));
+        await tx.delete(apiKeys).where(eq11(apiKeys.userId, userId));
         if (newKeys.length > 0) {
           await tx.insert(apiKeys).values(newKeys.map((k) => ({
             id: k.id,
@@ -15836,7 +18229,7 @@ router6.put("/user/state", async (req, res) => {
         }
       }
       if (newSkills && Array.isArray(newSkills)) {
-        await tx.delete(customSkills).where(eq10(customSkills.userId, userId));
+        await tx.delete(customSkills).where(eq11(customSkills.userId, userId));
         if (newSkills.length > 0) {
           await tx.insert(customSkills).values(newSkills.map((s) => ({
             id: s.id,
@@ -15850,7 +18243,7 @@ router6.put("/user/state", async (req, res) => {
         }
       }
       if (newSessions && Array.isArray(newSessions)) {
-        await tx.delete(sessions).where(eq10(sessions.userId, userId));
+        await tx.delete(sessions).where(eq11(sessions.userId, userId));
         const uniqueSessionsMap = /* @__PURE__ */ new Map();
         for (const s of newSessions) {
           if (s && s.id) {
@@ -15870,9 +18263,9 @@ router6.put("/user/state", async (req, res) => {
           }).onConflictDoUpdate({
             target: sessions.id,
             set: {
-              title: sql9`excluded.title`,
-              pinned: sql9`excluded.pinned`,
-              updatedAt: sql9`excluded.updated_at`
+              title: sql10`excluded.title`,
+              pinned: sql10`excluded.pinned`,
+              updatedAt: sql10`excluded.updated_at`
             }
           });
           if (s.messages && Array.isArray(s.messages) && s.messages.length > 0) {
@@ -15883,6 +18276,18 @@ router6.put("/user/state", async (req, res) => {
               }
               seenMessageIds.add(msgId);
               const role = m.role && validRoles.has(m.role) ? m.role : "user";
+              const rawInteractionType = m.interactionType;
+              const interactionType = rawInteractionType === "AGENT" || rawInteractionType === "CHAT" ? rawInteractionType : s.workspaceId || m.executionId || m.surface === "AGENT" ? "AGENT" : "CHAT";
+              const isAgent = interactionType === "AGENT";
+              const messageRole = m.messageRole || (role === "model" ? "ASSISTANT" : role === "system" ? "SYSTEM" : "USER");
+              const messageKind = m.messageKind || (messageRole === "USER" ? "USER_INPUT" : isAgent ? "AGENT_RESPONSE" : "CHAT_RESPONSE");
+              let responseCode = m.responseCode || (messageRole === "USER" ? "USER_INPUT" : isAgent ? "AGENT_FINAL" : "CHAT_FINAL");
+              if (interactionType === "CHAT" && (responseCode === "AGENT_FINAL" || responseCode === "AGENT_ERROR" || responseCode === "AGENT_TOOL_RESULT" || responseCode === "AGENT_PLAN_UPDATE")) {
+                responseCode = responseCode === "AGENT_ERROR" ? "CHAT_ERROR" : "CHAT_FINAL";
+              } else if (interactionType === "AGENT" && (responseCode === "CHAT_FINAL" || responseCode === "CHAT_ERROR")) {
+                responseCode = responseCode === "CHAT_ERROR" ? "AGENT_ERROR" : "AGENT_FINAL";
+              }
+              const surface = m.surface || (isAgent ? "AGENT" : "CHAT");
               return {
                 id: msgId,
                 sessionId: s.id,
@@ -15893,6 +18298,15 @@ router6.put("/user/state", async (req, res) => {
                 videoUrl: m.videoUrl,
                 attachments: m.attachments || [],
                 rating: typeof m.rating === "number" ? m.rating : 0,
+                interactionType,
+                messageRole,
+                messageKind,
+                responseCode,
+                surface,
+                executionId: m.executionId || null,
+                planId: m.planId || null,
+                toolCallId: m.toolCallId || null,
+                parentMessageId: m.parentMessageId || null,
                 createdAt: m.createdAt ? new Date(m.createdAt) : /* @__PURE__ */ new Date()
               };
             });
@@ -15900,15 +18314,24 @@ router6.put("/user/state", async (req, res) => {
               await tx.insert(messages).values(msgsToInsert).onConflictDoUpdate({
                 target: messages.id,
                 set: {
-                  sessionId: sql9`excluded.session_id`,
-                  role: sql9`excluded.role`,
-                  content: sql9`excluded.content`,
-                  modelUsed: sql9`excluded.model_used`,
-                  imageUrl: sql9`excluded.image_url`,
-                  videoUrl: sql9`excluded.video_url`,
-                  attachments: sql9`excluded.attachments`,
-                  rating: sql9`excluded.rating`,
-                  createdAt: sql9`excluded.created_at`
+                  sessionId: sql10`excluded.session_id`,
+                  role: sql10`excluded.role`,
+                  content: sql10`excluded.content`,
+                  modelUsed: sql10`excluded.model_used`,
+                  imageUrl: sql10`excluded.image_url`,
+                  videoUrl: sql10`excluded.video_url`,
+                  attachments: sql10`excluded.attachments`,
+                  rating: sql10`excluded.rating`,
+                  interactionType: sql10`COALESCE(NULLIF(excluded.interaction_type, 'UNKNOWN'), messages.interaction_type, excluded.interaction_type)`,
+                  messageRole: sql10`COALESCE(NULLIF(excluded.message_role, 'UNKNOWN'), messages.message_role, excluded.message_role)`,
+                  messageKind: sql10`COALESCE(NULLIF(excluded.message_kind, 'UNKNOWN'), messages.message_kind, excluded.message_kind)`,
+                  responseCode: sql10`COALESCE(NULLIF(excluded.response_code, 'UNKNOWN'), messages.response_code, excluded.response_code)`,
+                  surface: sql10`COALESCE(NULLIF(excluded.surface, 'UNKNOWN'), messages.surface, excluded.surface)`,
+                  executionId: sql10`COALESCE(excluded.execution_id, messages.execution_id)`,
+                  planId: sql10`COALESCE(excluded.plan_id, messages.plan_id)`,
+                  toolCallId: sql10`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
+                  parentMessageId: sql10`COALESCE(excluded.parent_message_id, messages.parent_message_id)`,
+                  createdAt: sql10`excluded.created_at`
                 }
               });
             }
@@ -16424,6 +18847,7 @@ router7.post("/workspace/changeset/:id/reject", async (req, res) => {
 // src/server/controllers/AgentSessionController.ts
 init_utils();
 init_di();
+init_ConversationMessageService();
 import express8 from "express";
 import * as jose7 from "jose";
 var router8 = express8.Router();
@@ -16469,6 +18893,90 @@ router8.get("/agent/session/:id", async (req, res) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error("[AgentSessionController] Error fetching session:", message);
+    res.status(500).json({ error: message });
+  }
+});
+router8.get("/agent/session/:id/messages", async (req, res) => {
+  try {
+    const userId = await resolveUserId2(req);
+    const sessionId = req.params.id;
+    const interactionType = typeof req.query.interactionType === "string" ? req.query.interactionType : void 0;
+    const surface = typeof req.query.surface === "string" ? req.query.surface : void 0;
+    const messages5 = await di.conversationMessageService.getSessionMessages(sessionId, userId, {
+      interactionType,
+      surface
+    });
+    res.json({
+      success: true,
+      sessionId,
+      messages: messages5,
+      envelopes: messages5.map(toCanonicalEnvelope)
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("[AgentSessionController] Error fetching session messages:", message);
+    res.status(500).json({ error: message });
+  }
+});
+router8.get("/agent/session/:id/activities", async (req, res) => {
+  try {
+    const userId = await resolveUserId2(req);
+    const sessionId = req.params.id;
+    const activities = await di.agentSessionService.getSessionActivities(sessionId, userId);
+    res.json({
+      success: true,
+      sessionId,
+      activities
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("[AgentSessionController] Error fetching session activities:", message);
+    res.status(500).json({ error: message });
+  }
+});
+router8.post("/agent/session/:id/activities", async (req, res) => {
+  try {
+    const userId = await resolveUserId2(req);
+    const sessionId = req.params.id;
+    const activity = await di.agentSessionService.recordActivity(sessionId, req.body, userId);
+    res.json({
+      success: true,
+      activity
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("[AgentSessionController] Error recording activity:", message);
+    res.status(500).json({ error: message });
+  }
+});
+router8.get("/agent/session/:id/executions", async (req, res) => {
+  try {
+    const userId = await resolveUserId2(req);
+    const sessionId = req.params.id;
+    const executions = await di.agentSessionService.getSessionExecutions(sessionId, userId);
+    res.json({
+      success: true,
+      sessionId,
+      executions
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("[AgentSessionController] Error fetching session executions:", message);
+    res.status(500).json({ error: message });
+  }
+});
+router8.post("/agent/session/:id/executions", async (req, res) => {
+  try {
+    const userId = await resolveUserId2(req);
+    const sessionId = req.params.id;
+    const execution = await di.agentSessionService.recordExecution(sessionId, req.body, userId);
+    res.json({
+      success: true,
+      execution
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("[AgentSessionController] Error recording execution:", message);
     res.status(500).json({ error: message });
   }
 });

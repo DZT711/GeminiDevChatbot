@@ -62,13 +62,56 @@ export class ToolExecutionAdapter {
             capabilities: []
         };
         
-        return new BaseToolAdapter(descriptor, async (args: any) => {
+        return new BaseToolAdapter(descriptor, async (args: any, context?: any) => {
             const { code, language } = args;
             const langDisp = language || 'javascript';
+            const targetLang = (langDisp || 'javascript').toLowerCase();
+
+            const executionId = context?.executionId || (this.payload as any)?.executionId || `cmd_${Date.now()}`;
+            const sessionId = (context as any)?.sessionId || (this.payload as any)?.sessionId;
+            const wsId = context?.workspaceId || (typeof this.payload === 'string' ? this.payload : this.payload?.workspaceId);
+            const userId = (this.payload as any)?.id || 'default_user';
+            const cmdDisplay = targetLang === 'bash' || targetLang === 'sh'
+                ? code
+                : `${targetLang === 'python' || targetLang === 'py' ? 'python3' : 'node'} (${code.slice(0, 40).replace(/\n/g, ' ')})`;
+
+            const emitTerminal = (data: TerminalEventData): void => {
+                const termPayload = {
+                    ...data,
+                    command: cmdDisplay,
+                    executionId
+                };
+                try {
+                    this.sendEvent('terminal_event', termPayload);
+                } catch {
+                    // ignore
+                }
+                if (sessionId) {
+                    try {
+                        di.agentSessionService.emitSessionEvent({
+                            type: 'terminal_event',
+                            sessionId,
+                            executionId,
+                            workspaceId: wsId,
+                            timestamp: Date.now(),
+                            data: termPayload
+                        });
+                    } catch {
+                        // ignore
+                    }
+                }
+            };
+
+            emitTerminal({
+                type: 'terminal_started',
+                command: cmdDisplay,
+                executionId
+            });
+
             this.sendEvent('status', { message: `🚀 Sandbox Executing ${langDisp}...` });
             this.sendEvent('text', `\n\n\`\`\`${langDisp}\n${code}\n\`\`\`\n\n\`\`\`ansi\n`);
             
-            const targetLang = (langDisp || 'javascript').toLowerCase();
+            const startTime = Date.now();
 
             // Native execution for Python, Node/JS, and Shell
             if (targetLang === 'python' || targetLang === 'py' || targetLang === 'javascript' || targetLang === 'js' || targetLang === 'bash' || targetLang === 'sh') {
@@ -95,12 +138,29 @@ export class ToolExecutionAdapter {
                     fs.writeFileSync(scriptPath, code, 'utf-8');
 
                     const execPromise = new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
-                        exec(runCmd, { cwd: tempDir, timeout: 20000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+                        const child = exec(runCmd, { cwd: tempDir, timeout: 20000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
                             try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
                             resolve({
                                 stdout: stdout || '',
                                 stderr: stderr || (error && !stdout ? `Error: ${error.message}\n` : ''),
                                 exitCode: error ? (error.code ?? 1) : 0
+                            });
+                        });
+
+                        child.stdout?.on('data', (chunk) => {
+                            emitTerminal({
+                                type: 'terminal_output',
+                                stream: 'stdout',
+                                chunk: chunk.toString(),
+                                line: chunk.toString()
+                            });
+                        });
+                        child.stderr?.on('data', (chunk) => {
+                            emitTerminal({
+                                type: 'terminal_output',
+                                stream: 'stderr',
+                                chunk: chunk.toString(),
+                                line: chunk.toString()
                             });
                         });
                     });
@@ -112,6 +172,35 @@ export class ToolExecutionAdapter {
                     }
                     if (!fullOutput.trim()) {
                         fullOutput = 'Code executed successfully with no output.';
+                    }
+
+                    const durationMs = Date.now() - startTime;
+                    const isSuccess = res.exitCode === 0;
+
+                    emitTerminal({
+                        type: isSuccess ? 'terminal_exit' : 'terminal_error',
+                        exitCode: res.exitCode,
+                        stdout: res.stdout,
+                        stderr: res.stderr,
+                        durationMs,
+                        error: isSuccess ? undefined : (res.stderr || `Command exited with code ${res.exitCode}`)
+                    });
+
+                    if (sessionId && executionId) {
+                        di.agentSessionService.recordExecution(sessionId, {
+                            executionId,
+                            command: cmdDisplay,
+                            cwd: wsId,
+                            workspaceId: wsId,
+                            stdout: res.stdout,
+                            stderr: res.stderr,
+                            exitCode: res.exitCode,
+                            status: isSuccess ? 'success' : 'error',
+                            durationMs,
+                            startedAt: startTime,
+                            completedAt: Date.now(),
+                            timestamp: Date.now()
+                        }, userId).catch(() => {});
                     }
 
                     this.sendEvent('text', fullOutput);
@@ -720,15 +809,25 @@ export class ToolExecutionAdapter {
                 return { status: "error", error: "Missing CommandLine or command parameter" };
             }
             const wsId = workspaceId || context.workspaceId || context.workspaceRef?.id;
-            const userId = this.payload?.id || 'default_user';
             const cwd = args?.Cwd || args?.cwd;
             const timeoutMs = args?.WaitMsBeforeAsync || args?.timeoutMs || 30000;
-            const executionId = context.executionId || (context as any)?.id || (this.payload as any)?.executionId;
+            const executionId = context.executionId || (context as any)?.id || (this.payload as any)?.executionId || `cmd_${Date.now()}`;
             const sessionId = (context as any)?.sessionId || (this.payload as any)?.sessionId;
+            const userId = this.payload?.id || (context as any)?.userId || 'default_user';
 
             this.sendEvent('status', { message: `💻 Running command: ${command}` });
 
             const emitTerminal = (data: TerminalEventData): void => {
+                const termPayload = {
+                    ...data,
+                    command,
+                    executionId
+                };
+                try {
+                    this.sendEvent('terminal_event', termPayload);
+                } catch {
+                    // ignore
+                }
                 if (sessionId) {
                     try {
                         di.agentSessionService.emitSessionEvent({
@@ -737,11 +836,7 @@ export class ToolExecutionAdapter {
                             executionId,
                             workspaceId: wsId,
                             timestamp: Date.now(),
-                            data: {
-                                ...data,
-                                command,
-                                executionId
-                            }
+                            data: termPayload
                         });
                     } catch {
                         // Ignore event emission failures
@@ -887,6 +982,23 @@ export class ToolExecutionAdapter {
                         error: isSuccess ? undefined : (res.stderr || `Command exited with code ${res.exitCode}`)
                     });
 
+                    if (sessionId && executionId) {
+                        di.agentSessionService.recordExecution(sessionId, {
+                            executionId,
+                            command,
+                            cwd: cwd || wsId,
+                            workspaceId: wsId,
+                            stdout: res.stdout,
+                            stderr: res.stderr,
+                            exitCode: res.exitCode,
+                            status: (res.exitCode === 124 || res.isTimeout) ? 'timeout' : (res.exitCode === 130 || res.isAborted) ? 'aborted' : isSuccess ? 'success' : 'error',
+                            durationMs,
+                            startedAt: startTime,
+                            completedAt: Date.now(),
+                            timestamp: Date.now()
+                        }, userId).catch(() => {});
+                    }
+
                     return {
                         status: isSuccess ? "success" : "error",
                         exitCode: res.exitCode,
@@ -945,6 +1057,23 @@ export class ToolExecutionAdapter {
                     isTimeout,
                     error: isSuccess ? undefined : (res.stderr || `Command exited with code ${res.exitCode}`)
                 });
+
+                if (sessionId && executionId) {
+                    di.agentSessionService.recordExecution(sessionId, {
+                        executionId,
+                        command,
+                        cwd: cwd || wsId,
+                        workspaceId: wsId,
+                        stdout: res.stdout,
+                        stderr: res.stderr,
+                        exitCode: res.exitCode,
+                        status: isTimeout ? 'timeout' : isAborted ? 'aborted' : isSuccess ? 'success' : 'error',
+                        durationMs,
+                        startedAt: startTime,
+                        completedAt: Date.now(),
+                        timestamp: Date.now()
+                    }, userId).catch(() => {});
+                }
 
                 return {
                     status: isSuccess ? "success" : "error",

@@ -599,6 +599,8 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 const uniqueModels = Array.from(new Set(modelsToTry));
                 let responseStream: any = null;
                 let lastStreamError: any = null;
+                const candidate503Retries = new Set<string>();
+                const candidateTimeoutRetries = new Set<string>();
 
                 for (let mIdx = 0; mIdx < uniqueModels.length; mIdx++) {
                     const candidateModel = uniqueModels[mIdx];
@@ -638,7 +640,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     } catch (streamErr: any) {
                         lastStreamError = streamErr;
                         const errText = streamErr?.message || String(streamErr);
-                        const errLower = errText.toLowerCase();
+                        const causeText = streamErr?.cause?.message || String(streamErr?.cause || '');
+                        const combinedErrText = `${errText} ${causeText}`;
+                        const errLower = combinedErrText.toLowerCase();
                         const isThoughtSigError =
                             errLower.includes('thought_signature') ||
                             errLower.includes('thoughtsignature') ||
@@ -683,14 +687,29 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             }
                         }
 
+                        const isTimeoutOrNetwork =
+                            errLower.includes('fetch failed') ||
+                            errLower.includes('headers timeout') ||
+                            errLower.includes('headerstimeouterror') ||
+                            errLower.includes('connecttimeout') ||
+                            errLower.includes('timeout') ||
+                            errLower.includes('socket') ||
+                            errLower.includes('econnreset') ||
+                            errLower.includes('etimedout') ||
+                            errLower.includes('und_err') ||
+                            errLower.includes('network');
+
                         const isRecoverable = errText.includes('404') || errText.includes('503') || errText.includes('429') || 
                                               errText.includes('Not Found') || errText.includes('UNAVAILABLE') || 
                                               errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded') ||
                                               errText.includes('no longer available') || errText.includes('contents are required') ||
                                               errText.includes('Incomplete JSON segment') ||
-                                              isThoughtSigError;
+                                              isThoughtSigError ||
+                                              isTimeoutOrNetwork;
                         const nextModel = uniqueModels[mIdx + 1];
-                        const failureReason = errText.includes('404') || errText.includes('Not Found')
+                        const failureReason = isTimeoutOrNetwork
+                            ? 'Network / Headers Timeout'
+                            : errText.includes('404') || errText.includes('Not Found')
                             ? '404 Not Found'
                             : errText.includes('503') || errText.includes('UNAVAILABLE')
                             ? '503 High Demand'
@@ -700,11 +719,29 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             ? 'Thought Signature Mismatch'
                             : 'Service Error';
 
+                        const is503 = errText.includes('503') || errText.includes('UNAVAILABLE') || errText.includes('High Demand');
+                        if (is503 && !candidate503Retries.has(candidateModel)) {
+                            candidate503Retries.add(candidateModel);
+                            console.log(`[AgentRuntime] Model '${candidateModel}' encountered 503 High Demand. Retrying once after 750ms backoff...`);
+                            await new Promise((r) => setTimeout(r, 750));
+                            mIdx--; // Retry this candidate model
+                            continue;
+                        }
+
+                        if (isTimeoutOrNetwork && !candidateTimeoutRetries.has(candidateModel)) {
+                            candidateTimeoutRetries.add(candidateModel);
+                            console.log(`[AgentRuntime] Model '${candidateModel}' encountered timeout / network failure (${combinedErrText}). Retrying once after 1s backoff...`);
+                            await new Promise((r) => setTimeout(r, 1000));
+                            mIdx--; // Retry this candidate model
+                            continue;
+                        }
+
                         if (isRecoverable && nextModel) {
-                            console.warn(`[MODEL FALLBACK] Model '${candidateModel}' encountered error (${failureReason}). Cascading to fallback model '${nextModel}'...`);
+                            console.log(`[MODEL FALLBACK] Model '${candidateModel}' encountered error (${failureReason}). Cascading to fallback model '${nextModel}'...`);
+                            sendEvent('status', { message: `⚠️ Connection to '${candidateModel}' timed out or hit high demand. Cascading to fallback model '${nextModel}'...` });
                             continue;
                         } else {
-                            console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel}:`, errText);
+                            console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel}:`, combinedErrText);
                             throw streamErr;
                         }
                     }
@@ -970,16 +1007,21 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 try {
                     const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
                     const isAgent = (request.interactionType === 'AGENT') || Boolean(request.workspaceId);
+                    const targetInteractionType = (request.interactionType === 'AGENT' || request.interactionType === 'CHAT')
+                        ? request.interactionType
+                        : (isAgent ? 'AGENT' : 'CHAT');
+                    const targetResponseCode = targetInteractionType === 'AGENT' ? 'AGENT_FINAL' : 'CHAT_FINAL';
+
                     const savedMessage = await di.conversationMessageService.saveMessage({
                         id: asstMsgId,
                         sessionId: request.sessionId,
                         userId: request.userId,
                         role: 'model',
                         messageRole: 'ASSISTANT',
-                        interactionType: request.interactionType || (isAgent ? 'AGENT' : 'CHAT'),
-                        messageKind: isAgent ? 'AGENT_RESPONSE' : 'CHAT_RESPONSE',
-                        responseCode: isAgent ? 'AGENT_FINAL' : 'CHAT_FINAL',
-                        surface: request.surface || (isAgent ? 'AGENT' : 'CHAT'),
+                        interactionType: targetInteractionType,
+                        messageKind: targetInteractionType === 'AGENT' ? 'AGENT_RESPONSE' : 'CHAT_RESPONSE',
+                        responseCode: targetResponseCode,
+                        surface: request.surface || targetInteractionType,
                         content: accumulatedFinalText,
                         modelUsed: activeModel,
                         executionId: executionId,
@@ -1017,9 +1059,12 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 }
             }
             const is503 = (errStr.includes('503') || errStr.includes('UNAVAILABLE') || errStr.includes('RESOURCE_EXHAUSTED')) && !errStr.includes('No such file') && !errStr.includes('ENOENT');
+            const isTimeoutOrFetch = errStr.includes('fetch failed') || errStr.includes('HeadersTimeoutError') || errStr.includes('headers timeout') || errStr.includes('connecttimeout') || errStr.includes('timeout') || errStr.includes('ETIMEDOUT') || errStr.includes('ECONNRESET');
             let friendlyError = e.message || 'An unexpected error occurred in backend chat pipeline.';
             if (is503) {
                 friendlyError = 'AI Model cluster is currently experiencing extremely high demand. We cascaded through all fallback models but they are currently unavailable. Please try again shortly.';
+            } else if (isTimeoutOrFetch) {
+                friendlyError = 'The upstream AI model connection timed out while processing your request. Please try your request again or select another model in settings.';
             } else if (isIncompleteJson) {
                 friendlyError = 'The model streaming connection closed prematurely or encountered a network drop. Please retry your request.';
             } else if (typeof friendlyError === 'string' && friendlyError.includes('Missing Authentication header')) {
@@ -1035,16 +1080,21 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 try {
                     const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
                     const isAgent = (request.interactionType === 'AGENT') || Boolean(request.workspaceId);
+                    const targetInteractionType = (request.interactionType === 'AGENT' || request.interactionType === 'CHAT')
+                        ? request.interactionType
+                        : (isAgent ? 'AGENT' : 'CHAT');
+                    const targetResponseCode = targetInteractionType === 'AGENT' ? 'AGENT_ERROR' : 'CHAT_ERROR';
+
                     const savedError = await di.conversationMessageService.saveMessage({
                         id: asstMsgId,
                         sessionId: request.sessionId,
                         userId: request.userId,
                         role: 'model',
                         messageRole: 'ASSISTANT',
-                        interactionType: request.interactionType || (isAgent ? 'AGENT' : 'CHAT'),
+                        interactionType: targetInteractionType,
                         messageKind: 'ERROR',
-                        responseCode: isAgent ? 'AGENT_ERROR' : 'CHAT_ERROR',
-                        surface: request.surface || (isAgent ? 'AGENT' : 'CHAT'),
+                        responseCode: targetResponseCode,
+                        surface: request.surface || targetInteractionType,
                         content: friendlyError,
                         modelUsed: activeModel,
                         executionId: executionId,

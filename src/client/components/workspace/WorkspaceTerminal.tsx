@@ -304,6 +304,44 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
     }
   }, [storageKey]);
 
+  // Clear terminal execution logs when sessionId changes to a new session
+  const prevSessionIdRef = useRef<string | undefined>(sessionId);
+  useEffect(() => {
+    if (prevSessionIdRef.current && sessionId && prevSessionIdRef.current !== sessionId) {
+      setLogs([]);
+      setLiveStdout('');
+      setLiveStderr('');
+      setActiveCommand('');
+      try {
+        localStorage.removeItem(storageKey);
+      } catch {}
+    }
+    prevSessionIdRef.current = sessionId;
+  }, [sessionId, storageKey]);
+
+  // Listen for global new-session and terminal-clear events
+  useEffect(() => {
+    const handleClearTerminalLogs = () => {
+      setLogs([]);
+      setLiveStdout('');
+      setLiveStderr('');
+      setActiveCommand('');
+      try {
+        localStorage.removeItem(storageKey);
+      } catch {}
+    };
+
+    window.addEventListener('chat:new-session', handleClearTerminalLogs);
+    window.addEventListener('terminal:clear-logs', handleClearTerminalLogs);
+    window.addEventListener('workspace:new-session', handleClearTerminalLogs);
+
+    return () => {
+      window.removeEventListener('chat:new-session', handleClearTerminalLogs);
+      window.removeEventListener('terminal:clear-logs', handleClearTerminalLogs);
+      window.removeEventListener('workspace:new-session', handleClearTerminalLogs);
+    };
+  }, [storageKey]);
+
   const [currentInput, setCurrentInput] = useState<string>('');
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [activeCommand, setActiveCommand] = useState<string>('');

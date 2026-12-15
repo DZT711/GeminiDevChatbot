@@ -1,43 +1,761 @@
-# Implementation Plan
+# DevGenie — Canonical Master Implementation Plan
 
-## Milestone: Address Technical Debt (Refactor God Objects)
+**Authority Status**: **`[SINGLE CANONICAL IMPLEMENTATION AUTHORITY]`** *(Supersedes the pre-P00 44-line "Refactor God Objects" draft and historical `M07–M20` IDE-centric framing)*  
+**Current Milestone**: `P00` — Product Transition, Architecture Reviews & Master Plan Approval Gate  
+**Last Updated**: `2026-12-14`  
+**Preserved Historical Audit & Evidence Reference**: [`docs/P00_PRODUCT_TRANSITION_AUDIT.md`](./docs/P00_PRODUCT_TRANSITION_AUDIT.md)  
+**Legacy Inventory, Traceability Matrix & Backlogs**: [`docs/LEGACY_ROADMAP_RECONCILIATION.md`](./docs/LEGACY_ROADMAP_RECONCILIATION.md)
 
-### Tasks
-1. **Extract Settings State to Context**
-   - Move theme, api keys, model states out of `DevEngine.tsx` into a `SettingsProvider`.
-2. **Break Down `ChatWindow.tsx`**
-   - Extract `MessageList` component.
-   - Extract `ChatInputArea` component.
-   - Extract `ChatToolbar` component.
-3. **Split `useChatSessions.ts`**
-   - Create `useChatHistory` for CRUD operations on sessions.
-   - Create `useChatStream` for managing the active generation state.
+> **Knowledge & Evidence Classification Legend**  
+> Every claim in this plan distinguishes: **`[REQUIREMENT]`**, **`[EXISTING IMPLEMENTATION]`**, **`[PROPOSED IMPLEMENTATION]`**, **`[OPTIONAL ENHANCEMENT]`**, **`[DEFERRED RESEARCH]`**, **`[BLOCKED VERIFICATION]`**, and **`[HISTORICAL]`**.  
+> **Gate Rule**: Do **not** begin `P01` implementation until the user approves Section 25 (Architecture Approval Gate).
 
-### Dependencies
-- React Context API.
-- All existing tests and manual test plans must pass.
+---
 
-### Risks
-- Prop mapping errors during extraction could break UI elements.
-- State desync between extracted hooks (e.g., streaming state vs chat history).
+## 1. Product Vision & Product Principles (`[PROPOSED DIRECTION]`)
 
-### Estimated Complexity
-- High (due to massive file sizes and intricate state dependencies).
+DevGenie is transitioning from an IDE-centric AI Coding Workspace into a **Universal Personal Cloud AI Agent** guided by five principles (`docs/brain/pages/P00_Product_Transition_Vision.md`):
+1. **Personal-First, Public-Ready**: Deliver immediate daily-driver utility on personal BYOK/free-tier resources while enforcing multi-tenant isolation (`userId` + PostgreSQL RLS), credential security, and fail-closed sandboxing from `P01-A`.
+2. **Cloud-First, Chat-First (`ADR-P00-001`)**: `ChatWindow` becomes the primary universal interaction surface (`P03-A`); coding, terminal, filesystem, Git, and workspace tools (`WorkspaceTab`, `CodeEditor`, `WorkspaceTerminal`) become **internal agent capabilities** tucked cleanly inside a lazy-loaded Inspector Drawer (`HIDE` by default).
+3. **Model-Agnostic & Free-First with BYOK (`ADR-P00-005`)**: Preserve `0` vendor SDK coupling inside `src/agent/`; optimize tool schemas, fallbacks, and harness structure for free/smaller models while strictly honoring verified privacy/ZDR terms (*Paid/BYOK disables training where supported, never automatically equals Zero Data Retention*).
+4. **Preserve Proven Engineering (`ADR-001`..`005`)**: Evolve the verified `M01–M06` Agent Harness (`AgentRuntime`, `AgentSession`, `ExecutionPipeline`, `Planner`, `PromotionService`, `ChangeSetTypes`) rather than rewriting core abstractions.
+5. **Security, Verification & Developer Brain Isolation (`ADR-P00-002`, `ADR-P00-003`)**: Zero client secrets, zero host RCE fallbacks, untrusted model output containment, strict separation of Developer Brain (`docs/brain/` + Notion) from user Runtime Memory, and anti-fabricated-success verification (`M09` → `P02-D`/`P05`).
 
-### Files Affected
-- `src/client/pages/DevEngine.tsx`
-- `src/client/components/ChatWindow.tsx`
-- `src/client/hooks/useChatSessions.ts`
-- New context/hook files to be created.
+---
 
-### Regression Impact
-- Chat streaming (High).
-- Settings persistence (Medium).
-- Layout and styling (Low).
+## 2. Current Verified Implementation Baseline (`[VERIFIED / BLOCKED]`)
 
-### Rollback Strategy
-- Use `git` checkpointing before each major extraction. Revert to the baseline commit if `npm run build` or the manual chat regression tests fail.
+- **Repository Provenance**: **Snapshot-based** (`.git/` does not exist; `git` exits `128`; `AGENTS.md` & `GEMINI.md` absent; `tests/m06-*` referenced in `docs/releases/v6.0.md` are missing on disk).
+- **Build & Typecheck (`2026-12-14`)**: `npm run lint` (`tsc --noEmit`) **PASS** (`0` errors); `npm run build` **PASS** (`dist/index.html`, `dist/assets/*`, `dist/server.cjs`, `api/index.js`). Earlier external deployment error `"Build artifacts are empty"` remains an external CI/upload `[HYPOTHESIS]`.
+- **Bundle Baseline (`dist/assets/` on disk)**: Initial entry JS `index-BxksEMan.js` **`3,571.5 KB` raw / `1,062.7 KB` gz** (prior build `index-Dh5C2ptq.js` `4.32 MB`); initial CSS `238.8 KB` raw / `34.4 KB` gz; 60 lazy Mermaid/KaTeX JS chunks `3,280.5 KB` raw / `901.2 KB` gz; lazy fonts `1,047.6 KB`; total JS `6,852.0 KB` raw / `1,963.9 KB` gz. **Security FAIL**: redacted scan confirmed `GEMINI_API_KEY` literal (`keyLiteralCount: 1`) + `GoogleGenAI` in the client bundle.
+- **Core Purity (`[VERIFIED]`)**: `0` vendor SDK imports across `src/agent/` (`29` subdirectories).
+- **Test & Env Status (`[PARTIAL / BLOCKED]`)**:
+  - `npx tsx src/server/tests/agentActivityPersistence.test.ts`: Tests 1–6 pass via in-memory `Map`; **Test 7 FAILS at `:188`** (`DATABASE_URL` unset → `ECONNREFUSED`, `loadFromDb` returns `null`, unit/DB test assertions mixed).
+  - `node test_validate_brain.cjs`: **PASS** (all 8 Notion DB checks verified read-only via `.env` `NOTION_PAT`).
+  - **Environment flags (`Boolean only`)**: `GEMINI_API_KEY=true`, `NOTION_PAT(.env)=true`, `DATABASE_URL=false`, `E2B_API_KEY=false`, `APP_URL=false`, `JWT_SECRET=false`, `ENCRYPTION_MASTER_KEY=false`.
 
-### Validation Strategy
-- Run `npm run lint` and `npm run build` after each file creation/modification.
-- Perform the `MANUAL_TEST_PLAN.md` specifically focusing on sending messages, editing messages, and modifying settings.
+---
+
+## 3. Architecture Invariants (1–17 Non-Negotiable Rules)
+
+*(Retained verbatim from `docs/brain/pages/Architecture.md` & `P00_PRODUCT_TRANSITION_AUDIT.md`:)*
+1. **`src/agent/` vendor purity (`ADR-001`)**: Zero `@google/genai`, `openai`, Anthropic, or LangChain SDK imports inside `src/agent/`.
+2. **Planner never executes tools (`ADR-005`)**: Produces/validates/repairs `DirectedTaskGraph` only.
+3. **`AgentRuntime` is sole execution orchestrator (`ADR-003`)**: Exclusive authority over `ExecutionState` transitions.
+4. **Tool Registry never executes tools**: Discovery/metadata/schema index only.
+5. **`ExecutionPipeline` is strict tool execution boundary (`ADR-004`)**: Every tool call passes input validation, permission checks, hooks, and normalization.
+6. **`Retriever` does not generate embeddings**: Delegates to `EmbeddingProvider`.
+7. **`MemoryProvider` does not perform vector retrieval**: Working/episodic memory segregated from `VectorStore`.
+8. **`ContextBuilder` does not invoke LLMs or storage directly**.
+9. **`Reflection` is a passive telemetry observer only**.
+10. **`Learning` / `PromotionService` never bypasses evidence validation**; a single successful tool call alone cannot create durable knowledge.
+11. **Tool Discovery never executes tools**.
+12. **Execution never performs discovery**.
+13. **MCP is strictly a `ToolProvider` implementation routed through `ExecutionPipeline`**.
+14. **Checkpoints captured safely before destructive/multi-step mutations**.
+15. **Rollback feature flags (`AgentFeatureFlags`) preserved safely during transitions**.
+16. **Single authoritative `AgentSession` & `AgentRuntime` per thread (`ADR-002`)**.
+17. **Developer Brain vs. Runtime Memory Isolation (`ADR-P00-002` — `[PROPOSED / REMEDIATION IN P01-A-05]`)**: Developer Brain (`docs/brain/` + Notion) must NEVER be injected into user chat runtime prompts or receive user chat transcripts, tool logs, or reflections (`USE_NOTION_BRAIN_LEARNING=false` in runtime).
+
+---
+
+## 4. Approved & Proposed ADRs
+
+### 4.1 Verified Accepted Historical ADRs (`M01–M06`)
+- **`ADR-001` (`Accepted`)**: Provider-Agnostic Agent Core (`src/agent/`).
+- **`ADR-002` (`Accepted`)**: Shared Canonical `AgentSession` Across Surfaces.
+- **`ADR-003` (`Accepted`)**: `AgentRuntime` as Sole Execution Authority.
+- **`ADR-004` (`Accepted`)**: `ExecutionPipeline` as Strict Tool Execution Boundary.
+- **`ADR-005` (`Accepted`)**: Planning Engine Produces Directed Task Graphs Without Tool Execution.
+
+### 4.2 Proposed P00 Transition ADRs (`[PROPOSED — Pending User Approval]`)
+- **`ADR-P00-001`**: Chat-First Product Transition (demote IDE primary nav to lazy drawer in `P03-A`; keep coding/FS/Git internal).
+- **`ADR-P00-002`**: Mandatory Developer Brain Isolation (Invariant 17; preserve Dev Brain tooling strictly for developer/coding-agent use).
+- **`ADR-P00-003`**: Fail-Closed Cloud Sandbox Isolation (eliminate all host RCE/FS & Judge0 fallbacks; `E2B` is initial POC candidate behind `SandboxProvider` interface alongside alternatives like Daytona/Modal — no vendor lock-in).
+- **`ADR-P00-004`**: Supabase & Vercel Control Plane Consolidation (Express on Vercel for request-bound endpoints; Supabase Postgres + `pgvector` + Storage/`pgmq` when needed; evaluate Supabase Auth migration separately while hardening existing JWT/OAuth in `P01-A`; defer dedicated paid workers until `P04`).
+- **`ADR-P00-005`**: Model Intelligence, Free-First & Privacy Routing (unified adapters, capability probes, `usageMetadata`, verified privacy/ZDR checks where Paid/BYOK != ZDR, zero non-idempotent retries on LLM errors).
+- **`ADR-P00-006`**: Universal MCP Integration (official `@modelcontextprotocol/sdk` + `StreamableHTTPClientTransport` + OAuth PKCE per MCP capability, wired strictly via `ExecutionPipeline`).
+- **`ADR-P00-007`**: Modular Frontend Architecture, State Boundaries & `<= 400 KB` gz Entry Bundle Governance (Zustand UI state, `apiClient`, canonical `sessionId`, zero `src/server/` or `Buffer` leaks).
+- **`ADR-P00-008`**: Unified Model-to-UI Streaming Protocol (`BaseStreamEvent v1`, `rAF`/32–50ms batched reducer, transient snapshot/watermark vs durable `agent_events`, validated tool-call args before execution, zero raw hidden CoT persistence).
+- **`ADR-P00-009`**: Safe Unified Content Renderer & Design System Consolidation (typed `ContentBlock` primitives, DOMPurify, Mermaid `strict`, KaTeX `trust: false`, cross-origin sandboxed preview iframes, lazy `shiki/core` Web Worker, unified `@theme` tokens, WCAG AA).
+
+---
+
+## 5. Final Target Architecture (`[PROPOSED]`)
+
+```text
++----------------------------------------------------------------------------------+
+| Client SPA (React 19, Vite 6, Tailwind v4 — <= 400 KB gz Initial Entry)          |
+|  AppShell (Lazy Routes) -> ChatView (Primary) | InspectorDrawer (Lazy IDE)       |
+|  Unified Stream Engine (rAF Batcher) -> Typed ContentBlock Renderer (Sandboxed)  |
++-----------------------------------------+----------------------------------------+
+                                          | HTTPS (Bearer Auth / BaseStreamEvent v1 SSE)
++-----------------------------------------v----------------------------------------+
+| Express Control Plane (Vercel Serverless / Node)                                 |
+|  Auth/RBAC/RLS Middleware -> AgentSessionService -> AgentRuntime (src/agent/)    |
+|  Model Gateway (P02-A: Free/BYOK/ZDR Routing) -> ExecutionPipeline (Tools/MCP)   |
++---------------------+-------------------------------+----------------------------+
+                      | Fail-Closed Sandbox API       | txWithUser (RLS Enforced)
++---------------------v------------+   +--------------v----------------------------+
+| Isolated Cloud Sandbox Provider  |   | Supabase Control Plane & Storage          |
+|  (E2B POC / Swappable Interface) |   |  Postgres + pgvector + RLS                |
+|  Code/FS/Git/Shell/Python Docs   |   |  Sessions, Messages, agent_events,        |
+|  (+ P04 Persistent Workspace FS) |   |  execution_runs, Knowledge/Experience,    |
++----------------------------------+   |  Storage (P03-C), pgmq Workers (P04+)     |
+                                       +-------------------------------------------+
+```
+*(Developer Brain `docs/brain/` + Notion remains strictly air-gapped offline tooling — never queried or written by user runtime paths.)*
+
+---
+
+## 6. Technology Selection (`[VERIFIED CURRENT]` vs `[PROPOSED TARGET]`)
+
+*(No new npm dependencies are installed during `P00`. Time-sensitive pricing/free-tier notes remain verified as of `2026-12-14` without acting as permanent guarantees.)*
+- **Keep (`package.json`)**: React `19.0.1`, TypeScript `~5.8.2` strict, Vite `6.2.3`, Tailwind CSS `v4.1.14`, Express `4.21.2`, Drizzle ORM `0.45.2` + `pg` `8.20.0`, `@google/genai` `1.29.0` *(server-only after `P01-A-01`)*, `openai` `6.49.0` *(server-only)*, `jose` `6.2.8`, `bcryptjs` `3.0.3`, KaTeX `0.18.9` *(`trust: false`)*, Mermaid `11.14.0` *(`securityLevel: 'strict'` lazy)*, Motion `12.38.0` *(non-stream UI only)*, `react-markdown` *(memoized P01–P02)*, `vercel.json`.
+- **Phased Adoptions (Only in Justified Milestone + Pending POC)**:
+  - `P01-C`: `dompurify` (`~7 KB` gz) + `zustand` (`~1.2 KB` gz) + selective `shadcn/ui`/`Radix` copy-owned primitives; lightweight test runner via `tsx`/Vitest as needed.
+  - `P02-B`: `@modelcontextprotocol/sdk` (Streamable HTTP + OAuth client).
+  - `P02-C / P03-A / P03-B`: `react-virtuoso` *(POC gated)*, `streamdown` *(POC gated — fallback: memoized `react-markdown`)*, `shiki/core` + `createJavaScriptRegexEngine()` in **Web Worker** *(POC gated, replacing `react-syntax-highlighter`)*, `Playwright` (E2E/browser verify).
+  - `P03-C`: Python sandbox libs (`PyMuPDF`, `openpyxl`, `python-docx`, `python-pptx` inside cloud sandbox container image, not Node bundle), `@supabase/supabase-js` Storage signed URLs.
+  - **Deferred**: `TanStack Query` (`P03+` only if `apiClient` proves insufficient), `pgmq`/`pg_cron` (`P04`/`P07`), `pgvector` HNSW tuning (`P05`).
+
+---
+
+## 7. Current Implementation Inventory Summary (`[VERIFIED]`)
+
+- **Core Agent (`src/agent/`, `29` subdirs, 0 SDKs)**: `AgentRuntime`, `AgentSession`, `SurfaceContextBridge`, `ExecutionPipeline`, `ToolRegistry`, `PermissionValidator`, `InputValidator`, `ResultNormalizer`, `Planner`, `TaskGraph`, `PlanningValidator`, `LocalizedPlanRepairer`, `ReplanningEngine`, `FailureClassifier`, `PromotionService`, `RuleBasedReflection`, `RuleBasedLearningEngine`, `SimpleRetriever`, `InMemoryVectorStore`, `InMemoryMemoryProvider`, `InMemoryCheckpointStore`, `ChangeSetTypes`, `MCPToolProvider` (`MockMCPConnection` only).
+- **Server (`src/server/`)**: `ChatController` (`1,300+` LOC monolithic + Agent paths), `AuthController` (missing OAuth state/PKCE, hardcoded admin email, returns `githubToken`), `AdminController` (open SSRF `/api/proxy`, `?token=` logs), `ModelController` (unauth mutations), `WorkspaceController` (spoofable headers, unauth subroutes), `AgentSessionController` (unauth `ACAO: *` SSE), `UserController` (`PUT /user/state` wipe), `AgentSessionService`/`ConversationMessageService` (`Map` + `users.limit(1)` fallback), `ToolExecutionAdapter`/`E2BWorkspace`/`ChangeSetService` (host RCE/FS + Judge0), `AgentIntegrationService` + `ExecutionIntegrationService` (Notion Brain active in runtime), `llmService` (OpenAI adapter incomplete), `PlanExecutionService` (mocked tools, non-streaming LLM, cross-user key fallback), `DrizzleVectorStore`/`DrizzleKnowledgeStore` (partial stubs).
+- **Client (`src/client/`, `33,368` LOC / 86 files)**: `AgentPanel` (`3,529`), `useChatSessions` (`1,879`, imports server `GoalPlanningService`, `console.*` hijack, debounced `PUT /user/state`), `WorkspaceTerminal` (`1,643`), `geminiService` (`1,622`, dead `@google/genai` code), `DevEngine` (`1,416`, ~100-field `chatProps: any`), `ChatWindow` (`1,413`), `CodePreview` (SVG XSS, KaTeX `trust: true`, unsafe iframe sandbox, eager Sandpack), `ChatMessage` (unmemoized AST per token), `index.css` (duplicate `@theme` blocks), `0` client tests.
+
+---
+
+## 8. Legacy Capability Reconciliation Summary
+
+All **56 recovered items** from `M01–M20`, `TECHNICAL_DEBT.md`, `FEATURE_INVENTORY.md`, `featureCheckList.md`, pre-P00 `/IMPLEMENTATION_PLAN.md`, live Notion `Tasks`/`Experiments`/`Lessons`, and `P00/P00.1/P00.2` reviews are completely mapped in [`docs/LEGACY_ROADMAP_RECONCILIATION.md`](./docs/LEGACY_ROADMAP_RECONCILIATION.md) with **`0` silently discarded ideas**:
+- **Dispositions**: `2` `IMPLEMENTED`, `10` `PARTIAL`, `6` `KEEP`, `5` `MERGE`, `17` `EXTEND`, `4` `REWORK`, `9` `DEFER`, `1` `SUPERSEDED`, `1` `REJECT`, `1` `UNVERIFIED` (`LEG-M07M20-SUBTASKS` unavailable on disk/Notion).
+- **Key Restorations vs Earlier P00–P08 Draft**:
+  - `M09` Critic/Verifier/Self-Correction restored via **`P02-D`** (basic deterministic verification & anti-fabricated-success) + **`P05`** (Critic/Verifier & bounded repair loops).
+  - `M13` Evaluation/Observability pulled forward foundationally into **`P01–P03`** + full platform in **`P08`**.
+  - `M18` Persistent Workspace restored distinctly into **`P04`** (durable project FS/snapshots/Git surviving sandbox termination).
+  - `M17` External Agent Gateway (`External Clients -> DevGenie`) restored cleanly as tentative **`P09`** (distinct from internal Model Gateway `P02-A`).
+  - `M10` Multi-Agent, `M19` Agent OS, and `M20` Research/Fine-Tuning POCs restored as tentative **`P10`**, **`P11`**, **`P12`**.
+
+---
+
+## 9. Canonical Consolidated Roadmap (`P00–P12`) & Milestone Acceptance Gates
+
+*(Rolling-Wave Depth: `P01` is implementation-ready; `P02/P03` are workstream-level specs; `P04–P08` are gated objectives; `P09–P12` are tentative long-term platform/research horizons.)*
+
+### `P00` — Architecture, Legacy Reconciliation & Approval Gate *(Active)*
+- **User Value**: Prevents wasted rewrites, eliminates security blind spots, and preserves `M01–M06` work inside a unified plan.
+- **Deliverables**: `docs/P00_PRODUCT_TRANSITION_AUDIT.md`, `IMPLEMENTATION_PLAN.md`, `docs/LEGACY_ROADMAP_RECONCILIATION.md`, `docs/TECHNICAL_DEBT.md`, reconciled local Brain + consolidated Notion manifest.
+- **Predecessors**: None. | **Non-Goals**: Any `src/` feature/security edits, package installs, or DB mutations.
+- **Verification & Acceptance**: 22/22 completeness checks & 8/8 anti-defect checks pass; `npm run lint` & `npm run build` pass cleanly.
+- **Gate / Approval**: Explicit user sign-off on `ADR-P00-001..009`, `P01-A/B/C` scope, rejections (`LEG-USR-09`), and `P00–P12` structure.
+
+### `P01` — Engineering Foundation (`P01-A` Security, `P01-B` Reliability, `P01-C` Frontend Foundation)
+- **User Value**: Safe multi-tenant foundation — zero leaked keys, zero host RCE, zero client XSS, zero session wipes on reload, and `< 400 KB` gz fast startup.
+- **Deliverables**: `P01-A-01..06`, `P01-B-01..02`, `P01-C-01..04` (see Section 12).
+- **Predecessors**: `P00` Approval Gate.
+- **Non-Goals**: Visual redesign (`P03-A`), Streamdown/Shiki Worker swap (`P03-B`), or `pgmq` worker fleet (`P04`).
+- **Security & Perf**: Zero secrets in `dist/`, zero host `child_process`/`os.tmpdir()`, strict RLS (`txWithUser`), fail-closed CSP/DOMPurify/KaTeX/Mermaid, initial entry JS `<= 400 KB` gz.
+- **Verification & Measurable Criteria**: All `SEC-01..08`, `REL-01..02`, `FE-SEC-01..02`, `FE-STR-01`, `FE-PERF-01` pass against real test Postgres (`DATABASE_URL`); `agentActivityPersistence.test.ts` Tests 7–18 pass.
+- **Rollback**: Feature flags (`REQUIRE_DURABLE_PERSISTENCE`, `ENABLE_DB_SSE_REPLAY`, `USE_EXECUTION_TOOLS=false`); never roll back secret/XSS/RCE closures.
+
+### `P02` — Agent Intelligence, Execution, Streaming & Basic Verification (`P02-A/B/C/D`)
+- **User Value**: Reliable tool-calling free-first/BYOK models, live web search/fetch & remote MCP tools, smooth flicker-free streaming with reconnect recovery, and verified execution results.
+- **Predecessors**: `P01` Completion Gate.
+- **Deliverables**: `P02-A` (Model Gateway + Privacy/ZDR Routing + `usageMetadata` + Budgets), `P02-B` (Official MCP Client + Web Search/Fetch + Tool Permissions + Minimal Skills Registry), `P02-C` (`BaseStreamEvent v1` End-to-End Streaming Engine + Transient/Durable Replay + 8-State Cancel + `Streamdown`/`Virtuoso` POCs), `P02-D` (Basic Deterministic Result Verification — no fabricated success).
+- **Non-Goals**: Major Chat-First UI redesign (`P03-A`), autonomous cron (`P07`), multi-agent (`P10`).
+- **Acceptance**: `FE-STR-02`, `FE-STR-03`, `FE-PERF-02` (`<= 30` React commits/sec, `< 16ms` render frame), `>= 1` live remote MCP tool + web tool + OpenAI-compat tool stream E2E pass, `0` silent fake-success tool completions.
+
+### `P03` — Functional Agent MVP & Chat-First Product Experience (`P03-A/B/C`)
+- **User Value**: Daily-driver Universal Personal Cloud AI Agent in a responsive Chat-First UI with rich safe blocks, file uploads, inline approvals, and downloadable artifacts.
+- **Predecessors**: `P02` Completion Gate.
+- **Deliverables**: `P03-A` (Chat-First Shell + Lazy Inspector Drawer hiding `WorkspaceTab`/`WorkspaceTerminal` by default + WCAG AA), `P03-B` (Typed `ContentBlock` Unified Renderer + Shiki Worker + Virtualized Timeline + Isolated Artifact Preview Sandbox Origin), `P03-C` (Inline Approvals, Attachments, Python Sandbox Document/Data Processing, `Supabase Storage` Signed Artifacts, Cited Research, Chat Coding, Basic Persistent Context).
+- **Acceptance**: Playwright E2E `FE-E2E-01` passes across desktop/mobile; sandboxed HTML/SVG preview passes cross-origin XSS penetration checks; E2E cited research & file/artifact workflow passes cleanly.
+
+### `P04` — Durable Background Execution & Persistent Workspace Foundation (`M16` + `M18`)
+- **User Value**: Agent continues long-running multi-step work when browser closes/device sleeps, with durable project files, snapshots, and Git continuity across sandboxes/sessions.
+- **Predecessors**: `P03` Completion Gate.
+- **Deliverables**: Durable job queue (`pgmq` or justified equivalent), worker execution w/ leases & idempotency, persistent task checkpoint/resume, background cancellation distinct from SSE disconnect, bounded parallel DAG steps in single `AgentRuntime`, and **Persistent Workspace Layer** (durable project FS/snapshots/Git state decoupled from ephemeral sandbox compute lifecycle).
+- **Acceptance**: Kill worker & close browser mid-task → job resumes idempotently from checkpoint; terminate ephemeral sandbox → workspace files/Git diff restore intact into new sandbox.
+
+### `P05` — Advanced Cognitive Intelligence: Hybrid RAG, Memory & Critic/Verifier (`M07` + `M08` + `M09`)
+- **User Value**: Agent accurately recalls personal/project history, searches documents deeply via hybrid retrieval, learns safely from experience, and self-critiques/repairs errors before reporting completion.
+- **Predecessors**: `P04` Completion Gate.
+- **Deliverables**: Hybrid lexical + `pgvector` HNSW search + N+1 batching + reranking + incremental project indexing; Multi-tier Memory (`Personal/Project/Episodic/Semantic/Procedural`) + Memory Inbox + User Correction/Expiration UI + Governed `PromotionService` under RLS; Context compression + tokenizer accuracy (`LEG-TD-04`); **M09 Critic & Verifier Engine** (`Verify -> Critique -> Bounded Repair/Replan`).
+- **Acceptance**: Hybrid RAG beats vector-only baseline; zero cross-tenant memory/knowledge leaks; Critic catches intentional seeded failures cleanly within bounded retry cap (`<= 3` repairs).
+
+### `P06` — Managed Browser, Connectors & Safe External Integrations (`M15` + Connectors)
+- **User Value**: Secure OAuth integrations (GitHub, Google Drive, Notion, Gmail) and managed Playwright browser research when structured APIs/MCP cannot reach a site.
+- **Predecessors**: `P05` Completion Gate (or `P04` if connector scope requires only core auth/queue).
+- **Deliverables**: Encrypted OAuth connector vault, scoped external-action consent policies, isolated managed Playwright browser runner (strict API/MCP preference policy). Full OS Computer Use remains `DEFER`red until explicit `P06` isolation gate passes.
+- **Acceptance**: Connector token scoping & external-write confirmation tests pass; Playwright egress/sandbox SSRF tests pass.
+
+### `P07` — Automation & Autonomous Agents (`M16` Scheduled/Proactive)
+- **User Value**: Recurring scheduled briefings, event/webhook-triggered workflows, proactive alerts, and escalation approvals with hard spend/action guardrails.
+- **Predecessors**: `P04` + `P06`.
+- **Deliverables**: `pg_cron`/scheduler triggers, durable autonomous goals, approval escalation policies, user notification channels, hard budget/rate caps & emergency pause switch.
+- **Acceptance**: Scheduled trigger executes unattended under user budget caps; sensitive actions pause cleanly awaiting approval.
+
+### `P08` — Evaluation Platform, Small-Model Optimization & Public Readiness (`M13` + Public Scale)
+- **User Value**: Verified production reliability, multi-tenant quota fairness, billing readiness if enabled, and boosted task reliability on free/small models.
+- **Predecessors**: `P05` + `P07` (foundational evals run continuously from `P01`).
+- **Deliverables**: Automated model/tool/retrieval/planning/agent golden benchmark suite, regression dashboards, small-model harness optimization, per-user quotas/rate limiting, billing hooks if desired, load & multi-tenant verification.
+- **Acceptance**: Multi-tenant load test passes with zero cross-tenant leaks; golden benchmark meets target pass thresholds before public onboarding.
+
+### `P09–P12` — Tentative Long-Term Platform & Research Milestones *(Do NOT Over-Engineer Now)*
+- **`P09` — External Agent Gateway & API Platform (`M17`)**: Distinct `External Clients -> DevGenie` APIs (OpenAI-compat Chat/Responses, Native Session/Task/Stream/Tool/Memory/Artifact APIs, scoped developer API keys, Kilo/Cline/Roo/Claude Code adapters, external MCP endpoints). *Gate: `P08` quotas & stable contracts.*
+- **`P10` — Advanced Multi-Agent Intelligence (`M10`)**: Specialist agents (Planner/Executor/Verifier), supervisor delegation, shared TaskGraphs/context, scoped agent memory, conflict resolution — reusing single authoritative `AgentRuntime` & permission boundaries. *Gate: `P08` single-runtime benchmarks.*
+- **`P11` — Agent OS & Platform Ecosystem (`M19`)**: Unified lifecycle across runtime, gateways, skills marketplace, persistent workspaces, user-defined profiles, and reusable workflows. *Gate: `P09` + `P10` stability.*
+- **`P12` — Advanced AI Research & Technology Integration (`M20`)**: Controlled POC experiments (`RES-06..08`: GraphRAG, test-time compute optimization, narrow module-specific fine-tuning/distillation ONLY if memory/retrieval/verification/eval datasets prove positive ROI). *Gate: Strict measurable benchmark lift.*
+
+---
+
+## 10. Milestone Dependency Graph (`[ACYCLIC DAG]`)
+
+```text
+P00 (Audit & Approval Gate)
+ ├──> P01-A (Security & Provenance) ──> P01-B (DB Reliability & Replay/Cancel)
+ │         │                                 │
+ │         └───────> P01-C (FE XSS & Modular Foundation) <───┘
+ │                                 │
+ │                         [P01 Completion Gate]
+ │                                 │
+ ├──> P02-A (Model Gateway) ───┬──> P02-B (MCP / Web / Skills) ──> P02-D (Basic Verification)
+ │                             └──> P02-C (Unified Streaming Engine) ─────────┘
+ │                                                                            │
+ │                                                                    [P02 Completion Gate]
+ │                                                                            │
+ └──> P03-A (Chat-First UI) + P03-B (Content Renderer) ──> P03-C (Agent MVP & Artifacts)
+                                                                              │
+                                                                      [P03 Completion Gate]
+                                                                              │
+                                                           P04 (Durable Queue + Persistent Workspace)
+                                                                              │
+                                                 ┌────────────────────────────┴──────────────────────────┐
+                                                 v                                                       v
+                                     P05 (Hybrid RAG, Memory & Critic/Verifier)             P06 (Browser & OAuth Connectors)
+                                                 │                                                       │
+                                                 └────────────────────────────┬──────────────────────────┘
+                                                                              v
+                                                                 P07 (Automation & Autonomous Workflows)
+                                                                              │
+                                                                              v
+                                                                 P08 (Eval Platform & Public Readiness)
+                                                                              │
+                                          ┌───────────────────────────────────┼───────────────────────────────────┐
+                                          v                                   v                                   v
+                            P09 (External Agent Gateway)       P10 (Multi-Agent Intelligence)      P12 (AI Research / Fine-Tuning POC)
+                                          └───────────────────┬───────────────┘
+                                                              v
+                                                 P11 (Agent OS & Platform Ecosystem)
+```
+
+---
+
+## 11. Implementation Sequence (`P01` Strict Order)
+
+1. **Immediate Containment *(Deployment Hygiene — Owner Action Before Code Changes)***: Rotate exposed `GEMINI_API_KEY` if ever built publicly; lock `/api/proxy`, `/api/execute`, `/api/workspace/*`; disable `USE_NOTION_BRAIN_LEARNING` in web deploy env.
+2. **Critical `P01-A` Source Remediation**: `P01-A-01` (bundle secrets) → `P01-A-02` (fail-closed sandbox & host RCE removal) → `P01-A-05` (Developer Brain runtime isolation) → `P01-A-06` (config/dotenv/skill/`tests/` provenance review) & **`P01-C-01`** (immediate FE SVG/Mermaid/KaTeX/iframe XSS fix).
+3. **Authentication, Ownership & Security Contracts**: `P01-A-03` (JWT/RBAC/OAuth/SSRF) → `P01-A-04` (BYOK isolation, AES-256-GCM, tenant RLS migration `drizzle/0004`).
+4. **Coordinated `P01-B` / `P01-C` Foundation**: `P01-B-01` + `P01-B-02` (DB sessions/events/cancel/checkpoints) coordinated cleanly with `P01-C-02` (`apiClient` + unified SSE), `P01-C-03` (modular boundaries + tokens), `P01-C-04` (`<= 400 KB` gz lazy splits + perf instrumentation).
+5. **Integration Verification**: Run full security + DB + frontend suites against real test `DATABASE_URL` (`SEC-01..08`, `REL-01..02`, `FE-SEC-01..02`, `FE-STR-01`, `FE-PERF-01`).
+6. **`P01` Completion Gate**: Zero critical vulns open; test DB integration suite green; bundle `<= 400 KB` gz.
+7. **`P02` Implementation Planning Confirmation**: Confirm `P02-A/B/C/D` adapter & streaming contracts before coding `P02`.
+
+---
+
+## 12. Detailed `P01-A`, `P01-B`, and `P01-C` Task Plans (`[PROPOSED — IMPLEMENTATION-READY]`)
+
+### 12.1 Strict Non-Overlapping Ownership Matrix Across `P01-A / P01-B / P01-C`
+
+| Shared Boundary | Authoritative Owner | Coordinated Collaborator(s) | Forbidden Duplicate Work |
+|---|---|---|---|
+| **Client XSS / Sanitization / Preview Sandbox** | **`P01-A`** *(security policy)* + **`P01-C-01`** *(React/DOMPurify/Mermaid/KaTeX implementation)* | None | Do NOT fix XSS again in `P03-B`; `P03-B` builds atop `P01-C-01` wrappers. |
+| **SSE Auth Hygiene (`?token=` removal)** | **`P01-A-03`** *(rejects URL tokens server-side & adds ticket/header auth)* | **`P01-C-02`** *(removes `?token=` from `agentSessionService.ts` / `useChatSessions.ts`)* | Do NOT build separate custom auth fetchers per view. |
+| **Session & Event Persistence vs Stream UI** | **`P01-B-01 / P01-B-02`** *(DB schema, `execution_runs`, `agent_events`, `after_seq`/watermark API)* | **`P01-C-02 / P01-C-03`** *(single frontend `sseTransport` + canonical `sessionId`)* | Frontend must NEVER create secondary `PUT /user/state` session overwrite loops. |
+| **Client Build Secrets & Env Boundaries** | **`P01-A-01`** *(removes Vite `define` + client `@google/genai`)* + **`P01-A-06`** *(reviews `VITE_*`, `dotenv/config`, `vercel.json`)* | **`P01-C-04`** *(verifies `dist/` entry size & chunks)* | Zero direct `GoogleGenAI` or secret literals in `src/client/`. |
+
+---
+
+### 12.2 `P01-A`: Security Remediation & Configuration Provenance (6 Tasks)
+
+#### Task `P01-A-01`: Client-Side Secret Removal & Build Sanitization
+1. **Stable Task ID**: `P01-A-01`
+2. **Objective**: Eliminate `GEMINI_API_KEY` and `@google/genai` SDK exposure from the browser Vite bundle.
+3. **Problem Statement**: Browser bundle literally embeds `GEMINI_API_KEY` (`len=46`) and client retains `GoogleGenAI` instantiation + dead SDK code.
+4. **Source Evidence**: `vite.config.ts:10-12`, `src/client/services/geminiService.ts:6, 290-398, 496, 641-1623`, `src/client/pages/DevEngine.tsx:99`, redacted `dist/` scan (`keyLiteralCount: 1`).
+5. **Existing Reusable Modules**: Server `/api/chat` proxy (`ChatController.ts`), server `LLMService.getClient()`.
+6. **Proposed Changes**: Delete `define: { 'process.env.GEMINI_API_KEY': ... }` in `vite.config.ts`; add authenticated `POST /api/keys/validate` server endpoint; update Settings key validation to call `/api/keys/validate`; delete `@google/genai` imports and unreachable lines `641-1623` in `geminiService.ts` and `ThinkingLevel` SDK import in `DevEngine.tsx` (move pure types to shared types).
+7. **Affected Files**: `vite.config.ts`, `src/client/services/geminiService.ts`, `src/client/pages/DevEngine.tsx`, `src/server/controllers/UserController.ts` (or `ModelController.ts`), shared type definitions.
+8. **Dependencies**: None (`P00` approval gate).
+9. **Security Implications**: Closes critical API key leakage; requires owner key rotation if ever deployed publicly.
+10. **Database Impact**: None.
+11. **Migration Considerations**: Zero breaking change to BYOK Settings UI (preserves validation UX cleanly via server endpoint).
+12. **Feature Flags**: None (mandatory unconditional security remediation).
+13. **Rollback Strategy**: Temporarily disable `/api/keys/validate` if buggy; never restore Vite `define` secret injection.
+14. **Required Test Environments**: Local Vite + Node build.
+15. **Unit Tests**: Mock key validation route test (`POST /api/keys/validate` invalid/valid key handling).
+16. **Integration Tests**: Express auth + key validation endpoint check.
+17. **Regression Tests**: **`SEC-01`** — build with sentinel `GEMINI_API_KEY=SENTINEL_TEST_KEY`; fail build/CI if sentinel or `GoogleGenAI` appears in `dist/assets/*.js` or `.map`.
+18. **Acceptance Criteria**: `0` matches of `GEMINI_API_KEY` sentinel or `@google/genai` in `dist/assets/*.js`; Settings key check succeeds via `/api/keys/validate`.
+19. **Definition of Done**: `npm run lint`, `npm run build`, and `SEC-01` pass; rotation advisory acknowledged.
+20. **Relative Complexity**: Low.
+21. **Blockers**: `P00` Approval Gate.
+22. **Explicit Non-Goals**: Multi-provider router expansion (`P02-A`) or deleting non-SDK chat UI (`P03-A`).
+
+#### Task `P01-A-02`: Fail-Closed Cloud Sandbox Execution & Host FS Isolation
+1. **Stable Task ID**: `P01-A-02`
+2. **Objective**: Eliminate all host OS command execution, host filesystem reads/writes, and unconsented `ce.judge0.com` redirects in favor of strict fail-closed cloud sandboxing behind an abstract interface.
+3. **Problem Statement**: Current code executes host `os.tmpdir()`, `child_process.exec`, `spawn('bash')`, host `fs.*`, and public `https://ce.judge0.com/submissions` whenever `E2B_API_KEY` is absent or local workspace paths are passed.
+4. **Source Evidence**: `ToolExecutionAdapter.ts:14-17, 117-297, 386-910+`, `E2BWorkspace.ts:161-200, 596-936`, `ChangeSetService.ts:286-302, 419-435, 556-578`, `ChatController.ts:103-135, 797-835`.
+5. **Existing Reusable Modules**: `WorkspaceProvider` (`src/agent/workspace/`), `ExecutionPipeline`, `PermissionValidator`, `ResultNormalizer`.
+6. **Proposed Changes**: Delete all host `child_process`, `os.tmpdir()`, `isLocalPath()`, and host `fs.*` fallback paths in `ToolExecutionAdapter`, `E2BWorkspace`, and `ChangeSetService`; disable silent `ce.judge0.com` submissions; extract/ensure clean `SandboxProvider` interface (E2B as initial POC provider); validate `workspaceId` strictly against `/^[a-zA-Z0-9_-]{1,64}$/`; return controlled structured `SANDBOX_UNAVAILABLE` error when sandbox key is missing or create fails.
+7. **Affected Files**: `ToolExecutionAdapter.ts`, `E2BWorkspace.ts`, `E2BWorkspaceProvider.ts`, `ChangeSetService.ts`, `ChatController.ts`, `src/agent/workspace/`.
+8. **Dependencies**: None for fail-closed source hardening (`E2B_API_KEY` required only for live E2B POC smoke verification `RES-04`).
+9. **Security Implications**: Eliminates Remote Code Execution (RCE), server secret reading, and arbitrary third-party code exfiltration.
+10. **Database Impact**: None directly (durable ChangeSets move to DB in `P01-B-01`).
+11. **Migration Considerations**: Local dev environments running workspace code/terminal tools will fail closed cleanly with instructions unless `E2B_API_KEY` (or explicit isolated sandbox provider) is configured.
+12. **Feature Flags**: `USE_EXECUTION_TOOLS` (emergency global kill-switch) & `SANDBOX_PROVIDER` selector; fail-closed safety is NEVER toggleable off.
+13. **Rollback Strategy**: Toggle `USE_EXECUTION_TOOLS=false` to freeze execution tools if provider regresses; never restore host `child_process` or Judge0.
+14. **Required Test Environments**: Local Node mocks (`SEC-02`); `E2B_API_KEY` optional for live sandbox POC check.
+15. **Unit Tests**: Workspace ID validation regex tests, `SandboxProvider` error normalization tests.
+16. **Integration Tests**: Live E2B POC smoke test (`RES-04`, non-blocking if `E2B_API_KEY` unset locally).
+17. **Regression Tests**: **`SEC-02`** — invoke `execute_code`, `run_command`, `view_file`, `edit_file`, and `ChangeSetService.applyChangeSet` with `/etc/passwd`, `./package.json`, unset `E2B_API_KEY`, and failing `Sandbox.create()` → assert structured error & `0` host `child_process` or `fs` invocations via spies.
+18. **Acceptance Criteria**: `0` reachable host `child_process`, `os.tmpdir()`, host `fs.*`, or unconsented `judge0.com` network calls across server tool/chat controllers.
+19. **Definition of Done**: `npm run lint`, `npm run build`, and `SEC-02` pass; controlled UI error confirmed when `E2B_API_KEY` unset.
+20. **Relative Complexity**: High.
+21. **Blockers**: Live E2B POC check blocked locally until `E2B_API_KEY` configured (does not block `P01-A-02` unit/negative completion).
+22. **Explicit Non-Goals**: Durable project FS snapshots across terminated sandboxes (`P04` Persistent Workspace), Daytona/Modal production adapters (`P02+`).
+
+#### Task `P01-A-03`: Authentication, RBAC, OAuth State/PKCE & SSRF Protection
+1. **Stable Task ID**: `P01-A-03`
+2. **Objective**: Enforce centralized JWT authentication, strict role/ownership checks, OAuth CSRF/origin security, and SSRF protection across all backend routes.
+3. **Problem Statement**: Spoofable `x-workspace-user-id`/`x-session-user-id` & `default_user` fallbacks, unauthenticated `/api/models/*` mutations & `/workspace/*` routes, unauthed SSE with `ACAO: *`, open SSRF `/api/proxy`, `?token=` query auth, missing OAuth `state`, wildcard `postMessage('*', ...)`, raw `githubToken` returned on `/auth/me`, and hardcoded admin email auto-promotion.
+4. **Source Evidence**: `AdminController.ts:17-56, 69-134`, `AuthController.ts:25, 56, 100, 150, 166, 174-501`, `ModelController.ts:192-269`, `WorkspaceController.ts:14-32, 509-606`, `AgentSessionController.ts:10-38, 344-378`, `KnowledgeController.ts:347+`, `SettingsModal.tsx:28`, `KnowledgeView.tsx:155`.
+5. **Existing Reusable Modules**: `jose` JWT verification, `users.role`, `AuthController` password & OAuth handlers (`ADR-P00-004` keeps existing auth instead of bundled Supabase Auth migration).
+6. **Proposed Changes**:
+   - Create centralized `src/server/middleware/auth.ts` (`requireAuth`, `requireAdmin`) failing closed if `JWT_SECRET` is unset in non-test production mode; purge `resolveUserId()` header-spoof & `default_user` bypasses.
+   - Remove or restrict `POST /api/proxy` (`requireAdmin` + HTTPS allowlist + private/loopback/link-local/`169.254.169.254` DNS/IP block + `redirect: 'manual'`); remove `?token=` auth on `/admin/logs`.
+   - Protect `/api/models/*` mutating routes (`requireAuth` + `requireAdmin`) and all `/workspace/*` & SSE `/api/agent/session/:id/events` routes (auth + ownership + strict `APP_URL` CORS).
+   - Add signed HMAC OAuth `state` + PKCE (`S256`) in `AuthController`; lock `postMessage` `targetOrigin` to verified `APP_URL`; omit raw `githubToken` from `/auth/me`; delete hardcoded `'nguyensihuynsh711@gmail.com'` RBAC checks across server & client.
+7. **Affected Files**: New `src/server/middleware/auth.ts`, `AdminController.ts`, `AuthController.ts`, `ModelController.ts`, `WorkspaceController.ts`, `AgentSessionController.ts`, `KnowledgeController.ts`, `SettingsModal.tsx`, `KnowledgeView.tsx`.
+8. **Dependencies**: Coordinates with `P01-C-02` for frontend SSE Bearer header / single-use ticket support.
+9. **Security Implications**: Closes authentication bypass, privilege escalation, SSRF metadata theft, and OAuth token interception.
+10. **Database Impact**: Optional one-time SQL admin role seed replacing hardcoded email.
+11. **Migration Considerations**: Any legacy frontend call without Bearer token or sending raw `?token=` fails cleanly with `401` (coordinated with `P01-C-02`).
+12. **Feature Flags**: None (hard security enforcement).
+13. **Rollback Strategy**: Route-level `403` maintenance disable on regression; never re-enable header spoofing, `*` `postMessage`, or open proxy.
+14. **Required Test Environments**: Local Express HTTP test harness.
+15. **Unit Tests**: JWT validation, SSRF IP/CIDR/redirect validator tests, OAuth `state`/PKCE tests.
+16. **Integration Tests**: Express route RBAC & OAuth callback flows.
+17. **Regression Tests**: **`SEC-03`**, **`SEC-04`**, **`SEC-05`**, **`SEC-06`** (`401`/`403` unauth/non-admin/cross-tenant spoofed header, `169.254.169.254`/`127.0.0.1`/302-redirect SSRF rejected, forged OAuth state rejected, `/auth/me` omits `githubToken`).
+18. **Acceptance Criteria**: 100% protected endpoints require verified JWT + ownership/RBAC; `0` hardcoded admin emails; `/api/proxy` locked; OAuth enforces `state` + PKCE + exact origin.
+19. **Definition of Done**: `SEC-03`..`SEC-06`, `npm run lint`, and `npm run build` pass.
+20. **Relative Complexity**: High.
+21. **Blockers**: Production deploy requires `JWT_SECRET` & `APP_URL` set.
+22. **Explicit Non-Goals**: Replacing JWT/OAuth with Supabase Auth (`DEF-05` deferred evaluation).
+
+#### Task `P01-A-04`: Credential Isolation, AES-256-GCM Encryption & Tenant RLS Ownership
+1. **Stable Task ID**: `P01-A-04`
+2. **Objective**: Eliminate cross-tenant API key substitution, weak CBC crypto, `users.limit(1)` session hijacks, and missing RLS ownership policies.
+3. **Problem Statement**: `utils.ts` and `PlanExecutionService.ts` fall back across Admin and other users' DB keys (`resolveFallbackGoogleApiKey` + `'default'`); `encryption.ts` uses CBC with `JWT_SECRET`/dev literal and returns plaintext on decrypt failure; `AgentSessionService` & `ConversationMessageService` assign fallback records to `users.limit(1)`; `ChatController` rating lacks ownership; `schema.ts` omits `userId`/RLS on `experience_records` and uses `using: true` on `knowledge_*`.
+4. **Source Evidence**: `utils.ts:54-107, 181`, `PlanExecutionService.ts:161, 211`, `encryption.ts:3-54`, `AgentSessionService.ts:133, 361-370, 1025-1051`, `ConversationMessageService.ts:438-458`, `ChatController.ts:1254-1280`, `schema.ts:129-227`.
+5. **Existing Reusable Modules**: `txWithUser` (`utils.ts`), Drizzle `pgPolicy`, `drizzle/` SQL migration pipeline.
+6. **Proposed Changes**:
+   - Remove cross-user & Admin key lookups (`resolveFallbackGoogleApiKey`, `'default'`) from `utils.ts` and `PlanExecutionService.ts`; strictly isolate User BYOK (`WHERE userId = caller`) vs explicit governed App Shared Key fallback.
+   - Upgrade `encryption.ts` to authenticated **AES-256-GCM** (`gcm1::` prefix) backed by required `ENCRYPTION_MASTER_KEY`; fail closed by throwing on decrypt errors; support bounded legacy `enc::` re-encryption migration helper.
+   - Remove all `select().from(users).limit(1)` fallbacks in `AgentSessionService` & `ConversationMessageService`; scope `findSessionByWorkspace` and `PUT /messages/:id/rating` to authenticated `userId`.
+   - Author SQL migration `drizzle/0004_tenant_rls_isolation.sql` adding `experience_records.user_id` + RLS (`api_keys`, `custom_skills`, `user_preferences`, `experience_records`, `messages` `UPDATE`), and tightening `knowledge_nodes`/`knowledge_proposals` (`userId` ownership or explicit `is_public` flag).
+7. **Affected Files**: `utils.ts`, `PlanExecutionService.ts`, `encryption.ts`, `AgentSessionService.ts`, `ConversationMessageService.ts`, `ChatController.ts`, `DurableExperienceStore.ts`, `schema.ts`, new `drizzle/0004_tenant_rls_isolation.sql`.
+8. **Dependencies**: `P01-A-03` (verified caller `userId`), `DATABASE_URL` test DB for live RLS verification.
+9. **Security Implications**: Prevents cross-user credential theft, silent wrong-tenant DB attachment, and ciphertext tampering.
+10. **Database Impact**: Schema change (`experience_records.user_id`, optional `knowledge_nodes.user_id`/`is_public`) + Postgres RLS policies.
+11. **Migration Considerations**: Backfill existing dev rows safely or require `user_id` owner mapping; legacy `enc::` rows prompt re-entry or auto-upgrade on read when legacy secret explicitly provided.
+12. **Feature Flags**: None.
+13. **Rollback Strategy**: Forward-fix migration + pre-migration SQL snapshot backup.
+14. **Required Test Environments**: Local Node crypto unit harness + dedicated Test PostgreSQL (`DATABASE_URL`).
+15. **Unit Tests**: AES-256-GCM round-trip, tamper/corrupt ciphertext throws, User A never gets User B/Admin keys.
+16. **Integration Tests**: Live `txWithUser` RLS verification across 2 test users (`User A` queries `0` rows of `User B`).
+17. **Regression Tests**: **`SEC-07`** (cross-user key isolation, invalid ciphertext failure, multi-tenant RLS checks).
+18. **Acceptance Criteria**: `0` cross-tenant key/session/memory/knowledge queries; authenticated GCM encryption active.
+19. **Definition of Done**: Migration `0004` applies cleanly on test Postgres; `SEC-07`, `npm run lint`, and `npm run build` pass.
+20. **Relative Complexity**: High.
+21. **Blockers**: Live SQL/RLS test execution blocked locally until `DATABASE_URL` test instance is configured.
+22. **Explicit Non-Goals**: Per-user token billing/quotas (`P02-A` / `P08`).
+
+#### Task `P01-A-05`: Developer Brain Isolation (Invariant 17 Enforcement)
+1. **Stable Task ID**: `P01-A-05`
+2. **Objective**: Strictly isolate Notion & `docs/brain/` Developer Brain from end-user chat prompts, tool runs, and learning promotions (resolving Notion Brain governance tasks cleanly).
+3. **Problem Statement**: `USE_NOTION_BRAIN_LEARNING = true` currently injects Notion Developer Brain records into user chat prompts (`AgentIntegrationService.ts:314-321`) and pushes user tool/plan learning/rejections to `NotionBrainDestination` (`ExecutionIntegrationService.ts:43-49`).
+4. **Source Evidence**: `AgentFeatureFlags.ts:10`, `AgentIntegrationService.ts:314-321`, `ExecutionIntegrationService.ts:43-49, 196-207, 276-295`, `BrainIntegrationBridge.ts`, `NotionBrainDestination.ts`, Notion governance tasks (`3f7fb68a...a08b` & `...1b0d`).
+5. **Existing Reusable Modules**: `DurableBrainDestination` interface (`src/agent/promotion/`), `NotionBrainService` (kept strictly for offline developer CLI tools).
+6. **Proposed Changes**: Set `USE_NOTION_BRAIN_LEARNING: false` default; add explicit runtime guard blocking `BrainIntegrationBridge` & `NotionBrainDestination` from user-facing HTTP/SSE/agent execution contexts regardless of `NOTION_PAT` env presence; route user runtime learning promotions to per-user Postgres/noop runtime sink (`P05` expands governed user memory). Preserve `test_*brain*.cjs` & Notion Brain CLI scripts strictly under explicit `DEV_BRAIN_CLI` context.
+7. **Affected Files**: `AgentFeatureFlags.ts`, `AgentIntegrationService.ts`, `ExecutionIntegrationService.ts`, `BrainIntegrationBridge.ts`, `NotionBrainDestination.ts`.
+8. **Dependencies**: None.
+9. **Security Implications**: Eliminates user-prompt cross-contamination with internal engineering architecture and stops user PII/chat runs from leaking into developer Notion DBs.
+10. **Database Impact**: None.
+11. **Migration Considerations**: Developer Brain CLI scripts (`test_validate_brain.cjs`) continue functioning independently.
+12. **Feature Flags**: Runtime Brain bridge disabled unconditionally in user web runtime; `DEV_BRAIN_CLI` explicit opt-in for dev tooling only.
+13. **Rollback Strategy**: Keep runtime Notion hooks permanently severed.
+14. **Required Test Environments**: Local Node test harness with mock `NOTION_PAT`.
+15. **Unit Tests**: Assert runtime fails/skips Notion Brain injection even if env sets `NOTION_PAT` + `USE_NOTION_BRAIN_LEARNING`.
+16. **Integration Tests**: Full `AgentIntegrationService` + `ExecutionIntegrationService` turn assertion.
+17. **Regression Tests**: **`SEC-08`** — mock `NOTION_PAT` & run chat/plan execution → assert `0` calls to Notion API (`readContextForTask`, `writeCandidateLearning`, `recordAuditLog`) and `0` Brain strings in system prompt.
+18. **Acceptance Criteria**: Complete Invariant 17 isolation in runtime + verified `test_validate_brain.cjs` passing.
+19. **Definition of Done**: `SEC-08` & `test_validate_brain.cjs` pass; clears preconditions to update both open Notion Brain Governance Tasks once executed.
+20. **Relative Complexity**: Low.
+21. **Blockers**: `P00` Approval Gate.
+22. **Explicit Non-Goals**: User Runtime Memory UI (`P03-C` / `P05`) or Notion MCP user connector (`P06`).
+
+#### Task `P01-A-06`: Configuration, Env Boundaries, Skill Scope & Repo Provenance Review *(Section 7.2 Mandatory Task)*
+1. **Stable Task ID**: `P01-A-06`
+2. **Objective**: Audit and formalize environment loading (`dotenv/config`), Vite/Vercel build provenance, skill installation boundaries, `.gitignore` rules, and missing historical test provenance before `P01` merges.
+3. **Problem Statement**: Post-audit edits added `import 'dotenv/config'` to `server.ts:1`, `serverless.ts:1`, and `NotionBrainProvider.ts:1` and installed `vercel-labs/skills@find-skills` (adding `/.claude/` & `/agent/` to `.gitignore`); meanwhile `.git/` and `tests/m06-*` are absent, and an earlier deploy failed with `"Build artifacts are empty"`.
+4. **Source Evidence**: `src/server/server.ts:1`, `src/server/serverless.ts:1`, `src/server/services/brain/NotionBrainProvider.ts:1`, `.gitignore:11-32`, `skills-lock.json`, `vercel.json`, `package.json`, `docs/P00_PRODUCT_TRANSITION_AUDIT.md Sec 1-2`.
+5. **Existing Reusable Modules**: `.env.example`, `vercel.json`, `NotionBrainProvider.ts`.
+6. **Proposed Changes**:
+   - **Evaluate `dotenv/config` additions (retain/correct vs remove)**: Retain in local Node entrypoint (`server.ts`) and dev CLI (`NotionBrainProvider.ts`), verify/make safe no-op in `serverless.ts` (Vercel injects env vars directly without `.env` file), and add startup server env schema validator failing fast in `production` on missing required secrets (`JWT_SECRET`, `ENCRYPTION_MASTER_KEY`, `DATABASE_URL`).
+   - Verify Vite `envPrefix` strictness (`VITE_*` public-only; zero server secrets accessible to client).
+   - Audit `.agents/skills/find-skills`, `.claude/skills/`, `agent/skills/`, `skills-lock.json`, and `.gitignore` to ensure developer-only skill artifacts never deploy inside Vercel serverless bundles (`vercel.json` `includeFiles`) and `.env.example` documents all required server vars cleanly.
+   - Verify `npm run build` (`dist/` + `api/index.js`) & `vercel.json` `outputDirectory: "dist"` behavior against Vercel CLI/local build check to prevent recurring `"Build artifacts are empty"` failures, and establish canonical Git repo / CI provenance baseline (recording `tests/m06-*` absence cleanly).
+7. **Affected Files**: `src/server/server.ts`, `src/server/serverless.ts`, `src/server/services/brain/NotionBrainProvider.ts`, `.env.example`, `.gitignore`, `vercel.json`, new `src/server/config/env.ts` validator.
+8. **Dependencies**: Coordinates with `P01-A-01` & `P01-A-03`.
+9. **Security Implications**: Prevents missing-secret insecure defaults in production and guards Vercel function bundles against leaking dev tooling or `.env` files.
+10. **Database Impact**: None.
+11. **Migration Considerations**: Ensure `.env.example` lists every new required var (`ENCRYPTION_MASTER_KEY`, `DATABASE_URL`, `E2B_API_KEY`, `APP_URL`, `JWT_SECRET`).
+12. **Feature Flags**: None.
+13. **Rollback Strategy**: Keep startup env warnings in explicit `NODE_ENV=development` mode; enforce hard errors in `production`.
+14. **Required Test Environments**: Local Node + Vite build + mocked `NODE_ENV=production` boot test.
+15. **Unit Tests**: Env validator tests (`NODE_ENV=production` missing `JWT_SECRET`/`ENCRYPTION_MASTER_KEY` throws immediately).
+16. **Integration Tests**: Verify `serverless.ts` imports cleanly without `.env` file present on disk; verify `dist/` non-empty build outputs.
+17. **Regression Tests**: Assert `dist/` and `api/index.js` contain `0` `.env`, `.claude/`, or `NOTION_PAT` artifacts; verify `npm run build` produces non-empty `dist/index.html` & `dist/assets/`.
+18. **Acceptance Criteria**: Every post-audit change cleanly reviewed/decided (retained/corrected/removed); production env validation fails closed; `.env.example` and `vercel.json` verified.
+19. **Definition of Done**: Env validation unit tests + build artifact verification pass; provenance checklist updated.
+20. **Relative Complexity**: Low–Medium.
+21. **Blockers**: Vercel production CI logs needed only if external platform upload step still fails outside local build.
+22. **Explicit Non-Goals**: Rebuilding git history from non-existent `.git` metadata.
+
+---
+
+### 12.3 `P01-B`: Reliability & Persistence Foundation (2 Tasks)
+
+#### Task `P01-B-01`: Durable Canonical Sessions, Messages, Activities, Executions & ChangeSets
+1. **Stable Task ID**: `P01-B-01`
+2. **Objective**: Replace serverless-unsafe in-memory authoritative `Map`s and destructive `PUT /user/state` wipes with durable PostgreSQL persistence.
+3. **Problem Statement**: `AgentSessionService` falls back to heap `Map` / silent `null`; `UserController.ts:136` deletes & reinserts all user sessions wiping messages & `AgentSession` metadata; `ChangeSetService` & `activeExecutions` lack DB tables; `DurableExperienceStore` silently returns fake success IDs on DB failure; `agentActivityPersistence.test.ts` Test 7 fails without DB.
+4. **Source Evidence**: `AgentSessionService.ts:36, 941-1097`, `ConversationMessageService.ts:123, 284-382`, `UserController.ts:134-164`, `ChangeSetService.ts:36-41`, `AgentIntegrationService.ts:145`, `DurableExperienceStore.ts:31-39`, `agentActivityPersistence.test.ts:183-193`.
+5. **Existing Reusable Modules**: `AgentSession`, `sessions` & `messages` tables, `ConversationMessageService.saveMessage` upsert logic.
+6. **Proposed Changes**:
+   - Remove silent in-memory production fallback in `AgentSessionService`/`ConversationMessageService` (`fail explicitly` when DB unreachable; unit tests use explicit injected mock repo).
+   - Replace destructive `delete(sessions)` in `UserController.ts:136` with scoped idempotent upserts preserving `workspaceId`, `executionId`, `goalId`, `planId`, `activeModel`, `status`, `metadata`.
+   - Add Postgres tables (`execution_runs`, `change_sets`) with `userId` + RLS so executions and diffs survive cold starts/restarts.
+   - Fix `DurableExperienceStore` silent error return and separate `agentActivityPersistence.test.ts` into clean unit tests (mock repo) vs DB integration tests (Tests 7–18).
+7. **Affected Files**: `AgentSessionService.ts`, `ConversationMessageService.ts`, `UserController.ts`, `ChangeSetService.ts`, `AgentIntegrationService.ts`, `DurableExperienceStore.ts`, `schema.ts`, `drizzle/0004_*.sql`, `agentActivityPersistence.test.ts`.
+8. **Dependencies**: `P01-A-04` (ownership & RLS), `DATABASE_URL` test PostgreSQL.
+9. **Security Implications**: Eliminates cross-tenant leakage during session persistence & preserves message/execution audit integrity.
+10. **Database Impact**: New `execution_runs` & `change_sets` tables + RLS policies.
+11. **Migration Considerations**: Additive migration; existing `sessions`/`messages` rows preserved intact.
+12. **Feature Flags**: `REQUIRE_DURABLE_PERSISTENCE` (`true` in production; injected repository for isolated unit tests).
+13. **Rollback Strategy**: Additive tables remain backward compatible; preserve `UserController` upsert fix permanently.
+14. **Required Test Environments**: Dedicated Test PostgreSQL (`DATABASE_URL`) + Node unit mocks.
+15. **Unit Tests**: Injected-repo unit tests (`AgentSession`, `UserController` upsert logic).
+16. **Integration Tests**: `agentActivityPersistence.test.ts` Tests 7–18 against real PostgreSQL.
+17. **Regression Tests**: **`REL-01`** — multi-instance reload of session/activities/executions/changesets + concurrent `PUT /user/state` verifying 0 dropped messages or metadata.
+18. **Acceptance Criteria**: Cross-instance `loadSession()` restores full session, messages, execution status, and changesets from DB; Tests 7–18 pass.
+19. **Definition of Done**: `REL-01`, `npm run lint`, & `npm run build` pass against real Postgres.
+20. **Relative Complexity**: High.
+21. **Blockers**: `DATABASE_URL` unset in local workspace (blocks integration test execution until configured).
+22. **Explicit Non-Goals**: `pgmq` asynchronous background worker queue (`P04`).
+
+#### Task `P01-B-02`: Safe SSE Reconnect, Cross-Instance Cancellation, Minimal Checkpoints & Resource Bounds
+1. **Stable Task ID**: `P01-B-02`
+2. **Objective**: Guarantee safe SSE reconnect recovery, cross-instance server cancellation, minimal crash checkpoints, and bounded execution/memory limits.
+3. **Problem Statement**: SSE events live only in process-local `EventEmitter` with no sequence cursor; `stopExecution` checks heap `activeExecutions` only; `reflectionLogs`/`learningLogs` grow unbounded; loops/payloads/timeouts lack hard limits; unhandled errors hang streams.
+4. **Source Evidence**: `AgentSessionService.ts:37, 420-460, 529-549`, `AgentIntegrationService.ts:150-202, 571`, `ExecutionIntegrationService.ts:36-37`, `AgentSessionController.ts:344-378`.
+5. **Existing Reusable Modules**: `CheckpointStore`, `Restore`, `AgentSession` stable IDs, `AgentSessionService.cancelSession()`.
+6. **Proposed Changes**:
+   - Add append-only `agent_events (id, session_id, execution_id, seq, type, durability, payload, created_at)` with RLS for **durable lifecycle/tool/terminal events** (`after_seq` / `Last-Event-ID` replay), plus **canonical message snapshot + sequence watermark** contract (`Sec 7.3` — do *not* claim unpersisted token deltas reconstruct via `after_seq` alone; checkpoint accumulated assistant text snapshot with watermark `snapshotSeq` so reconnect hydrates snapshot + replays durable `seq > snapshotSeq`).
+   - Implement durable cross-instance cancellation (`execution_runs.cancel_requested` checked inside `AgentIntegrationService` loop & `PlanExecutionService` step boundaries), explicitly separating browser SSE close/tab-switch from explicit `POST .../cancel` (`Sec 7.4`).
+   - Persist minimal `execution_checkpoints` using `CheckpointStore`/`Restore` before multi-step/destructive actions; enforce `maxToolLoops <= 10`, request timeout ceiling matching Vercel Fluid Compute, stdout byte caps, bounded/removed `static reflectionLogs/learningLogs` (`TECHNICAL_DEBT #1, #2`), and structured SSE error/terminal frames.
+7. **Affected Files**: `AgentSessionService.ts`, `AgentSessionController.ts`, `AgentIntegrationService.ts`, `ExecutionIntegrationService.ts`, `PlanExecutionService.ts`, `schema.ts`, `drizzle/0004_*.sql`, new DB checkpoint/event store adapters.
+8. **Dependencies**: `P01-B-01`, `P01-A-03`, `DATABASE_URL`.
+9. **Security Implications**: Prevents infinite cost/token loops, memory DoS leaks, and cross-session event leaks during reconnect.
+10. **Database Impact**: `agent_events` & `execution_checkpoints` tables (with retention/TTL cleanup index).
+11. **Migration Considerations**: Additive tables; initial `P01-C` SSE transport consumes canonical `session.status`, `text.delta`, `error`, `cancelled`, `done`, & snapshot watermark cleanly.
+12. **Feature Flags**: `ENABLE_DB_SSE_REPLAY` rollout toggle.
+13. **Rollback Strategy**: Toggle replay off to use pure snapshot hydration while keeping DB `cancel_requested` guard active.
+14. **Required Test Environments**: Test PostgreSQL (`DATABASE_URL`) + Express SSE integration harness.
+15. **Unit Tests**: Watermark/snapshot reconciliation unit tests, tool-loop cap tests, bounded ring-buffer tests.
+16. **Integration Tests**: Cross-instance cancel (Instance B flags `cancel_requested` while Instance A executes → aborts within 1 step).
+17. **Regression Tests**: **`REL-02`** — disconnect SSE mid-stream, reconnect with `after_seq` → snapshot + missed durable events delivered once with `0` duplicates; closing SSE without `/cancel` leaves server status uncancelled until terminal state.
+18. **Acceptance Criteria**: `100%` reconnect deduplication, cross-instance cancel works, static unbounded arrays removed, structured SSE error closure on failure.
+19. **Definition of Done**: `REL-02`, `npm run lint`, & `npm run build` pass against test DB.
+20. **Relative Complexity**: High.
+21. **Blockers**: `DATABASE_URL` test instance required for DB replay/cancel verification.
+22. **Explicit Non-Goals**: Full `BaseStreamEvent v1` tool-arg delta streaming & provider adapters (`P02-C`), background worker execution after HTTP response ends (`P04`).
+
+---
+
+### 12.4 `P01-C`: Frontend Engineering Foundation — Zero Large UI Redesign (4 Tasks)
+
+#### Task `P01-C-01`: Immediate Frontend XSS Containment *(Coordinated `P01-A` Security Task)*
+1. **Stable Task ID**: `P01-C-01`
+2. **Objective**: Remediate confirmed client-side XSS vectors in untrusted SVG, Mermaid, KaTeX, and iframe preview rendering immediately during `P01` (never deferred to `P03`).
+3. **Problem Statement**: `CodePreview.tsx` injects raw model `<svg>` via `dangerouslySetInnerHTML`, writes unconfigured Mermaid SVG via `innerHTML` without `securityLevel: 'strict'`, sets KaTeX `{ trust: true }`, and renders iframes with `allow-same-origin allow-scripts`.
+4. **Source Evidence**: `CodePreview.tsx:25, 138, 242, 262, 297`, `P00.2 Sec 13.4`.
+5. **Existing Reusable Modules**: `CodePreview.tsx`, `ChatMessage.tsx`, `mathUtils.ts`.
+6. **Proposed Changes**: Adopt `dompurify` (`~7 KB` gz) to sanitize any rendered SVG/HTML fragments (stripping scripts, event handlers, foreignObjects/unsafe URIs); enforce `mermaid.initialize({ securityLevel: 'strict', ... })` + DOMPurify post-render; set KaTeX `{ trust: false, strict: 'warn' }` globally across `CodePreview` & `ChatMessage`; remove `allow-same-origin` from untrusted HTML/SVG sandbox iframes (`sandbox="allow-scripts"` opaque origin only).
+7. **Affected Files**: `CodePreview.tsx`, `ChatMessage.tsx`, `src/client/utils/sanitize.ts` (new), `package.json` (`dompurify` + `@types/dompurify` upon P01 execution).
+8. **Dependencies**: Coordinates strictly with `P01-A` (`Sec 7.1` & `7.7`); `P00` approval needed before installing `dompurify`.
+9. **Security Implications**: Closes critical stored/reflected XSS via model output in trusted app origin.
+10. **Database Impact**: None.
+11. **Migration Considerations**: Valid SVG/math/Mermaid diagrams continue rendering normally; malicious `<script>`/`onload=`/`javascript:` links are stripped or sandboxed.
+12. **Feature Flags**: None (mandatory security fix).
+13. **Rollback Strategy**: Render raw source text fallback instead of HTML/SVG if sanitizer flags unexpected syntax; never restore `trust: true` or unsanitized `dangerouslySetInnerHTML`.
+14. **Required Test Environments**: Node DOM/jsdom unit harness (and `Playwright` once added or headless browser test).
+15. **Unit Tests**: `sanitize.ts` negative payload suite (SVG `onload`, `<script>`, `javascript:` links, Mermaid click injection).
+16. **Integration Tests**: Component render verification of `CodePreview` & `ChatMessage`.
+17. **Regression Tests**: **`FE-SEC-01`** — render `<svg onload="window.__xss=1"><script>window.__xss=2</script></svg>`, malicious Mermaid `javascript:` links, and `\href{javascript:...}` KaTeX → `__xss` never executes.
+18. **Acceptance Criteria**: `0` unguarded `dangerouslySetInnerHTML` in `src/client/`, Mermaid `securityLevel: 'strict'`, KaTeX `trust: false`, zero `allow-same-origin allow-scripts` on untrusted previews.
+19. **Definition of Done**: `FE-SEC-01`, `npm run lint`, & `npm run build` pass.
+20. **Relative Complexity**: Medium.
+21. **Blockers**: `P00` approval gate (for adding `dompurify`).
+22. **Explicit Non-Goals**: Full `ContentBlock` visual redesign (`P03-B`).
+
+#### Task `P01-C-02`: Centralized `apiClient`, Auth Hygiene & Unified SSE Ingestion Boundary
+1. **Stable Task ID**: `P01-C-02`
+2. **Objective**: Eliminate all raw `fetch()` bypasses, server imports in client code, `?token=` SSE URL leaks, and 6+ fragmented SSE parsers.
+3. **Problem Statement**: `useChatSessions.ts:13` imports server `GoalPlanningService`; 10+ client files bypass `apiClient`; 6 stream consumers duplicate fragile `\n\n` splitting (`O(N²)` string copying, broken multi-byte UTF-8 chunks) and leak JWTs via `?token=` in `EventSource` URLs.
+4. **Source Evidence**: `useChatSessions.ts:13, 1637`, `geminiService.ts:525-633, 1141-1251`, `agentSessionService.ts:356-410`, `workspaceService.ts:261-310, 378-399`, `OpenAICompatibleProvider.ts`, `OllamaProvider.ts`, `NvidiaProvider.ts`.
+5. **Existing Reusable Modules**: `src/client/services/apiClient.ts`, `P01-B-02` `after_seq`/snapshot endpoint, `P01-A-03` auth middleware.
+6. **Proposed Changes**:
+   - Remove `src/server/` imports from `useChatSessions.ts`, `WorkspaceTab.tsx`, `AgentPanel.tsx` (extract pure shared DTOs to `src/shared/`).
+   - Route every HTTP call (`DevEngine`, `Login`, `SettingsModal`, `CodePreview`, `AgentPanel`, `githubService`) through centralized `apiClient` with shared Bearer auth header, `401` handling, and typed errors.
+   - Replace direct-from-browser provider stream loops (`OpenAICompatibleProvider`, `OllamaProvider`, `NvidiaProvider` per `LEG-USR-09`) cleanly with `/api/chat` proxy routing.
+   - Build single `src/client/services/sseTransport.ts` (`fetch` + `ReadableStream` + `TextDecoder({ stream: true })` + CRLF/multi-line `data:` parser + `AbortController` + `Last-Event-ID`/`after_seq`) eliminating all `?token=` URL parameters (`FE-SEC-02`) and explicitly isolating UI stream abort/session-switch from server job cancellation (`Sec 7.4`).
+7. **Affected Files**: `apiClient.ts`, new `sseTransport.ts`, new `src/shared/types/*`, `useChatSessions.ts`, `geminiService.ts`, `agentSessionService.ts`, `workspaceService.ts`, `DevEngine.tsx`, `SettingsModal.tsx`, `AgentPanel.tsx`, `WorkspaceTab.tsx`, `providers/*`.
+8. **Dependencies**: Coordinates directly with `P01-A-03` & `P01-B-02`.
+9. **Security Implications**: Removes JWTs from server access/browser logs (`?token=`), blocks client-side browser credential calls, enforces clean server/client build isolation.
+10. **Database Impact**: None.
+11. **Migration Considerations**: Existing chat/workspace/admin views keep identical UX while sharing one transport.
+12. **Feature Flags**: None.
+13. **Rollback Strategy**: Keep existing endpoint routes until `sseTransport` integration tests pass cleanly.
+14. **Required Test Environments**: Node / browser-like `ReadableStream` unit harness + Express SSE test.
+15. **Unit Tests**: `sseTransport` parser tests (CRLF `\r\n\r\n`, split UTF-8 surrogate pairs, partial JSON lines, abort cleanup).
+16. **Integration Tests**: Live authenticated SSE stream + session switch + explicit cancel call vs closing stream (`Sec 7.4`).
+17. **Regression Tests**: **`FE-SEC-02`** (`0` `?token=` URLs) & **`FE-STR-01`** (`0` `U+FFFD` corruption or dropped frames across fragmented UTF-8/CRLF streams).
+18. **Acceptance Criteria**: `0` `src/server/` imports in `src/client/`, `0` `?token=` query URLs, `1` authoritative SSE transport.
+19. **Definition of Done**: `FE-SEC-02`, `FE-STR-01`, `npm run lint`, & `npm run build` pass.
+20. **Relative Complexity**: High.
+21. **Blockers**: Coordinates with `P01-A-03` & `P01-B-02` backend routes.
+22. **Explicit Non-Goals**: `rAF` 32ms batcher & full `BaseStreamEvent v1` tool-arg delta engine (`P02-C`).
+
+#### Task `P01-C-03`: Modular Boundaries, Canonical Session Identity, State Separation & Design Tokens
+1. **Stable Task ID**: `P01-C-03`
+2. **Objective**: Untangle oversized client state (`DevEngine`, `useChatSessions`, `AgentPanel`), enforce single canonical `sessionId`, eliminate destructive `PUT /user/state` streaming collisions, add section error boundaries, and unify CSS design tokens.
+3. **Problem Statement**: `DevEngine.tsx:1245` passes ~100 untyped `props: any`; `ChatProvider` & `useChatSessions.ts:1770` fire `PUT /api/user/state` every 300ms during token streaming; `console.*` is globally monkey-patched; 9 `window.dispatchEvent` globals scatter state (incl. fragile `terminal:clear-logs`); `index.css` defines duplicate conflicting `@theme` blocks; single root `ErrorBoundary` risks whole-app crashes.
+4. **Source Evidence**: `DevEngine.tsx:1245-1308`, `ChatWindow.tsx:20`, `Sidebar.tsx:9`, `useChatSessions.ts:1654-1827`, `ChatProvider.tsx:57-68`, `src/client/index.css:3-47`, `main.tsx:62`.
+5. **Existing Reusable Modules**: `AuthProvider`, `SettingsProvider`, `ChatProvider`, `AgentSession` canonical `sessionId`.
+6. **Proposed Changes**:
+   - Split state cleanly: UI store (`zustand` slice for modal/drawer/composer draft — adopted strictly for clean selector ownership, NOT claimed as magic rerender cure without profiling), canonical `AgentSession` identity (`sessionId` synced across Chat & Workspace without `sessionStorage` drift), server state via `apiClient` hooks.
+   - Replace ~100-field `chatProps: any` with strict TypeScript props (`no any`); fix `ChatMessage.tsx:119, 252, 327` bugs (`activeRemarkPlugins` wiring, operator precedence, `useMemo` deps) & wrap completed `ChatMessage` in `React.memo`.
+   - Delete `PUT /api/user/state` streaming debounce loop (`useChatSessions.ts:1770`) — messages persist cleanly via message/session endpoints (`P01-B-01`); delete global `console.*` monkey-patch; replace fragile `window.dispatchEvent` channels (incl. `terminal:clear-logs` on new session `LEG-USR-06`) with deterministic canonical `sessionId` state subscriptions & cleanup on unmount.
+   - Add section-level `ErrorBoundary` around Chat, Workspace Inspector, Terminal, and Settings; merge duplicate `@theme` blocks in `src/client/index.css` (`--color-accent-blue`, font tokens) + establish baseline mobile/desktop responsive grid without changing visual aesthetics.
+7. **Affected Files**: `DevEngine.tsx`, `ChatWindow.tsx`, `ChatMessage.tsx`, `Sidebar.tsx`, `useChatSessions.ts`, `ChatProvider.tsx`, `WorkspaceTerminal.tsx`, `AgentPanel.tsx`, `src/client/index.css`, `src/client/stores/*` (new), `src/client/components/SectionErrorBoundary.tsx` (new).
+8. **Dependencies**: `P01-B-01`, `P01-C-02` (`P00` approval for `zustand`).
+9. **Security Implications**: Eliminates global `console.*` capture of sensitive tokens/errors and removes cross-surface state race conditions.
+10. **Database Impact**: None (reduces redundant DB writes by killing 300ms `PUT /user/state` storm).
+11. **Migration Considerations**: Preserves current user-facing layout (`Zero large UI redesign in P01`); fixes `terminal` reset on new session cleanly (`LEG-USR-06`).
+12. **Feature Flags**: None.
+13. **Rollback Strategy**: Incremental extraction per slice (`Settings`/`UI` → `Chat` → `Inspector`), keeping each `npm run build` green.
+14. **Required Test Environments**: Node/RTL unit + jsdom harness.
+15. **Unit Tests**: Canonical `sessionId` switch resets terminal slice & aborts prior subscriptions cleanly; `SectionErrorBoundary` isolates thrown child component without unmounting shell.
+16. **Integration Tests**: Multi-message stream test confirming `0` `PUT /api/user/state` calls during token streaming.
+17. **Regression Tests**: `MANUAL_TEST_PLAN.md` Sections 1–7 + new-session terminal clear verification.
+18. **Acceptance Criteria**: `0` `props: any` bags on `ChatWindow`/`Sidebar`/`DevEngine`, `0` `console.*` overrides, `0` `PUT /user/state` calls per token, `1` canonical `@theme` block, section `ErrorBoundary`s active.
+19. **Definition of Done**: Client unit tests, `npm run lint` (`0` errors, `no any`), & `npm run build` pass.
+20. **Relative Complexity**: High.
+21. **Blockers**: Coordinates with `P01-B-01` session upsert endpoints.
+22. **Explicit Non-Goals**: Visual Chat-First layout redesign (`P03-A`), `Streamdown`/`Shiki` swap (`P03-B`).
+
+#### Task `P01-C-04`: Lazy Loading, Startup Bundle Budget (`<= 400 KB` gz) & Baseline Perf Telemetry
+1. **Stable Task ID**: `P01-C-04`
+2. **Objective**: Reduce initial Chat entry JavaScript from `1,062.7 KB` gz (`3,571.5 KB` raw) to **`<= 400 KB` gzipped** (including transitive startup chunks!) and instrument real runtime TTI/TTFT/CPU/memory metrics.
+3. **Problem Statement**: Zero route/feature splitting pulls Sandpack, `react-syntax-highlighter`, `@google/genai`, `jszip`, and 8 Workspace/Admin views into eager initial load; `main.tsx` injects synchronous `Buffer`/`global` polyfills; runtime TTFT/FPS/TTI are currently unmeasured.
+4. **Source Evidence**: `App.tsx:1-5`, `DevEngine.tsx:1-101`, `CodePreview.tsx:4, 12`, `main.tsx:9-58`, `dist/assets/` inventory (`P00.2 Sec 13.5`).
+5. **Existing Reusable Modules**: Vite 6 dynamic `import()` chunking + `React.lazy` / `Suspense`.
+6. **Proposed Changes**:
+   - Split `WorkspaceTab`, `Sandpack`, `CodePreview`, `PlanningPlaygroundView`, `AdminDebugView`, `TransparencyDashboard`, `KeysView`, `KnowledgeView`, `SettingsModal`, & `jszip` behind `React.lazy` + clean non-blocking suspense fallbacks (deleting blocking startup `WorkspaceLoadingSkeleton` on default chat route).
+   - Remove synchronous `window.global`/`Buffer` polyfills from `main.tsx:9-58` (refactor `jszip`/binary helpers cleanly to standard Web `Uint8Array`/`TextEncoder` or lazy-only polyfill if strictly needed inside lazy chunk).
+   - Implement build verification script measuring **total JavaScript & CSS transferred to render interactive default Chat route** (entry chunk + ALL statically imported/transitive chunks — enforcing Section 7.5 anti-cheat rule!) against the `<= 400 KB` gz measurable target.
+   - Instrument client telemetry hooks measuring **TTI**, **Time-to-First-Visible-Content**, **streaming commit latency**, **heap usage**, and long-conversation DOM node count (`Sec 7.5`) locally without external telemetry bloat.
+7. **Affected Files**: `App.tsx`, `DevEngine.tsx`, `main.tsx`, `CodePreview.tsx`, `vite.config.ts`, new `scripts/verify-bundle-budget.mjs`, new `src/client/utils/perfMetrics.ts`.
+8. **Dependencies**: `P01-A-01` (removes `@google/genai` from client), `P01-C-03` (modular boundaries).
+9. **Security Implications**: Smaller initial attack surface; legacy Sandpack/IDE code not even fetched on Chat-only load.
+10. **Database Impact**: None.
+11. **Migration Considerations**: Opening Workspace/Settings/Playground loads lazy chunk on demand cleanly; preloading on hover optional enhancement.
+12. **Feature Flags**: None.
+13. **Rollback Strategy**: Adjust lazy suspense fallback cleanly; never re-bundle Sandpack or `@google/genai` into initial entry.
+14. **Required Test Environments**: Local Vite production build (`npm run build`) + Node build analyzer + browser devtools/headless check.
+15. **Unit Tests**: Build-script test verifying transitive startup JS computation from `dist/index.html` + `dist/.vite/manifest.json` (`rollupOptions` manifest enabled if helpful).
+16. **Integration Tests**: Load default `/chat` route & lazy `/workspace` route checking chunks download only on demand.
+17. **Regression Tests**: **`FE-PERF-01`** — parse `dist/index.html` script/modulepreload graph → total initial startup JS `<= 400 KB` gz; `0` bytes of `@codesandbox/sandpack-react`, `mermaid`, `@google/genai`, or `jszip` loaded on initial Chat view.
+18. **Acceptance Criteria**: Initial transitive Chat JS `<= 400 KB` gz (or documented measured gap if `react-syntax-highlighter` awaits `P03-B` Shiki swap, with lazy grammar loading keeping initial JS `<= 400 KB`); startup TTI & TTFT baselines recorded.
+19. **Definition of Done**: `FE-PERF-01`, `npm run lint`, & `npm run build` pass cleanly.
+20. **Relative Complexity**: Medium.
+21. **Blockers**: `P01-A-01` & `P01-C-03`.
+22. **Explicit Non-Goals**: Replacing `react-syntax-highlighter` with `shiki/core` Web Worker (`P03-B`), `React Virtuoso` rollout (`P02-C`/`P03-A`).
+
+---
+
+## 13. `P02` & `P03` Workstream Specifications (`[PROPOSED]`)
+
+### 13.1 `P02`: Agent Intelligence, Universal Tools, Streaming & Basic Verification
+- **`P02-A` — Model Gateway & Resource Intelligence (`ADR-P00-005`)**:
+  - Repair & unify `llmService.ts` (`OpenAI`/`OpenRouter`/Gemini) so every adapter supports streaming, native + OpenAI-compatible function calling, `usageMetadata` logging (`Rule #6`), and finish reasons.
+  - Introduce dynamic capability-aware Model Registry (never assuming tool-call/vision/JSON support solely from model ID), free-first + BYOK preference routing, **verified privacy/ZDR routing** (`Paid/BYOK != ZDR`), request/user token budgets, and safe controlled fallback (strictly forbidding blind retries of non-idempotent external actions). Address `LEG-TD-04` token window budgeting.
+- **`P02-B` — Universal Tools, Official MCP & Minimal Skills (`ADR-P00-006`)**:
+  - Install `@modelcontextprotocol/sdk` and replace `MockMCPConnection` with real `StreamableHTTPClientTransport` + OAuth PKCE (`ADR-P00-006`), mounted strictly inside `ExecutionPipeline` (Invariant 13).
+  - Implement real `web_search` & `web_fetch` (with `P01-A-03` SSRF IP/CIDR guard!) replacing mocked search in `PlanExecutionService`; deliver >= 1 verified remote MCP server E2E; establish minimal Skills Registry with progressive metadata loading.
+- **`P02-C` — Advanced Unified Streaming Engine (`ADR-P00-008`, Review Corrections `7.3` & `7.4`)**:
+  - **Single Authoritative Path**: Provider Stream Adapters → `AgentRuntime` → Event Persistence (`agent_events`) → SSE Transport → Frontend Stream Multiplexer → `rAF`/32–50ms Batched Reducer → Content Renderers. Zero second event bus!
+  - **Protocol (`BaseStreamEvent v1`)**: `schemaVersion: '1.0'`, `eventId`, `seq`, `sessionId`, `executionId`, `turnId`, `messageId`, `correlationId`, `timestamp`, `durability: 'transient' | 'durable'`, `type`, `payload`.
+  - **Transient vs. Durable Replay Semantics (`Sec 7.3` Fix)**:
+    - *Transient events (`message.text.delta`, `reasoning.summary.delta`, `tool_call.args_delta`, `structured_output.delta`)* are **NOT** written row-by-row to Postgres. Instead, the server periodically checkpoints canonical `messages.content` + `snapshotSeq` watermark. On reconnect, server hydrates canonical `messages` at `snapshotSeq` and replays only durable `agent_events` (`message.started/completed`, `tool_call.ready`, `tool_result`, `activity.summary`, `plan.updated`, `terminal.output` bounded chunks, `artifact.*`, `approval.*`, `usage.reported`, `error`, `cancelled`, `done`) with `seq > snapshotSeq`, reconciling displayed text without claiming `after_seq` alone reconstructs unpersisted token rows.
+  - **8-State Cancellation & Lifecycle Matrix (`Sec 7.4` Fix)**:
+    1. *Close browser stream / tab / disconnect network*: Aborts client `ReadableStream`; **does NOT cancel** server execution.
+    2. *Switch conversation*: Aborts old SSE viewer, freezes/isolates UI buffer by `sessionId`, drops late stale frames.
+    3. *Cancel model inference (`AbortController`)* vs *Cancel agent execution (`POST /api/agent/execution/:id/cancel` setting `execution_runs.cancel_requested`)* vs *Cancel queued job (`P04`)* vs *Interrupt sandbox command (`sandbox.kill`/SIGINT)* vs *Normal completion* — each has explicit state transitions (`RUNNING -> CANCELLING -> CANCELLED | COMPLETED | FAILED`) and durable terminal event.
+  - **Safety**: NEVER execute tools on incomplete/unvalidated `tool_call.args_delta` JSON (`FE-STR-03`); NEVER store or emit raw hidden chain-of-thought (`provider-supported safe reasoning summaries` only); bounded ring buffers for terminal/activity; `React Virtuoso` & `Streamdown` gated by POC (`RES-01`, `RES-03`).
+- **`P02-D` — Basic Result Verification & Execution Quality (`M09` Restoration)**:
+  - Replace mocked `compile_applet`/`lint_applet` in `PlanExecutionService` with real sandboxed deterministic validators; verify tool outputs, exit codes, schema invariants, and artifact existence before marking tasks `COMPLETED` — eliminating fabricated success prior to `P03-C` MVP.
+
+### 13.2 `P03`: Functional Agent MVP & Chat-First Product Experience
+- **`P03-A` — Major Chat-First UI/UX Upgrade (`ADR-P00-001`)**:
+  - Transform `AppShell` so `ChatWindow` is the primary canvas; relegate `WorkspaceTab`, `CodeEditor`, and `WorkspaceTerminal` to a lazy-loaded Inspector Drawer (`HIDE` by default, auto-openable on code/file inspection); implement responsive mobile/desktop breakpoints & full WCAG AA keyboard/focus/`aria-live="polite"` support; gate `React Virtuoso` on `RES-03` POC + `Playwright` smoke verification (`FE-E2E-01`).
+- **`P03-B` — Unified Content Renderer (`ADR-P00-009`, Review Corrections `7.6` & `7.7`)**:
+  - Typed `ContentBlock` union (`markdown`, `code`, `math`, `table`, `chart`, `mermaid`, `image`, `tool_call`, `tool_result`, `approval`, `activity`, `terminal`, `task_progress`, `artifact`, `doc_preview`, `interactive_widget`).
+  - **Strict Untrusted Content Policy (`Sec 7.7`)**: Treat 100% of model output as untrusted; enforce DOMPurify + safe URL link allowlist (`http:`/`https:`/`mailto:`, block `javascript:`/`data:text/html`) + KaTeX `trust: false` + Mermaid `securityLevel: 'strict'`; run any interactive HTML/SVG/widget preview strictly inside an opaque cross-origin sandboxed `<iframe>` (`sandbox="allow-scripts"`, NO `allow-same-origin`, strict CSP `default-src 'none'; script-src 'unsafe-inline'`, credential-isolated, schemas/rate-limited `postMessage` bridge, resource time/memory limits).
+  - **POC-Gated Performance Upgrades (`Sec 7.6`)**: Evaluate `Streamdown` (`RES-01`) vs memoized `react-markdown`, and swap `react-syntax-highlighter` with lazy `shiki/core` Web Worker (`RES-02`) upon passing `< 16ms` render budget.
+- **`P03-C` — Functional Agent MVP & Artifacts**:
+  - End-to-end daily-driver workflows: inline collapsible tool cards & interactive approval prompts, file/repo attachments, Python isolated sandbox document/data processing (`PyMuPDF`, `openpyxl`, `python-docx`, `python-pptx` in cloud sandbox), artifact generation/preview/signed-URL download (`Supabase Storage`), cited web/MCP research, chat coding assistance, and basic persistent user/project context.
+
+---
+
+## 14. `P04+` Milestone Objectives & Acceptance Gates
+
+*(Full rolling-wave gate specs for `P04–P12` are summarized in Section 9 above and traced to legacy items in `docs/LEGACY_ROADMAP_RECONCILIATION.md`.)*
+- **`P04` (Durable Jobs + Persistent Workspace)**: Must cleanly decouple ephemeral sandbox compute (`P01-A-02`) from durable workspace FS/snapshots/Git state (`M18`), and support worker leases/checkpoints (`M16`) + bounded parallel DAG concurrency (`LEG-EXP-01`).
+- **`P05` (Hybrid RAG + Memory + M09 Critic/Verifier)**: Must preserve all `Retrieval`/`Memory`/`PromotionService`/`Invariant 17` boundaries and bound self-correction loops cleanly (`M07`, `M08`, `M09`).
+- **`P06` (Browser & Connectors)**: APIs/MCP strongly preferred; Playwright browser egress/isolation strictly verified; Full Computer Use stays deferred (`DEF-01`).
+- **`P07` (Automation)** & **`P08` (Eval Platform & Public Scale)**: Automated `M13` golden benchmark + small-model harness verification + multi-tenant quota enforcement before public launch.
+- **`P09–P12` (Tentative)**: `P09` External Agent Gateway (`M17`), `P10` Multi-Agent (`M10`), `P11` Agent OS (`M19`), `P12` Advanced AI Research & Narrow Fine-Tuning POCs (`M20`).
+
+---
+
+## 15. Security & Reliability Requirements (Summary Reference)
+
+- **Source Evidence**: Revalidated across [`docs/P00_PRODUCT_TRANSITION_AUDIT.md`](./docs/P00_PRODUCT_TRANSITION_AUDIT.md) Sections 3, 4, 9, 13, 19.
+- **Cross-Cutting Guarantees**: Security and reliability are NOT deferred to `P08`:
+  1. Zero secrets in Vite client bundles (`SEC-01`) or browser direct provider keys (`P01-A-01`).
+  2. Fail-closed cloud sandbox execution (`SEC-02`) — zero host `child_process`/`fs` or silent external services.
+  3. Strict JWT + RBAC + RLS + SSRF + OAuth CSRF/PKCE (`SEC-03..07`).
+  4. Zero Developer Brain runtime contamination (`SEC-08` — Invariant 17).
+  5. Zero unguarded DOM HTML/SVG injection & cross-origin sandboxed preview iframes (`FE-SEC-01`, `FE-SEC-02`, `Sec 7.7`).
+  6. Durable execution/session/event states (`REL-01`, `REL-02`) & bounded tool loops/timeouts.
+
+---
+
+## 16. Frontend & Streaming Architecture Requirements (`P01-C` / `P02-C` / `P03-A/B`)
+
+- **Measurable Bundle & Performance Discipline (`Sec 7.5`)**:
+  - Track **total initial startup JS** (entry + transitive imports for `/chat` default route), initial CSS, raw & gzip sizes, lazy chunk sizes, TTI, TTFT, streaming render commit latency (`< 16ms` budget, `<= 30` commits/sec), long-conversation FPS, and heap growth.
+  - Never mask startup bloat by splitting eager chunks that still load synchronously on `/chat`.
+- **Technology Discipline (`Sec 7.6`)**: Adopt `dompurify`, `zustand`, selective `shadcn/Radix`; POC-gate `React Virtuoso`, `Streamdown`, and `Shiki Worker`; defer `TanStack Query` (`DEF-06`); introduce `Playwright` by `P03` after lighter `P01-C` unit/stream security tests.
+
+---
+
+## 17. Verification & Evaluation Strategy (`M13` Early-to-Late Progression)
+
+- **Regression Suites**: `SEC-01..08`, `REL-01..02`, `FE-SEC-01..02`, `FE-STR-01..03`, `FE-PERF-01..02`, `FE-E2E-01` + live `agentActivityPersistence.test.ts` (Tests 7–18).
+- **Early Observability (`P01–P03`)**: Structured request/execution traces, `usageMetadata` token/cost logging, tool pass/fail telemetry, TTFT & render-commit counters — **strictly forbidding storage of raw hidden chain-of-thought**.
+- **Full Evaluation Platform (`P08`)**: Golden task benchmarks, RAG precision/recall evals, planning & verification accuracy, and free/small-model harness scorecards.
+
+---
+
+## 18. Migration & Rollback Strategy
+
+- **Database Migrations**: Additive Drizzle SQL migrations (`drizzle/0004_*.sql` onward) adding `user_id`, RLS policies, `execution_runs`, `change_sets`, `agent_events`, and `execution_checkpoints`; snapshot DB prior to migration; zero destructive session wipes (`PUT /user/state` replaced by scoped upserts).
+- **Safe Rollbacks**: Preserve feature flags (`REQUIRE_DURABLE_PERSISTENCE`, `ENABLE_DB_SSE_REPLAY`, `USE_EXECUTION_TOOLS`, `AgentFeatureFlags` during transition); **never** roll back secret removal, SSRF closures, RLS isolation, XSS sanitizers, or fail-closed sandbox guards.
+
+---
+
+## 19. Technical Debt References
+
+All 6 original M04 technical debt items plus audited P00.1/P00.2 technical debt items are tracked, prioritized, and mapped cleanly to responsible milestones (`P01-A/B/C`, `P02-A/C`, `P05`, `P08`) inside [`docs/TECHNICAL_DEBT.md`](./docs/TECHNICAL_DEBT.md). Security blockers are strictly separated from optional optimizations (`LEG-TD-03` N+1 Retriever hydration, `LEG-TD-06` legacy branch cleanup).
+
+---
+
+## 20. Deferred Capability Backlog
+
+Preserved intentionally with explicit reasons and reconsideration triggers inside [`docs/LEGACY_ROADMAP_RECONCILIATION.md`](./docs/LEGACY_ROADMAP_RECONCILIATION.md) Section 4 (`DEF-01` Full Computer Use, `DEF-02` External Agent Gateway `P09`, `DEF-03` Multi-Agent `P10`, `DEF-04` Agent OS `P11`, `DEF-05` Supabase Auth eval, `DEF-06` TanStack Query, `DEF-07` Dedicated Worker Fleet, `DEF-08` Retriever N+1 batching).
+
+---
+
+## 21. Research & Experiment Backlog
+
+Controlled hypotheses, metrics, and mandatory POC gates (`RES-01`..`RES-08` covering `Streamdown`, `Shiki Worker`, `React Virtuoso`, `E2B/Daytona/Modal`, parallel DAG concurrency, small-model test-time compute, GraphRAG, and deferred narrow fine-tuning) live in [`docs/LEGACY_ROADMAP_RECONCILIATION.md`](./docs/LEGACY_ROADMAP_RECONCILIATION.md) Section 5.
+
+---
+
+## 22. Cost & Infrastructure Constraints (`[TIME-SENSITIVE — VERIFIED 2026-12-14]`)
+
+- **Personal-First Free/Low-Cost Ceiling**:
+  - **Vercel Hobby/Fluid Compute**: Request-bound Express endpoints only; never hold multi-minute jobs inside open HTTP requests beyond `P04`.
+  - **Supabase Free (`500 MB` DB, pauses after 7d inactivity; Pro `$25/mo`)**: Single consolidated database + `pgvector` + Storage (`P03-C`) + `pgmq`/`pg_cron` (`P04`/`P07`), avoiding separate vector DBs or Redis servers before scale demands them.
+  - **Cloud Sandbox (`E2B` POC `$100` credit / pay-per-second; alternatives Daytona/Modal)**: Ephemeral compute only, tight idle timeouts, `<= 10` tool loop limits.
+  - **Free Inference Providers (`Gemini Free/Paid`, `OpenRouter :free` 20 RPM / 50 RPD)**: Governed by budget caps and honest privacy classification (`Paid/BYOK != ZDR`).
+
+---
+
+## 23. Environment Prerequisites (Classified by Gate)
+
+| Variable | Current Status | Blocks | Target Milestone |
+|---|---|---|---|
+| `GEMINI_API_KEY` | Present (`true`) — *rotation advised if exposed* | Live Gemini `/api/chat` smoke | `P01-A-01` (remove from Vite client) |
+| `NOTION_PAT` | Present in `.env` (`true`) | Dev-only Brain CLI (`test_validate_brain.cjs`) | `P01-A-05` (isolate from runtime!) |
+| **`DATABASE_URL`** | **`false` (UNSET)** | **Live DB/RLS migration & `REL-01`/`REL-02`/`SEC-07` checks** | **`P01-A-04` / `P01-B` Gate** |
+| **`JWT_SECRET`** | **`false` (UNSET)** | Production JWT enforcement | **`P01-A-03` / `P01-A-06`** |
+| **`ENCRYPTION_MASTER_KEY`** | **`false` (UNSET)** | AES-256-GCM BYOK vault | **`P01-A-04` / `P01-A-06`** |
+| **`APP_URL`** | **`false` (UNSET)** | Strict CORS & OAuth `postMessage` origin | **`P01-A-03` / `P01-A-06`** |
+| **`E2B_API_KEY`** | **`false` (UNSET)** | Live E2B POC verification (`RES-04`) only | **`P01-A-02` live POC** *(not unit gate)* |
+| Provider / Search / Supabase Storage Keys | Unset | `P02` Model/Web Gateway, `P03-C` Artifacts, `P06` OAuth | `P02`–`P06` |
+
+---
+
+## 24. Documentation & Memory Synchronization Rules
+
+1. **Single Authority**: `/IMPLEMENTATION_PLAN.md` is the **sole authoritative implementation plan**. Old pre-P00 God-Object notes are archived in `LEG-M01-04`. [`docs/P00_PRODUCT_TRANSITION_AUDIT.md`](./docs/P00_PRODUCT_TRANSITION_AUDIT.md) is preserved strictly as historical audit evidence.
+2. **Developer Brain Hygiene (`docs/brain/` + Notion)**: Never store secrets, PII, raw terminal logs, full user chat transcripts, or hidden chain-of-thought. Tag every claim `[Verified]`, `[Approved]`, `[Proposed]`, `[Tentative]`, `[Historical]`, `[Superseded]`, or `[Blocked]`.
+3. **Notion Governance Protocol**: Consolidated Notion updates across `P00.1 + P00.2 + P00.3` live in [`docs/brain/pages/P00_Notion_Reconciliation_Proposal.md`](./docs/brain/pages/P00_Notion_Reconciliation_Proposal.md) for ChatGPT's canonical Notion pass — zero duplicate ADRs, zero deletion of `[QUARANTINED]` records, zero unauthorized `Approved` flips.
+4. **Update Protocol**: After every completed task (`P01-A-01` onward), verify `npm run lint` & `npm run build`, run task regression tests, and update `Project State.md`, `Tasks.md`, and milestone status truthfully.
+
+---
+
+## 25. Architecture Approval Gate (`[STOP HERE BEFORE P01 IMPLEMENTATION]`)
+
+Implementation of `P01` is **paused** pending explicit user confirmation on:
+1. **All 9 Proposed ADRs (`ADR-P00-001` through `ADR-P00-009`)**.
+2. **Legacy Roadmap Reconciliation & Dispositions (`M01–M20` → `P00–P12`, incl. `LEG-USR-09` Security Rejections & Deferred/Research Backlogs)**, plus user decision if any historical `M07–M20` subtask archives exist offline outside this workspace/Notion snapshot.
+3. **`P01-A / P01-B / P01-C` Task Plan** (no large UI redesign during `P01`, immediate FE XSS fix in `P01-C-01`, config/provenance review `P01-A-06`).
+4. **Immediate Operational Actions**: Rotate exposed `GEMINI_API_KEY` (if publicly deployed) & provision dedicated test PostgreSQL `DATABASE_URL` + `JWT_SECRET`/`ENCRYPTION_MASTER_KEY`/`APP_URL` secrets before `P01-A-04`/`P01-B` verification.
+
+---
+
+## 26. Implementation Checkpoint & Next Actionable Task
+
+- **Current Checkpoint**: `P00` Final Master Implementation Plan & Legacy Roadmap Reconciliation complete; zero `src/` edits made for `P01`.
+- **Recommended First Implementation Task (Immediately Upon User Approval)**: **`P01-A-01` (Client-Side Secret Removal & Build Sanitization)** followed immediately by **`P01-A-02` (Fail-Closed Cloud Sandbox Isolation)** and **`P01-C-01` (Frontend XSS Containment)** in strict Section 11 security-first order.

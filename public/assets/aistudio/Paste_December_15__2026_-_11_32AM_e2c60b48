@@ -1,0 +1,1309 @@
+# DevGenie — Final Master Implementation Plan & Legacy Roadmap Reconciliation
+
+Act as the lead software architect, technical program manager, and project knowledge curator for DevGenie.
+
+Continue from the completed P00, P00.1, and P00.2 architecture reviews.
+
+The objective is to consolidate all existing plans into a single canonical Master Implementation Plan while preserving valuable ideas, architectural decisions, unfinished capabilities, and technical research accumulated throughout the original M01–M20 roadmap.
+
+This is the final planning and reconciliation task before implementation.
+
+Do not repeat the full architecture audit.
+
+Do not start P01 implementation.
+
+## 1. Core Principle
+
+Supersede the old roadmap, not the accumulated ideas.
+
+The transition from an AI Coding Workspace to a Universal Personal Cloud AI Agent must not silently discard previously proposed capabilities merely because the product direction has changed.
+
+Distinguish:
+
+- Completed implementation.
+- Partially implemented capabilities.
+- Approved but unfinished work.
+- Previously proposed ideas.
+- Deferred research.
+- Technical debt.
+- Superseded architectural approaches.
+- Valuable capabilities that require adaptation to the new product direction.
+
+Preserve the original intent of valuable user-proposed ideas whenever practical.
+
+Do not confuse preserving an idea with committing to immediate implementation.
+
+## 2. Mandatory Project Context Retrieval
+
+Before preparing the final plan, discover and inspect all relevant available project materials.
+
+Include:
+
+- Original M01–M20 implementation plans.
+- Historical milestone plans and reports.
+- Existing canonical implementation plan files.
+- docs/P00_PRODUCT_TRANSITION_AUDIT.md.
+- P00.1 audit corrections.
+- P00.2 Frontend & Streaming Architecture Addendum.
+- docs/architecture/.
+- docs/releases/.
+- docs/TECHNICAL_DEBT.md.
+- docs/brain/.
+- Historical roadmap documents.
+- Research notes.
+- Architecture Decision Records.
+- Experiment records.
+- Feature proposals.
+- Deferred task lists.
+- Historical session handoffs.
+- Agent learning records.
+- Existing source code and tests where necessary to classify implementation status.
+
+Inspect available Notion Brain records, Git history, repository connectors, and local project files.
+
+Automatically discover and use relevant installed skills, plugins, MCP servers, and tools when appropriate.
+
+Use the existing find-skills capability for unfamiliar technical domains, but do not automatically install additional packages or skills during this planning task.
+
+Treat current source code and verified test evidence as authoritative for actual implementation status.
+
+Treat historical documentation as authoritative evidence of previously recorded intentions, not necessarily implemented behavior.
+
+If historical plans are unavailable, report exactly which sources could not be retrieved.
+
+Do not fabricate missing historical requirements.
+
+## 3. Comprehensive Legacy Idea Inventory
+
+Extract every meaningful capability, architectural proposal, unfinished subtask, deferred optimization, research idea, and technical debt item from the historical project materials.
+
+Review all historical milestones:
+
+- M01 — Foundation.
+- M02 — Agent Core / Execution Engine.
+- M03 — Cognitive Layer.
+- M04 — Production Integration.
+- M05 — Planning Intelligence.
+- M06 — Workspace Integration / Coding Agent.
+- M07 — Advanced / Hybrid RAG.
+- M08 — Memory / Experience Intelligence.
+- M09 — Critic / Verifier / Self-Correction.
+- M10 — Multi-Agent Orchestration.
+- M11 — Model Routing / Model Intelligence.
+- M12 — Token / Cost / Resource Intelligence.
+- M13 — Evaluation / Observability.
+- M14 — Safety / Governance.
+- M15 — Browser / Computer Use.
+- M16 — Autonomous / Long-Running Agent.
+- M17 — Gateway / API Platform.
+- M18 — Persistent Workspace / Agent Development Environment.
+- M19 — Agent OS / Platform.
+- M20 — Advanced AI Technology Integration / Evaluation.
+
+Use the actual historical documents to confirm milestone names, versions, detailed scope, and any subsequent changes.
+
+Do not limit reconciliation to milestone titles.
+
+Inspect individual subtasks and their original rationale.
+
+Also inspect valuable ideas that were discussed but never assigned a formal milestone.
+
+For each idea, record:
+
+- Stable legacy reference or identifier.
+- Original milestone.
+- Original source document and section.
+- Original objective.
+- User requirement or architectural rationale.
+- Current implementation status.
+- Existing reusable components.
+- Relationship to the new Universal Personal Cloud AI Agent.
+- Proposed destination milestone.
+- Required adaptation.
+- Dependencies.
+- Recommended disposition.
+- Reason for the disposition.
+- Evidence and uncertainty.
+
+Use the following disposition classifications:
+
+- IMPLEMENTED — already implemented and supported by evidence.
+- PARTIAL — implementation exists but remains incomplete.
+- KEEP — preserve the original requirement.
+- MERGE — integrate into an existing new workstream.
+- EXTEND — preserve and expand for the new product direction.
+- REWORK — retain the objective but redesign its approach.
+- DEFER — preserve in an explicit future backlog.
+- SUPERSEDED — replaced by an identified equivalent or superior approach.
+- REJECT — recommend removal with documented justification and pending user approval.
+- UNVERIFIED — insufficient evidence to determine its status.
+
+Do not classify an entire legacy milestone as superseded without reconciling its constituent requirements.
+
+Every rejected or deferred idea must remain discoverable in the historical idea inventory.
+
+## 4. Mandatory Legacy Capability Reconciliation
+
+Pay particular attention to the following capability families.
+
+These are known historical or proposed directions that may be incompletely represented in the current P00–P08 plan.
+
+Verify their original detailed requirements before deciding how to integrate them.
+
+### 4.1 Advanced RAG and Retrieval Intelligence
+
+Review:
+
+- Hybrid lexical and vector retrieval.
+- Semantic search.
+- Metadata filtering.
+- Query transformation.
+- Query decomposition.
+- Multi-query retrieval.
+- Reranking.
+- Context relevance scoring.
+- Context deduplication.
+- Retrieval evaluation.
+- Incremental indexing.
+- Embedding provider abstraction.
+- Embedding caching.
+- Retrieval provenance.
+- Knowledge freshness.
+- N+1 retrieval optimization.
+- Project and repository indexing.
+- Code-aware retrieval.
+- Context-aware retrieval strategies.
+- Graph-based retrieval, if historically proposed.
+- Adaptive retrieval, if historically proposed.
+
+Preserve established boundaries:
+
+- Retriever orchestrates retrieval.
+- EmbeddingProvider generates embeddings.
+- VectorStore provides vector storage and search.
+- MemoryProvider does not implement vector retrieval directly.
+- ContextBuilder does not directly access storage or call models.
+
+Do not introduce separate vector infrastructure without demonstrated need.
+
+### 4.2 Memory, Experience, Knowledge, and Learning Intelligence
+
+Review:
+
+- Working memory.
+- Session memory.
+- Personal memory.
+- Project memory.
+- Episodic memory.
+- Semantic memory.
+- Procedural memory.
+- ExperienceStore.
+- KnowledgeStore.
+- Reflection.
+- Learning.
+- Knowledge promotion.
+- Experience reuse.
+- Memory consolidation.
+- Memory lifecycle.
+- Memory correction.
+- Memory expiration.
+- Confidence and provenance.
+- Conflict resolution.
+- Learning from failed tasks.
+- Learning from successful tasks.
+- Learning from user corrections.
+- Memory Inbox / Candidate Memory Queue.
+- Search-to-knowledge acquisition.
+- Experience-guided planning.
+- Reusable problem-solving strategies.
+
+Preserve the governed learning flow:
+
+Observation / Execution Evidence
+    -> Reflection
+    -> Learning Candidate
+    -> Evidence Validation
+    -> Verification
+    -> Promotion Policy
+    -> Durable Knowledge or Experience
+    -> Learning Audit Record
+
+A successful tool call alone must not create durable knowledge.
+
+Reflection must remain a passive observer.
+
+Learning must not bypass the canonical PromotionService.
+
+Maintain strict separation between Developer Brain and User Runtime Memory.
+
+### 4.3 Critic, Verifier, and Self-Correction
+
+The original M09 objective must not disappear into generic evaluation terminology.
+
+Evaluate and preserve:
+
+- Task result verification.
+- Tool-result verification.
+- Artifact validation.
+- Evidence checking.
+- Requirement satisfaction checks.
+- Deterministic validators.
+- Model-assisted critics.
+- Independent verifier models where justified.
+- Error classification.
+- Failure analysis.
+- Self-correction.
+- Plan repair.
+- Replanning.
+- Retry strategy.
+- Confidence-aware stopping.
+- Verification-driven completion.
+- Bounded correction loops.
+- Prevention of fabricated success.
+
+Design a governed execution lifecycle:
+
+Goal
+    -> Plan
+    -> Execute
+    -> Observe
+    -> Verify
+    -> Critique when necessary
+    -> Repair / Replan when authorized
+    -> Complete or Report Failure
+
+Reuse existing Planner, TaskGraph, Reflection, Experience, and Checkpoint capabilities where appropriate.
+
+Basic result verification should be available by the Functional Agent MVP.
+
+Advanced Critic / Verifier / Self-Correction may be phased into later milestones.
+
+Do not introduce uncontrolled recursive agent loops or unlimited model retries.
+
+### 4.4 Model and Resource Intelligence
+
+Review:
+
+- Provider-agnostic model adapters.
+- Native provider APIs.
+- OpenAI-compatible APIs.
+- Capability-aware model selection.
+- Task-aware routing.
+- Free-first routing.
+- Privacy-aware routing.
+- Provider fallback.
+- Model benchmarking.
+- Capability probes.
+- Dynamic model registry.
+- Token accounting.
+- Accurate tokenizers.
+- Context-window management.
+- Context budgeting.
+- Context compression.
+- Prompt caching.
+- Response caching.
+- Embedding caching.
+- Quota monitoring.
+- Rate-limit handling.
+- Cost estimation.
+- Usage accounting.
+- Budget enforcement.
+- Resource scheduling.
+- Model quality versus cost trade-offs.
+- Small-model harness optimization.
+
+Recover any historical ideas concerning model routing, token efficiency, resource optimization, or free-provider utilization.
+
+Do not assume a model is capable merely because a provider exposes its name.
+
+Provider pricing, quotas, and privacy policies are time-sensitive and must not become permanent architectural assumptions.
+
+Do not bypass provider restrictions.
+
+### 4.5 Evaluation and Observability
+
+Preserve M13 as an explicit engineering capability, not only a final production-hardening task.
+
+Review:
+
+- Model evaluations.
+- Tool evaluations.
+- Agent task benchmarks.
+- Retrieval evaluations.
+- Planning evaluations.
+- Regression datasets.
+- Golden test cases.
+- Execution traces.
+- Structured logs.
+- Latency metrics.
+- Token and cost metrics.
+- Tool success/failure metrics.
+- Verification success.
+- Recovery success.
+- Routing effectiveness.
+- Memory usefulness.
+- Streaming performance.
+- User-visible execution transparency.
+- Privacy-aware telemetry.
+- Evaluation-driven improvements.
+
+Introduce foundational measurements early.
+
+Advanced evaluation and optimization can continue in later milestones.
+
+Never persist raw hidden chain-of-thought as observability data.
+
+### 4.6 Safety and Governance
+
+Review historical safety requirements beyond authentication and SSRF.
+
+Include:
+
+- Tool permission scopes.
+- Approval policies.
+- Risk classification.
+- Data ownership.
+- External action consent.
+- Sandbox isolation.
+- Prompt injection resistance.
+- Untrusted document and tool content handling.
+- Output validation.
+- Resource limits.
+- Credential isolation.
+- Provider privacy eligibility.
+- Sensitive-data redaction.
+- Audit trails.
+- Learning governance.
+- Model-generated artifact isolation.
+- Destructive-action safeguards.
+- Idempotency and replay protection.
+
+Safety must remain a cross-cutting architectural requirement.
+
+Do not defer it until public release.
+
+### 4.7 Browser and Computer Use
+
+Preserve the distinction between:
+
+- API integrations.
+- MCP integrations.
+- Browser automation.
+- Browser research.
+- Visual browser understanding.
+- Computer-use capabilities.
+- Remote desktop interaction, if historically proposed.
+- External execution environments.
+
+Prefer structured API/MCP tools when they can accomplish the same task more reliably.
+
+Keep full computer-use capabilities deferred until security, consent, isolation, and reliability requirements are satisfied.
+
+### 4.8 Autonomous and Long-Running Agents
+
+Review:
+
+- Background jobs.
+- Durable task execution.
+- Scheduling.
+- Event-triggered tasks.
+- Agent execution while the browser is closed.
+- Agent execution while the user's device is powered off.
+- Persistent task progress.
+- Checkpoint and resume.
+- Worker recovery.
+- Execution leases.
+- Retry policies.
+- Idempotency.
+- Budget limits.
+- Cancellation.
+- Proactive task execution.
+- Approval escalation.
+- Notifications.
+- Autonomous goal management.
+
+Do not promise always-on execution without infrastructure capable of supporting it.
+
+Preserve the distinction between a disconnected frontend and a stopped execution.
+
+### 4.9 External Agent Gateway / API Platform
+
+Do not confuse the internal Model Gateway with the historical Agent Gateway.
+
+Model Gateway:
+
+    DevGenie -> External Model Providers
+
+Agent Gateway:
+
+    External Clients / Agents -> DevGenie
+
+Recover the historical idea of allowing external applications and coding agents to consume DevGenie's capabilities through APIs.
+
+Evaluate:
+
+- OpenAI-compatible Chat Completions API.
+- OpenAI Responses-compatible interface where justified.
+- Native DevGenie Agent API.
+- Session API.
+- Task and execution API.
+- Streaming API.
+- Tool API.
+- Memory and Knowledge API.
+- Artifact API.
+- Authentication.
+- API keys.
+- Scoped permissions.
+- Rate limits.
+- Quotas.
+- API versioning.
+- External client SDKs.
+- Integration with Kilo Code, Cline, Roo Code, OpenCode, Claude Code, or other compatible clients where appropriate.
+- External MCP interfaces where justified.
+
+Preserve this as a distinct long-term platform capability.
+
+Do not prematurely expose internal implementation contracts as public APIs.
+
+### 4.10 Persistent Workspace and Agent Development Environment
+
+Do not reduce the original M18 objective to temporary sandbox execution.
+
+Review:
+
+- Persistent project filesystem.
+- Workspace snapshots.
+- Workspace restoration.
+- Git repository integration.
+- Branch and diff management.
+- Dependency caching.
+- Reusable execution environments.
+- Project-level settings.
+- Persistent artifacts.
+- Environment provenance.
+- Workspace ownership.
+- Session-independent project state.
+- Continuing work across multiple conversations.
+- Continuing work across execution environments.
+- Portable workspace state.
+- Controlled environment cleanup.
+
+Distinguish:
+
+- Ephemeral sandbox.
+- Persistent workspace.
+- Durable project data.
+- Artifact storage.
+- Execution checkpoint.
+
+A sandbox provider may terminate its compute instance without losing the user's durable project state.
+
+Preserve coding capabilities even when the primary UI becomes chat-first.
+
+### 4.11 Multi-Agent Intelligence
+
+Recover the original multi-agent requirements.
+
+Evaluate:
+
+- Specialist agents.
+- Planner / Executor / Verifier roles.
+- Supervisor orchestration.
+- Agent delegation.
+- Shared task graphs.
+- Shared project context.
+- Scoped agent memory.
+- Agent communication.
+- Parallel execution.
+- Result aggregation.
+- Conflict resolution.
+- Resource allocation.
+- Model specialization.
+- Multi-agent verification.
+
+Prefer one reliable Agent Runtime with task profiles before introducing autonomous multi-agent orchestration.
+
+Do not create multiple competing execution authorities.
+
+Multi-agent support must reuse existing runtime, permission, tool execution, and memory boundaries.
+
+Preserve advanced multi-agent capabilities in the future roadmap instead of silently removing them.
+
+### 4.12 Agent OS and Platform Ecosystem
+
+Recover the original long-term M19 vision.
+
+Evaluate how the new Universal Personal Cloud AI Agent direction can evolve toward a broader Agent Platform.
+
+Potential capabilities:
+
+- Agent Runtime.
+- Model Gateway.
+- Tool Gateway.
+- Skills ecosystem.
+- Memory intelligence.
+- Task scheduling.
+- Persistent workspaces.
+- External Agent API.
+- Agent communication.
+- Artifact management.
+- Agent lifecycle management.
+- Resource management.
+- Permission governance.
+- Extensible developer interfaces.
+- User-defined agent profiles.
+- Reusable workflows.
+
+Treat Agent OS as a long-term product and architecture vision.
+
+Do not build unnecessary operating-system-like abstractions before actual requirements justify them.
+
+### 4.13 Advanced AI Research and Technology Integration
+
+Preserve the original M20 research direction.
+
+Evaluate historical ideas involving:
+
+- Advanced retrieval methods.
+- New inference protocols.
+- Context engineering.
+- Harness engineering.
+- Test-time computation.
+- Small-model optimization.
+- Advanced caching.
+- New embedding technologies.
+- Agent planning research.
+- Model-assisted verification.
+- Multi-agent research.
+- Advanced memory systems.
+- Narrow module-specific fine-tuning.
+- Emerging open-source agent technologies.
+- Evaluation methodologies.
+
+Do not prioritize fine-tuning before establishing reliable memory, retrieval, planning, execution, and verification.
+
+Keep fine-tuning as an explicitly deferred research capability unless evidence demonstrates a narrow practical benefit.
+
+Maintain a research and experimentation backlog with POC gates.
+
+Do not integrate a technology solely because it is new or popular.
+
+## 5. Legacy-to-New Roadmap Traceability Matrix
+
+Create a complete traceability matrix mapping the original plan into the new roadmap.
+
+Required columns:
+
+| Legacy ID | Original Source | Original Capability | Implementation Status | Reusable Components | New Milestone | Disposition | Rationale | Dependencies | Evidence |
+
+Requirements:
+
+- Include every historical milestone.
+- Include every recoverable unfinished subtask.
+- Include valuable standalone ideas.
+- Include relevant technical debt.
+- Identify capabilities missing from the current P00–P08 plan.
+- Identify accidental scope reductions.
+- Identify capabilities that were only renamed.
+- Identify genuinely superseded approaches and their replacements.
+- Identify historical requirements that conflict with the new product direction.
+- Clearly mark unresolved conflicts requiring user approval.
+
+Do not report complete reconciliation if the original detailed implementation plan is unavailable.
+
+Provide inventory counts by disposition.
+
+Provide the number of recovered ideas that have no destination milestone or explicit deferred backlog entry.
+
+The target is zero silently discarded ideas.
+
+## 6. Preserve the Current Architecture Baseline
+
+Retain the nine proposed ADRs from P00.1 and P00.2:
+
+- ADR-P00-001 — Chat-First Transition.
+- ADR-P00-002 — Developer Brain Isolation.
+- ADR-P00-003 — Fail-Closed Cloud Sandbox.
+- ADR-P00-004 — Supabase and Vercel Control Plane.
+- ADR-P00-005 — Model Intelligence and BYOK.
+- ADR-P00-006 — Universal MCP Integration.
+- ADR-P00-007 — Modular Frontend Architecture.
+- ADR-P00-008 — Unified Model and Agent Streaming Protocol.
+- ADR-P00-009 — Unified Content Renderer and Design System.
+
+Retain all existing Agent Core architectural invariants.
+
+Preserve completed M01–M06 implementations and historical evidence.
+
+Do not interpret preservation as prohibiting justified refactoring, security remediation, or integration corrections.
+
+Do not rewrite the Agent Harness without evidence.
+
+All unapproved ADRs remain Proposed.
+
+## 7. Final Architecture Review Corrections
+
+Integrate the following previously identified review conditions into the canonical plan.
+
+### 7.1 Security
+
+Preserve every existing P01-A security remediation task.
+
+Explicitly include:
+
+- GEMINI_API_KEY browser bundle exposure.
+- Host OS execution.
+- Host filesystem fallback.
+- Unconsented Judge0 execution.
+- SSRF.
+- Authentication and authorization.
+- Spoofable identity headers.
+- Cross-tenant session fallback.
+- Cross-user credential substitution.
+- Weak encryption.
+- JWT leakage in SSE URLs.
+- OAuth security.
+- Developer Brain contamination.
+- Untrusted SVG rendering.
+- Mermaid rendering security.
+- KaTeX trust configuration.
+- Preview iframe isolation.
+
+Assign frontend security remediation to P01-A with coordinated P01-C implementation where necessary.
+
+Do not defer critical XSS or credential exposure fixes until P03.
+
+### 7.2 Configuration and Previous Scope Changes
+
+Add an explicit configuration and dependency review task covering:
+
+- dotenv/config additions to server.ts, serverless.ts, and NotionBrainProvider.ts.
+- Server-only environment loading.
+- Vite environment boundaries.
+- Deployment environment compatibility.
+- Secret validation.
+- Skill installation scope.
+- .gitignore changes.
+- Missing historical test files.
+- Reproducible repository provenance.
+
+Do not automatically revert legitimate existing changes.
+
+Determine whether each change should be retained, corrected, or removed.
+
+### 7.3 Streaming Replay
+
+The unified streaming protocol must distinguish transient deltas from durable events.
+
+If transient text deltas are not individually persisted, recovery must support:
+
+- Canonical message snapshots.
+- Snapshot version or sequence watermark.
+- Durable event replay.
+- Reconciliation of text already displayed.
+- Deduplication.
+- Recovery from missed transient deltas.
+- Session isolation.
+- Compatibility with interrupted executions.
+
+Do not claim after_seq alone can reconstruct data that was never persisted.
+
+Define clearly how sequence numbers apply to transient and durable events.
+
+### 7.4 Cancellation and Execution Lifecycle
+
+Distinguish:
+
+- Closing a browser stream.
+- Switching conversations.
+- Disconnecting a network connection.
+- Cancelling model inference.
+- Cancelling an agent execution.
+- Cancelling a queued job.
+- Interrupting a sandbox command.
+- Completing an execution.
+
+Closing an SSE connection must not automatically imply successful cancellation of the server-side execution.
+
+Define explicit cancellation APIs, status transitions, propagation, and terminal events.
+
+### 7.5 Frontend Performance
+
+Measure:
+
+- Total JavaScript required to make the default Chat view interactive.
+- Entry chunks and transitive initial dependencies.
+- Raw and compressed bundle sizes.
+- Initial CSS.
+- Lazy-loaded assets.
+- Time to interactive.
+- Time to first visible content.
+- Streaming render latency.
+- Long-message performance.
+- Long-conversation scrolling.
+- CPU and memory usage.
+
+Do not optimize only the entry chunk while moving required startup dependencies into additional eagerly loaded chunks.
+
+Treat the proposed 400 KB gzip startup JavaScript target as a measurable engineering budget subject to baseline verification.
+
+### 7.6 Frontend Technology Discipline
+
+Retain the proposed frontend stack with the following conditions:
+
+- DOMPurify: adopt where sanitization is required.
+- Zustand: adopt if state ownership and selector design justify it.
+- shadcn/ui and Radix UI: selective adoption.
+- React Virtuoso: POC before mandatory adoption.
+- Streamdown: POC before replacement of existing Markdown rendering.
+- Shiki: POC before replacing existing highlighting.
+- Shiki Web Worker: benchmark before making it mandatory.
+- TanStack Query: deferred unless server-state complexity justifies it.
+- Playwright: introduce early enough to verify security-sensitive frontend behavior.
+
+Do not claim that adding a state-management library automatically solves rerender problems.
+
+### 7.7 Safe Content Rendering
+
+Model-generated content must be treated as untrusted.
+
+Define:
+
+- Typed content schemas.
+- HTML/SVG sanitization.
+- Safe link policies.
+- Mermaid and KaTeX restrictions.
+- Sandboxed preview origins.
+- Content Security Policy.
+- Network restrictions.
+- Credential isolation.
+- Restricted postMessage communication.
+- Resource limits.
+- Safe artifact preview behavior.
+
+Do not permit arbitrary model-generated JavaScript execution in the trusted application origin.
+
+## 8. Final Roadmap Consolidation
+
+Use the current reviewed P00–P08 roadmap as the foundation.
+
+Extend it where required by recovered historical ideas.
+
+The following is a proposed structure, not a mandatory milestone numbering scheme.
+
+### P00 — Architecture and Planning
+
+- Product transition.
+- Security audit.
+- Architecture review.
+- Frontend architecture.
+- Unified streaming design.
+- Legacy roadmap reconciliation.
+- Master Implementation Plan.
+- Architecture approval gate.
+
+### P01 — Engineering Foundation
+
+P01-A: Security Remediation.
+
+P01-B: Reliability and Persistence Foundation.
+
+P01-C: Frontend Engineering Foundation.
+
+Preserve existing security task identifiers where practical.
+
+### P02 — Agent Intelligence and Universal Execution
+
+P02-A: Model Gateway and Resource Intelligence.
+
+P02-B: Universal Tools, MCP, Web Tools, and Minimal Skills.
+
+P02-C: Advanced Unified Streaming Engine.
+
+P02-D: Basic Result Verification and Execution Quality, if justified by dependency analysis.
+
+### P03 — Functional Agent MVP and Product Experience
+
+P03-A: Major Chat-First UI/UX Upgrade.
+
+P03-B: Unified Content Renderer.
+
+P03-C: Functional Agent MVP and Artifacts.
+
+Deliver useful end-to-end workflows.
+
+### P04 — Durable Execution and Workspace Foundation
+
+- Background jobs.
+- Worker execution.
+- Persistent task lifecycle.
+- Checkpoint and resume.
+- Recovery.
+- Idempotency.
+- Long-running execution.
+- Persistent workspace foundation.
+- Durable project and environment state.
+
+### P05 — Advanced Cognitive Intelligence
+
+- Advanced / Hybrid RAG.
+- Memory intelligence.
+- Experience intelligence.
+- Knowledge lifecycle.
+- Governed learning.
+- Critic and Verifier.
+- Self-correction.
+- Experience-guided planning.
+- Advanced skills.
+- Context management and compression.
+
+Split P05 into sub-workstreams if its scope becomes too large.
+
+### P06 — Browser, Computer Use, and External Connectors
+
+- Managed browser execution.
+- Browser research.
+- OAuth connectors.
+- External services.
+- Computer-use capabilities when justified.
+- Permission and isolation boundaries.
+
+### P07 — Automation and Autonomous Agents
+
+- Scheduled execution.
+- Event-triggered workflows.
+- Proactive tasks.
+- Approval escalation.
+- Notifications.
+- Durable autonomous execution.
+
+### P08 — Evaluation, Observability, and Public Readiness
+
+- Advanced evaluation infrastructure.
+- Performance optimization.
+- Production scalability.
+- Multi-tenant verification.
+- Resource management.
+- Operational observability.
+- Public deployment readiness.
+- Quotas and billing if required.
+- Small-model harness optimization.
+
+Foundational evaluation, observability, and safety must begin earlier and continue throughout all milestones.
+
+### P09 — External Agent Gateway and API Platform
+
+- External-facing Agent API.
+- Compatibility protocols.
+- Scoped access.
+- External client integrations.
+- Streaming.
+- Session and task APIs.
+- Tool, memory, and artifact interfaces.
+
+### P10 — Advanced Multi-Agent Intelligence
+
+- Agent specialization.
+- Delegation.
+- Coordination.
+- Parallel work.
+- Verification.
+- Resource allocation.
+- Governed multi-agent orchestration.
+
+### P11 — Agent Platform and Ecosystem
+
+- Agent lifecycle management.
+- Extensible skills and tools.
+- Persistent workspaces.
+- Reusable workflows.
+- Developer platform capabilities.
+- Long-term Agent OS vision.
+
+### P12 — Advanced AI Research and Technology Integration
+
+- Research backlog.
+- Controlled experiments.
+- Emerging technologies.
+- Advanced inference and retrieval approaches.
+- Evaluation-driven adoption.
+- Narrow fine-tuning research where justified.
+
+Treat P09–P12 as tentative long-term milestones.
+
+Do not over-engineer or commit to their exact implementations now.
+
+You may propose a different milestone structure if it provides better dependency ordering, clearer delivery boundaries, or improved reuse.
+
+Document and justify every material deviation from the reviewed roadmap.
+
+Do not remove valuable legacy capabilities solely to keep the roadmap short.
+
+## 9. Final Master Implementation Plan
+
+Discover whether a canonical implementation plan already exists.
+
+If one exists, update it.
+
+Otherwise, create:
+
+docs/IMPLEMENTATION_PLAN.md
+
+Use the existing repository documentation convention if it provides a more appropriate canonical location.
+
+The Master Implementation Plan must be the single current implementation authority for future coding-agent work.
+
+Preserve:
+
+docs/P00_PRODUCT_TRANSITION_AUDIT.md
+
+as the historical architecture audit and evidence reference.
+
+Avoid copying the entire audit into the implementation plan.
+
+Reference evidence documents instead.
+
+The Master Implementation Plan must contain:
+
+1. Product vision and product principles.
+2. Current verified implementation baseline.
+3. Architecture invariants.
+4. Approved and proposed ADRs.
+5. Final target architecture.
+6. Technology selection.
+7. Current implementation inventory.
+8. Legacy capability reconciliation.
+9. Canonical roadmap.
+10. Milestone dependency graph.
+11. Implementation sequence.
+12. Detailed P01-A/B/C task plans.
+13. P02 and P03 workstream specifications.
+14. P04+ milestone objectives and acceptance gates.
+15. Security and reliability requirements.
+16. Frontend and streaming architecture requirements.
+17. Verification and evaluation strategy.
+18. Migration and rollback strategy.
+19. Technical debt references.
+20. Deferred capability backlog.
+21. Research and experiment backlog.
+22. Cost and infrastructure constraints.
+23. Environment prerequisites.
+24. Documentation and memory synchronization rules.
+25. Architecture approval gate.
+26. Implementation checkpoint and next actionable task.
+
+Clearly distinguish:
+
+- Requirements.
+- Existing implementation.
+- Proposed implementation.
+- Optional enhancements.
+- Deferred research.
+- Blocked verification.
+
+Prevent conflicting roadmap versions from appearing authoritative simultaneously.
+
+Update links in other planning documents to point to the canonical implementation plan.
+
+Preserve superseded plans as historical documents.
+
+Do not delete old plans merely to simplify documentation.
+
+## 10. Detailed P01 Implementation Planning
+
+Bring P01-C to the same level of execution readiness as P01-A and P01-B.
+
+For every P01 task include:
+
+- Stable task identifier.
+- Objective.
+- Problem statement.
+- Source evidence.
+- Existing reusable modules.
+- Proposed changes.
+- Affected files.
+- Dependencies.
+- Security implications.
+- Database impact.
+- Migration considerations.
+- Feature flags where appropriate.
+- Rollback strategy.
+- Required test environments.
+- Unit tests.
+- Integration tests.
+- Regression tests.
+- Acceptance criteria.
+- Definition of Done.
+- Relative complexity.
+- Blockers.
+- Explicit non-goals.
+
+Identify overlapping responsibilities between P01-A, P01-B, and P01-C.
+
+Assign clear ownership so that security fixes, persistence contracts, and frontend stream integration are not implemented multiple times.
+
+Preserve the following implementation order:
+
+1. Immediate security containment recommendations.
+2. Critical P01-A source remediation.
+3. Authentication, ownership, and security contracts.
+4. Coordinated P01-B/P01-C implementation.
+5. Integration verification.
+6. P01 completion gate.
+7. P02 implementation planning confirmation.
+
+Do not declare P01 complete while mandatory integration verification remains blocked.
+
+Distinguish partial implementation from verified completion.
+
+## 11. Milestone Acceptance Gates
+
+For every milestone define:
+
+- User-visible value.
+- Deliverables.
+- Required predecessor milestones.
+- Required capabilities.
+- Non-goals.
+- Security requirements.
+- Performance expectations.
+- Verification approach.
+- Measurable acceptance criteria.
+- Completion gate.
+- Rollback or containment options.
+- Required user approval where applicable.
+
+Use rolling-wave planning:
+
+- P01: detailed implementation-ready tasks.
+- P02/P03: substantial workstream-level plans.
+- P04–P08: objectives, dependencies, and acceptance gates.
+- P09+: tentative future capabilities and research boundaries.
+
+Do not create thousands of speculative subtasks for distant milestones.
+
+## 12. Technical Debt and Deferred Idea Management
+
+Reconcile the existing TECHNICAL_DEBT.md with the new roadmap.
+
+For every relevant debt item:
+
+- Preserve its original source.
+- Determine whether it remains applicable.
+- Identify the responsible milestone.
+- Identify dependencies.
+- Distinguish security blockers from optional optimizations.
+- Mark resolved only when verified.
+
+Create or maintain a structured deferred capability backlog.
+
+The backlog must preserve:
+
+- Valuable user ideas.
+- Long-term platform capabilities.
+- Research directions.
+- Optional integrations.
+- Expensive or currently impractical features.
+- Features postponed because prerequisites are incomplete.
+
+A deferred capability must have a reason and a condition for reconsideration.
+
+Do not use the backlog as a dumping ground for capabilities that should be scheduled earlier.
+
+## 13. Project Memory Reconciliation
+
+Reconcile the local Brain mirror with the final proposed implementation plan.
+
+Review:
+
+- Project Overview.
+- Project State.
+- Architecture.
+- Decisions.
+- Knowledge.
+- Memory.
+- Tasks.
+- Technology Stack.
+- Skills Auto-Use Guide.
+- Experiment and research records.
+- Notion Reconciliation Proposal.
+- Historical roadmap references.
+
+Ensure all current strategic records consistently reference the canonical implementation plan.
+
+Preserve:
+
+- Historical M01–M06 evidence.
+- Historical M07–M20 plans.
+- Legacy idea inventory.
+- Existing architectural invariants.
+- Existing security risk records.
+- Unresolved technical debt.
+- Deferred research.
+
+Consolidate the previous P00.1 and P00.2 Notion manifests into one final reconciliation manifest.
+
+Include:
+
+- Existing record name and URL.
+- Current inconsistency.
+- Proposed correction.
+- Evidence.
+- Proposed status.
+- Relationship to the canonical plan.
+- New records required, if any.
+- Historical records that must remain unchanged.
+
+Do not create duplicate ADRs or roadmap records.
+
+ChatGPT will handle final canonical Notion governance.
+
+You may inspect Notion read-only.
+
+Do not perform broad Notion writes or mark proposals Approved without explicit authorization.
+
+## 14. Verification of Planning Completeness
+
+Before declaring the master plan ready, verify:
+
+- All recoverable legacy milestones have been reviewed.
+- All recoverable legacy subtasks have an explicit disposition.
+- Valuable user ideas are not silently discarded.
+- Every retained capability has a destination milestone or explicit deferred backlog entry.
+- Every superseded capability identifies its replacement.
+- Every proposed rejection includes a rationale.
+- All critical security findings have assigned remediation tasks.
+- P01-A/B/C responsibilities are consistent.
+- Frontend architecture is included.
+- Advanced streaming is included.
+- Verification and self-correction are included.
+- Advanced RAG and memory are included.
+- Agent Gateway is distinct from Model Gateway.
+- Persistent Workspace is distinct from ephemeral sandbox execution.
+- Multi-agent capabilities remain discoverable.
+- Agent OS and research directions remain discoverable.
+- Existing completed engineering is preserved.
+- No unsupported implementation claims are introduced.
+- All nine P00 ADRs are represented.
+- Roadmap dependencies are valid.
+- Old and new plans cannot be mistaken for simultaneous canonical authorities.
+- Notion and local reconciliation requirements are documented.
+
+Check for:
+
+- Missing requirements.
+- Duplicate task IDs.
+- Circular milestone dependencies.
+- Contradictory technology decisions.
+- Scope inconsistencies.
+- Stale references.
+- Unsupported completion claims.
+- Unassigned critical security issues.
+
+Report unresolved findings instead of hiding them.
+
+## 15. Required Deliverables
+
+Produce or reconcile:
+
+1. Canonical Master Implementation Plan.
+2. Legacy Roadmap and Idea Inventory.
+3. Legacy-to-New Roadmap Traceability Matrix.
+4. Reconciled P00–P08+ roadmap.
+5. Milestone dependency graph.
+6. Detailed P01-A/B/C Implementation Plan.
+7. P02/P03 workstream specifications.
+8. Deferred Capability Backlog.
+9. Advanced AI Research and Experiment Backlog.
+10. Updated Technical Debt Mapping.
+11. Consolidated Notion Reconciliation Manifest.
+12. Planning Completeness Verification Report.
+
+Prefer existing canonical documentation over unnecessary new files.
+
+Supporting inventories may be placed in separate referenced documents if including everything in IMPLEMENTATION_PLAN.md would make the plan difficult to maintain.
+
+Do not duplicate the same authoritative requirements across several documents.
+
+## 16. Scope Restrictions
+
+You are authorized to:
+
+- Read project files.
+- Retrieve historical plans.
+- Inspect source code for implementation classification.
+- Inspect available Git metadata.
+- Read Notion Brain records.
+- Research relevant technical alternatives.
+- Reconcile planning documents.
+- Update local project memory documentation.
+- Prepare the canonical implementation plan.
+- Prepare reconciliation manifests.
+- Run safe documentation and planning consistency checks.
+
+You are NOT authorized to:
+
+- Begin P01 implementation.
+- Modify production application behavior.
+- Implement security fixes.
+- Refactor production source code.
+- Modify database schemas or live data.
+- Deploy services.
+- Rotate credentials.
+- Install new application dependencies.
+- Remove existing features.
+- Delete historical plans.
+- Delete user-proposed ideas.
+- Push commits.
+- Approve your own architecture decisions.
+- Mark unverified implementation as complete.
+
+Keep production source files unchanged.
+
+If a current workspace lacks Git metadata, explicitly report snapshot-based provenance.
+
+Do not fabricate a Git history or claim exact diffs that cannot be verified.
+
+## 17. Final Report
+
+Return a concise but evidence-based report containing:
+
+1. Executive summary.
+2. Historical sources successfully retrieved.
+3. Historical sources unavailable.
+4. Original roadmap coverage.
+5. Total recovered legacy ideas and requirements.
+6. Disposition counts.
+7. Capabilities fully preserved.
+8. Capabilities partially preserved or adapted.
+9. Previously missing capabilities restored to the plan.
+10. Proposed deferred or rejected ideas and rationale.
+11. Final canonical roadmap.
+12. Detailed P01-A/B/C task summary.
+13. P02/P03 implementation direction.
+14. Long-term platform roadmap.
+15. Final implementation plan location.
+16. Supporting documentation locations.
+17. Updated local Brain records.
+18. Consolidated Notion reconciliation status.
+19. Remaining blockers.
+20. Decisions requiring explicit user approval.
+21. Recommended first implementation task.
+
+Highlight recovered user ideas that were absent or insufficiently represented in the previous P00–P08 plan.
+
+Do not claim complete historical reconciliation unless every available relevant source has been reviewed.
+
+Explicitly report any remaining unmapped ideas.
+
+Conclude with exactly one status:
+
+- MASTER IMPLEMENTATION PLAN READY FOR FINAL USER APPROVAL
+- MASTER IMPLEMENTATION PLAN PARTIALLY COMPLETE — HISTORICAL SOURCES OR DECISIONS MISSING
+- MASTER IMPLEMENTATION PLAN NOT READY — CRITICAL INCONSISTENCIES REMAIN
+
+Stop at the final architecture and implementation approval gate.
+
+Do not begin implementation until the user explicitly approves the consolidated plan.
+
+The goal is to move forward with a coherent Universal Personal Cloud AI Agent architecture without losing the valuable engineering work, research, and product ideas accumulated throughout DevGenie's history.

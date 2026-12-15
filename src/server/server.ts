@@ -1,5 +1,20 @@
+import 'dotenv/config';
 import { setupLogInterception } from './logInterceptor.js';
 setupLogInterception();
+
+import { setGlobalDispatcher, Agent } from 'undici';
+
+// Configure undici dispatcher for Node.js global fetch to prevent HeadersTimeoutError during long LLM streams
+try {
+  setGlobalDispatcher(new Agent({
+    headersTimeout: 300000,
+    bodyTimeout: 300000,
+    connectTimeout: 60000,
+    keepAliveTimeout: 10000,
+    keepAliveMaxTimeout: 60000,
+  }));
+} catch (_) {}
+
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';

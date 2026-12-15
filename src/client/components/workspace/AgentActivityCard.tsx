@@ -225,7 +225,7 @@ export const AgentActivityCard: React.FC<AgentActivityCardProps> = ({
 
         {isExpanded && (
           <div
-            className={`p-2.5 text-[11px] font-mono max-h-48 overflow-y-auto ${
+            className={`p-2.5 text-[11px] font-mono max-h-48 overflow-y-auto overscroll-contain scrollbar-thin ${
               isDark ? 'bg-black/60 text-zinc-300' : 'bg-slate-900 text-slate-100'
             }`}
           >

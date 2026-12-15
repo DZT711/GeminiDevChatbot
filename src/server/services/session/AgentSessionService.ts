@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events';
 import { eq, desc } from 'drizzle-orm';
 import { db } from '../../db/index.js';
-import { sessions } from '../../db/schema.js';
+import { sessions, users } from '../../db/schema.js';
 import {
   AgentSession,
   AgentSessionContext,
@@ -9,12 +9,16 @@ import {
   AgentSessionEvent,
   AgentSessionEventHandler,
   AgentSessionStatus,
+  AgentActivityRecord,
+  AgentExecutionRecord,
+  AgentExecutionStatus,
   ModelProviderRef,
   SurfaceContextRequest,
   AgentContextHandoff,
   SurfaceContextBridge
 } from '../../../agent/session/index.js';
 import { globalWorkspaceService } from '../workspace/WorkspaceService.js';
+import { globalConversationMessageService } from '../message/ConversationMessageService.js';
 
 /**
  * Shared Agent Session Service (M06-01).
@@ -56,8 +60,8 @@ export class AgentSessionService {
     if (cached) {
       if (initialConfig?.workspaceId && !cached.workspaceId) {
         cached.attachWorkspace(initialConfig.workspaceId);
-        await this.persistSession(cached, userId);
       }
+      await this.persistSession(cached, userId);
       return cached;
     }
 
@@ -537,8 +541,367 @@ export class AgentSessionService {
    * Emits an event to all subscribers of the session.
    */
   public emitSessionEvent(event: AgentSessionEvent): void {
+    if (event.sessionId) {
+      this.handleAutomaticActivityRecording(event);
+    }
     this.eventEmitter.emit(`session:${event.sessionId}`, event);
     this.eventEmitter.emit('session_all', event);
+  }
+
+  /**
+   * Records a safe, durable Agent Activity summary for the session.
+   * Strips raw chain-of-thought, private model reasoning, and secrets.
+   */
+  public async recordActivity(
+    sessionId: string,
+    activityInput: Omit<AgentActivityRecord, 'sessionId'> & { sessionId?: string },
+    userId: string = 'default_user'
+  ): Promise<AgentActivityRecord | null> {
+    if (!sessionId) return null;
+    const session = await this.getOrCreateSession(sessionId, userId);
+
+    // Sanitize safe display summary (no raw chain-of-thought or model reasoning)
+    const safeSummary = (activityInput.summary || 'Agent activity')
+      .replace(/[\r\n]+/g, ' ')
+      .trim()
+      .slice(0, 300);
+
+    let safeDetails: string | undefined = undefined;
+    if (activityInput.details && typeof activityInput.details === 'string') {
+      safeDetails = activityInput.details
+        .replace(/(?:Bearer\s+|api[_-]?key[:=\s]+)[A-Za-z0-9_\-\.]{8,}/gi, '[REDACTED]')
+        .slice(0, 500);
+    }
+
+    const safeRecord: AgentActivityRecord = {
+      id: activityInput.id || `act_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      sessionId: session.sessionId,
+      timestamp: typeof activityInput.timestamp === 'number' ? activityInput.timestamp : Date.now(),
+      type: activityInput.type || 'tool',
+      summary: safeSummary,
+      details: safeDetails,
+      status: activityInput.status || 'success',
+      thoughtDurationSeconds: typeof activityInput.thoughtDurationSeconds === 'number' ? activityInput.thoughtDurationSeconds : undefined,
+      executionId: activityInput.executionId || session.executionId,
+      toolCallId: activityInput.toolCallId,
+      planId: activityInput.planId || session.planId,
+      toolName: activityInput.toolName,
+      filePath: activityInput.filePath,
+      command: activityInput.command
+    };
+
+    session.recordActivity(safeRecord);
+    await this.persistSession(session, userId);
+
+    return safeRecord;
+  }
+
+  /**
+   * Retrieves durable persisted activities for a session in chronological order.
+   */
+  public async getSessionActivities(
+    sessionId: string,
+    userId: string = 'default_user'
+  ): Promise<AgentActivityRecord[]> {
+    if (!sessionId) return [];
+    const session = await this.loadSession(sessionId, userId);
+    if (!session) return [];
+    return session.activities;
+  }
+
+  /**
+   * Records a durable terminal execution record for the session.
+   * Preserves full command, stdout, stderr, exitCode, status, timestamps.
+   */
+  public async recordExecution(
+    sessionId: string,
+    executionInput: Partial<AgentExecutionRecord> & { executionId: string; command: string },
+    userId: string = 'default_user'
+  ): Promise<AgentExecutionRecord | null> {
+    if (!sessionId || !executionInput.executionId) return null;
+    const session = await this.getOrCreateSession(sessionId, userId);
+
+    const now = Date.now();
+    const existing = session.executions.find((e) => e.executionId === executionInput.executionId);
+
+    const status: AgentExecutionStatus = executionInput.status || (executionInput.exitCode !== undefined ? (executionInput.exitCode === 0 ? 'success' : 'error') : 'running');
+
+    const execRecord: AgentExecutionRecord = {
+      executionId: executionInput.executionId,
+      sessionId: session.sessionId,
+      workspaceId: executionInput.workspaceId || session.workspaceId,
+      command: executionInput.command,
+      cwd: executionInput.cwd,
+      stdout: executionInput.stdout !== undefined ? executionInput.stdout : (existing?.stdout || ''),
+      stderr: executionInput.stderr !== undefined ? executionInput.stderr : (existing?.stderr || ''),
+      exitCode: executionInput.exitCode !== undefined ? executionInput.exitCode : existing?.exitCode,
+      status,
+      durationMs: typeof executionInput.durationMs === 'number' ? executionInput.durationMs : existing?.durationMs,
+      startedAt: typeof executionInput.startedAt === 'number' ? executionInput.startedAt : (existing?.startedAt || now),
+      completedAt: typeof executionInput.completedAt === 'number' ? executionInput.completedAt : (status !== 'running' ? now : undefined),
+      timestamp: typeof executionInput.timestamp === 'number' ? executionInput.timestamp : now
+    };
+
+    session.recordExecution(execRecord);
+    await this.persistSession(session, userId);
+
+    // Durable database persistence into canonical messages table
+    try {
+      await globalConversationMessageService.saveMessage({
+        id: `term-msg-${execRecord.executionId}`,
+        sessionId: session.sessionId,
+        userId: userId || 'default_user',
+        role: 'tool',
+        messageRole: 'TOOL',
+        interactionType: 'AGENT',
+        messageKind: 'TOOL_RESULT',
+        responseCode: 'AGENT_TOOL_RESULT',
+        surface: 'AGENT',
+        content: execRecord.stdout || (execRecord.stderr ? `Error: ${execRecord.stderr}` : `Command executed with exit code ${execRecord.exitCode ?? 0}`),
+        executionId: execRecord.executionId,
+        attachments: [{
+          type: 'terminal',
+          command: execRecord.command,
+          stdout: execRecord.stdout,
+          stderr: execRecord.stderr,
+          exitCode: execRecord.exitCode,
+          durationMs: execRecord.durationMs,
+          cwd: execRecord.cwd,
+          status: execRecord.status,
+          startedAt: execRecord.startedAt,
+          completedAt: execRecord.completedAt
+        }]
+      });
+    } catch (saveErr) {
+      console.warn('[AgentSessionService] Execution message persistence notice:', saveErr);
+    }
+
+    return execRecord;
+  }
+
+  /**
+   * Retrieves durable persisted execution records for a session in chronological order.
+   */
+  public async getSessionExecutions(
+    sessionId: string,
+    userId: string = 'default_user'
+  ): Promise<AgentExecutionRecord[]> {
+    if (!sessionId) return [];
+    const session = await this.loadSession(sessionId, userId);
+    if (!session) return [];
+    return session.executions;
+  }
+
+  /**
+   * Automatically derives and records safe, user-visible activity summaries
+   * from session events (tools, terminal, lifecycle) without storing raw CoT.
+   */
+  private handleAutomaticActivityRecording(event: AgentSessionEvent): void {
+    try {
+      const session = this.activeSessions.get(event.sessionId);
+      if (!session) return;
+
+      if (event.type === 'tool_activity') {
+        const data = event.data as {
+          phase?: 'call' | 'result';
+          tool?: string;
+          args?: Record<string, unknown>;
+          success?: boolean;
+          error?: string;
+          result?: unknown;
+        } | undefined;
+
+        if (data?.tool) {
+          const isResult = data.phase === 'result';
+          const toolName = data.tool;
+          const toolCallId = (data.args?.toolCallId as string) || (data.args?.callId as string) || undefined;
+          const stableId = toolCallId
+            ? `act_tool_${toolCallId}`
+            : (event.executionId ? `act_tool_${event.executionId}_${toolName}` : `act_tool_${toolName}_${event.timestamp}`);
+
+          let safeSummary = isResult
+            ? (data.success ? `Tool '${toolName}' completed successfully` : `Tool '${toolName}' failed`)
+            : `Invoking tool '${toolName}'`;
+
+          let command: string | undefined = undefined;
+          let filePath: string | undefined = undefined;
+
+          if (toolName === 'run_command') {
+            command = (data.args?.CommandLine as string) || (data.args?.command as string);
+            safeSummary = isResult
+              ? (data.success ? 'Command completed successfully' : 'Command failed')
+              : (command ? `Decided to run ${command.slice(0, 80)}` : 'Started terminal execution');
+          } else if (toolName === 'create_file') {
+            filePath = (data.args?.TargetFile as string) || (data.args?.targetFile as string);
+            const baseName = filePath ? filePath.split('/').pop() || filePath : 'file';
+            safeSummary = isResult ? `Created ${baseName}` : `Creating ${baseName}`;
+          } else if (toolName === 'edit_file' || toolName === 'multi_edit_file') {
+            filePath = (data.args?.TargetFile as string) || (data.args?.targetFile as string);
+            const baseName = filePath ? filePath.split('/').pop() || filePath : 'file';
+            safeSummary = isResult ? `Edited ${baseName}` : `Editing ${baseName}`;
+          } else if (toolName === 'delete_file') {
+            filePath = (data.args?.TargetFile as string) || (data.args?.targetFile as string);
+            const baseName = filePath ? filePath.split('/').pop() || filePath : 'file';
+            safeSummary = isResult ? `Deleted ${baseName}` : `Deleting ${baseName}`;
+          } else if (toolName === 'view_file' || toolName === 'read_file') {
+            filePath = (data.args?.AbsolutePath as string) || (data.args?.filePath as string) || (data.args?.targetFile as string);
+            const baseName = filePath ? filePath.split('/').pop() || filePath : 'file';
+            safeSummary = isResult ? `Read ${baseName}` : `Reading ${baseName}`;
+          } else if (toolName === 'search_web') {
+            const q = (data.args?.query as string) || 'web';
+            safeSummary = isResult ? `Explored search "${q.slice(0, 50)}"` : `Searching "${q.slice(0, 50)}"`;
+          }
+
+          let safeDetails: string | undefined = undefined;
+          if (isResult) {
+            if (data.error) {
+              safeDetails = String(data.error).slice(0, 300);
+            } else if (typeof data.result === 'string') {
+              safeDetails = data.result.length > 200 ? `${data.result.slice(0, 200)}...` : data.result;
+            } else if (data.result) {
+              const str = JSON.stringify(data.result);
+              safeDetails = str.length > 200 ? `${str.slice(0, 200)}...` : str;
+            }
+          }
+
+          session.recordActivity({
+            id: stableId,
+            sessionId: event.sessionId,
+            timestamp: event.timestamp || Date.now(),
+            type: toolName === 'run_command' ? 'tool' : toolName.includes('file') ? 'file' : toolName === 'search_web' ? 'search' : 'tool',
+            summary: safeSummary,
+            details: safeDetails,
+            status: isResult ? (data.success ? 'success' : 'error') : 'pending',
+            executionId: event.executionId,
+            toolCallId,
+            planId: event.planId || session.planId,
+            toolName,
+            filePath,
+            command
+          });
+
+          this.persistSession(session, (session.metadata?.userId as string) || 'default_user').catch(() => {});
+        }
+      } else if (event.type === 'terminal_event') {
+        const data = event.data as Record<string, unknown> | undefined;
+        if (data && event.executionId) {
+          const execId = event.executionId;
+          const stableId = `act_term_${execId}`;
+          const cmd = (data.command as string) || 'terminal command';
+          const eventType = (data.type as string) || (data.action === 'stop' ? 'terminal_exit' : undefined);
+
+          // 1. Maintain durable execution record
+          const existingExec = session.executions.find((e) => e.executionId === execId);
+          if (eventType === 'terminal_started' || (!existingExec && data.command)) {
+            session.recordExecution({
+              executionId: execId,
+              sessionId: event.sessionId,
+              workspaceId: event.workspaceId || session.workspaceId,
+              command: cmd,
+              cwd: data.cwd as string | undefined,
+              stdout: (data.stdout as string) || (data.line as string) || '',
+              stderr: (data.stderr as string) || '',
+              status: 'running',
+              startedAt: event.timestamp || Date.now(),
+              timestamp: event.timestamp || Date.now()
+            });
+          } else if (eventType === 'terminal_output' && existingExec) {
+            const chunk = (data.chunk as string) || (data.line as string) || '';
+            const isStderr = data.stream === 'stderr';
+            session.recordExecution({
+              ...existingExec,
+              stdout: !isStderr ? existingExec.stdout + chunk : existingExec.stdout,
+              stderr: isStderr ? existingExec.stderr + chunk : existingExec.stderr,
+              timestamp: Date.now()
+            });
+          } else if (eventType === 'terminal_exit' || eventType === 'terminal_error' || data.exitCode !== undefined) {
+            const isTimeout = Boolean(data.isTimeout || data.exitCode === 124);
+            const isAborted = Boolean(data.isAborted || data.exitCode === 130);
+            const isSuccess = data.exitCode === 0 && !data.error && !isAborted && !isTimeout;
+            const finalExitCode = (data.exitCode as number) ?? (isSuccess ? 0 : 1);
+            const finalStatus: AgentExecutionStatus = isTimeout ? 'timeout' : isAborted ? 'aborted' : isSuccess ? 'success' : 'error';
+            const stdoutStr = (data.stdout as string) !== undefined ? (data.stdout as string) : (data.line as string) || existingExec?.stdout || '';
+            const stderrStr = (data.stderr as string) !== undefined ? (data.stderr as string) : (data.error as string) || existingExec?.stderr || '';
+
+            session.recordExecution({
+              executionId: execId,
+              sessionId: event.sessionId,
+              workspaceId: event.workspaceId || session.workspaceId,
+              command: existingExec?.command || cmd,
+              cwd: (data.cwd as string) || existingExec?.cwd,
+              stdout: stdoutStr,
+              stderr: stderrStr,
+              exitCode: finalExitCode,
+              status: finalStatus,
+              durationMs: typeof data.durationMs === 'number' ? data.durationMs : existingExec?.durationMs,
+              startedAt: existingExec?.startedAt || event.timestamp || Date.now(),
+              completedAt: Date.now(),
+              timestamp: event.timestamp || Date.now()
+            });
+
+            // Persist terminal message to messages table as well
+            globalConversationMessageService.saveMessage({
+              id: `term-msg-${execId}`,
+              sessionId: event.sessionId,
+              userId: (session.metadata?.userId as string) || 'default_user',
+              role: 'tool',
+              messageRole: 'TOOL',
+              interactionType: 'AGENT',
+              messageKind: 'TOOL_RESULT',
+              responseCode: 'AGENT_TOOL_RESULT',
+              surface: 'AGENT',
+              content: stdoutStr || (stderrStr ? `Error: ${stderrStr}` : `Command executed with exit code ${finalExitCode}`),
+              executionId: execId,
+              attachments: [{
+                type: 'terminal',
+                command: existingExec?.command || cmd,
+                stdout: stdoutStr,
+                stderr: stderrStr,
+                exitCode: finalExitCode,
+                durationMs: typeof data.durationMs === 'number' ? data.durationMs : existingExec?.durationMs,
+                cwd: (data.cwd as string) || existingExec?.cwd,
+                status: finalStatus,
+                startedAt: existingExec?.startedAt || event.timestamp || Date.now(),
+                completedAt: Date.now()
+              }]
+            }).catch(() => {});
+          }
+
+          // 2. Safe activity summary recording
+          if (eventType === 'terminal_started' || data.command) {
+            session.recordActivity({
+              id: stableId,
+              sessionId: event.sessionId,
+              timestamp: event.timestamp || Date.now(),
+              type: 'terminal',
+              summary: 'Started terminal execution',
+              details: cmd ? `$ ${cmd.slice(0, 100)}` : undefined,
+              status: 'pending',
+              executionId: execId,
+              command: cmd
+            });
+          } else if (eventType === 'terminal_exit' || eventType === 'terminal_error' || data.exitCode !== undefined) {
+            const isSuccess = data.exitCode === 0 && !data.error;
+            const outputSnippet = (data.stdout as string) || (data.line as string) || (data.output as string) || '';
+            session.recordActivity({
+              id: stableId,
+              sessionId: event.sessionId,
+              timestamp: event.timestamp || Date.now(),
+              type: 'terminal',
+              summary: isSuccess ? 'Command completed successfully' : `Command failed with exit code ${(data.exitCode as number) ?? 1}`,
+              details: outputSnippet ? `Result: ${String(outputSnippet).slice(0, 200)}` : undefined,
+              status: isSuccess ? 'success' : 'error',
+              executionId: execId,
+              command: cmd
+            });
+          }
+
+          this.persistSession(session, (session.metadata?.userId as string) || 'default_user').catch(() => {});
+        }
+      }
+    } catch (err) {
+      console.warn('[AgentSessionService] Error in automatic activity recording:', err);
+    }
   }
 
   /**
@@ -638,6 +1001,55 @@ export class AgentSessionService {
       const existing = await db.select().from(sessions).where(eq(sessions.id, session.sessionId)).limit(1);
       this.dbAvailable = true;
 
+      // Ensure target user is a valid UUID and exists in DB
+      let targetUserId = '00000000-0000-0000-0000-000000000000';
+      if (userId && typeof userId === 'string' && userId.length === 36) {
+        try {
+          const u = await db.select({ id: users.id }).from(users).where(eq(users.id, userId)).limit(1);
+          if (u.length > 0) {
+            targetUserId = userId;
+          } else {
+            await db.insert(users).values({
+              id: userId,
+              email: `user_${userId.slice(0, 8)}@devgenie.local`,
+              passwordHash: '$2a$10$defaultguestfallbackhash0000000000000000000000000000',
+              role: 'USER'
+            }).onConflictDoNothing();
+            targetUserId = userId;
+          }
+        } catch {
+          targetUserId = '00000000-0000-0000-0000-000000000000';
+        }
+      }
+
+      if (targetUserId === '00000000-0000-0000-0000-000000000000') {
+        try {
+          const guestFound = await db.select({ id: users.id }).from(users).where(eq(users.id, '00000000-0000-0000-0000-000000000000')).limit(1);
+          if (guestFound.length > 0) {
+            targetUserId = guestFound[0].id;
+          } else {
+            const anyUser = await db.select({ id: users.id }).from(users).limit(1);
+            if (anyUser.length > 0) {
+              targetUserId = anyUser[0].id;
+            } else {
+              await db.insert(users).values({
+                id: '00000000-0000-0000-0000-000000000000',
+                email: 'system_guest@devgenie.local',
+                passwordHash: '$2a$10$defaultguestfallbackhash0000000000000000000000000000',
+                role: 'USER'
+              }).onConflictDoNothing();
+            }
+          }
+        } catch {
+          try {
+            const anyUser = await db.select({ id: users.id }).from(users).limit(1);
+            if (anyUser.length > 0) {
+              targetUserId = anyUser[0].id;
+            }
+          } catch {}
+        }
+      }
+
       if (existing && existing.length > 0) {
         await db.update(sessions).set({
           workspaceId: context.workspaceId || null,
@@ -652,7 +1064,7 @@ export class AgentSessionService {
       } else {
         await db.insert(sessions).values({
           id: session.sessionId,
-          userId: userId && userId.length === 36 ? userId : '00000000-0000-0000-0000-000000000000',
+          userId: targetUserId,
           title: (metadataObj.title as string) || 'New Session',
           pinned: false,
           summary: (metadataObj.summary as string) || null,
@@ -663,6 +1075,18 @@ export class AgentSessionService {
           activeModel: activeModelStr,
           status: context.status,
           metadata: metadataObj
+        }).onConflictDoUpdate({
+          target: sessions.id,
+          set: {
+            workspaceId: context.workspaceId || null,
+            executionId: context.executionId || null,
+            goalId: context.goalId || null,
+            planId: context.planId || null,
+            activeModel: activeModelStr,
+            status: context.status,
+            metadata: metadataObj,
+            updatedAt: new Date()
+          }
         });
       }
     } catch (err: unknown) {

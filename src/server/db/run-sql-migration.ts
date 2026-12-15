@@ -57,6 +57,13 @@ export async function runDatabaseMigrations(pool: pg.Pool): Promise<void> {
       END $$;
     `);
 
+    // 7. Ensure default system/guest user exists for foreign key references
+    await pool.query(`
+      INSERT INTO users (id, email, password_hash, role)
+      VALUES ('00000000-0000-0000-0000-000000000000', 'system_guest@devgenie.local', '$2a$10$defaultguestfallbackhash0000000000000000000000000000', 'USER')
+      ON CONFLICT (id) DO NOTHING;
+    `);
+
     console.log('[Migration] Database schema verified successfully.');
   } catch (err: any) {
     console.error('[Migration] Database migration check warning:', err.message || err);

@@ -281,6 +281,17 @@ export default function DevEngine() {
   const createNewSession = useCallback((): void => {
     setActiveAgentHandoff(null);
     setActiveWorkspacePlan(null);
+    if (typeof window !== 'undefined') {
+      try {
+        Object.keys(sessionStorage).forEach((k) => {
+          if (k.startsWith('devgenie_agent_sess_')) {
+            sessionStorage.removeItem(k);
+          }
+        });
+      } catch {}
+      window.dispatchEvent(new CustomEvent('chat:new-session'));
+      window.dispatchEvent(new CustomEvent('terminal:clear-logs'));
+    }
     baseCreateNewSession();
   }, [baseCreateNewSession]);
 
@@ -1232,7 +1243,7 @@ export default function DevEngine() {
   };
 
   const chatProps = {
-    theme, currentSessionId, editingSessionId, setEditingSessionId,
+    theme, currentSessionId, setCurrentSessionId, editingSessionId, setEditingSessionId,
     editingSessionTitle, setEditingSessionTitle, saveCurrentSession,
     sessions, messages, setMessages, isLoading, user, handleEditMessage,
     handleRevertMessage, messagesEndRef: null, useSearch, setUseSearch,

@@ -13,8 +13,13 @@ type:: [[type/project]]
   - [[Knowledge]] — Verified domain knowledge, protocols, and data models.
   - [[Lessons]] — Engineering lessons learned and post-mortems.
   - [[Memory]] — Compact axioms and failure-avoidance rules for coding agents.
-  - [[Tasks]] — Implementation roadmap and active work items.
-  - [[Experiments]] — Prototypes, benchmarks, and planning playgrounds.
+  - [[Tasks]] — Canonical `P00–P12` roadmap (`IMPLEMENTATION_PLAN.md`) and active work items.
+  - [[Experiments]] — Prototypes, benchmarks, active Notion experiment (`Sub-agent Parallel Task Execution`), & `RES-01`..`08` POCs.
+  - [[P00_Product_Transition_Vision]] — Strategic direction: Universal Personal Cloud AI Agent (`[Proposed]`).
+  - [[P00_Notion_Reconciliation_Proposal]] — Consolidated P00.1 + P00.2 + P00.3 Notion reconciliation manifest (`[Partially Synced: 2026-12-14]`).
+  - [`/IMPLEMENTATION_PLAN.md`](../../../IMPLEMENTATION_PLAN.md) — Single Canonical Master Implementation Plan.
+  - [`/docs/LEGACY_ROADMAP_RECONCILIATION.md`](../../LEGACY_ROADMAP_RECONCILIATION.md) — `M01–M20` Inventory, 10-column Traceability Matrix, Deferred & Research Backlogs.
+  - [[Skills_Auto_Use_Guide]] — Auto-use skill routing matrix (`find-skills` + verified ecosystem skills).
 
 - ## Architecture by Layer
 

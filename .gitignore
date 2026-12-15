@@ -9,6 +9,8 @@ coverage/
 
 # AI Studio specific files
 .agents/
+/.claude/
+/agent/
 .gemini/
 plans/
 skills-lock.json
@@ -53,4 +55,5 @@ check_*.js
 debug_*.cjs
 get_console.js
 wait_tsc.sh
+db_map.json
 

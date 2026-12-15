@@ -27,6 +27,8 @@ interface NotionDatabaseMap {
   experimentsDbId: string;
   dashboardPageId?: string;
   projectStatePageId?: string;
+  activityLogPageId?: string;
+  activityLogUrl?: string;
 }
 
 export class NotionBrainService {
@@ -386,6 +388,49 @@ export class NotionBrainService {
       case 'Tasks': return this.dbMap.tasksDbId;
       case 'Experiments': return this.dbMap.experimentsDbId;
       default: return null;
+    }
+  }
+
+  public getActivityLogPageInfo(): { pageId: string | null; url: string | null; isConfigured: boolean } {
+    const pageId = this.dbMap?.activityLogPageId || null;
+    const url = this.dbMap?.activityLogUrl || (pageId ? `https://app.notion.com/p/${pageId.replace(/-/g, '')}` : null);
+    return {
+      pageId,
+      url,
+      isConfigured: Boolean(this.isConfigured() && pageId)
+    };
+  }
+
+  public async appendActivityLogBlock(title: string, details: string[] = []): Promise<boolean> {
+    const pageId = this.dbMap?.activityLogPageId;
+    if (!pageId || !this.isConfigured()) {
+      return false;
+    }
+
+    try {
+      const sanitizedTitle = BrainGovernance.sanitizeForBrain(title);
+      const childParagraphs = details.map((d) => ({
+        object: 'block',
+        type: 'paragraph',
+        paragraph: {
+          rich_text: [{ text: { content: BrainGovernance.sanitizeForBrain(d) } }]
+        }
+      }));
+
+      await this.brainProvider.appendContent(pageId, [
+        {
+          object: 'block',
+          type: 'toggle',
+          toggle: {
+            rich_text: [{ text: { content: sanitizedTitle } }],
+            ...(childParagraphs.length > 0 ? { children: childParagraphs } : {})
+          }
+        }
+      ]);
+      return true;
+    } catch (err) {
+      console.warn('[NotionBrainService] Non-fatal error appending activity log block:', err);
+      return false;
     }
   }
 }

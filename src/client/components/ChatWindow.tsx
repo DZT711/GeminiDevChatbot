@@ -21,7 +21,7 @@ export function ChatWindow(props: any) {
   const navigate = useNavigate();
   const [isLoggingOut, setIsLoggingOut] = React.useState(false);
   const {
-    theme, currentSessionId, editingSessionId, setEditingSessionId,
+    theme, currentSessionId, setCurrentSessionId, editingSessionId, setEditingSessionId,
     editingSessionTitle, setEditingSessionTitle, saveCurrentSession,
     sessions, messages, setMessages, isLoading, user, handleEditMessage,
     handleRevertMessage, messagesEndRef, useSearch, setUseSearch,
@@ -107,7 +107,10 @@ export function ChatWindow(props: any) {
 
   const handleOpenInAgent = async () => {
     try {
-      const targetSessionId = currentSessionId || 'default-chat-session';
+      const targetSessionId = currentSessionId || `session_chat_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      if (!currentSessionId) {
+        setCurrentSessionId(targetSessionId);
+      }
       const handoff = await agentSessionService.createContextHandoff({
         sessionId: targetSessionId,
         sourceSurface: 'chat',
@@ -133,11 +136,15 @@ export function ChatWindow(props: any) {
       }));
     } catch (err) {
       console.warn('[ChatWindow] Handoff request error, proceeding with fallback:', err);
+      const fallbackSessionId = currentSessionId || `session_chat_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      if (!currentSessionId) {
+        setCurrentSessionId(fallbackSessionId);
+      }
       window.dispatchEvent(new CustomEvent('open-agent', {
         detail: {
-          sessionId: currentSessionId || 'default-chat-session',
+          sessionId: fallbackSessionId,
           handoff: {
-            sessionId: currentSessionId || 'default-chat-session',
+            sessionId: fallbackSessionId,
             sourceSurface: 'chat' as const,
             targetSurface: 'agent' as const,
             timestamp: Date.now(),

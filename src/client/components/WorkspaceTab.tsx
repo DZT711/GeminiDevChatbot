@@ -12,8 +12,6 @@ import {
   Minimize2,
   ChevronUp,
   ChevronDown,
-  RotateCcw,
-  GripHorizontal,
   Bot,
   GitCommit
 } from 'lucide-react';
@@ -90,7 +88,7 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
     if (!activePlan) return undefined;
     return {
       goalId: planningResult.goal?.id || 'goal-default',
-      planId: activePlan.id,
+      planId: activePlan.id || 'plan-default',
       goalSummary: planningResult.goal?.description || (planningResult.goal as any)?.objective,
       workspaceId: workspace?.id,
       sessionId: agentSessionId || undefined,
@@ -98,24 +96,13 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
     };
   }, [planningResult, workspace?.id, agentSessionId, executionEvents]);
 
-  // Dynamic Terminal / Bottom Panel Height & Resizing
-  const [bottomHeight, setBottomHeight] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem('devgenie_workspace_bottom_height');
-      if (saved) {
-        const val = Number(saved);
-        if (!isNaN(val) && val >= 120 && val <= 900) return val;
-      }
-    } catch {}
-    return 280;
-  });
-  const [isDraggingBottom, setIsDraggingBottom] = useState<boolean>(false);
+  // Terminal / Bottom Panel State
   const [isBottomCollapsed, setIsBottomCollapsed] = useState<boolean>(false);
   const [isBottomMaximized, setIsBottomMaximized] = useState<boolean>(false);
   const [isFileExplorerCollapsed, setIsFileExplorerCollapsed] = useState<boolean>(false);
   const [isAgentPanelCollapsed, setIsAgentPanelCollapsed] = useState<boolean>(false);
+  const [isAgentPanelMaximized, setIsAgentPanelMaximized] = useState<boolean>(false);
   const [activeTerminalExecutionId, setActiveTerminalExecutionId] = useState<string | null>(null);
-  const preMaximizeHeightRef = useRef<number>(280);
 
   const handleViewInTerminal = (executionId?: string) => {
     setIsBottomCollapsed(false);
@@ -127,65 +114,34 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
 
   const eventSourceUnsub = useRef<(() => void) | null>(null);
 
-  const handleSplitterMouseDown = (e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsDraggingBottom(true);
-    if (isBottomCollapsed) {
-      setIsBottomCollapsed(false);
-    }
-    const startY = e.clientY;
-    const startHeight = bottomHeight;
-
-    const onMouseMove = (moveEvent: MouseEvent) => {
-      // Moving up increases bottom panel height
-      const deltaY = startY - moveEvent.clientY;
-      const newHeight = Math.max(120, Math.min(window.innerHeight - 180, startHeight + deltaY));
-      setBottomHeight(newHeight);
-      setIsBottomMaximized(false);
-    };
-
-    const onMouseUp = () => {
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-      setIsDraggingBottom(false);
-      setBottomHeight((current) => {
-        try {
-          localStorage.setItem('devgenie_workspace_bottom_height', String(current));
-        } catch {}
-        return current;
-      });
-    };
-
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
-  };
-
   const handleToggleMaximizeBottom = () => {
-    if (isBottomMaximized) {
-      setIsBottomMaximized(false);
-      setBottomHeight(preMaximizeHeightRef.current || 280);
-    } else {
-      preMaximizeHeightRef.current = bottomHeight;
-      setIsBottomMaximized(true);
-      setIsBottomCollapsed(false);
-      const target = Math.max(480, Math.min(window.innerHeight - 180, Math.floor(window.innerHeight * 0.65)));
-      setBottomHeight(target);
-    }
+    setIsBottomMaximized((prev) => {
+      const next = !prev;
+      if (next) {
+        setIsBottomCollapsed(false);
+      }
+      return next;
+    });
   };
 
   const handleToggleCollapseBottom = () => {
     setIsBottomCollapsed((prev) => !prev);
-    setIsBottomMaximized(false);
+    if (!isBottomCollapsed) {
+      setIsBottomMaximized(false);
+    }
   };
 
-  const handleResetBottomHeight = () => {
-    setIsBottomCollapsed(false);
-    setIsBottomMaximized(false);
-    setBottomHeight(280);
-    try {
-      localStorage.setItem('devgenie_workspace_bottom_height', '280');
-    } catch {}
-  };
+  // Keyboard shortcut: Esc to minimize maximized terminal
+  useEffect(() => {
+    if (!isBottomMaximized) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsBottomMaximized(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isBottomMaximized]);
 
   // Sync incoming planning result and handoff props
   useEffect(() => {
@@ -199,6 +155,14 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
       setAgentSessionId(initialHandoff.sessionId);
     }
   }, [initialHandoff]);
+
+  useEffect(() => {
+    const handleResetChatSession = () => {
+      setAgentSessionId(null);
+    };
+    window.addEventListener('chat:new-session', handleResetChatSession);
+    return () => window.removeEventListener('chat:new-session', handleResetChatSession);
+  }, []);
 
   const showNotification = (type: 'success' | 'error', message: string) => {
     window.dispatchEvent(
@@ -217,14 +181,19 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
     try {
       setIsLoading(true);
       const wsData = await workspaceService.getActiveWorkspace();
-      setWorkspace(wsData.workspace);
+      const activeWs = wsData?.workspace || ((wsData as any)?.id ? (wsData as any) : null);
+      if (!activeWs || !activeWs.id) {
+        console.warn('[WorkspaceTab] No valid active workspace returned, falling back.');
+        return;
+      }
+      setWorkspace(activeWs);
 
-      const filesData = await workspaceService.listFiles(wsData.workspace.id);
+      const filesData = await workspaceService.listFiles(activeWs.id).catch(() => ({ path: '/', entries: [], total: 0 }));
       const seen = new Set<string>();
       const uniqueEntries: WorkspaceDirectoryEntry[] = [];
       const ignored = ['__pycache__', '.pyc', '.pyo', '.pyd', '.git', '.DS_Store'];
 
-      for (const e of filesData.entries || []) {
+      for (const e of filesData?.entries || []) {
         const norm = (e.path || '').replace(/\/+/g, '/');
         const name = e.name || norm.split('/').pop() || '';
         if (ignored.some((ig) => name.includes(ig) || norm.includes(ig))) {
@@ -237,14 +206,14 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
       }
       setEntries(uniqueEntries);
 
-      const logs = await workspaceService.getAuditLogs(wsData.workspace.id);
-      setAuditLogs(logs);
+      const logs = await workspaceService.getAuditLogs(activeWs.id).catch(() => []);
+      setAuditLogs(logs || []);
 
       // Refresh current active file content if open
       const currPath = activeFilePathRef.current;
       if (currPath) {
         try {
-          const fresh = await workspaceService.readFile(currPath, wsData.workspace.id);
+          const fresh = await workspaceService.readFile(currPath, activeWs.id);
           setActiveFile(fresh);
           setOpenFiles((prev) => prev.map((f) => (f.path.replace(/\/+/g, '/') === currPath ? fresh : f)));
         } catch {
@@ -253,7 +222,7 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
       }
     } catch (err: any) {
       console.error('Failed to load workspace', err);
-      showNotification('error', err.message || 'Failed to load workspace');
+      showNotification('error', err?.message || 'Failed to load workspace');
     } finally {
       setIsLoading(false);
       setTimeout(() => {
@@ -780,6 +749,25 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
 
           <button
             type="button"
+            onClick={() => {
+              if (isAgentPanelCollapsed) setIsAgentPanelCollapsed(false);
+              setIsAgentPanelMaximized((prev) => !prev);
+            }}
+            className={`px-2.5 py-1.5 rounded border transition-colors flex items-center gap-1.5 text-xs font-semibold ${
+              isAgentPanelMaximized
+                ? 'bg-indigo-600 text-white border-indigo-500 shadow-xs'
+                : isDark
+                ? 'border-zinc-700 hover:bg-zinc-800 text-zinc-400'
+                : 'border-slate-300 hover:bg-slate-200 text-slate-600'
+            }`}
+            title={isAgentPanelMaximized ? 'Minimize Agent View' : 'Maximize Agent View'}
+          >
+            {isAgentPanelMaximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">{isAgentPanelMaximized ? 'Minimize' : 'Maximize'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={loadWorkspaceData}
             className={`p-1.5 rounded border transition-colors ${
               isDark ? 'border-zinc-700 hover:bg-zinc-800 text-zinc-300' : 'border-slate-300 hover:bg-slate-200 text-slate-700'
@@ -792,7 +780,7 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
       </div>
 
       {/* Main Multi-Pane Layout */}
-      <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
+      <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative">
         {/* Left: File Explorer */}
         <div className={`${isFileExplorerCollapsed ? 'w-10' : 'w-full md:w-60'} shrink-0 h-48 md:h-full transition-all`}>
           <FileExplorer
@@ -829,33 +817,16 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
             />
           </div>
 
-          {/* Draggable Splitter Handle between Code Editor and Bottom Panel */}
+          {/* Bottom Pane (Terminal / Audit / Diff Review) */}
           <div
-            onMouseDown={handleSplitterMouseDown}
-            onDoubleClick={handleToggleMaximizeBottom}
-            title="Drag up or down to resize bottom panel. Double-click to toggle maximize."
-            className={`h-2.5 flex items-center justify-center cursor-row-resize select-none transition-colors group relative shrink-0 ${
-              isDraggingBottom
-                ? 'bg-indigo-600/40'
-                : isDark
-                ? 'bg-zinc-900 hover:bg-indigo-500/25 border-t border-b border-zinc-800'
-                : 'bg-slate-200 hover:bg-indigo-500/25 border-t border-b border-slate-300'
-            }`}
-          >
-            <div
-              className={`w-12 h-1 rounded-full transition-colors flex items-center justify-center ${
-                isDraggingBottom
-                  ? 'bg-indigo-400'
-                  : 'bg-zinc-600 group-hover:bg-indigo-400'
-              }`}
-            />
-          </div>
-
-          {/* Bottom Half: Tabs for Timeline, Terminal, Audit Log (Draggable Height) */}
-          <div
-            style={{ height: isBottomCollapsed ? 36 : bottomHeight }}
-            className={`border-t flex flex-col shrink-0 overflow-hidden ${
-              isDark ? 'border-zinc-800 bg-zinc-950' : 'border-slate-200 bg-white'
+            className={`border-t flex flex-col overflow-hidden transition-all duration-200 ${
+              isBottomMaximized
+                ? 'fixed md:absolute inset-0 z-30 w-full h-full'
+                : isBottomCollapsed
+                ? 'h-9 shrink-0'
+                : 'h-72 shrink-0'
+            } ${
+              isDark ? 'border-zinc-800 bg-zinc-950 text-zinc-100' : 'border-slate-200 bg-white text-slate-900'
             }`}
           >
             {/* Bottom Tabs Switcher Header */}
@@ -920,46 +891,36 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
                 </button>
               </div>
 
-              {/* Right: Height Controls & Preset Buttons */}
-              <div className="flex items-center gap-1">
-                <span
-                  onDoubleClick={handleToggleMaximizeBottom}
-                  title="Drag bar to resize or double-click to toggle maximize"
-                  className="hidden sm:inline-block text-[10px] font-mono text-zinc-400 hover:text-zinc-200 px-1.5 py-0.5 rounded bg-zinc-800/80 cursor-pointer select-none"
-                >
-                  {isBottomCollapsed ? 'Collapsed' : `${bottomHeight}px`}
-                </span>
-
-                <button
-                  type="button"
-                  onClick={handleResetBottomHeight}
-                  title="Reset height to default (280px)"
-                  className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 transition-colors"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                </button>
-
+              {/* Right: Maximize / Minimize & Collapse Controls */}
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleToggleMaximizeBottom}
-                  title={isBottomMaximized ? 'Restore normal height' : 'Expand / Maximize panel'}
-                  className={`p-1 rounded transition-colors ${
+                  title={isBottomMaximized ? 'Minimize Terminal (Esc)' : 'Maximize Terminal View'}
+                  className={`px-2 py-1 rounded transition-colors flex items-center gap-1 text-xs font-medium ${
                     isBottomMaximized
-                      ? 'bg-indigo-600/30 text-indigo-300'
-                      : 'hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-indigo-600 text-white hover:bg-indigo-500 shadow-xs'
+                      : isDark
+                      ? 'hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200'
+                      : 'hover:bg-slate-200 text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  {isBottomMaximized ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
+                  {isBottomMaximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                  <span className="hidden sm:inline text-[10px] font-medium">{isBottomMaximized ? 'Minimize' : 'Maximize'}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleToggleCollapseBottom}
-                  title={isBottomCollapsed ? 'Expand panel' : 'Collapse panel to header'}
-                  className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 transition-colors"
-                >
-                  {isBottomCollapsed ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                </button>
+                {!isBottomMaximized && (
+                  <button
+                    type="button"
+                    onClick={handleToggleCollapseBottom}
+                    title={isBottomCollapsed ? 'Expand panel' : 'Collapse panel to header'}
+                    className={`p-1 rounded transition-colors ${
+                      isDark ? 'hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200' : 'hover:bg-slate-200 text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {isBottomCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1028,6 +989,11 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
           theme={theme}
           isCollapsed={isAgentPanelCollapsed}
           onToggleCollapse={() => setIsAgentPanelCollapsed((prev) => !prev)}
+          isMaximized={isAgentPanelMaximized}
+          onToggleMaximize={() => {
+            if (isAgentPanelCollapsed) setIsAgentPanelCollapsed(false);
+            setIsAgentPanelMaximized((prev) => !prev);
+          }}
           onOpenFile={handleSelectFile}
           onViewInTerminal={handleViewInTerminal}
           currentFile={activeFilePath || undefined}

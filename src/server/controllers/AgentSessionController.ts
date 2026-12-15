@@ -92,6 +92,92 @@ router.get('/agent/session/:id/messages', async (req, res) => {
 });
 
 /**
+ * GET /api/agent/session/:id/activities
+ * Retrieve canonical persisted activity summaries for an Agent Session.
+ */
+router.get('/agent/session/:id/activities', async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    const sessionId = req.params.id;
+    const activities = await di.agentSessionService.getSessionActivities(sessionId, userId);
+
+    res.json({
+      success: true,
+      sessionId,
+      activities
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[AgentSessionController] Error fetching session activities:', message);
+    res.status(500).json({ error: message });
+  }
+});
+
+/**
+ * POST /api/agent/session/:id/activities
+ * Record a safe Agent activity summary for the session.
+ */
+router.post('/agent/session/:id/activities', async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    const sessionId = req.params.id;
+    const activity = await di.agentSessionService.recordActivity(sessionId, req.body, userId);
+
+    res.json({
+      success: true,
+      activity
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[AgentSessionController] Error recording activity:', message);
+    res.status(500).json({ error: message });
+  }
+});
+
+/**
+ * GET /api/agent/session/:id/executions
+ * Retrieve durable persisted terminal execution records for the session.
+ */
+router.get('/agent/session/:id/executions', async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    const sessionId = req.params.id;
+    const executions = await di.agentSessionService.getSessionExecutions(sessionId, userId);
+
+    res.json({
+      success: true,
+      sessionId,
+      executions
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[AgentSessionController] Error fetching session executions:', message);
+    res.status(500).json({ error: message });
+  }
+});
+
+/**
+ * POST /api/agent/session/:id/executions
+ * Record or update a terminal execution record for the session.
+ */
+router.post('/agent/session/:id/executions', async (req, res) => {
+  try {
+    const userId = await resolveUserId(req);
+    const sessionId = req.params.id;
+    const execution = await di.agentSessionService.recordExecution(sessionId, req.body, userId);
+
+    res.json({
+      success: true,
+      execution
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[AgentSessionController] Error recording execution:', message);
+    res.status(500).json({ error: message });
+  }
+});
+
+/**
  * GET /api/agent/session/workspace/:workspaceId
  * Find an active or persisted session associated with a workspace ID.
  */

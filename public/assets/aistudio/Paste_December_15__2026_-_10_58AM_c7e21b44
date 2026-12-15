@@ -1,0 +1,841 @@
+# DevGenie — P00.1 Audit Review Corrections & Architecture Approval Gate
+
+Act as the lead software architect and senior engineering auditor for DevGenie.
+
+Continue from the existing P00 Product Transition & Architecture Audit. Do not repeat the entire audit or recreate existing documentation unnecessarily.
+
+The objective is to resolve outstanding audit inconsistencies, verify critical findings, reconcile the implementation plan, and prepare P00 for final architecture approval.
+
+Do not start P01 implementation.
+
+## 1. Current Project Context
+
+The target product remains:
+
+- Universal Personal Cloud AI Agent.
+- Personal-first, Public-ready.
+- Cloud-first, Chat-first, Model-agnostic.
+- Free-first resource optimization with BYOK support.
+- Preserve the existing M01–M06 Agent Harness.
+- Demote the IDE-centric interface while preserving coding, terminal, filesystem, Git, and workspace capabilities.
+- Prioritize reliable execution, security, model intelligence, universal tools, artifacts, and persistent memory.
+
+Read the existing canonical documents, particularly:
+
+- docs/P00_PRODUCT_TRANSITION_AUDIT.md
+- docs/TECHNICAL_DEBT.md
+- docs/brain/pages/P00_Product_Transition_Vision.md
+- docs/brain/pages/P00_Notion_Reconciliation_Proposal.md
+- Existing architecture decisions, implementation plans, AGENTS.md, and GEMINI.md.
+
+Automatically discover and use relevant installed skills, MCP servers, plugins, connectors, and development tools when appropriate.
+
+Prefer existing installed capabilities before introducing new dependencies.
+
+## 2. Updated Notion Synchronization Status
+
+An independent architectural review has directly inspected the live DevGenie Notion Brain on December 15, 2026.
+
+The following records already exist:
+
+- Project State updated with the P00 transition.
+- Universal Personal Cloud AI Agent Vision.
+- Free-First & Privacy Routing Principles.
+- Agent Harness Preservation & Workspace Transition Strategy.
+- ADR-P00-001 through ADR-P00-006.
+- Proposed P00–P08 roadmap.
+- Invariant 17: Developer Brain vs Runtime Memory separation.
+- Three security audit risk records.
+- P00–P08 task records.
+- P00 audit learning record.
+- Auto-Use Skill Routing Guide.
+
+Current confirmed status:
+
+- P00: In Progress.
+- P01: Todo.
+- Architecture decisions: Proposed.
+- Notion connectivity: Working.
+- Strategic synchronization: Partially reconciled.
+
+Do not continue reporting NOTION_PAT or Notion synchronization as blocked without checking the current environment and evidence.
+
+Do not recreate these existing Notion records.
+
+ChatGPT will handle canonical Notion governance and final strategic reconciliation. Your primary responsibility is source-level verification, local documentation, and implementation planning.
+
+You may read existing Notion records when needed, but do not perform broad Notion mutations, duplicate records, restructure databases, or mark architecture proposals as approved.
+
+Prepare a concise reconciliation manifest for any remaining Notion updates.
+
+## 3. Canonical Repository and Baseline Verification
+
+The previous audit reported:
+
+- git exits 128.
+- The environment is not a Git repository.
+- tests/m06-* are missing.
+- DATABASE_URL is unavailable.
+- E2B_API_KEY is unavailable.
+
+Recheck these conditions instead of assuming they remain unchanged.
+
+Determine:
+
+- Whether the current workspace is the canonical repository or an exported snapshot.
+- Repository root.
+- Current branch and HEAD commit, if available.
+- Git working-tree status.
+- Existing uncommitted changes.
+- Source provenance and snapshot freshness.
+- Whether a canonical remote repository can be accessed.
+- Whether the missing M06 tests were renamed, relocated, excluded, or genuinely removed.
+
+Use available repository connectors and local tools where appropriate.
+
+Do not initialize a replacement Git repository, clone over existing files, reset changes, or fabricate repository provenance.
+
+If the canonical repository remains unavailable, clearly classify the audit as snapshot-based and continue independent verification where possible.
+
+## 4. Verify Changes Made After the Original P00 Audit
+
+The live Notion audit record states that dotenv loading was wired for server/NotionBrainProvider.
+
+This potentially conflicts with the original P00 report stating that no source code was modified.
+
+Inspect the actual changes and determine:
+
+- Which source files were modified.
+- Whether dotenv loading was added.
+- Whether configuration or dependencies changed.
+- Whether skills were installed.
+- Whether any changes exceeded the original read-only audit scope.
+- Whether runtime behavior changed.
+- Whether any newly introduced behavior requires verification.
+
+Do not silently revert existing changes.
+
+Report the exact scope and distinguish authorized documentation changes from production source changes.
+
+## 5. Critical Security Finding Verification
+
+Revalidate the previously reported findings against the current source.
+
+### 5.1 Host Execution and Filesystem Isolation
+
+Inspect:
+
+- ToolExecutionAdapter.ts
+- E2BWorkspace.ts
+- ChangeSetService.ts
+- Related workspace, terminal, filesystem, and execution services.
+
+Confirm whether user-controlled commands or filesystem paths can reach the application host.
+
+Trace all execution paths, including:
+
+- Python.
+- JavaScript.
+- Bash.
+- Terminal commands.
+- Workspace creation.
+- File reads and writes.
+- ChangeSet application.
+- Sandbox initialization failures.
+- Missing sandbox credentials.
+- Timeout and provider outage behavior.
+
+Determine whether any fallback bypasses isolated execution.
+
+The target policy is fail-closed:
+
+- No arbitrary user-code execution on the application host.
+- No host filesystem fallback.
+- No silent downgrade from sandbox execution to local execution.
+- Sandbox unavailability must produce a controlled failure.
+
+Do not execute destructive or unsafe payloads against live systems.
+
+### 5.2 Client-Side Secret Exposure
+
+Inspect:
+
+- vite.config.ts
+- Client-side Gemini SDK initialization.
+- Client environment variable handling.
+- Build output.
+- Source maps.
+- Public configuration.
+- API key retrieval paths.
+
+Verify whether actual server-side secret values can enter the browser bundle.
+
+Use redacted checks that report only boolean findings, affected paths, and counts.
+
+Do not print secret values.
+
+Distinguish:
+
+- A dangerous build configuration.
+- A confirmed secret present in a generated artifact.
+- A secret previously deployed publicly.
+- Evidence of actual unauthorized access.
+
+If a credential may have been exposed, recommend revocation or rotation separately from source remediation.
+
+### 5.3 Authentication, Authorization, and SSRF
+
+Inspect:
+
+- AuthController.ts
+- AdminController.ts
+- ModelController.ts
+- WorkspaceController.ts
+- AgentSessionController.ts
+- Authentication middleware.
+- SSE endpoints.
+- Proxy and outbound network utilities.
+
+Verify:
+
+- Missing authentication.
+- Missing resource ownership checks.
+- Spoofable identity headers.
+- default_user fallbacks.
+- Unauthorized model mutation.
+- Unauthorized SSE subscriptions.
+- Cross-user access.
+- OAuth state and PKCE handling where applicable.
+- Token exposure.
+- Arbitrary URL fetching.
+- Redirect-based SSRF.
+- Private network and cloud metadata access risks.
+
+Propose concrete remediation and negative test cases.
+
+### 5.4 Credential Isolation
+
+Inspect:
+
+- utils.ts
+- encryption.ts
+- API key repositories.
+- Provider credential selection.
+- BYOK handling.
+
+Verify:
+
+- Cross-user API key fallback.
+- Administrator credential fallback.
+- Hardcoded development encryption secrets.
+- Plaintext fallback.
+- Missing ownership enforcement.
+- Secret exposure through logs or API responses.
+
+The target policy must explicitly separate:
+
+- User-owned BYOK credentials.
+- Application-owned provider credentials.
+- Explicitly shared application quotas.
+
+Never silently substitute another user's credentials.
+
+Paid APIs and BYOK must not automatically be classified as Zero Data Retention or confidential-safe.
+
+Provider privacy eligibility must be based on verified provider policies and actual account configuration.
+
+### 5.5 Developer Brain Isolation
+
+Inspect every path that reads or writes Notion Developer Brain data from the user-facing runtime.
+
+Include:
+
+- AgentIntegrationService.ts
+- ExecutionIntegrationService.ts
+- AgentFeatureFlags.
+- BrainIntegrationBridge.
+- Learning and promotion services.
+- ContextBuilder integration.
+- Activity Log destinations.
+
+Confirm whether developer project knowledge can enter user prompts or user conversations can enter developer project memory.
+
+Target requirements:
+
+- Developer Brain and User Runtime Memory are separate trust domains.
+- Developer project memory is not injected into ordinary user conversations.
+- User conversations, secrets, raw terminal dumps, and hidden reasoning never enter developer Activity Logs.
+- Learning promotion remains governed.
+- Notion unavailability must not block agent execution.
+
+Preserve the developer Brain capabilities for authorized development workflows.
+
+Do not indiscriminately delete Brain abstractions or useful developer-only integrations.
+
+## 6. Persistence and Reliability Verification
+
+Reinspect:
+
+- AgentSessionService.
+- ConversationMessageService.
+- AgentIntegrationService.activeExecutions.
+- ChangeSetService.
+- WorkspaceService.
+- ExecutionIntegrationService.
+- Activity and execution persistence.
+- SSE event delivery.
+- Checkpoint handling.
+
+Classify each state component as:
+
+- Durable database state.
+- Process-local authoritative state.
+- Process-local cache.
+- Ephemeral execution state.
+- Reconstructable state.
+
+Identify which states genuinely need database persistence.
+
+Do not migrate every in-memory structure into PostgreSQL without justification.
+
+Verify the current agentActivityPersistence.test.ts suite.
+
+The previous result was:
+
+- Tests 1–6 passed.
+- Test 7 failed with DATABASE_URL unset.
+
+Determine whether Test 7 represents:
+
+- Missing environmental prerequisites.
+- A genuine implementation defect.
+- Incorrect test assumptions.
+- A combination of these.
+
+Separate:
+
+- Unit test results.
+- Integration test results.
+- Tests requiring a live database.
+- Tests requiring external sandbox credentials.
+
+Do not claim that database-backed persistence works until verified.
+
+Do not report environment-blocked tests as implementation passes.
+
+Use a dedicated test database or explicitly authorized development environment. Never mutate production data during verification.
+
+## 7. Correct Previous Audit Claims
+
+Review the existing P00 report and correct unsupported or overstated conclusions.
+
+Specifically:
+
+- A successful local build does not prove the root cause of an empty deployment artifact. Inspect the actual deployment pipeline or classify the cause as a hypothesis.
+- A locally validated Notion schema is not equivalent to a live schema verification.
+- Missing Git metadata prevents commit-level provenance verification.
+- Provider documentation does not prove that a provider integration works.
+- A configured API key does not prove successful authentication.
+- A type-level capability does not prove production integration.
+- Paid APIs and BYOK do not guarantee Zero Data Retention.
+- Proposed architecture invariants are not evidence that enforcement has already been implemented.
+- Historical milestone completion does not replace current test evidence.
+
+Use explicit evidence classifications:
+
+- VERIFIED
+- REPORTED
+- PARTIALLY VERIFIED
+- HYPOTHESIS
+- BLOCKED
+- PROPOSED
+- HISTORICAL
+
+Preserve historical evidence instead of silently rewriting it.
+
+## 8. Architecture Review Decisions
+
+The following architectural principles have received favorable review and should be retained in the revised proposal.
+
+They are not authorization to begin implementation.
+
+### ADR-P00-001 — Chat-First Transition
+
+Retain.
+
+Preserve the existing Agent Core while moving away from the IDE-first product experience.
+
+Coding, terminal, editor, filesystem, Git, and workspace features remain available when task context requires them.
+
+### ADR-P00-002 — Developer Brain Isolation
+
+Retain as a mandatory architectural principle.
+
+Separate developer project knowledge from user-facing runtime memory and execution.
+
+### ADR-P00-003 — Fail-Closed Cloud Sandbox
+
+Retain the isolation principle.
+
+Do not lock the architecture permanently to E2B.
+
+E2B is an initial candidate requiring a POC. Evaluate reasonable alternatives where relevant, such as Daytona, Modal, or other managed isolated execution services.
+
+Use an existing sandbox abstraction if suitable. Introduce a new abstraction only when justified.
+
+### ADR-P00-004 — Supabase and Vercel Control Plane
+
+Conditionally retain.
+
+Prefer the existing deployment architecture over unnecessary hosting migration.
+
+Target:
+
+- React + Vite frontend.
+- Existing Node.js/Express backend.
+- Vercel control plane for suitable request-bound workloads.
+- Supabase PostgreSQL for durable application data.
+- Supabase Storage for artifacts when needed.
+- pgvector for semantic retrieval.
+- PGMQ or another justified durable queue for later background execution.
+- Dedicated workers only when required by actual task duration or reliability needs.
+
+Verify current platform limitations.
+
+Do not assume serverless functions can reliably support indefinite agent execution.
+
+Do not introduce a paid worker before there is a demonstrated need, but do not promise reliable always-on execution using infrastructure that cannot provide it.
+
+Evaluate Supabase Auth migration separately from Supabase database adoption.
+
+Preserve the existing authentication implementation if it can be securely repaired with less migration risk.
+
+### ADR-P00-005 — Model Intelligence
+
+Retain.
+
+Target:
+
+- Provider-agnostic ModelProvider contracts.
+- Native SDK and OpenAI-compatible adapters.
+- Capability-aware routing.
+- Free-first resource optimization.
+- BYOK.
+- Privacy-aware eligibility.
+- Budget enforcement.
+- Controlled fallback.
+- Tool-calling support.
+- Structured output.
+- Usage accounting.
+- Capability verification.
+
+Do not silently send private data to another provider.
+
+Do not retry non-idempotent external actions merely because model inference failed.
+
+Do not attempt to bypass provider usage restrictions.
+
+### ADR-P00-006 — Universal MCP Integration
+
+Retain.
+
+Prefer the official MCP TypeScript SDK and Streamable HTTP for remote MCP servers.
+
+Support OAuth according to applicable MCP specifications and server capabilities.
+
+Treat MCP as an implementation of ToolProvider, not as a privileged execution subsystem.
+
+All tool execution must continue through ExecutionPipeline.
+
+## 9. Corrected Development Roadmap
+
+The previous roadmap introduced a dependency inconsistency:
+
+Research and artifact workflows were expected during P01–P03, while real web tools and MCP were deferred to P04.
+
+Correct this.
+
+Use the following reviewed roadmap as the proposed baseline.
+
+### P00 — Product Transition, Audit Corrections & Architecture Approval
+
+- Canonical source verification.
+- Security findings validation.
+- Architecture reconciliation.
+- Technology decisions.
+- Memory reconciliation.
+- Implementation planning.
+- Approval gate.
+
+### P01 — Security, Isolation & Persistence Foundation
+
+P01-A: Security Remediation
+
+- Client-side secret protection.
+- Credential isolation.
+- Authentication and authorization.
+- Resource ownership enforcement.
+- SSRF protection.
+- Fail-closed execution isolation.
+- Developer Brain isolation.
+- Security regression tests.
+
+P01-B: Reliability Foundation
+
+- Durable canonical sessions.
+- Essential message, activity, and execution persistence.
+- Safe SSE reconnect and deduplication.
+- Cancellation.
+- Controlled failure handling.
+- Minimal checkpoint recovery.
+- Resource and execution limits.
+
+Do not perform a large UI redesign during P01.
+
+Only introduce minimal UI changes required by security and reliability.
+
+### P02 — Model Gateway & Universal Tool Execution
+
+- Repair and extend existing model adapters.
+- Native and OpenAI-compatible tool calling.
+- Model capability registry.
+- Basic quota and budget tracking.
+- Privacy-aware routing.
+- Controlled provider fallback.
+- Official MCP client integration.
+- At least one real remote MCP provider.
+- Real Web Search/Fetch tools.
+- Tool permissions and validation.
+- Minimal Skills Registry with progressive loading.
+- End-to-end tool execution verification.
+
+Do not build a highly sophisticated routing engine before basic multi-provider tool calling works reliably.
+
+### P03 — Functional Agent MVP & Artifacts
+
+- Chat-first application experience.
+- Task and execution inspector.
+- Inline tool results.
+- Approval requests.
+- File attachments.
+- Isolated document and data processing.
+- Artifact generation.
+- Artifact preview and download.
+- Research with citations.
+- Document analysis.
+- Data analysis.
+- Coding assistance through chat.
+- Basic persistent user and project context.
+
+Deliver a small number of complete end-to-end workflows rather than many incomplete features.
+
+### P04 — Durable Background Execution
+
+- Durable job queue.
+- Worker execution.
+- Persistent task lifecycle.
+- Checkpoint and resume.
+- Retry policies.
+- Leases and recovery.
+- Idempotency.
+- Replayable execution events.
+- Background cancellation.
+- Long-running task support.
+
+Retain basic persistence and cancellation from P01. P04 extends these capabilities rather than introducing them for the first time.
+
+### P05 — Advanced Memory & Skills Intelligence
+
+- Persistent personal and project memory.
+- Hybrid retrieval.
+- pgvector optimization where justified by workload.
+- Experience learning.
+- Governed knowledge promotion.
+- Memory consolidation and lifecycle.
+- Procedural memory.
+- Advanced skills discovery and reuse.
+- Context budgeting and compression.
+- Memory inspection and correction.
+
+### P06 — Browser & External Connectors
+
+- Additional OAuth connectors.
+- GitHub.
+- Google Drive.
+- Notion.
+- Gmail where appropriate.
+- Managed browser execution.
+- Playwright.
+- Browser permissions and isolation.
+
+Prefer APIs and MCP tools over browser automation when possible.
+
+### P07 — Automation & Autonomy
+
+- Scheduled tasks.
+- Event-triggered workflows.
+- Proactive work.
+- Durable autonomous execution.
+- Approval policies.
+- Failure recovery.
+- User-configurable resource limits.
+
+### P08 — Public Readiness & Advanced Optimization
+
+- Production hardening.
+- Scalability.
+- Advanced multi-tenant verification.
+- Per-user quotas.
+- Billing if required.
+- Small-model harness optimization.
+- Advanced model evaluation.
+- Multi-agent experiments only when justified.
+
+Security, authentication, isolation, evaluation, and cost controls are cross-cutting requirements from the beginning.
+
+Do not defer foundational security until P08.
+
+Preserve M01–M20 as historical engineering records. Supersede the previous product roadmap without discarding reusable technical capabilities.
+
+## 10. Product Prioritization
+
+The first usable DevGenie release should focus on:
+
+1. Reliable multi-provider chat.
+2. Universal agent execution.
+3. Real tools and MCP integration.
+4. Web research with evidence and citations.
+5. Document understanding.
+6. Data analysis.
+7. Downloadable artifacts.
+8. Coding and repository assistance.
+9. Basic personal and project context.
+
+Defer:
+
+- Large IDE redesign.
+- Advanced multi-agent orchestration.
+- General computer-use agents.
+- Large connector marketplaces.
+- Complex automation builders.
+- Fine-tuning.
+- Kubernetes.
+- Unnecessary microservices.
+- Advanced autonomous learning.
+
+Use one Universal Agent Harness with task profiles and reusable skills instead of creating separate agent runtimes for every task category.
+
+## 11. Final Technology Stack Reconciliation
+
+Update the existing technology evaluation.
+
+Prefer the following candidate direction where compatible with verified implementation:
+
+- TypeScript-first.
+- Python-assisted isolated execution.
+- React + Vite + Tailwind.
+- Existing Node.js + Express backend.
+- Existing DevGenie Agent Harness.
+- PostgreSQL / Supabase.
+- pgvector when needed.
+- Existing ORM and migration system.
+- SSE for streaming.
+- Official MCP TypeScript SDK.
+- Native SDK and OpenAI-compatible model adapters.
+- Vercel control plane.
+- External isolated sandbox provider.
+- Python artifact libraries.
+- Existing test infrastructure.
+- GitHub Actions when repository access is established.
+
+Do not add TanStack Query, Zustand, shadcn/ui, Zod, Vitest, Redis, PGMQ, or other dependencies solely because they were included in an earlier recommendation.
+
+First determine whether:
+
+- An equivalent dependency already exists.
+- Existing implementation satisfies the requirement.
+- The proposed dependency provides a measurable benefit.
+- The dependency is required in the current milestone.
+
+Recheck relevant provider pricing, quotas, service restrictions, privacy policies, and supported capabilities using official sources.
+
+Record the verification date.
+
+Treat free-tier information as time-sensitive operational knowledge, not permanent architectural guarantees.
+
+## 12. Detailed P01 Implementation Plan
+
+Rewrite the P01 plan around security and reliability.
+
+For each task provide:
+
+- Task identifier.
+- Confirmed problem.
+- Source evidence.
+- Root cause.
+- Proposed remediation.
+- Affected files and modules.
+- Existing reusable capabilities.
+- Dependencies.
+- Database impact.
+- Migration and compatibility considerations.
+- Feature flag strategy.
+- Rollback strategy.
+- Security regression tests.
+- Acceptance criteria.
+- Definition of Done.
+- Required credentials or test environments.
+- Estimated relative complexity.
+
+Prioritize containment before feature development.
+
+If the application is currently publicly deployed, separately identify immediate containment recommendations, including potentially exposed credential rotation and disabling unsafe execution or proxy endpoints.
+
+Do not perform deployment changes, credential rotation, or live service mutations without explicit authorization.
+
+Do not require every external service credential to complete the architecture plan.
+
+Separate blockers into:
+
+- P00 architecture approval blockers.
+- P01 implementation blockers.
+- P01 integration verification blockers.
+- Later milestone prerequisites.
+
+Missing E2B_API_KEY alone should not prevent completion of an evidence-based architecture review.
+
+## 13. Verification and Testing
+
+Run relevant safe existing verification commands where available.
+
+Include:
+
+- Typecheck.
+- Lint.
+- Build.
+- Agent Core architecture boundary tests.
+- Existing persistence tests.
+- Existing authentication and authorization tests.
+- Relevant security tests.
+- Existing model and tool integration tests.
+
+Inspect commands before execution.
+
+Do not install dependencies or execute deployment scripts automatically.
+
+Report exact commands, outcomes, skipped tests, missing prerequisites, and evidence limitations.
+
+If a verification check cannot run, report it accurately.
+
+Do not claim future remediation tests have passed before implementation.
+
+Prepare the proposed P01 regression test matrix without implementing the remediation.
+
+## 14. Documentation and Memory Reconciliation
+
+Update the existing canonical audit and planning documents instead of creating redundant reports.
+
+Ensure:
+
+- P00 master audit reflects the reviewed findings.
+- The roadmap matches Section 9.
+- P01 is focused on security and reliability.
+- ADR statuses remain Proposed until explicitly approved.
+- Historical M01–M06 implementation evidence is preserved.
+- Missing M06 tests are accurately documented.
+- Notion synchronization status reflects the independently observed live records.
+- Developer Brain isolation is stated as an architectural requirement, not automatically as verified implementation.
+
+Prepare a concise Notion reconciliation manifest covering:
+
+- Project Overview: stale coding-agent product positioning.
+- Dashboard: stale M06 baseline.
+- Project State: current P00 review status.
+- Proposed P00–P08 roadmap: dependency-order correction.
+- Existing ADRs: reviewed rationale and conditional decisions.
+- P01 task: security and reliability scope correction.
+- Existing P02–P08 task records: dependency and scope updates.
+- Audit Learning Log: missing Target URL and provenance corrections where applicable.
+- Technology knowledge: separate verified existing stack from proposed target stack.
+- Risk records: preserve unresolved findings and investigation status.
+
+For every proposed Notion change provide:
+
+- Existing record name.
+- Existing record URL when available.
+- Current inconsistency.
+- Proposed replacement or amendment.
+- Evidence.
+- Proposed status.
+
+ChatGPT will independently review and apply the remaining canonical Notion changes.
+
+Do not duplicate or delete historical records.
+
+## 15. Scope Restrictions
+
+You are authorized to:
+
+- Inspect source code.
+- Inspect repository metadata.
+- Read project documentation.
+- Retrieve relevant project memory.
+- Research technical alternatives.
+- Run safe verification commands.
+- Update audit and planning documentation.
+- Reconcile the local project memory mirror.
+- Prepare a Notion reconciliation manifest.
+
+You are not authorized to:
+
+- Start P01 implementation.
+- Modify production application behavior.
+- Implement security remediation.
+- Refactor production source code.
+- Remove the IDE workspace.
+- Change live database schemas or data.
+- Deploy services.
+- Rotate credentials.
+- Install new dependencies without approval.
+- Push commits.
+- Approve your own ADRs.
+- Mark unverified implementations as complete.
+
+If previous source modifications are discovered, report them rather than silently reverting or expanding them.
+
+## 16. Final Deliverables
+
+Return a concise but evidence-based report containing:
+
+1. Executive summary.
+2. Current repository and source provenance.
+3. Changes discovered since the original P00 audit.
+4. Revalidated security findings.
+5. Revalidated persistence findings.
+6. Corrected audit claims.
+7. Final proposed architecture.
+8. Final recommended technology stack.
+9. Corrected P00–P08 roadmap.
+10. Detailed P01-A and P01-B implementation plans.
+11. Security regression test matrix.
+12. Verification results.
+13. Notion synchronization status.
+14. Remaining Notion reconciliation manifest.
+15. Modified documentation files.
+16. Remaining blockers, classified by milestone.
+17. Decisions requiring user approval.
+18. Recommended next action.
+
+Reference actual source paths, line numbers, test results, and relevant documentation.
+
+Avoid reproducing the entire previous audit.
+
+Conclude with exactly one status:
+
+- P00 READY FOR FINAL ARCHITECTURE APPROVAL
+- P00 PARTIALLY COMPLETE — SPECIFIC BLOCKERS REMAIN
+- P00 NOT READY — CRITICAL AUDIT INCONSISTENCIES
+
+Stop at the architecture approval gate.
+
+Do not begin P01 until the user explicitly approves the revised architecture and implementation plan.

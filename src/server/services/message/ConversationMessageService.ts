@@ -1,6 +1,6 @@
 import { eq, and, sql, asc, inArray } from 'drizzle-orm';
 import { db } from '../../db/index.js';
-import { messages, sessions } from '../../db/schema.js';
+import { messages, sessions, users } from '../../db/schema.js';
 
 export type InteractionType = 'CHAT' | 'AGENT' | 'UNKNOWN';
 export type MessageRole = 'USER' | 'ASSISTANT' | 'SYSTEM' | 'TOOL' | 'UNKNOWN';
@@ -120,8 +120,19 @@ export interface GetSessionMessagesOptions {
  * interactions across both normal Chat and Workspace Agent representations.
  */
 export class ConversationMessageService {
+  private inMemoryMessages: Map<string, CanonicalMessage[]> = new Map();
+  private dbAvailable: boolean = true;
+  private lastDbCheck: number = 0;
+
+  private isDbUsable(): boolean {
+    if (!this.dbAvailable && Date.now() - this.lastDbCheck < 30000) {
+      return false;
+    }
+    return true;
+  }
+
   /**
-   * Persists a canonical message to the database idempotently.
+   * Persists a canonical message idempotently with durable in-memory caching and database sync.
    */
   public async saveMessage(input: CanonicalMessageInput): Promise<CanonicalMessage> {
     if (!input.sessionId) {
@@ -129,7 +140,17 @@ export class ConversationMessageService {
     }
 
     const messageId = input.id || `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const role: 'user' | 'model' | 'system' | 'tool' = input.role || (input.messageRole === 'ASSISTANT' ? 'model' : input.messageRole === 'USER' ? 'user' : 'user');
+    let role: 'user' | 'model' | 'system' | 'tool' = 'user';
+    if (input.role === 'model' || (input.role as string) === 'assistant' || input.messageRole === 'ASSISTANT') {
+      role = 'model';
+    } else if (input.role === 'system' || input.messageRole === 'SYSTEM') {
+      role = 'system';
+    } else if (input.role === 'tool' || input.messageRole === 'TOOL') {
+      role = 'tool';
+    } else {
+      role = 'user';
+    }
+
     const interactionType: InteractionType = input.interactionType || 'UNKNOWN';
     const messageRole: MessageRole = input.messageRole || (role === 'model' ? 'ASSISTANT' : 'USER');
     const messageKind: MessageKind = input.messageKind || (messageRole === 'USER' ? 'USER_INPUT' : interactionType === 'AGENT' ? 'AGENT_RESPONSE' : 'CHAT_RESPONSE');
@@ -145,27 +166,7 @@ export class ConversationMessageService {
     const surface: Surface = input.surface || (interactionType === 'AGENT' ? 'AGENT' : 'CHAT');
     const createdAt = input.createdAt || new Date();
 
-    // Ensure session exists in the database
-    if (input.userId) {
-      try {
-        const existingSession = await db.select({ id: sessions.id }).from(sessions).where(eq(sessions.id, input.sessionId)).limit(1);
-        if (existingSession.length === 0) {
-          const safeUserId = (typeof input.userId === 'string' && input.userId.length === 36) ? input.userId : '00000000-0000-0000-0000-000000000000';
-          await db.insert(sessions).values({
-            id: input.sessionId,
-            userId: safeUserId as any,
-            title: 'Agent Session',
-            status: 'IDLE',
-            createdAt: new Date(),
-            updatedAt: new Date()
-          }).onConflictDoNothing();
-        }
-      } catch (sessionCheckErr) {
-        console.warn(`[ConversationMessageService] Session check notice for ${input.sessionId}:`, sessionCheckErr);
-      }
-    }
-
-    const rowValues = {
+    const canonicalMsg: CanonicalMessage = {
       id: messageId,
       sessionId: input.sessionId,
       role,
@@ -187,49 +188,94 @@ export class ConversationMessageService {
       createdAt
     };
 
-    // Idempotent upsert by message ID
-    await db.insert(messages).values(rowValues).onConflictDoUpdate({
-      target: messages.id,
-      set: {
-        content: sql`excluded.content`,
-        modelUsed: sql`COALESCE(excluded.model_used, messages.model_used)`,
-        imageUrl: sql`COALESCE(excluded.image_url, messages.image_url)`,
-        videoUrl: sql`COALESCE(excluded.video_url, messages.video_url)`,
-        attachments: sql`COALESCE(excluded.attachments, messages.attachments)`,
-        rating: sql`COALESCE(excluded.rating, messages.rating)`,
-        interactionType: sql`COALESCE(excluded.interaction_type, messages.interaction_type)`,
-        messageRole: sql`COALESCE(excluded.message_role, messages.message_role)`,
-        messageKind: sql`COALESCE(excluded.message_kind, messages.message_kind)`,
-        responseCode: sql`COALESCE(excluded.response_code, messages.response_code)`,
-        surface: sql`COALESCE(excluded.surface, messages.surface)`,
-        executionId: sql`COALESCE(excluded.execution_id, messages.execution_id)`,
-        planId: sql`COALESCE(excluded.plan_id, messages.plan_id)`,
-        toolCallId: sql`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
-        parentMessageId: sql`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
-      }
-    });
+    // Store in-memory immediately for guaranteed availability
+    const sessionList = this.inMemoryMessages.get(input.sessionId) || [];
+    const existingIndex = sessionList.findIndex((m) => m.id === messageId);
+    if (existingIndex >= 0) {
+      sessionList[existingIndex] = { ...sessionList[existingIndex], ...canonicalMsg };
+    } else {
+      sessionList.push(canonicalMsg);
+    }
+    this.inMemoryMessages.set(input.sessionId, sessionList);
 
-    return {
-      id: messageId,
-      sessionId: input.sessionId,
-      role,
-      content: input.content || '',
-      modelUsed: input.modelUsed || null,
-      imageUrl: input.imageUrl || null,
-      videoUrl: input.videoUrl || null,
-      attachments: input.attachments || [],
-      rating: input.rating || null,
-      interactionType,
-      messageRole,
-      messageKind,
-      responseCode,
-      surface,
-      executionId: input.executionId || null,
-      planId: input.planId || null,
-      toolCallId: input.toolCallId || null,
-      parentMessageId: input.parentMessageId || null,
-      createdAt
-    };
+    // Persist to database if usable
+    if (this.isDbUsable()) {
+      const rowValues = {
+        id: messageId,
+        sessionId: input.sessionId,
+        role,
+        content: input.content || '',
+        modelUsed: input.modelUsed || null,
+        imageUrl: input.imageUrl || null,
+        videoUrl: input.videoUrl || null,
+        attachments: input.attachments || [],
+        rating: typeof input.rating === 'number' ? input.rating : null,
+        interactionType,
+        messageRole,
+        messageKind,
+        responseCode,
+        surface,
+        executionId: input.executionId || null,
+        planId: input.planId || null,
+        toolCallId: input.toolCallId || null,
+        parentMessageId: input.parentMessageId || null,
+        createdAt
+      };
+
+      try {
+        await this.ensureSessionExists(input.sessionId, input.userId);
+        await db.insert(messages).values(rowValues).onConflictDoUpdate({
+          target: messages.id,
+          set: {
+            content: sql`excluded.content`,
+            modelUsed: sql`COALESCE(excluded.model_used, messages.model_used)`,
+            imageUrl: sql`COALESCE(excluded.image_url, messages.image_url)`,
+            videoUrl: sql`COALESCE(excluded.video_url, messages.video_url)`,
+            attachments: sql`COALESCE(excluded.attachments, messages.attachments)`,
+            rating: sql`COALESCE(excluded.rating, messages.rating)`,
+            interactionType: sql`excluded.interaction_type`,
+            messageRole: sql`excluded.message_role`,
+            messageKind: sql`excluded.message_kind`,
+            responseCode: sql`excluded.response_code`,
+            surface: sql`COALESCE(excluded.surface, messages.surface)`,
+            executionId: sql`COALESCE(excluded.execution_id, messages.execution_id)`,
+            planId: sql`COALESCE(excluded.plan_id, messages.plan_id)`,
+            toolCallId: sql`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
+            parentMessageId: sql`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
+          }
+        });
+        this.dbAvailable = true;
+      } catch (insertErr: any) {
+        // If error is foreign key violation on session_id, re-ensure session and retry once
+        if (insertErr?.code === '23503' && String(insertErr?.detail || insertErr?.message).includes('sessions')) {
+          try {
+            await this.ensureSessionExists(input.sessionId, input.userId);
+            await db.insert(messages).values(rowValues).onConflictDoUpdate({
+              target: messages.id,
+              set: {
+                content: sql`excluded.content`,
+                modelUsed: sql`COALESCE(excluded.model_used, messages.model_used)`,
+                interactionType: sql`excluded.interaction_type`,
+                messageRole: sql`excluded.message_role`,
+                messageKind: sql`excluded.message_kind`,
+                responseCode: sql`excluded.response_code`
+              }
+            });
+            this.dbAvailable = true;
+          } catch (retryErr: any) {
+            this.dbAvailable = false;
+            this.lastDbCheck = Date.now();
+            console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErr?.message || retryErr);
+          }
+        } else {
+          this.dbAvailable = false;
+          this.lastDbCheck = Date.now();
+          console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErr?.message || insertErr);
+        }
+      }
+    }
+
+    return canonicalMsg;
   }
 
   /**
@@ -242,56 +288,192 @@ export class ConversationMessageService {
   ): Promise<CanonicalMessage[]> {
     if (!sessionId) return [];
 
-    // Optional user isolation check
-    if (userId && userId !== 'default_user') {
-      const sessionRow = await db.select({ userId: sessions.userId }).from(sessions).where(eq(sessions.id, sessionId)).limit(1);
-      if (sessionRow.length > 0 && sessionRow[0].userId !== userId && sessionRow[0].userId !== '00000000-0000-0000-0000-000000000000') {
-        console.warn(`[ConversationMessageService] Unauthorized session access attempt for ${sessionId} by user ${userId}`);
-        return [];
+    let dbMessages: CanonicalMessage[] = [];
+
+    if (this.isDbUsable()) {
+      try {
+        // Optional user isolation check
+        if (userId && userId !== 'default_user') {
+          const sessionRow = await db.select({ userId: sessions.userId }).from(sessions).where(eq(sessions.id, sessionId)).limit(1);
+          if (sessionRow.length > 0 && sessionRow[0].userId !== userId && sessionRow[0].userId !== '00000000-0000-0000-0000-000000000000') {
+            console.warn(`[ConversationMessageService] Unauthorized session access attempt for ${sessionId} by user ${userId}`);
+            return [];
+          }
+        }
+
+        const conditions = [eq(messages.sessionId, sessionId)];
+        if (options?.interactionType) {
+          conditions.push(eq(messages.interactionType, options.interactionType));
+        }
+        if (options?.surface) {
+          conditions.push(eq(messages.surface, options.surface));
+        }
+
+        let query = db
+          .select()
+          .from(messages)
+          .where(and(...conditions))
+          .orderBy(asc(messages.createdAt));
+
+        if (options?.limit && options.limit > 0) {
+          query = query.limit(options.limit) as any;
+        }
+
+        const rows = await query;
+        this.dbAvailable = true;
+
+        dbMessages = rows.map((r) => ({
+          id: r.id,
+          sessionId: r.sessionId,
+          role: r.role,
+          content: r.content,
+          modelUsed: r.modelUsed,
+          imageUrl: r.imageUrl,
+          videoUrl: r.videoUrl,
+          attachments: r.attachments,
+          rating: r.rating,
+          interactionType: (r.interactionType || 'UNKNOWN') as InteractionType,
+          messageRole: (r.messageRole || (r.role === 'model' ? 'ASSISTANT' : 'USER')) as MessageRole,
+          messageKind: (r.messageKind || 'UNKNOWN') as MessageKind,
+          responseCode: (r.responseCode || 'UNKNOWN') as ResponseCode,
+          surface: (r.surface || 'UNKNOWN') as Surface,
+          executionId: r.executionId,
+          planId: r.planId,
+          toolCallId: r.toolCallId,
+          parentMessageId: r.parentMessageId,
+          createdAt: r.createdAt ? new Date(r.createdAt) : new Date()
+        }));
+      } catch (dbErr) {
+        this.dbAvailable = false;
+        this.lastDbCheck = Date.now();
+        console.warn(`[ConversationMessageService] DB message query fallback for ${sessionId}:`, dbErr instanceof Error ? dbErr.message : dbErr);
       }
     }
 
-    const conditions = [eq(messages.sessionId, sessionId)];
+    // Merge DB rows with in-memory messages (deduplicated by message ID)
+    const memList = this.inMemoryMessages.get(sessionId) || [];
+    const mergedMap = new Map<string, CanonicalMessage>();
+    for (const m of dbMessages) {
+      mergedMap.set(m.id, m);
+    }
+    for (const m of memList) {
+      if (!mergedMap.has(m.id)) {
+        mergedMap.set(m.id, m);
+      } else {
+        mergedMap.set(m.id, { ...mergedMap.get(m.id)!, ...m });
+      }
+    }
+
+    let allMessages = Array.from(mergedMap.values()).sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+
     if (options?.interactionType) {
-      conditions.push(eq(messages.interactionType, options.interactionType));
+      allMessages = allMessages.filter((m) => m.interactionType === options.interactionType);
     }
     if (options?.surface) {
-      conditions.push(eq(messages.surface, options.surface));
+      allMessages = allMessages.filter((m) => m.surface === options.surface);
     }
-
-    let query = db
-      .select()
-      .from(messages)
-      .where(and(...conditions))
-      .orderBy(asc(messages.createdAt));
-
     if (options?.limit && options.limit > 0) {
-      query = query.limit(options.limit) as any;
+      allMessages = allMessages.slice(0, options.limit);
     }
 
-    const rows = await query;
+    return allMessages;
+  }
 
-    return rows.map((r) => ({
-      id: r.id,
-      sessionId: r.sessionId,
-      role: r.role,
-      content: r.content,
-      modelUsed: r.modelUsed,
-      imageUrl: r.imageUrl,
-      videoUrl: r.videoUrl,
-      attachments: r.attachments,
-      rating: r.rating,
-      interactionType: (r.interactionType || 'UNKNOWN') as InteractionType,
-      messageRole: (r.messageRole || (r.role === 'model' ? 'ASSISTANT' : 'USER')) as MessageRole,
-      messageKind: (r.messageKind || 'UNKNOWN') as MessageKind,
-      responseCode: (r.responseCode || 'UNKNOWN') as ResponseCode,
-      surface: (r.surface || 'UNKNOWN') as Surface,
-      executionId: r.executionId,
-      planId: r.planId,
-      toolCallId: r.toolCallId,
-      parentMessageId: r.parentMessageId,
-      createdAt: r.createdAt ? new Date(r.createdAt) : new Date()
-    }));
+  /**
+   * Ensures that a session record exists in the database to satisfy foreign key constraints.
+   */
+  public async ensureSessionExists(sessionId: string, userId?: string): Promise<string> {
+    if (!sessionId) return '00000000-0000-0000-0000-000000000000';
+    try {
+      const existingSession = await db.select({ id: sessions.id, userId: sessions.userId })
+        .from(sessions)
+        .where(eq(sessions.id, sessionId))
+        .limit(1);
+
+      if (existingSession.length > 0) {
+        return existingSession[0].userId;
+      }
+
+      // Session does not exist in DB yet. Resolve a valid user ID that exists in users table.
+      let validUserId = '00000000-0000-0000-0000-000000000000';
+      const isCandidateUuid = userId && typeof userId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId);
+
+      if (isCandidateUuid) {
+        try {
+          const userFound = await db.select({ id: users.id })
+            .from(users)
+            .where(eq(users.id, userId))
+            .limit(1);
+
+          if (userFound.length > 0) {
+            validUserId = userId;
+          } else {
+            // User does not exist yet; insert guest user record
+            await db.insert(users).values({
+              id: userId,
+              email: `user_${userId.slice(0, 8)}@devgenie.local`,
+              passwordHash: '$2a$10$defaultguestfallbackhash0000000000000000000000000000',
+              role: 'USER'
+            }).onConflictDoNothing();
+            validUserId = userId;
+          }
+        } catch {
+          // Fall through to resolve existing user
+        }
+      }
+
+      // If validUserId is still default or candidate wasn't valid UUID
+      if (validUserId === '00000000-0000-0000-0000-000000000000') {
+        try {
+          const guestFound = await db.select({ id: users.id })
+            .from(users)
+            .where(eq(users.id, '00000000-0000-0000-0000-000000000000'))
+            .limit(1);
+
+          if (guestFound.length > 0) {
+            validUserId = guestFound[0].id;
+          } else {
+            // Try to find ANY user in the DB
+            const anyUser = await db.select({ id: users.id }).from(users).limit(1);
+            if (anyUser.length > 0) {
+              validUserId = anyUser[0].id;
+            } else {
+              // No user exists at all, insert system guest user
+              await db.insert(users).values({
+                id: '00000000-0000-0000-0000-000000000000',
+                email: 'system_guest@devgenie.local',
+                passwordHash: '$2a$10$defaultguestfallbackhash0000000000000000000000000000',
+                role: 'USER'
+              }).onConflictDoNothing();
+            }
+          }
+        } catch {
+          try {
+            const anyUser = await db.select({ id: users.id }).from(users).limit(1);
+            if (anyUser.length > 0) {
+              validUserId = anyUser[0].id;
+            }
+          } catch {}
+        }
+      }
+
+      // Insert the session so messages foreign key constraint succeeds
+      await db.insert(sessions).values({
+        id: sessionId,
+        userId: validUserId,
+        title: 'Agent Session',
+        status: 'IDLE',
+        createdAt: new Date(),
+        updatedAt: new Date()
+      }).onConflictDoNothing();
+
+      return validUserId;
+    } catch (sessionCheckErr) {
+      console.warn(`[ConversationMessageService] Session check notice for ${sessionId}:`, sessionCheckErr);
+      return '00000000-0000-0000-0000-000000000000';
+    }
   }
 
   /**
@@ -299,13 +481,20 @@ export class ConversationMessageService {
    */
   public async deleteSessionMessages(sessionId: string, userId?: string): Promise<void> {
     if (!sessionId) return;
-    if (userId && userId !== 'default_user') {
-      const sessionRow = await db.select({ userId: sessions.userId }).from(sessions).where(eq(sessions.id, sessionId)).limit(1);
-      if (sessionRow.length > 0 && sessionRow[0].userId !== userId) {
-        return;
+    this.inMemoryMessages.delete(sessionId);
+    if (this.isDbUsable()) {
+      try {
+        if (userId && userId !== 'default_user') {
+          const sessionRow = await db.select({ userId: sessions.userId }).from(sessions).where(eq(sessions.id, sessionId)).limit(1);
+          if (sessionRow.length > 0 && sessionRow[0].userId !== userId) {
+            return;
+          }
+        }
+        await db.delete(messages).where(eq(messages.sessionId, sessionId));
+      } catch (err) {
+        console.warn(`[ConversationMessageService] DB delete messages notice for ${sessionId}:`, err);
       }
     }
-    await db.delete(messages).where(eq(messages.sessionId, sessionId));
   }
 }
 

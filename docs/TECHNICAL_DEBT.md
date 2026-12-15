@@ -1,35 +1,81 @@
-# Technical Debt
+# Technical Debt Registry (Reconciled with Canonical P00–P12 Roadmap)
 
-This document tracks known technical debt and areas for future refactoring or optimization across the system.
+**Canonical Authority**: [`/IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md)  
+**Last Reconciled**: `2026-12-14`
 
-## M04 Identified Technical Debt
+This document preserves all historical M04 technical debt items alongside P00.1 / P00.2 audited technical debt, distinguishing **critical security blockers** from **reliability bugs** and **optional optimizations**, and binding every item to a responsible milestone. Items are marked resolved only after verified source remediation and passing tests.
 
-### In-Memory Reflection Logs
-**Description:** `RuleBasedReflection` currently pushes its `ReflectionRecord` objects to an unbounded in-memory array (`ExecutionIntegrationService.reflectionLogs`). This causes a gradual memory leak over the lifespan of the server process.
-**Priority:** High
-**Recommended Future Milestone:** M05 (ExperienceStore Integration)
+---
 
-### In-Memory Learning Queue
-**Description:** The `RuleBasedLearningEngine` produces `LearningDecision` and promotion candidates that are stored in an in-memory array (`ExecutionIntegrationService.learningLogs`). These should be durably persisted for asynchronous processing.
-**Priority:** High
-**Recommended Future Milestone:** M05 (ExperienceStore Integration & Knowledge Promotion)
+## 1. Preserved Historical M04 Technical Debt (`docs/TECHNICAL_DEBT.md`)
 
-### N+1 Hydration in Retriever
-**Description:** The current `VectorStore` retrieval implementation might experience N+1 query patterns during context hydration if metadata lookup is not heavily optimized.
-**Priority:** Medium
-**Recommended Future Milestone:** M06 or later (Performance Optimization)
+### TD-01: In-Memory Reflection Logs *(Security / Memory Leak Reliability)*
+- **Original Source**: M04 (`docs/TECHNICAL_DEBT.md`), `ExecutionIntegrationService.ts:36` (`public static reflectionLogs: ReflectionRecord[] = []`).
+- **Original Problem**: Unbounded static in-memory array accumulates `ReflectionRecord` objects over server process lifetime.
+- **Still Applicable**: **Yes (`[VERIFIED]` in source)**.
+- **Classification**: Reliability / Memory Leak Blocker *(not optional)*.
+- **Responsible Milestone**: **`P01-B-02`** (bound/remove static array) → **`P05`** (durable scoped reflection records under RLS).
+- **Dependencies**: `P01-B-01`, `P01-A-04`.
+- **Status**: Open (`[UNRESOLVED]`).
 
-### Token Estimator Heuristic
-**Description:** The `ContextBuilder` relies on a character-count heuristic (e.g., characters / 4) rather than a precise tokenizer (e.g., tiktoken), which can lead to context window mismanagement for dense technical text.
-**Priority:** Medium
-**Recommended Future Milestone:** Backlog / Tooling Update
+### TD-02: In-Memory Learning Queue *(Reliability & Governance)*
+- **Original Source**: M04 (`docs/TECHNICAL_DEBT.md`), Notion Task `Asynchronous Learning Queue Promotion`, `ExecutionIntegrationService.ts:37` (`public static learningLogs: LearningResult[] = []`).
+- **Original Problem**: Unbounded static array holds learning decisions/candidates instead of durable asynchronous processing; currently paired with runtime `NotionBrainDestination` cross-wiring (`Invariant 17` violation).
+- **Still Applicable**: **Yes (`[VERIFIED]` in source)**.
+- **Classification**: High-Priority Isolation & Reliability Blocker (`P01-A-05` / `P01-B-02`) → Asynchronous Queue (`P04` / `P05`).
+- **Responsible Milestone**: **`P01-A-05`** (sever runtime Notion destination) + **`P01-B-02`** (remove unbounded array) → **`P04` / `P05`** (durable Memory Inbox promotion queue).
+- **Dependencies**: `P01-A-05`, `P01-B-01`, `P04`.
+- **Status**: Open (`[UNRESOLVED]`).
 
-### ExecutionIntegrationService Lifecycle Optimization
-**Description:** Instantiation and dependency injection for `ExecutionIntegrationService` happen somewhat ad-hoc in the controller layer rather than adhering to a strict singleton or scoped request lifecycle.
-**Priority:** Low
-**Recommended Future Milestone:** Refactoring phase (Post M05)
+### TD-03: N+1 Hydration in Retriever / `DrizzleVectorStore` *(Optional Optimization)*
+- **Original Source**: M04 (`docs/TECHNICAL_DEBT.md`), `SimpleRetriever.ts`, `DrizzleVectorStore.ts`.
+- **Original Problem**: Potential N+1 query pattern hydrating vector matches (`DrizzleVectorStore.upsert/delete` also throw `Not implemented`).
+- **Still Applicable**: **Yes (`[VERIFIED]` — `DrizzleVectorStore.ts:16-44`)**.
+- **Classification**: **Performance / Scalability Optimization** *(not a P01 security blocker; see `DEF-08`)*.
+- **Responsible Milestone**: **`P05`** (Hybrid RAG & `pgvector` HNSW optimization).
+- **Dependencies**: `P01-A-04` (`knowledge_nodes` RLS), `P05`.
+- **Status**: Open — Scheduled (`P05`).
 
-### Legacy Branches Retained for Rollback
-**Description:** Large segments of legacy monolithic logic are retained behind `AgentFeatureFlags` in `ChatController.ts` for safety. This increases cognitive load and file size.
-**Priority:** Medium
-**Recommended Future Milestone:** Ongoing / Post-M04 Validation (Cleanup once sufficient confidence is demonstrated)
+### TD-04: Character-Count Token Estimator Heuristic (`chars / 4`) *(Quality / Cost Optimization)*
+- **Original Source**: M04 (`docs/TECHNICAL_DEBT.md`), Notion Task `Character Heuristic Token Estimation Replacement`, `SimpleContextBuilder.ts`.
+- **Original Problem**: Context builder estimates token budget with `chars / 4` heuristic instead of accurate model-aware tokenization, risking truncation errors on dense code/structured data.
+- **Still Applicable**: **Yes (`[VERIFIED]`)**.
+- **Classification**: Quality & Resource Optimization (`M12`).
+- **Responsible Milestone**: **`P02-A`** (actual provider `usageMetadata` accounting & budget limits) → **`P05`** (accurate tokenizer & adaptive context compression).
+- **Dependencies**: `P02-A`.
+- **Status**: Open (`[UNRESOLVED]`).
+
+### TD-05: Ad-Hoc `ExecutionIntegrationService` Lifecycle & DI *(Code Quality / Architecture)*
+- **Original Source**: M04 (`docs/TECHNICAL_DEBT.md`).
+- **Original Problem**: Ad-hoc controller instantiation of `ExecutionIntegrationService` instead of consistent scoped DI container lifecycle.
+- **Still Applicable**: **Yes (`[VERIFIED]`)**.
+- **Classification**: Maintainability Refactor *(non-blocker)*.
+- **Responsible Milestone**: **`P01-B-01` / `P02-B`** (alongside durable DB repository injection & Model/Tool Gateway consolidation).
+- **Dependencies**: `P01-B-01`.
+- **Status**: Open (`[UNRESOLVED]`).
+
+### TD-06: Legacy Monolithic Branches Behind `AgentFeatureFlags` in `ChatController.ts` *(Maintainability Refactor)*
+- **Original Source**: M04 (`docs/TECHNICAL_DEBT.md`), `ChatController.ts`, `AgentFeatureFlags.ts`.
+- **Original Problem**: Large legacy execution paths stay behind feature flags (`ChatController.ts` >1,300 LOC), raising cognitive load and bug surface (e.g., duplicated Judge0 fallback at `:103-135, 797-835`).
+- **Still Applicable**: **Yes — with P01 Security Caveat**: dangerous Judge0/host paths must be removed immediately in `P01-A-02`; safe rollback flags remain until `P02-C` unified streaming passes gate (Invariant 15).
+- **Classification**: Security Removal (`P01-A-02` for Judge0) + Cleanup Refactor (`P02-C` / `P03-C`).
+- **Responsible Milestone**: **`P01-A-02`** (strip Judge0/RCE immediately) → **`P02-C` / `P03-C`** (retire obsolete monolithic chat paths once unified stream gate passes).
+- **Dependencies**: `P01-A-02`, `P02-C`.
+- **Status**: Open (`[UNRESOLVED]`).
+
+---
+
+## 2. Newly Audited Technical Debt (`P00.1` & `P00.2` Findings)
+
+| Debt ID | Description & Evidence | Classification | Responsible Milestone | Dependencies |
+|---|---|---|---|---|
+| **TD-07** | **Vite Client Secret & Dead SDK Code**: `vite.config.ts:10-12` embeds `GEMINI_API_KEY`; `geminiService.ts:641-1623` dead SDK code + `DevEngine.tsx:99` SDK import. | **CRITICAL Security Blocker** | **`P01-A-01`** | None |
+| **TD-08** | **Host RCE / FS Fallback & Judge0 Leak**: `ToolExecutionAdapter.ts`, `E2BWorkspace.ts`, `ChangeSetService.ts`, `ChatController.ts` execute host `child_process`/FS/Judge0. | **CRITICAL Security Blocker** | **`P01-A-02`** | None |
+| **TD-09** | **Auth, Spoofable Headers, Open SSRF, OAuth State/PKCE & Cross-Tenant Keys/Crypto**: `AdminController`, `AuthController`, `ModelController`, `WorkspaceController`, `AgentSessionController`, `utils.ts`, `PlanExecutionService.ts`, `encryption.ts`, `schema.ts`. | **CRITICAL Security Blocker** | **`P01-A-03` / `P01-A-04`** | `DATABASE_URL` (for RLS SQL verify) |
+| **TD-10** | **Developer Notion Brain Active in Runtime**: `AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING=true` + `NotionBrainDestination` in `ExecutionIntegrationService.ts:43`. | **HIGH Isolation Blocker** | **`P01-A-05`** | None |
+| **TD-11** | **Config, Env & Repo Provenance Gaps**: Unvalidated production startup secrets, mixed `dotenv/config` entries, gitignored `tests/m06-*` absence, `.git` absence. | **Security / Provenance Blocker** | **`P01-A-06`** | None |
+| **TD-12** | **Client XSS Vectors**: SVG `dangerouslySetInnerHTML` (`CodePreview.tsx:242`), Mermaid `innerHTML` without `strict` (`:138`), KaTeX `trust: true` (`:262`), `allow-same-origin allow-scripts` iframe (`:297`). | **CRITICAL Client Security Blocker** | **`P01-C-01`** *(coord. w/ `P01-A`)* | `dompurify` install upon P01 start |
+| **TD-13** | **Process-Local Authoritative State & `PUT /user/state` Wipe**: `AgentSessionService`, `ConversationMessageService`, `ChangeSetService`, `activeExecutions`, `UserController.ts:136`. | **Reliability Blocker** | **`P01-B-01` / `P01-B-02`** | `P01-A-04`, `DATABASE_URL` |
+| **TD-14** | **Client/Server Coupling, `props: any` & Global Overrides**: `useChatSessions.ts:13` server import, `DevEngine:1245` ~100-field `any` bag, 10+ raw `fetch()` bypasses, `console.*` monkey-patch, 300ms `PUT /user/state` storm, duplicate `@theme` blocks. | **Architecture / Reliability Debt** | **`P01-C-02` / `P01-C-03`** | `P01-A-03`, `P01-B-01` |
+| **TD-15** | **3.57–4.32 MB Eager Initial Bundle & Unvirtualized AST Parsing**: Eager Sandpack/syntax-highlighter/`jszip`, `main.tsx` `Buffer` polyfill, unmemoized `ChatMessage`, synchronous highlighting, 0 client tests. | **Performance / Quality Debt** | **`P01-C-04` -> `P02-C` -> `P03-B`** | `P01-A-01`, `RES-01..03` POCs |
+| **TD-16** | **Incomplete Model Adapters & Mocked Tools**: `llmService.ts` OpenAI adapter omits tools/`usageMetadata`; `PlanExecutionService` uses `generateContent` (non-streaming) + mocked `compile_applet`/`lint_applet`/`search_web`; `MCPToolProvider` uses `MockMCPConnection`. | **Core Capability Debt** | **`P02-A` / `P02-B` / `P02-C` / `P02-D`** | `P01` Completion Gate |

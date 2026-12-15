@@ -29,3 +29,9 @@ type:: [[type/knowledge]]
   - **Secondary / Multi-provider API clients**: `openai: ^6.49.0`
   - **Sandboxing**: `@codesandbox/sandpack-react: ^2.20.0`, `@e2b/code-interpreter: ^2.5.0`
   - **Agent Architecture**: Fully decoupled core in `src/agent/` without vendor SDK imports.
+
+- ## Proposed Frontend & Streaming Technology Classification (`[Proposed P00.2 — No Packages Installed Now]`)
+  - **KEEP**: `React 19.0.1`, `Vite 6.2.3`, `Tailwind CSS v4.1.14` (consolidate duplicate `@theme` blocks in `P01-C`), `KaTeX 0.18.9` (set `trust: false` in `P01-C`), `Mermaid 11.14.0` (keep dynamic import + enforce `securityLevel: 'strict'`), `Motion 12.38.0` (disable in streamed token rows), `react-markdown` (`P01–P02` short-term with memoized blocks).
+  - **ADOPT (Phased)**: `DOMPurify` (`P01-C`), `Zustand` (`P01-C`, ~1.2 KB gz), `shadcn/ui` + `Radix UI` selective primitives (`P01-C`/`P03-A`), `React Virtuoso` (`P02-C`/`P03-A`), `Shiki` via `shiki/core` + `createJavaScriptRegexEngine()` in **Web Worker** replacing `react-syntax-highlighter` (`P03-B`), `Playwright` (`P03`).
+  - **POC REQUIRED**: `Streamdown` (`streamdown` + `@streamdown/code` + `@streamdown/math`) for streaming block rendering (`P02-C`/`P03-B`).
+  - **DEFER / POC**: `TanStack Query` (~12–13 KB gz; evaluate only if `apiClient` + thin typed cache hooks prove insufficient in `P03+`).
