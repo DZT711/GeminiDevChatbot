@@ -39,7 +39,13 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use((req, res, next) => {
+      if (/^\/(?:server\.cjs(?:\.map)?|server-build(?:\/.*)?|\.env.*)$/i.test(req.path)) {
+        return res.status(404).end();
+      }
+      return next();
+    });
+    app.use(express.static(distPath, { dotfiles: 'deny' }));
     app.get('*', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });

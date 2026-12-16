@@ -1,28 +1,57 @@
 import { storageService } from './storageService.ts';
 
-class ApiError extends Error {
-  constructor(public status: number, message: string) {
+export class ApiError extends Error {
+  constructor(public status: number, message: string, public code?: string) {
     super(message);
     this.name = 'ApiError';
   }
 }
 
-interface RequestOptions extends RequestInit {
+export interface RequestOptions extends RequestInit {
   requireAuth?: boolean;
+  retry?: boolean;
+  idempotencyKey?: string;
+  retryDelayMs?: number;
 }
 
+const SAFE_IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const inFlightGetRequests = new Map<string, Promise<any>>();
+
+function isRetryableRequest(method: string, options: RequestOptions): boolean {
+  const normalizedMethod = method.toUpperCase();
+  if (SAFE_IDEMPOTENT_METHODS.has(normalizedMethod)) {
+    return options.retry !== false;
+  }
+  return options.retry === true && typeof options.idempotencyKey === 'string' && options.idempotencyKey.trim().length > 0;
+}
+
+function isTransientFetchError(err: unknown): boolean {
+  if (!(err instanceof TypeError)) return false;
+  const msg = err.message || '';
+  return msg.includes('fetch') || msg.includes('Network') || msg.includes('network');
+}
 
 export const apiClient = {
   async request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
-    const { requireAuth = true, ...customConfig } = options;
+    const {
+      requireAuth = true,
+      retry: _retry,
+      idempotencyKey,
+      retryDelayMs = 600,
+      ...customConfig
+    } = options;
     const headers = new Headers(customConfig.headers || {});
-    
+    const method = (customConfig.method || 'GET').toUpperCase();
+
     if (requireAuth) {
       const token = storageService.getSessionToken();
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
       }
+    }
+
+    if (idempotencyKey && idempotencyKey.trim() && !headers.has('Idempotency-Key')) {
+      headers.set('Idempotency-Key', idempotencyKey.trim());
     }
 
     if (!headers.has('Content-Type') && !(customConfig.body instanceof FormData)) {
@@ -31,6 +60,7 @@ export const apiClient = {
 
     const config: RequestInit = {
       ...customConfig,
+      method,
       headers,
     };
 
@@ -38,9 +68,11 @@ export const apiClient = {
     try {
       response = await fetch(endpoint, config);
     } catch (networkErr: unknown) {
-      // Auto-retry once after 600ms on transient network errors or dev server reload
-      if (networkErr instanceof TypeError && (networkErr.message.includes('fetch') || networkErr.message.includes('Network'))) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
+      // Only auto-retry safe idempotent methods or explicitly idempotency-keyed calls
+      if (isRetryableRequest(method, options) && isTransientFetchError(networkErr)) {
+        if (retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        }
         response = await fetch(endpoint, config);
       } else {
         throw networkErr;
@@ -52,17 +84,19 @@ export const apiClient = {
 
     if (!response.ok) {
       let errorMessage = 'An error occurred while fetching data';
+      let errorCode: string | undefined;
       try {
         if (text) {
           const errorData = JSON.parse(text);
           errorMessage = errorData.error || errorData.message || errorMessage;
+          errorCode = typeof errorData.code === 'string' ? errorData.code : undefined;
         } else {
           errorMessage = response.statusText || errorMessage;
         }
       } catch {
         errorMessage = text || response.statusText || errorMessage;
       }
-      throw new ApiError(response.status, errorMessage);
+      throw new ApiError(response.status, errorMessage, errorCode);
     }
 
     if (response.status === 204 || !text || text.trim() === '') {
@@ -111,9 +145,15 @@ export const apiClient = {
 
   // Specialized method for streaming responses (SSE / chunked)
   async stream(endpoint: string, body?: any, options?: RequestOptions): Promise<Response> {
-    const { requireAuth = true, ...customConfig } = options || {};
+    const {
+      requireAuth = true,
+      retry: _retry,
+      idempotencyKey: _idempotencyKey,
+      retryDelayMs: _retryDelayMs,
+      ...customConfig
+    } = options || {};
     const headers = new Headers(customConfig.headers || {});
-    
+
     if (requireAuth) {
       const token = storageService.getSessionToken();
       if (token) {
@@ -134,7 +174,7 @@ export const apiClient = {
 
     const response = await fetch(endpoint, config);
     if (!response.ok) {
-       throw new Error(`API error: ${response.status}`);
+      throw new Error(`API error: ${response.status}`);
     }
     return response;
   }

@@ -21,6 +21,10 @@ type:: [[type/adr]]
   - **ADR-P00-008 (`[Approved 2026-12-16]`) — Unified Model-to-UI Streaming Protocol (`BaseStreamEvent v1`)**: Single end-to-end streaming contract from provider adapters through `AgentRuntime` and SSE to one frontend stream multiplexer + batched React reducer (`rAF`/32–50ms); separate transient text watermark (`textSnapshotSeq`) from authoritative durable cursor (`lastDurableSeq` on `agent_events`) so text snapshots NEVER drop durable tool/execution/activity/approval/artifact events (`eventId`/`seq` dedup); block tool invocation on incomplete streamed arguments and never persist raw hidden chain-of-thought.
   - **ADR-P00-009 (`[Approved 2026-12-16]`) — Safe Unified Content Renderer & Design System Consolidation**: Standardize output into typed `ContentBlock` primitives; forbid unsanitized `dangerouslySetInnerHTML`, enforce DOMPurify + Mermaid `strict` + KaTeX `trust: false` + cross-origin sandboxed iframes for live HTML/SVG previews; offload syntax highlighting to a lazy `shiki/core` Web Worker; consolidate duplicate Tailwind v4 `@theme` design tokens and WCAG AA primitives.
 
+- ## P01-A-01 Enforcement Notes (`[Implemented Pending Re-Review — 2026-12-16]`)
+  - **Fail-Closed Helper Routes & Governance**: `/api/keys/validate` and `/api/ai/*` reject missing/insecure `JWT_SECRET` (`503`), invalid/expired/query `?token=` auth (`401`), guest tokens (`403`), untrusted Google `baseUrl` (`400`, official HTTPS origin only), cross-tenant `keyId` (`404`), and implicit shared `GEMINI_API_KEY` use unless `ALLOW_SHARED_SERVER_GEMINI_KEY=true` + `role === 'ADMIN'` + DB lookup absent.
+  - **Artifact & Build Boundary**: Vite browser output builds to `dist/`, private Node server bundle builds to `server-build/server.cjs` (+ `.map`), `server.ts` returns `404` on `/server.cjs*`, `/server-build/*`, and `/.env*`, and `/.github/workflows/ci.yml` gates security/build verification on Node.js 22 LTS.
+
 - ## Decision Criteria
   - Architectural decisions require:
     - Clear problem statement and context.

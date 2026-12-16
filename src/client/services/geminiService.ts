@@ -278,22 +278,74 @@ class GeminiService {
     provider: Provider = Provider.GOOGLE,
     baseUrl?: string,
     keyId?: string,
-  ): Promise<{ valid: boolean; models?: any[]; error?: string; warning?: string }> {
+  ): Promise<{
+    valid: boolean;
+    status?: 'VALID' | 'INVALID' | 'UNVERIFIED';
+    reasonCode?: string;
+    models?: any[];
+    discoveredModels?: any[];
+    suggestedModels?: any[];
+    error?: string;
+    warning?: string;
+  }> {
     try {
       if (provider === Provider.GOOGLE) {
         const trimmedKey = typeof key === 'string' ? key.trim() : '';
         const trimmedKeyId = typeof keyId === 'string' ? keyId.trim() : '';
         if (!trimmedKey && !trimmedKeyId) {
-          return { valid: false, error: "API key cannot be empty" };
+          return {
+            valid: false,
+            status: 'INVALID',
+            reasonCode: 'EMPTY_KEY',
+            error: "API key cannot be empty",
+          };
+        }
+
+        const cleanBaseUrl = typeof baseUrl === 'string' ? baseUrl.trim() : '';
+        if (cleanBaseUrl) {
+          try {
+            const parsed = new URL(cleanBaseUrl);
+            const validGoogleOrigin =
+              parsed.protocol === 'https:' &&
+              parsed.username === '' &&
+              parsed.password === '' &&
+              parsed.hostname.toLowerCase() === 'generativelanguage.googleapis.com' &&
+              (parsed.port === '' || parsed.port === '443') &&
+              parsed.search === '' &&
+              parsed.hash === '' &&
+              (parsed.pathname === '' || parsed.pathname === '/');
+            if (!validGoogleOrigin) {
+              return {
+                valid: false,
+                status: 'INVALID',
+                reasonCode: 'UNTRUSTED_ENDPOINT',
+                error: 'Untrusted Google API endpoint rejected. Only https://generativelanguage.googleapis.com is permitted.',
+              };
+            }
+          } catch {
+            return {
+              valid: false,
+              status: 'INVALID',
+              reasonCode: 'UNTRUSTED_ENDPOINT',
+              error: 'Invalid Google API endpoint URL.',
+            };
+          }
         }
 
         const token = storageService.getSessionToken() || storageService.getItem('session');
         if (!token) {
           return {
             valid: false,
+            status: 'UNVERIFIED',
+            reasonCode: 'AUTH_REQUIRED',
             error: "Authentication required to validate API keys. Please sign in.",
           };
         }
+
+        // Prefer keyId when validating stored credentials to avoid retransmitting raw secrets
+        const payload = trimmedKeyId
+          ? { keyId: trimmedKeyId, provider, ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}) }
+          : { key: trimmedKey, provider, ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}) };
 
         const response = await fetch('/api/keys/validate', {
           method: 'POST',
@@ -301,25 +353,40 @@ class GeminiService {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${token}`,
           },
-          body: JSON.stringify({
-            ...(trimmedKey ? { key: trimmedKey } : {}),
-            ...(trimmedKeyId ? { keyId: trimmedKeyId } : {}),
-            provider,
-            baseUrl,
-          }),
+          body: JSON.stringify(payload),
         });
 
         const data = await response.json().catch(() => null);
         if (!response.ok) {
+          const fallbackStatus = response.status === 503 || response.status === 429 || response.status === 422 ? 'UNVERIFIED' : 'INVALID';
           return {
             valid: false,
+            status: data?.status || fallbackStatus,
+            reasonCode: data?.reasonCode || data?.code,
             error: data?.error || `Validation request failed (HTTP ${response.status})`,
           };
         }
 
+        const normalizedStatus: 'VALID' | 'INVALID' | 'UNVERIFIED' =
+          data?.status === 'VALID' || data?.status === 'INVALID' || data?.status === 'UNVERIFIED'
+            ? data.status
+            : data?.valid
+              ? 'VALID'
+              : 'INVALID';
+
+        const discoveredModels = Array.isArray(data?.discoveredModels)
+          ? data.discoveredModels
+          : Array.isArray(data?.models)
+            ? data.models
+            : undefined;
+
         return {
-          valid: Boolean(data?.valid),
-          models: Array.isArray(data?.models) ? data.models : undefined,
+          valid: normalizedStatus === 'VALID',
+          status: normalizedStatus,
+          reasonCode: data?.reasonCode,
+          models: discoveredModels,
+          discoveredModels,
+          suggestedModels: Array.isArray(data?.suggestedModels) ? data.suggestedModels : undefined,
           error: data?.error,
           warning: data?.warning,
         };
@@ -331,7 +398,9 @@ class GeminiService {
     } catch (error: any) {
       return {
         valid: false,
-        error: error?.message || "Authentication Failed",
+        status: 'UNVERIFIED',
+        reasonCode: 'NETWORK_ERROR',
+        error: error?.message || "Connection probe failed",
       };
     }
   }
@@ -545,8 +614,12 @@ class GeminiService {
         prompt,
         customKey: customKey || undefined,
       });
-      if (!data?.imageUrl) {
-        throw new Error("No image data returned from model.");
+      if (
+        !data?.imageUrl ||
+        typeof data.imageUrl !== 'string' ||
+        !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(data.imageUrl)
+      ) {
+        throw new Error("Invalid or missing image data returned from model.");
       }
       this.updateMetrics(ModelId.IMAGE, Date.now() - startTime, true);
       return data.imageUrl;
@@ -557,27 +630,34 @@ class GeminiService {
   }
 
   async generateVideo(
-    prompt: string, 
-    customKey?: string, 
-    onProgress?: (status: string, percentage: number) => void
+    prompt: string,
+    customKey?: string,
   ): Promise<string> {
     this.ensureAuthenticated();
     const startTime = Date.now();
     try {
-      onProgress?.("Initializing Neural Temporal Engine", 10);
-      onProgress?.("Mapping Semantic Vectors to Motion Frames", 35);
-
-      const data = await apiClient.post<{ videoUrl: string; fallback?: boolean }>('/api/ai/generate-video', {
+      const data = await apiClient.post<{
+        videoUrl?: string;
+        supported?: boolean;
+        status?: string;
+        error?: string;
+      }>('/api/ai/generate-video', {
         prompt,
         customKey: customKey || undefined,
       });
 
-      onProgress?.("Synthesizing Temporal Continuity", 75);
-      if (data?.fallback) {
-        onProgress?.("Temporal Simulation Finalized (Fallback Path)", 100);
-      } else {
-        onProgress?.("Neural Rendering Finalized", 100);
+      if (data?.supported === false || data?.status === 'DEFERRED') {
+        throw new Error(data.error || 'Video generation is deferred to P03-C / P04.');
       }
+
+      if (
+        !data?.videoUrl ||
+        typeof data.videoUrl !== 'string' ||
+        !/^data:video\/mp4;base64,[A-Za-z0-9+/=]+$/.test(data.videoUrl)
+      ) {
+        throw new Error('No verifiable video output returned by server.');
+      }
+
       this.updateMetrics(ModelId.VIDEO, Date.now() - startTime, true);
       return data.videoUrl;
     } catch (e: any) {

@@ -1,0 +1,105 @@
+name: DevGenie Security & Build CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Security Tests & Sentinel Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js 22 LTS
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Print runtime and commit context
+        run: |
+          echo "Commit SHA: ${{ github.sha }}"
+          echo "Ref: ${{ github.ref }} | Event: ${{ github.event_name }}"
+          echo "Node.js: $(node -v) | npm: $(npm -v)"
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run unit verification suite
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+        run: npm run test:unit
+
+      - name: Run security isolation regression suite
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+        run: npm run test:security
+
+      - name: Clean and run production build with synthetic sentinel
+        env:
+          NODE_ENV: production
+          GEMINI_API_KEY: CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c
+          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
+        run: npm run clean && npm run build
+
+      - name: Verify public/server artifact separation and secret isolation
+        env:
+          CI_SENTINEL_SECRET: CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c
+        run: npm run test:build-security
+
+      - name: Measure browser and server artifact bundle sizes
+        run: npm run verify:bundle
+
+      - name: Lightweight dependency vulnerability baseline (non-blocking historical debt)
+        run: |
+          node -e '
+            const fs = require("fs");
+            const cp = require("child_process");
+            const res = cp.spawnSync("npm", ["audit", "--json"], { encoding: "utf8" });
+            const raw = res.stdout || "{}";
+            let data = {};
+            try { data = JSON.parse(raw); } catch {}
+            const meta = data.metadata?.vulnerabilities || {};
+            const lines = [
+              "### Dependency Vulnerability Baseline (Informational Historical Lockfile Debt)",
+              `- Critical: ${meta.critical ?? 0} | High: ${meta.high ?? 0} | Moderate: ${meta.moderate ?? 0} | Low: ${meta.low ?? 0} | Total: ${meta.total ?? 0}`,
+              "- Note: Historical lockfile advisories are tracked under TD-07 dependency governance; `npm audit fix --force` is never run automatically.",
+              ""
+            ];
+            console.log(lines.join("\n"));
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"), "utf8");
+            }
+          '
+
+      - name: Write CI verification summary
+        run: |
+          {
+            echo "### DevGenie CI Verification Summary"
+            echo "- Commit: \`${{ github.sha }}\`"
+            echo "- Ref / Event: \`${{ github.ref }}\` / \`${{ github.event_name }}\`"
+            echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
+            echo "- Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, sentinel \`build\`, \`test:build-security\`, \`verify:bundle\`"
+            echo "- Database Tests: \`BLOCKED / NOT EXECUTED\` (no dedicated test PostgreSQL service in P01-A-01 bootstrap; scheduled for P01-B)"
+          } >> "$GITHUB_STEP_SUMMARY"

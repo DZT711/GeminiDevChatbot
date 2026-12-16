@@ -178,7 +178,25 @@ You MUST follow these rules strictly:
 }
 
 import express from 'express';
-export const JWT_SECRET = new TextEncoder().encode(process.env.JWT_SECRET || 'fallback-secret-for-dev-123456');
+import crypto from 'crypto';
+import { validateJwtSecretValue } from '../lib/jwtConfig.js';
+
+function resolveLegacyControllerJwtSecret(): Uint8Array {
+  const strict = validateJwtSecretValue(process.env.JWT_SECRET);
+  if (strict.ok) {
+    return strict.secret;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    // Fail closed in production so forged tokens signed with known dev literals never verify
+    return crypto.randomBytes(32);
+  }
+  const envVal = typeof process.env.JWT_SECRET === 'string' && process.env.JWT_SECRET.trim()
+    ? process.env.JWT_SECRET.trim()
+    : 'fallback-secret-for-dev-123456';
+  return new TextEncoder().encode(envVal);
+}
+
+export const JWT_SECRET = resolveLegacyControllerJwtSecret();
 
 export const getBaseUrl = (req: express.Request): string => {
   if (process.env.APP_URL) {

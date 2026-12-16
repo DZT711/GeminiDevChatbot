@@ -526,7 +526,7 @@ export function KeysView(props: any) {
                         }
 
                         setValidationStatus({
-                          type: "success",
+                          type: "info",
                           message: `TESTING CONNECTION TO ${newKeyProvider.toUpperCase()} GATEWAY WORKSPACE...`,
                         });
                         const result = await geminiService.checkKey(
@@ -537,10 +537,18 @@ export function KeysView(props: any) {
                             : undefined,
                         );
                         if (result.valid) {
-                          const discovered = result.models || [];
+                          const discovered = result.discoveredModels || result.models || [];
+                          const suggested = result.suggestedModels || [];
                           setValidationStatus({
                             type: "success",
-                            message: `CONNECTION SUCCESSFUL: ${discovered.length} NODES DISCOVERED`,
+                            message: discovered.length > 0
+                              ? `CONNECTION VALID: ${discovered.length} NODES DISCOVERED`
+                              : `CONNECTION VALID (PROBE): ${suggested.length} SUGGESTED MODELS AVAILABLE`,
+                          });
+                        } else if (result.status === 'UNVERIFIED') {
+                          setValidationStatus({
+                            type: "info",
+                            message: `UNVERIFIED (${result.reasonCode || 'TEMPORARY'}): ${result.error || 'Could not confirm key due to upstream issue.'}`,
                           });
                         } else {
                           setValidationStatus({
@@ -577,7 +585,7 @@ export function KeysView(props: any) {
                         }
 
                         setValidationStatus({
-                          type: "success",
+                          type: "info",
                           message: `CONNECTING TO ${newKeyProvider.toUpperCase()} GATEWAY WORKSPACE...`,
                         });
                         const result = await geminiService.checkKey(
@@ -588,10 +596,13 @@ export function KeysView(props: any) {
                             : undefined,
                         );
                         if (result.valid) {
-                          const discovered = result.models || [];
+                          const discovered = result.discoveredModels || result.models || [];
+                          const modelPool = discovered.length > 0 ? discovered : (result.suggestedModels || []);
                           setValidationStatus({
                             type: "success",
-                            message: `ESTABLISHED COGNITIVE LINK: ${discovered.length} NODES DISCOVERED`,
+                            message: discovered.length > 0
+                              ? `ESTABLISHED COGNITIVE LINK: ${discovered.length} NODES DISCOVERED`
+                              : `VERIFIED VIA PROBE: ${modelPool.length} SUGGESTED MODELS LOADED`,
                           });
 
                           const keyObj: ApiKey = {
@@ -605,7 +616,7 @@ export function KeysView(props: any) {
                               newKeyProvider === Provider.CUSTOM
                                 ? newKeyBaseUrl
                                 : undefined,
-                            models: discovered.map((m) => m.id),
+                            models: modelPool.map((m) => m.id),
                           };
                           setApiKeys((prev) => [...prev, keyObj]);
                           setActiveKeyId(keyObj.id);
@@ -613,6 +624,11 @@ export function KeysView(props: any) {
                           setNewKeyName("");
                           setNewKeyVal("");
                           setValidationStatus(null);
+                        } else if (result.status === 'UNVERIFIED') {
+                          setValidationStatus({
+                            type: "info",
+                            message: `TEMPORARILY UNVERIFIED (${result.reasonCode || 'RETRY'}): ${result.error || 'Provider unavailable; credential was not rejected.'}`,
+                          });
                         } else {
                           setValidationStatus({
                             type: "error",
@@ -731,39 +747,49 @@ export function KeysView(props: any) {
                             <button
                               onClick={async () => {
                                 setValidationStatus({
-                                  type: "success",
-                                  message: `INITIATING NEURAL PROBE: CRAWLING ${k.provider.toUpperCase()} QUOTA...`,
+                                  type: "info",
+                                  message: `INITIATING NEURAL PROBE: CHECKING ${k.provider.toUpperCase()} CREDENTIAL...`,
                                 });
+                                const isGoogle = k.provider === Provider.GOOGLE || String(k.provider || '').toLowerCase() === 'google';
                                 const result = await geminiService.checkKey(
-                                  k.key,
+                                  isGoogle ? '' : k.key,
                                   k.provider,
                                   k.baseUrl,
                                   k.id,
                                 );
                                 if (result.valid) {
-                                  const discovered = result.models || [];
-                                  setApiKeys((prev) =>
-                                    prev.map((prevK) =>
-                                      prevK.id === k.id
-                                        ? {
-                                            ...prevK,
-                                            models: discovered.map((m) => m.id),
-                                          }
-                                        : prevK,
-                                    ),
-                                  );
+                                  const discovered = result.discoveredModels || result.models || [];
+                                  if (discovered.length > 0) {
+                                    setApiKeys((prev) =>
+                                      prev.map((prevK) =>
+                                        prevK.id === k.id
+                                          ? {
+                                              ...prevK,
+                                              models: discovered.map((m) => m.id),
+                                            }
+                                          : prevK,
+                                      ),
+                                    );
+                                  }
                                   setValidationStatus({
                                     type: "success",
-                                    message: `SUCCESS: NODE_MAP & QUOTA_CRAWL COMPLETE`,
+                                    message: discovered.length > 0
+                                      ? `VALID: ${discovered.length} NODES DISCOVERED`
+                                      : `VALID (PROBE): PRESERVING CACHED MODEL LIST (${result.suggestedModels?.length || 0} SUGGESTED)`,
                                   });
                                   setTimeout(
                                     () => setValidationStatus(null),
-                                    2000,
+                                    2500,
                                   );
+                                } else if (result.status === 'UNVERIFIED') {
+                                  setValidationStatus({
+                                    type: "info",
+                                    message: `UNVERIFIED (${result.reasonCode || 'TEMPORARY'}): ${result.error || 'Temporary probe failure.'} Cached configuration preserved.`,
+                                  });
                                 } else {
                                   setValidationStatus({
                                     type: "error",
-                                    message: `CRAWL FAILED: ${result.error}`,
+                                    message: `INVALID KEY: ${result.error}`,
                                   });
                                 }
                               }}

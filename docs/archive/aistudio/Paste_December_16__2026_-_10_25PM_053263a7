@@ -1,0 +1,1213 @@
+# DevGenie — P01-A-01 Review Corrections & CI Bootstrap
+
+Act as the lead software engineer responsible for implementing the approved DevGenie Master Implementation Plan.
+
+ChatGPT has completed an independent source review of P01-A-01 and returned:
+
+CHANGES REQUIRED — SECURITY CORRECTIONS & REPRODUCIBLE CI REQUIRED
+
+You are authorized to implement the review corrections described below and establish the initial GitHub Actions CI infrastructure.
+
+Do not repeat the architecture audit, recreate the Master Implementation Plan, or begin P01-A-02.
+
+## 1. Canonical Repository & Provenance
+
+Repository:
+
+https://github.com/DZT711/GeminiDevChatbot
+
+Branch: main
+
+Approved P00 Finalization baseline:
+
+7a35938d511ef37a410a8b8bd2724c93c8ce8954
+
+Independently reviewed P01-A-01 implementation candidate:
+
+9fab9828cd01f374df238d14f406caf0d77da870
+
+Review the current workspace and determine its relationship to these commits.
+
+If the environment is an exported AI Studio snapshot without .git metadata:
+
+- Record HAS_DOT_GIT=false.
+- Do not fabricate commit SHAs or Git history.
+- Do not initialize an unrelated replacement repository.
+- Do not claim GitHub Actions execution before the workflow is actually pushed and executed on GitHub.
+
+## 2. Retrieve Relevant Project Memory
+
+Read the relevant portions of:
+
+- IMPLEMENTATION_PLAN.md
+- docs/TECHNICAL_DEBT.md
+- docs/LEGACY_ROADMAP_RECONCILIATION.md
+- docs/P00_PRODUCT_TRANSITION_AUDIT.md
+- docs/brain/pages/Project State.md
+- docs/brain/pages/Decisions.md
+- docs/brain/pages/Tasks.md
+- docs/brain/pages/Skills_Auto_Use_Guide.md
+
+Inspect actual source code before making changes.
+
+Automatically discover and use relevant installed skills, MCP servers, plugins, and development tools.
+
+Prefer existing skills for:
+
+- Systematic debugging.
+- Test-driven development.
+- Secure implementation.
+- Code review.
+- GitHub Actions.
+- Verification before completion.
+
+Use the existing find-skills capability where appropriate.
+
+Do not install unnecessary skills or application dependencies.
+
+## 3. Notion Brain Synchronization Status
+
+ChatGPT has already synchronized the canonical DevGenie Notion Brain.
+
+Completed Notion governance work includes:
+
+- P00–P12 roadmap reconciliation.
+- Acceptance of ADR-P00-001 through ADR-P00-009.
+- Project Overview, Dashboard and Project State updates.
+- Preservation of historical M01–M06 records.
+- Preservation of all quarantined learning records.
+- Legacy reconciliation summary covering 56 recovered items.
+- Security risk records and updated task mappings.
+- P01-A-01 recorded as In Progress / Independent Review Pending.
+
+Do not repeat these Notion writes.
+
+Update the local Brain mirror to acknowledge the completed canonical synchronization.
+
+Canonical Notion Brain:
+
+https://app.notion.com/p/3e9fb68a9070803cb5a2ebfcf5d67f0d
+
+Current P01-A-01 Notion task:
+
+https://app.notion.com/p/438fb68a907081e9b4fbcab94d955655
+
+ChatGPT remains responsible for canonical Notion governance.
+
+Do not perform Notion mutations.
+
+## 4. Preserve Successfully Implemented P01-A-01 Changes
+
+The independent review accepted the following implementation directions:
+
+- Removal of Vite GEMINI_API_KEY injection.
+- Removal of GoogleGenAI SDK usage from the browser.
+- Moving privileged Google AI helpers to authenticated server endpoints.
+- Removal of obsolete direct-SDK client code.
+- Preservation of the 18-case historical regression suite.
+- Introduction of focused HTTP integration tests with mocked dependencies.
+- Relocation of historical AI Studio prompts outside public/.
+
+Preserve these improvements.
+
+Do not revert the entire client service refactor.
+
+Do not introduce a new frontend architecture during this checkpoint.
+
+## 5. Mandatory Correction RC-01 — SSRF & Provider Endpoint Isolation
+
+Severity: Critical
+
+Affected source:
+
+- src/server/controllers/KeyAndAiHelperController.ts
+- src/server/services/llmService.ts
+- src/client/services/geminiService.ts
+- Relevant key validation UI and tests
+
+Independent source evidence:
+
+KeyAndAiHelperController.ts:212–218 accepts caller-controlled baseUrl and passes it to:
+
+deps.llmService.getClient(candidateKey, cleanBaseUrl, 'google')
+
+llmService.ts:89–101 may configure Google SDK requests using that URL.
+
+The existing LLMService also uses substring-based URL checks.
+
+These are not adequate destination validation mechanisms.
+
+### Required corrections
+
+1. Restrict the Google key validation endpoint to the official, trusted Google API destination.
+2. Reject arbitrary caller-supplied Google base URLs.
+3. Do not use string includes(), suffix matching without proper hostname parsing, or other weak URL validation as a security boundary.
+4. Do not send saved credentials to arbitrary caller-controlled destinations.
+5. Do not allow a credential selected by keyId to be reused against a different provider or unauthorized endpoint.
+6. Verify stored credential provider compatibility.
+7. Distinguish newly supplied credentials from existing stored credential references.
+8. Ensure no upstream request is performed after destination validation fails.
+9. Fail closed if the destination cannot be safely determined.
+
+For this checkpoint, prefer disabling unsafe custom Google destinations rather than implementing a complete universal SSRF protection system.
+
+General custom provider endpoints, full DNS/IP validation, redirect policies, and egress architecture remain assigned to P01-A-03.
+
+Preserve supported ordinary Google BYOK behavior.
+
+If an existing custom endpoint capability must be temporarily restricted, document the limitation clearly.
+
+### Regression tests
+
+Cover:
+
+- Official Google endpoint accepted.
+- Arbitrary destination rejected.
+- Loopback/private/link-local destinations rejected.
+- Misleading hostnames rejected.
+- Non-HTTPS destinations rejected where applicable.
+- Stored credential cannot be redirected.
+- Provider mismatch rejected.
+- Unauthorized credential selection rejected.
+- Zero provider calls when validation fails.
+
+Use mocks or isolated test servers only.
+
+Do not probe real internal networks or cloud metadata endpoints.
+
+## 6. Mandatory Correction RC-02 — Fail-Closed Authentication
+
+Severity: Critical
+
+Affected source:
+
+- src/server/controllers/KeyAndAiHelperController.ts
+- src/server/controllers/utils.ts
+- Relevant authentication configuration
+
+Independent finding:
+
+The new controller inherits JWT_SECRET from utils.ts, which contains an insecure hardcoded development fallback.
+
+The new endpoints must not inherit this insecure production authentication behavior.
+
+### Required corrections
+
+- Require a valid, explicitly configured JWT secret for production authentication.
+- Reject missing, empty, invalid, or known insecure fallback values.
+- Do not introduce another fallback secret.
+- Prefer a shared, narrowly scoped authentication/configuration helper.
+- Preserve compatibility with valid existing user sessions where secure.
+- Use explicit supported JWT algorithms.
+- Validate required identity claims.
+- Reject missing, invalid, malformed, and expired tokens.
+- Reject unauthorized guest usage where appropriate.
+- Do not authenticate through query-string tokens.
+- Keep authentication and authorization conceptually separate.
+- Never log authentication secrets or raw tokens.
+
+Where broader authentication architecture changes belong to P01-A-03, implement only the minimum secure prerequisite necessary for the new P01-A-01 endpoints.
+
+If a shared authentication configuration change affects existing routes, document all affected routes and run focused compatibility tests.
+
+### Regression tests
+
+Cover:
+
+- Missing JWT configuration.
+- Known insecure development fallback rejected in production.
+- Valid explicitly configured test secret.
+- Invalid signature.
+- Expired token.
+- Malformed token.
+- Missing identity claim.
+- Query-token-only authentication.
+- Guest access restrictions.
+- Zero provider calls after authentication rejection.
+
+Do not weaken production authentication to keep old development workflows working.
+
+## 7. Mandatory Correction RC-03 — Shared Server Credential Governance
+
+Severity: High
+
+Affected source:
+
+- KeyAndAiHelperController.ts
+- Existing user credential resolution services
+- Relevant configuration and tests
+
+Independent finding:
+
+Authenticated users without a usable personal Google key may automatically fall back to the server GEMINI_API_KEY.
+
+There is no demonstrated shared-key entitlement, quota, or request-budget enforcement in the new controller.
+
+This may expose application-owned model resources to uncontrolled usage.
+
+### Required corrections
+
+Distinguish:
+
+1. Explicit caller-supplied BYOK credential.
+2. Caller-owned stored credential.
+3. Application-managed shared credential.
+
+Never fall back to another user's credential.
+
+Never treat a database failure or decryption failure as permission to consume the shared application credential.
+
+For this checkpoint:
+
+- Disable implicit shared application key fallback by default.
+- Require explicit configuration and authorization for shared-key use.
+- Keep guest access to shared model resources disabled.
+- Prefer keeping shared-key execution unavailable until suitable quota and entitlement enforcement exists.
+- Apply reasonable endpoint request-size bounds.
+- Apply request timeouts and concurrency safeguards appropriate to the current deployment architecture.
+- Avoid introducing expensive synchronous media operations without suitable resource bounds.
+
+If adding a rate limiter, do not claim that an in-memory limiter provides globally distributed quota enforcement on Vercel.
+
+Durable quotas, billing policies, and broader resource intelligence remain assigned to their respective later milestones.
+
+Do not introduce Redis or unrelated infrastructure for this correction.
+
+### Regression tests
+
+Cover:
+
+- Caller-owned BYOK success.
+- No configured caller credential.
+- Database lookup failure.
+- Credential decryption failure.
+- Shared application credential disabled.
+- Unauthorized shared credential access.
+- Guest rejection.
+- No cross-user fallback.
+- No hidden provider request after credential resolution fails.
+
+Update existing tests that incorrectly require unconditional server-key fallback.
+
+## 8. Mandatory Correction RC-04 — Truthful API Key Validation
+
+Severity: High
+
+Affected source:
+
+- KeyAndAiHelperController.ts
+- geminiService.ts
+- useValidation.ts
+- KeysView.tsx
+- p01a01SecretIsolation.test.ts
+
+Independent finding:
+
+Provider errors such as HTTP 500 can currently produce:
+
+valid: true
+
+with a fabricated default model list.
+
+The existing regression suite explicitly accepts this behavior.
+
+This contradicts DevGenie's evidence-based verification principles.
+
+### Required corrections
+
+Introduce an explicit validation result contract:
+
+- VALID
+- INVALID
+- UNVERIFIED
+
+Semantics:
+
+VALID:
+The provider returned sufficient positive evidence that the credential is accepted.
+
+INVALID:
+The provider explicitly rejected the credential or returned another conclusively invalid-credential result.
+
+UNVERIFIED:
+The validation result is inconclusive due to rate limiting, timeout, network failure, provider outage, unsupported probe, empty response without sufficient evidence, or temporary upstream errors.
+
+Requirements:
+
+- Do not classify HTTP 500 as successful validation.
+- Do not classify arbitrary HTTP 400 responses as invalid credentials without sufficient evidence.
+- Treat quota, permission, model-access, and credential failures distinctly where possible.
+- Do not return a fabricated discovered-model list.
+- Clearly label static recommended models as suggestions, not discovered capabilities.
+- Preserve useful cached model metadata without treating stale metadata as new evidence.
+- Update frontend validation UI to distinguish invalid from temporarily unverified.
+- Preserve existing user key configuration where a temporary outage occurs.
+- Avoid falsely alarming the user about an invalid key during a transient provider outage.
+
+Preserve existing interfaces where practical, but do not retain misleading semantics for backward compatibility.
+
+### Regression tests
+
+Cover:
+
+- Successful provider verification.
+- Explicit invalid API key.
+- Rate limit.
+- Provider internal error.
+- Timeout.
+- Network failure.
+- Empty model response.
+- Unsupported probe.
+- Permission/model access failure.
+- Correct frontend handling of UNVERIFIED.
+
+## 9. Mandatory Correction RC-05 — Truthful Media Generation
+
+Severity: High
+
+Affected source:
+
+- KeyAndAiHelperController.ts
+- geminiService.ts
+- Relevant image/video UI
+- Focused regression tests
+
+Independent finding:
+
+The generate-video endpoint currently:
+
+- Calls generateContent for a Veo model.
+- Returns a pre-existing sample video when actual media is missing.
+- Allows the client to record generation success.
+- Produces artificial progress percentages unrelated to provider execution.
+
+Some of these behaviors existed before P01-A-01, but the new server endpoint must not preserve them as successful AI generation.
+
+### Required corrections
+
+- Remove automatic sample-video fallback from actual generation requests.
+- Never report generated media when returning unrelated demonstration content.
+- Do not fabricate generation progress.
+- Report only real provider-supported operation states.
+- Validate returned media types and expected response structures.
+- Bound returned media size and resource consumption.
+- Avoid treating arbitrary inlineData as trusted image/video output.
+- Ensure unsuccessful generation is recorded as failure or unsupported, not success.
+
+Consult official Google SDK documentation for the actual media-generation API contract corresponding to the installed SDK version.
+
+If the correct video generation lifecycle requires:
+
+- Asynchronous provider operations.
+- Polling.
+- Durable jobs.
+- Artifact storage.
+- Deployment capabilities not available in the current architecture.
+
+Then temporarily return a clear UNSUPPORTED or DEFERRED response and map the implementation to P03/P04.
+
+Do not prematurely implement a full background media processing system.
+
+Do not silently remove the video feature. Make its current availability explicit in the UI.
+
+If a demonstration video is retained, expose it only through a clearly separate demo mode.
+
+### Regression tests
+
+Cover:
+
+- Actual supported image response.
+- Invalid or missing media response.
+- Unsupported video operation.
+- Provider failure.
+- No sample-video fallback on generation failure.
+- No fabricated progress.
+- No successful metric update when media generation fails.
+
+## 10. Mandatory Correction RC-06 — Non-Idempotent Request Retry Safety
+
+Severity: High
+
+Affected source:
+
+- src/client/services/apiClient.ts
+- src/client/services/geminiService.ts
+- Relevant tests
+
+Independent finding:
+
+apiClient.request automatically retries some network failures without checking the HTTP method or operation semantics.
+
+The newly migrated AI helper POST requests inherit this behavior.
+
+A provider operation may already have executed before the connection fails.
+
+### Required corrections
+
+- Restrict automatic retries to explicitly safe/idempotent operations.
+- Do not blindly retry AI generation POST requests.
+- Do not blindly retry tool execution or other side-effecting operations.
+- Add explicit retry policy options only if necessary.
+- Preserve safe existing GET retry behavior where justified.
+- Avoid broad apiClient redesign; that remains P01-C-02.
+- Preserve the possibility of future idempotency-key-based retries.
+
+### Regression tests
+
+Simulate network failure after a request attempt.
+
+Verify:
+
+- Safe retryable GET requests respect the intended retry policy.
+- Non-idempotent POST requests are sent at most once.
+- Image/video generation is not automatically resubmitted.
+- Errors remain observable to the caller.
+
+No actual paid provider calls are required.
+
+## 11. Mandatory Correction RC-07 — Separate Public & Server Build Outputs
+
+Severity: High
+
+Affected source:
+
+- package.json
+- vercel.json
+- src/server/server.ts
+- .gitignore
+- Build verification scripts
+- Relevant deployment documentation
+
+Independent finding:
+
+Current build configuration emits:
+
+dist/server.cjs
+dist/server.cjs.map
+api/index.js
+
+Vercel config declares dist/ as its public output directory.
+
+Express production also serves dist/ through express.static().
+
+Therefore, server code and server source maps may be included in publicly served deployment assets.
+
+### Required corrections
+
+Separate browser assets from server artifacts.
+
+Preferred structure:
+
+dist/
+  Browser assets only.
+
+server-build/
+  Local Node.js server bundle and private source maps.
+
+api/
+  Vercel serverless entry.
+
+Adapt this structure if the existing deployment system requires a different safe arrangement.
+
+Requirements:
+
+- Browser output must contain only browser-deliverable assets.
+- Update npm start to reference the correct private Node server bundle.
+- Preserve existing Vercel deployment compatibility.
+- Ensure generated server files are not publicly served as static resources.
+- Ensure server source maps are not copied into public assets.
+- Preserve local development and production startup behavior.
+- Update .gitignore for generated server build outputs.
+- Clean stale build artifacts before verification.
+- Do not manually patch generated bundles as a substitute for fixing their source/build configuration.
+- Verify the expected serverless build entry still exists.
+
+Inspect whether api/index.js should be tracked or generated during deployment according to the existing repository conventions.
+
+Do not make unrelated deployment architecture changes.
+
+### Regression tests
+
+Cover:
+
+- Clean production build.
+- Browser index and assets generated.
+- Private server bundle generated.
+- Vercel serverless entry generated.
+- No server.cjs in public browser output.
+- No server source map in public output.
+- No internal development documents in public output.
+- No server secrets in any browser-deliverable asset.
+
+Where possible, perform a local production HTTP smoke test using safe mocked configuration and confirm server artifact paths do not return private server files.
+
+Do not deploy to production.
+
+## 12. Mandatory Correction RC-08 — Strengthen Security Regression Tests
+
+The existing file:
+
+src/server/tests/p01a01SecretIsolation.test.ts
+
+contains meaningful source checks and mocked HTTP integration tests.
+
+Preserve its useful coverage.
+
+However, several existing assertions encode unsafe behavior:
+
+- Transient provider error accepted as valid credentials.
+- Unconditional application-key fallback.
+- Mocked video success without verifying the real provider contract.
+- Optional build scans that silently skip missing artifacts.
+
+Correct these behaviors.
+
+### Required test improvements
+
+1. Convert fragile implementation-specific assertions into behavior-oriented assertions where practical.
+2. Maintain focused static checks for critical client/server boundaries.
+3. Add negative security cases for RC-01 through RC-07.
+4. Use explicit test dependencies.
+5. Keep provider calls mocked.
+6. Avoid importing modules that start production migrations or perform uncontrolled external initialization.
+7. Ensure tests do not require production credentials.
+8. Separate source/unit tests from post-build artifact tests.
+9. Require expected build artifacts in post-build verification.
+10. Fail explicitly if a required build directory is missing.
+11. Avoid printing ALL TESTS PASSED when required checks were skipped.
+12. Report actual test counts rather than misleading group counts.
+13. Ensure independent tests can execute even when another test fails.
+14. Use deterministic synchronization rather than arbitrary sleeps.
+15. Preserve the original 18-case agentActivityPersistence.test.ts baseline.
+
+Use Node's existing assert/test capabilities and tsx where practical.
+
+Do not add a new testing framework without justification.
+
+## 13. Mandatory Correction RC-09 — Secret Scan Correctness
+
+Implement a reproducible secret-isolation verification command.
+
+It must scan browser-deliverable assets for:
+
+- Controlled sentinel secret values.
+- Accidentally embedded real environment secret values, when available locally.
+- Unexpected provider SDK code requiring privileged credentials.
+- Server-only files.
+- Environment files.
+- Internal prompt dumps.
+- Unexpected public source maps.
+- Common credential patterns.
+
+Distinguish:
+
+- Browser assets.
+- Private Node server artifacts.
+- Vercel serverless artifacts.
+- Source files and historical documentation.
+
+Do not flag harmless server-side environment-variable references as exposed credential values.
+
+For example:
+
+process.env.GEMINI_API_KEY
+
+inside private server code is not itself a leaked key.
+
+The relevant checks are actual secret values, hardcoded credentials, and browser-accessible exposure.
+
+Use synthetic sentinel values in CI.
+
+Do not print sentinel or real secret values on failure; report only the secret identifier, affected path, and occurrence count.
+
+Historical build exposure remains a separate incident.
+
+The owner must rotate any previously exposed credential.
+
+## 14. Additional Compatibility & Security Checks
+
+Review the following existing issues discovered during source inspection:
+
+### 14.1 Browser BYOK Exposure
+
+UserController currently returns decrypted API keys in user state.
+
+Client validation may send both key and keyId.
+
+The server prefers raw key over keyId.
+
+This means P01-A-01 does not establish a complete server-side BYOK vault.
+
+Requirements for this checkpoint:
+
+- Prefer keyId for validating already saved Google credentials.
+- Do not unnecessarily retransmit stored raw credentials when a safe reference is available.
+- Handle ambiguous key + keyId inputs explicitly.
+- Preserve newly entered credential validation.
+
+Do not claim that all user credentials are removed from browser memory.
+
+Full server-only credential management and encryption migration remain P01-A-04.
+
+### 14.2 Non-Google Providers
+
+Existing non-Google provider flows may use client provider classes and /api/proxy.
+
+Do not claim that P01-A-01 has secured all provider execution paths.
+
+Preserve existing supported behavior without introducing new insecure proxy paths.
+
+Broader proxy security and unified provider architecture remain P01-A-03 and P02-A.
+
+### 14.3 Logging Hygiene
+
+Review new endpoint error handling and inherited API request logging.
+
+Do not expose:
+
+- Raw credentials.
+- Authorization headers.
+- Sensitive query parameters.
+- Full provider responses containing secrets.
+- Hidden reasoning.
+
+Use bounded, sanitized error responses and structured failure codes where practical.
+
+Do not expand into a full observability redesign.
+
+## 15. GitHub Actions — CI Bootstrap
+
+Add a minimal but production-quality CI foundation.
+
+The project currently lacks a verified workflow directory.
+
+Create:
+
+.github/workflows/ci.yml
+
+The workflow must run on:
+
+- Pushes to main.
+- Pull requests targeting main.
+- Manual workflow_dispatch.
+
+Use GitHub-hosted Linux runners unless a specific constraint requires another environment.
+
+Use current supported official GitHub Actions versions.
+
+Consult official documentation before selecting action versions and runtime compatibility.
+
+Do not use unverified third-party actions.
+
+Pin action references to trusted release SHAs where practical and document the corresponding release versions.
+
+### 15.1 CI Security Requirements
+
+- Set minimal workflow permissions, normally contents: read.
+- Do not use pull_request_target to execute untrusted PR code.
+- Do not expose production secrets to PR builds.
+- Do not require GEMINI_API_KEY, NOTION_PAT, E2B_API_KEY, or production DATABASE_URL.
+- Use synthetic test-only JWT configuration.
+- Use mocked provider credentials.
+- Use synthetic build sentinel values.
+- Do not use live production services.
+- Do not execute production database migrations.
+- Do not publish or deploy from this workflow.
+- Add reasonable job timeouts.
+- Configure concurrency to cancel superseded runs where safe.
+- Keep CI logs free of raw secrets.
+- Never use continue-on-error for required security checks.
+
+### 15.2 Node.js & Dependency Reproducibility
+
+Inspect:
+
+- package.json
+- package-lock.json
+- Existing deployment runtime.
+- Existing TypeScript and dependency engine requirements.
+
+Select an actively supported Node.js LTS version compatible with the project.
+
+Prefer a single canonical Node.js version initially.
+
+Add a second version only if cross-version support is an actual project requirement.
+
+Use:
+
+npm ci
+
+instead of npm install.
+
+Enable npm dependency caching using the lockfile.
+
+Ensure dependency installation is reproducible.
+
+Do not regenerate package-lock.json unnecessarily.
+
+Document the chosen Node.js version and rationale.
+
+### 15.3 Required CI Checks
+
+The initial workflow must include:
+
+1. Checkout exact tested commit.
+2. Set up the selected Node.js version.
+3. Install locked dependencies using npm ci.
+4. Run TypeScript checking.
+5. Run independent unit and security regression tests.
+6. Perform a clean production build with controlled sentinel secrets.
+7. Verify public/server artifact separation.
+8. Run mandatory post-build secret isolation checks.
+9. Measure browser bundle sizes.
+10. Produce an explicit verification summary.
+
+Required checks must fail the workflow when their acceptance conditions fail.
+
+### 15.4 Historical Regression Suite
+
+Preserve:
+
+src/server/tests/agentActivityPersistence.test.ts
+
+Historical status:
+
+- Tests 1–6 passed against in-memory fallback.
+- Test 7 failed without PostgreSQL.
+- Tests 8–18 were not executed.
+
+Do not run the entire legacy suite as a mandatory no-database CI check and then hide its failure.
+
+Instead:
+
+- Identify safe database-independent tests.
+- Preserve the historical suite unchanged where practical.
+- Document its database requirements.
+- Keep database integration verification explicitly BLOCKED until a dedicated test database and safe migration lifecycle exist.
+- Add a separate non-database test entrypoint only when useful and accurately isolated.
+
+P01-B will establish a PostgreSQL integration job after destructive startup migrations have been removed.
+
+A green initial CI result must not imply PostgreSQL persistence has been verified.
+
+### 15.5 CI Test Scripts
+
+Introduce clear package.json scripts.
+
+Suggested responsibilities:
+
+- npm run typecheck
+- npm run test:unit
+- npm run test:security
+- npm run test:build-security
+- npm run verify:bundle
+- npm run verify:ci
+
+Names may be adapted to the actual existing test organization.
+
+Retain npm run lint compatibility.
+
+Do not create script aliases that claim coverage they do not provide.
+
+Use shared commands between local development and GitHub Actions to prevent verification drift.
+
+### 15.6 CI Evidence & Artifacts
+
+Record:
+
+- Commit SHA.
+- Ref and event type.
+- Node.js and npm versions.
+- Typecheck result.
+- Test counts.
+- Build result.
+- Sentinel scan result.
+- Public/server separation result.
+- Bundle size metrics.
+
+Use a GitHub Actions job summary where appropriate.
+
+Upload only safe verification reports when useful.
+
+Do not upload:
+
+- .env files.
+- Production configuration.
+- Raw credentials.
+- Private server bundles unnecessarily.
+- Sensitive logs.
+- User runtime data.
+
+Configure short artifact retention periods.
+
+### 15.7 Dependency Vulnerability Reporting
+
+Add a lightweight dependency vulnerability assessment using existing npm tooling if appropriate.
+
+Distinguish:
+
+- Known vulnerabilities.
+- Development-only dependencies.
+- Runtime dependencies.
+- Exploitability in the current application.
+- Available safe upgrades.
+
+Do not automatically run npm audit fix --force.
+
+Do not perform broad dependency upgrades as part of CI bootstrap.
+
+If historical vulnerabilities exist, document them with severity and remediation ownership.
+
+Define a justified blocking policy rather than silently ignoring vulnerabilities or immediately making CI unusable due to unrelated historical debt.
+
+## 16. CI Growth Plan
+
+Update the existing Master Implementation Plan to treat CI as cross-cutting engineering infrastructure.
+
+Do not introduce another major milestone.
+
+### Immediate — Current checkpoint
+
+- ci.yml
+- Reproducible dependency installation.
+- Typecheck.
+- Unit/security tests.
+- Sentinel build.
+- Mandatory artifact security checks.
+- Bundle size reporting.
+
+### P01-A
+
+- Authentication and authorization regression tests.
+- SSRF policy tests.
+- Credential isolation tests.
+- Sandbox security contract tests.
+- Dependency vulnerability governance.
+- Optional advanced static analysis where justified.
+
+### P01-B
+
+- Dedicated PostgreSQL service container or isolated test database.
+- Versioned test migrations.
+- Runtime versus migration role tests.
+- RLS enforcement tests.
+- Cross-process persistence tests.
+- SSE replay/cancellation integration.
+- Existing 18-case baseline strengthening.
+
+### P01-C
+
+- Client/server dependency-boundary checks.
+- Frontend regression tests.
+- Initial usable-chat JavaScript budget.
+- Accessibility checks.
+- Basic browser integration tests.
+
+Measure the total transitive startup JavaScript required for usable chat.
+
+Do not treat the entry chunk alone as the complete startup payload.
+
+The eventual <=400 KB gzip target remains assigned to P01-C-04.
+
+For now, report actual sizes and establish a baseline.
+
+### P02
+
+- Provider adapter contract tests.
+- Tool-call argument validation.
+- MCP mock server integration.
+- Normalized streaming protocol tests.
+- Deterministic verifier tests.
+
+### P03
+
+- Playwright end-to-end flows.
+- Chat and workspace behavior.
+- Streaming rendering.
+- Artifact validation.
+- Approval interaction.
+- Session switching and recovery.
+
+### P04
+
+- Queue/worker integration.
+- Durable execution.
+- Lease recovery.
+- Cancellation and checkpoint testing.
+
+### P05
+
+- RAG retrieval evaluation.
+- Memory governance evaluation.
+- Critic/verifier quality checks.
+- Self-correction budgets.
+- Privacy isolation tests.
+
+### P08
+
+- Performance and load testing.
+- Advanced security scanning.
+- Release automation.
+- Deployment gates.
+- Production readiness checks.
+
+Do not create all future workflows now.
+
+Only implement the minimal initial ci.yml and the immediately relevant verification scripts.
+
+## 17. CI/CD Separation
+
+This task authorizes CI, not automatic production deployment.
+
+Do not:
+
+- Trigger a production deployment.
+- Add production deployment credentials.
+- Add automatic Vercel promotion.
+- Enable automatic production database migrations.
+- Create production release tags.
+- Change GitHub repository protection settings without separate authorization.
+
+After the initial workflow is successfully pushed and verified, recommend requiring its passing status before future merges.
+
+Actual branch protection configuration remains an owner-authorized repository administration action.
+
+## 18. Architectural Guardrails
+
+Preserve:
+
+- Provider-agnostic src/agent/.
+- AgentRuntime as the sole execution orchestrator.
+- ExecutionPipeline as the exclusive tool execution boundary.
+- Separation between tool discovery and execution.
+- Canonical AgentSession identity.
+- Separation of conversation messages, execution records, activities, and UI projections.
+- Developer Brain versus user runtime memory isolation.
+- Governed evidence-based learning.
+- No raw hidden reasoning persistence.
+- Fail-closed security behavior.
+- Dual textSnapshotSeq and lastDurableSeq recovery contract.
+
+Do not introduce unrelated abstractions.
+
+Do not implement later milestones prematurely.
+
+## 19. Implementation Method
+
+Use a focused implementation approach.
+
+For each correction:
+
+1. Inspect actual source.
+2. Identify the root cause.
+3. Identify reusable existing services.
+4. Write or update regression tests that expose the unsafe behavior.
+5. Confirm the test fails for the intended reason where feasible.
+6. Implement the smallest coherent correction.
+7. Run the focused tests.
+8. Verify the corrected behavior.
+9. Check for regressions in existing functionality.
+10. Document limitations and evidence.
+
+Avoid broad rewrites.
+
+Do not weaken assertions merely to achieve a passing test count.
+
+Do not manufacture compatibility or success claims.
+
+## 20. Verification Commands
+
+Run the relevant available local verification commands, including:
+
+npm ci
+npm run lint
+npm run typecheck
+npm run test:unit
+npm run test:security
+npm run build
+npm run test:build-security
+npm run verify:bundle
+
+Adapt commands to the final actual package.json scripts.
+
+Run verification in a controlled environment without production credentials.
+
+Perform a sentinel build and verify that the exact synthetic secret is absent from browser-deliverable artifacts.
+
+Validate the GitHub Actions workflow syntax and configuration using available safe tools.
+
+Do not claim hosted CI has passed until a GitHub Actions run has actually completed against the intended commit.
+
+If GitHub access is unavailable:
+
+- Verify the local commands.
+- Provide the workflow path.
+- Report hosted CI as PENDING PUSH / NOT EXECUTED.
+- Preserve the exact commands needed to reproduce checks.
+
+## 21. Documentation & Local Brain Updates
+
+Update only the relevant existing files:
+
+- IMPLEMENTATION_PLAN.md
+- docs/TECHNICAL_DEBT.md
+- docs/brain/pages/Project State.md
+- docs/brain/pages/Tasks.md
+- docs/brain/pages/Decisions.md
+- docs/brain/pages/P00_Notion_Reconciliation_Proposal.md
+
+Record:
+
+- Independent review findings RC-01 through RC-09.
+- Corrections actually implemented.
+- Regression tests and actual results.
+- CI infrastructure and selected runtime version.
+- Hosted CI execution status.
+- Remaining operational requirements.
+- Notion synchronization already completed by ChatGPT.
+- P01-A-01 remains pending independent acceptance.
+- P01-A-02 and later work remain paused.
+
+Do not mark unresolved security debt as resolved.
+
+Do not create a duplicate Master Implementation Plan.
+
+Do not modify historical reconciliation entries unless new evidence requires a targeted correction.
+
+## 22. Git & Commit Preparation
+
+If Git is available, prepare clean commit candidates.
+
+Suggested logical commits:
+
+fix(security): address P01-A-01 independent review findings
+
+ci: bootstrap reproducible DevGenie security and build checks
+
+docs: record P01-A-01 review corrections and CI baseline
+
+Use fewer commits if necessary to preserve atomic build/test compatibility.
+
+Before preparing commits:
+
+- Inspect git status.
+- Inspect staged diffs.
+- Verify the canonical remote.
+- Exclude secrets and generated files.
+- Preserve unrelated user changes.
+- Preserve all existing regression tests.
+- Ensure the workflow and package scripts are coherent.
+
+Do not force-push.
+
+Do not push without separate authorization.
+
+If Git metadata is unavailable, provide a precise modified-file inventory and suggested commit messages.
+
+## 23. Scope Restrictions
+
+Authorized:
+
+- P01-A-01 review corrections.
+- Minimal security prerequisites for newly introduced endpoints.
+- Focused regression test improvements.
+- Public/server build separation.
+- Reproducible secret scan scripts.
+- Initial GitHub Actions CI workflow.
+- Necessary package scripts and ignore rules.
+- Relevant canonical documentation updates.
+- Safe local verification.
+
+Not authorized:
+
+- P01-A-02 sandbox implementation.
+- Full authentication/RBAC/OAuth rewrite.
+- Complete tenant isolation migration.
+- Database schema migrations.
+- Production database modifications.
+- Full BYOK vault implementation.
+- Broad frontend refactoring.
+- Advanced streaming implementation.
+- New universal model gateway.
+- Durable background worker implementation.
+- Advanced memory implementation.
+- Production deployments.
+- Credential rotation.
+- Notion mutations.
+- Unrelated dependency upgrades.
+- GitHub push without approval.
+
+If a required correction cannot be implemented safely within scope, disable the affected unsafe functionality explicitly and document its restoration conditions.
+
+Do not leave new security holes open solely to preserve apparent functionality.
+
+## 24. Acceptance Criteria
+
+P01-A-01 may be submitted for independent review only when:
+
+- Client server-secret injection remains removed.
+- Browser GoogleGenAI SDK execution remains removed.
+- New Google validation endpoints reject untrusted destinations.
+- Stored credentials cannot be redirected or used across incompatible providers.
+- New endpoint authentication fails closed.
+- Shared application credentials are not implicitly exposed to unrestricted users.
+- API key validation distinguishes VALID, INVALID, and UNVERIFIED.
+- Media generation never fabricates successful output or progress.
+- Non-idempotent requests are not blindly retried.
+- Server build artifacts are outside public deployment output.
+- Required build-security checks cannot silently skip missing artifacts.
+- Focused regression tests pass.
+- Typecheck and clean production build pass.
+- Synthetic secret scan passes.
+- CI workflow and local verification commands are implemented.
+- Historical regression tests remain preserved.
+- All limitations are documented accurately.
+
+Hosted CI verification remains an explicit separate acceptance gate after push.
+
+Do not mark P01-A-01 independently accepted yourself.
+
+## 25. Final Implementation Report
+
+Return a concise evidence-based report containing:
+
+1. Current workspace and Git provenance.
+2. Review correction summary for RC-01 through RC-09.
+3. Root causes and exact affected files.
+4. Security behavior before and after.
+5. Existing services reused.
+6. User-facing capabilities preserved.
+7. Temporarily disabled or restricted functionality.
+8. Regression tests added or corrected.
+9. Actual test counts and results.
+10. Typecheck and build results.
+11. Public/server artifact separation evidence.
+12. Redacted secret scanning results.
+13. Selected Node.js version and rationale.
+14. GitHub Actions workflow structure.
+15. Package scripts added or modified.
+16. Local CI verification results.
+17. Hosted CI execution status.
+18. Browser bundle measurements.
+19. Historical 18-case regression baseline status.
+20. Updated documentation and Local Brain records.
+21. Remaining security risks and technical debt.
+22. Commit candidates or modified-file inventory.
+23. Required operational actions.
+24. Readiness for independent re-review.
+
+For each verification item, use:
+
+PASS / FAIL / SKIPPED / BLOCKED / NOT EXECUTED
+
+Conclude with exactly one status:
+
+- P01-A-01 REVIEW CORRECTIONS COMPLETE — CI READY — INDEPENDENT REVIEW PENDING
+- P01-A-01 REVIEW CORRECTIONS PARTIAL — VERIFICATION BLOCKED
+- P01-A-01 REVIEW CORRECTIONS BLOCKED — CRITICAL ISSUES REMAIN
+
+Stop at the independent review gate.
+
+Do not begin P01-A-02.
+
+The next implementation milestone requires ChatGPT independent source review, verified GitHub Actions evidence, and explicit user authorization.

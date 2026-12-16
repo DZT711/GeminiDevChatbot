@@ -1,7 +1,7 @@
 # Technical Debt Registry (Reconciled with Canonical P00–P12 Roadmap)
 
 **Canonical Authority**: [`/IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md)  
-**Last Reconciled**: `2026-12-14`
+**Last Reconciled**: `2026-12-16`
 
 This document preserves all historical M04 technical debt items alongside P00.1 / P00.2 audited technical debt, distinguishing **critical security blockers** from **reliability bugs** and **optional optimizations**, and binding every item to a responsible milestone. Items are marked resolved only after verified source remediation and passing tests.
 
@@ -69,7 +69,7 @@ This document preserves all historical M04 technical debt items alongside P00.1 
 
 | Debt ID | Description & Evidence | Classification | Responsible Milestone | Dependencies |
 |---|---|---|---|---|
-| **TD-07** | **Vite Client Secret & Dead SDK Code**: Previously `vite.config.ts:10-12` embedded `GEMINI_API_KEY`; `geminiService.ts` had direct `GoogleGenAI` calls & dead SDK code; `DevEngine.tsx` imported `ThinkingLevel`. **Remediated in `P01-A-01`**: `vite.config.ts` define removed, client `@google/genai` imports removed, validation & AI helpers moved to authenticated server routes (`KeyAndAiHelperController.ts`). *Owner rotation of previously exposed `GEMINI_API_KEY` remains required.* | **CRITICAL Security Blocker** | **`P01-A-01`** *(Implemented — Pending Independent Review; `SEC-01` & unit/integration checks pass)* | None |
+| **TD-07** | **Vite Client Secret, Helper Route Security & CI Dependency Governance**: Remediated Vite `define` `GEMINI_API_KEY` embed, client `@google/genai` SDK code, and `RC-01..RC-09` findings across `KeyAndAiHelperController.ts`, `jwtConfig.ts`, `googleEndpointGuard.ts`, `llmService.ts`, `utils.ts`, `apiClient.ts`, `geminiService.ts`, `KeysView.tsx`, `useValidation.ts`, `useChatSessions.ts`, and `server.ts` (`server-build/server.cjs` isolated from `dist/`). Added `ci.yml` + `verify-build-security.mjs` + `verify-bundle-size.mjs`. Historical `npm audit --json` lockfile baseline records **`29` advisories** (`3` critical, `12` high, `12` moderate, `2` low), tracked as non-blocking CI telemetry pending `P01-A` dependency governance. *Owner rotation of previously exposed `GEMINI_API_KEY` remains required.* | **CRITICAL Security Blocker** | **`P01-A-01`** *(Review Corrections & CI Bootstrap Implemented — Pending Independent Re-Review & Hosted CI; `7/7` unit + `13/13` security + sentinel `build` pass)* | Push + Hosted CI + Rotation |
 | **TD-08** | **Host RCE / FS Fallback & Judge0 Leak**: `ToolExecutionAdapter.ts`, `E2BWorkspace.ts`, `ChangeSetService.ts`, `ChatController.ts` execute host `child_process`/FS/Judge0. | **CRITICAL Security Blocker** | **`P01-A-02`** *(Open — Next Authorized Upon Review)* | None |
 | **TD-09** | **Auth, Spoofable Headers, Open SSRF, OAuth State/PKCE & Cross-Tenant Keys/Crypto**: `AdminController`, `AuthController`, `ModelController`, `WorkspaceController`, `AgentSessionController`, `utils.ts`, `PlanExecutionService.ts`, `encryption.ts`, `schema.ts`. | **CRITICAL Security Blocker** | **`P01-A-03` / `P01-A-04`** *(Open)* | `DATABASE_URL` (for RLS SQL verify) |
 | **TD-10** | **Developer Notion Brain Active in Runtime**: `AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING=true` + `NotionBrainDestination` in `ExecutionIntegrationService.ts:43`. | **HIGH Isolation Blocker** | **`P01-A-05`** *(Open)* | None |

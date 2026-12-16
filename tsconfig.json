@@ -25,6 +25,7 @@
   },
   "exclude": [
     "dist",
+    "server-build",
     "add_column.ts",
     "check_api_keys_table.ts",
     "check_api.ts",

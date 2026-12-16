@@ -481,11 +481,10 @@ export function useChatInteractions(options: any) {
     setIsLoading(true);
 
     const tempId = `vid-temp-${Date.now()}`;
-    const startTime = Date.now();
     const initialMsg: Message = {
       id: tempId,
       role: "model",
-      content: `*Initializing temporal motion for: "${prompt}"...*\n[Progress: 0%] (Est: 90s remaining)`,
+      content: `*Checking video generation availability for: "${prompt}"...*`,
     };
 
     setMessages((prev) => [...prev, initialMsg]);
@@ -493,37 +492,18 @@ export function useChatInteractions(options: any) {
     try {
       transparencyLogger.log(
         "Task Execution",
-        `Initializing Video Generation node (Temporal synthesis)`,
+        `Video generation requested (deferred to P03-C / P04)`,
         { prompt },
       );
 
       const videoUrl = await geminiService.generateVideo(
         prompt,
         (activeKey?.key || ''),
-        (status, percentage) => {
-          const elapsed = Date.now() - startTime;
-          let estRemaining = "";
-          if (percentage > 0) {
-            const totalEst = (elapsed / percentage) * 100;
-            const remaining = Math.max(0, totalEst - elapsed);
-            estRemaining = ` (Est: ${Math.ceil(remaining / 1000)}s remaining)`;
-          }
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === tempId
-                ? {
-                    ...m,
-                    content: `*${status} for: "${prompt}"...*\n[Progress: ${percentage}%]${estRemaining}`,
-                  }
-                : m,
-            ),
-          );
-        },
       );
       const finalMsg: Message = {
         id: `vid-${Date.now()}`,
         role: "model",
-        content: `Temporal synthesis complete. Prompt: "${prompt}"`,
+        content: `Video generation complete. Prompt: "${prompt}"`,
         videoUrl,
       };
 
@@ -544,7 +524,7 @@ export function useChatInteractions(options: any) {
           m.id === tempId
             ? {
                 ...m,
-                content: `**Temporal De-sync Error:** ${err.message}`,
+                content: `**Video Generation Deferred (P03-C / P04):** ${err.message}`,
               }
             : m,
         ),

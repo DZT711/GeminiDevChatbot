@@ -64,24 +64,40 @@ export function useValidation(apiKeys: any[]) {
         const results = await Promise.all(
           activeKeys.map(async (keyObj) => {
             try {
+              const isGoogle = keyObj.provider === Provider.GOOGLE || String(keyObj.provider || '').toLowerCase() === 'google';
               const res = await geminiService.checkKey(
-                keyObj.key,
+                isGoogle && keyObj.id ? '' : keyObj.key,
                 keyObj.provider as any,
                 keyObj.baseUrl,
                 keyObj.id,
               );
-              return { id: keyObj.id, valid: res.valid, error: res.error, name: keyObj.name };
+              return {
+                id: keyObj.id,
+                valid: res.valid,
+                status: res.status,
+                reasonCode: res.reasonCode,
+                error: res.error,
+                name: keyObj.name,
+              };
             } catch (err: any) {
-              return { id: keyObj.id, valid: false, error: err?.message, name: keyObj.name };
+              return {
+                id: keyObj.id,
+                valid: false,
+                status: 'UNVERIFIED' as const,
+                reasonCode: 'NETWORK_ERROR',
+                error: err?.message,
+                name: keyObj.name,
+              };
             }
           }),
         );
 
         if (!isMounted) return;
 
-        // Ignore 429 rate limits, 500 internal server errors, or temporary network issues from causing false invalid warnings
+        // Only warn when a credential is conclusively INVALID (never on UNVERIFIED / temporary probe failures)
         const invalid = results.filter((r) => {
-          if (r.valid) return false;
+          if (r.valid || r.status === 'VALID') return false;
+          if (r.status === 'UNVERIFIED') return false;
           const err = (r.error || '').toLowerCase();
           if (err.includes('rate limit') || err.includes('429')) return false;
           if (err.includes('500') || err.includes('internal error') || err.includes('internal') || err.includes('temporary')) return false;

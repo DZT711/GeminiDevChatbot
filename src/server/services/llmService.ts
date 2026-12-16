@@ -1,6 +1,10 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import OpenAI from 'openai';
 import { ensureGenAiStreamPatched } from '../utils/genAiStreamPatch.js';
+import {
+  isExactOpenRouterBaseUrl,
+  validateTrustedGoogleEndpoint,
+} from '../lib/googleEndpointGuard.js';
 
 export class LLMService {
   public getTypeEnum() {
@@ -9,11 +13,19 @@ export class LLMService {
 
   public getClient(apiKey: string, baseUrl?: string, provider?: string): any {
     ensureGenAiStreamPatched();
-    if (provider === 'openrouter' || provider === 'openai' || (baseUrl && baseUrl.includes('openrouter'))) {
+    const normalizedProvider = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+    const isExplicitOpenAiOrOpenRouter =
+      normalizedProvider === 'openrouter' ||
+      normalizedProvider === 'openai' ||
+      (!normalizedProvider && isExactOpenRouterBaseUrl(baseUrl));
+
+    if (isExplicitOpenAiOrOpenRouter) {
+      const useOpenRouterHeaders =
+        normalizedProvider === 'openrouter' || isExactOpenRouterBaseUrl(baseUrl);
       const openai = new OpenAI({
         apiKey,
-        baseURL: baseUrl || (provider === 'openrouter' ? 'https://openrouter.ai/api/v1' : undefined),
-        defaultHeaders: provider === 'openrouter' || (baseUrl && baseUrl.includes('openrouter')) ? {
+        baseURL: baseUrl || (normalizedProvider === 'openrouter' ? 'https://openrouter.ai/api/v1' : undefined),
+        defaultHeaders: useOpenRouterHeaders ? {
           'HTTP-Referer': 'https://aistudio.google.com',
           'X-Title': 'DevGenie',
         } : undefined
@@ -85,16 +97,18 @@ export class LLMService {
         }
       };
     }
-    
+
+    const endpointCheck = validateTrustedGoogleEndpoint(baseUrl);
+    if (!endpointCheck.ok) {
+      throw new Error(endpointCheck.error);
+    }
+
     const httpOptions: any = {
       headers: {
         'User-Agent': 'aistudio-build',
       },
       timeout: 300000,
     };
-    if (baseUrl && baseUrl.trim() !== '' && !baseUrl.includes('googleapis.com')) {
-      httpOptions.baseUrl = baseUrl.trim();
-    }
     return new GoogleGenAI({
       apiKey,
       httpOptions

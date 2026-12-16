@@ -1,10 +1,39 @@
 import express from 'express';
-import * as jose from 'jose';
 import { and, eq } from 'drizzle-orm';
-import { apiKeys, userPreferences } from '../db/schema.js';
-import { decryptKey } from '../lib/encryption.js';
-import { di } from '../di.js';
-import { JWT_SECRET, txWithUser } from './utils.js';
+import {
+  extractBearerToken,
+  resolveStrictJwtSecret,
+  verifyStrictBearerToken,
+  type JwtSecretResolution,
+  type VerifiedCallerIdentity,
+} from '../lib/jwtConfig.js';
+import { validateTrustedGoogleEndpoint } from '../lib/googleEndpointGuard.js';
+import { LLMService } from '../services/llmService.js';
+
+export type ValidationStatus = 'VALID' | 'INVALID' | 'UNVERIFIED';
+
+export type ValidationReasonCode =
+  | 'MODELS_DISCOVERED'
+  | 'PROBE_VERIFIED'
+  | 'INVALID_CREDENTIALS'
+  | 'RATE_LIMITED'
+  | 'PERMISSION_DENIED'
+  | 'PROVIDER_ERROR'
+  | 'BAD_REQUEST'
+  | 'TIMEOUT'
+  | 'NETWORK_ERROR'
+  | 'EMPTY_MODEL_RESPONSE'
+  | 'UNSUPPORTED_PROBE'
+  | 'UNSUPPORTED_PROVIDER'
+  | 'UNTRUSTED_ENDPOINT'
+  | 'UNTRUSTED_STORED_ENDPOINT'
+  | 'PROVIDER_MISMATCH'
+  | 'AMBIGUOUS_CREDENTIAL_INPUT'
+  | 'EMPTY_KEY'
+  | 'KEY_NOT_FOUND'
+  | 'CREDENTIAL_DECRYPT_FAILED'
+  | 'CREDENTIAL_STORE_UNAVAILABLE'
+  | 'UNKNOWN_ERROR';
 
 export interface ValidatedModelSummary {
   id: string;
@@ -13,71 +42,125 @@ export interface ValidatedModelSummary {
   supportedGenerationMethods: string[];
 }
 
+export type OwnedKeyLookupResult = {
+  status: 'found' | 'not_found' | 'decrypt_error' | 'db_error';
+  key?: string;
+  provider?: string;
+  baseUrl?: string | null;
+  error?: string;
+};
+
+export type CallerGoogleKeyLookupResult = {
+  status: 'found' | 'not_found' | 'decrypt_error' | 'db_error';
+  key?: string;
+  error?: string;
+};
+
 export interface KeyAndAiHelperDeps {
-  jwtSecret: Uint8Array;
+  getJwtSecret: () => JwtSecretResolution;
+  jwtSecret?: Uint8Array;
   llmService: {
     getClient: (apiKey: string, baseUrl?: string, provider?: string) => any;
     getTypeEnum: () => any;
   };
   getEnvGeminiKey: () => string | undefined;
-  resolveOwnedKeyById: (userId: string, keyId: string) => Promise<string | undefined>;
-  resolveCallerGoogleKey: (userId: string, customKey?: string) => Promise<string | undefined>;
+  isSharedKeyEnabled: () => boolean;
+  isSharedKeyAuthorized: (caller: VerifiedCallerIdentity) => boolean | Promise<boolean>;
+  resolveOwnedKeyRecord: (userId: string, keyId: string) => Promise<OwnedKeyLookupResult>;
+  resolveCallerGoogleKeyRecord: (userId: string) => Promise<CallerGoogleKeyLookupResult>;
+  upstreamTimeoutMs: number;
+  maxConcurrentPerUser: number;
 }
 
-const DEFAULT_GOOGLE_MODELS: ValidatedModelSummary[] = [
+export const SUGGESTED_GOOGLE_MODELS: ValidatedModelSummary[] = [
   {
     id: 'gemini-3.8-flash',
     displayName: 'Gemini 3.8 Flash',
-    description: 'Advanced frontier reasoning model',
+    description: 'Suggested model — high-speed reasoning capability',
     supportedGenerationMethods: ['generateContent'],
   },
   {
     id: 'gemini-3.1-pro-preview',
     displayName: 'Gemini 3.1 Pro',
-    description: 'High-intelligence reasoning model',
+    description: 'Suggested model — deeper complex reasoning capability',
     supportedGenerationMethods: ['generateContent'],
   },
   {
     id: 'gemini-3.1-flash-lite',
     displayName: 'Gemini 3.1 Flash Lite',
-    description: 'Cost-effective, high-throughput model',
+    description: 'Suggested model — low-latency lightweight capability',
     supportedGenerationMethods: ['generateContent'],
   },
 ];
 
+const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_ERROR_MESSAGE_CHARS = 320;
+
 export function redactSecretFromText(message: string, secret?: string): string {
-  let sanitized = message || '';
+  let sanitized = typeof message === 'string' ? message : String(message || '');
   if (secret && secret.trim().length >= 6) {
     sanitized = sanitized.split(secret.trim()).join('[REDACTED]');
   }
+  sanitized = sanitized.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED_TOKEN]');
+  sanitized = sanitized.replace(/([?&](?:key|api_key|token|access_token)=)[^&\s]+/gi, '$1[REDACTED]');
   sanitized = sanitized.replace(/AIza[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]');
   sanitized = sanitized.replace(/AQ\.[A-Za-z0-9._-]{10,}/g, '[REDACTED_KEY]');
+  sanitized = sanitized.replace(/sk-(?:ant-)?[A-Za-z0-9_-]{12,}/g, '[REDACTED_KEY]');
+  if (sanitized.length > MAX_ERROR_MESSAGE_CHARS) {
+    sanitized = `${sanitized.slice(0, MAX_ERROR_MESSAGE_CHARS)}...`;
+  }
   return sanitized;
 }
 
-async function defaultResolveOwnedKeyById(userId: string, keyId: string): Promise<string | undefined> {
+async function defaultResolveOwnedKeyRecord(userId: string, keyId: string): Promise<OwnedKeyLookupResult> {
   try {
-    return await txWithUser(userId, async (tx) => {
-      const [row] = await tx
+    const [{ txWithUser }, { apiKeys }, { decryptKey }] = await Promise.all([
+      import('./utils.js'),
+      import('../db/schema.js'),
+      import('../lib/encryption.js'),
+    ]);
+
+    const row = await txWithUser(userId, async (tx) => {
+      const [found] = await tx
         .select()
         .from(apiKeys)
         .where(and(eq(apiKeys.id, keyId), eq(apiKeys.userId, userId)));
-      if (!row?.key) return undefined;
-      const decrypted = decryptKey(row.key);
-      return decrypted && decrypted.trim() !== '' ? decrypted.trim() : undefined;
+      return found ?? null;
     });
+
+    if (!row || !row.key) {
+      return { status: 'not_found' };
+    }
+
+    try {
+      const decrypted = decryptKey(row.key);
+      if (!decrypted || decrypted.trim() === '') {
+        return { status: 'decrypt_error', error: 'Stored credential decrypted to empty value' };
+      }
+      return {
+        status: 'found',
+        key: decrypted.trim(),
+        provider: row.provider || 'google',
+        baseUrl: row.baseUrl ?? undefined,
+      };
+    } catch {
+      return { status: 'decrypt_error', error: 'Stored credential could not be decrypted' };
+    }
   } catch {
-    return undefined;
+    return { status: 'db_error', error: 'Credential store lookup failed' };
   }
 }
 
-async function defaultResolveCallerGoogleKey(userId: string, customKey?: string): Promise<string | undefined> {
-  if (typeof customKey === 'string' && customKey.trim().length > 0) {
-    return customKey.trim();
-  }
-
+async function defaultResolveCallerGoogleKeyRecord(userId: string): Promise<CallerGoogleKeyLookupResult> {
   try {
-    const dbKey = await txWithUser(userId, async (tx) => {
+    const [{ txWithUser }, { apiKeys, userPreferences }, { decryptKey }] = await Promise.all([
+      import('./utils.js'),
+      import('../db/schema.js'),
+      import('../lib/encryption.js'),
+    ]);
+
+    const selectedEncrypted = await txWithUser(userId, async (tx) => {
       const [prefs] = await tx.select().from(userPreferences).where(eq(userPreferences.userId, userId));
       if (prefs?.activeKeyId) {
         const [activeRow] = await tx
@@ -85,8 +168,7 @@ async function defaultResolveCallerGoogleKey(userId: string, customKey?: string)
           .from(apiKeys)
           .where(and(eq(apiKeys.id, prefs.activeKeyId), eq(apiKeys.userId, userId)));
         if (activeRow?.key && (!activeRow.provider || activeRow.provider.toLowerCase() === 'google')) {
-          const dec = decryptKey(activeRow.key);
-          if (dec && dec.trim() !== '') return dec.trim();
+          return activeRow.key;
         }
       }
 
@@ -94,270 +176,686 @@ async function defaultResolveCallerGoogleKey(userId: string, customKey?: string)
       const googleKey = callerKeys.find(
         (k: any) => k?.key && (!k.provider || String(k.provider).toLowerCase() === 'google'),
       );
-      if (googleKey?.key) {
-        const dec = decryptKey(googleKey.key);
-        if (dec && dec.trim() !== '') return dec.trim();
-      }
-      return undefined;
+      return googleKey?.key ?? null;
     });
 
-    if (dbKey) {
-      return dbKey;
+    if (!selectedEncrypted) {
+      return { status: 'not_found' };
+    }
+
+    try {
+      const decrypted = decryptKey(selectedEncrypted);
+      if (!decrypted || decrypted.trim() === '') {
+        return { status: 'decrypt_error', error: 'Stored credential decrypted to empty value' };
+      }
+      return { status: 'found', key: decrypted.trim() };
+    } catch {
+      return { status: 'decrypt_error', error: 'Stored credential could not be decrypted' };
     }
   } catch {
-    // Fall through to controlled server-side environment fallback only (never another user's key)
+    return { status: 'db_error', error: 'Credential store lookup failed' };
+  }
+}
+
+function extractStatusCode(err: any): number | undefined {
+  const candidates = [err?.status, err?.statusCode, err?.code, err?.response?.status];
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c) && c >= 100 && c < 600) {
+      return c;
+    }
+  }
+  return undefined;
+}
+
+function isTimeoutError(err: any): boolean {
+  const status = extractStatusCode(err);
+  const name = String(err?.name || '');
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    status === 408 ||
+    status === 504 ||
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
+    code === 'ETIMEDOUT' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    msg.includes('timed out') ||
+    msg.includes('timeout')
+  );
+}
+
+function isNetworkError(err: any): boolean {
+  const code = String(err?.code || err?.cause?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === 'ECONNREFUSED' ||
+    code === 'ENOTFOUND' ||
+    code === 'ECONNRESET' ||
+    code === 'EAI_AGAIN' ||
+    msg.includes('fetch failed') ||
+    msg.includes('network error') ||
+    msg.includes('socket hang up')
+  );
+}
+
+function isUnsupportedListProbeError(err: any): boolean {
+  const status = extractStatusCode(err);
+  const rawMsg = String(err?.message || '');
+  const lower = rawMsg.toLowerCase();
+  if (typeof err === 'object' && err !== null && err?.code === 'ERR_UNSUPPORTED_PROBE') {
+    return true;
+  }
+  return (
+    status === 404 ||
+    status === 405 ||
+    status === 501 ||
+    lower.includes('list is not supported') ||
+    lower.includes('models.list is not a function') ||
+    lower.includes('method not found') ||
+    rawMsg.includes('UNIMPLEMENTED')
+  );
+}
+
+interface ClassifiedValidationFailure {
+  status: 'INVALID' | 'UNVERIFIED';
+  reasonCode: ValidationReasonCode;
+  message: string;
+}
+
+function classifyValidationError(err: any): ClassifiedValidationFailure {
+  if (isTimeoutError(err)) {
+    return {
+      status: 'UNVERIFIED',
+      reasonCode: 'TIMEOUT',
+      message: 'Google API validation probe timed out. Credential status is temporarily unverified.',
+    };
   }
 
-  const envKey = process.env.GEMINI_API_KEY;
-  return envKey && envKey.trim() !== '' ? envKey.trim() : undefined;
-}
+  if (isNetworkError(err)) {
+    return {
+      status: 'UNVERIFIED',
+      reasonCode: 'NETWORK_ERROR',
+      message: 'Network connectivity to Google API failed. Credential status is temporarily unverified.',
+    };
+  }
 
-function isExplicitInvalidKeyError(err: any): boolean {
+  const statusCode = extractStatusCode(err);
   const rawMsg = typeof err === 'string' ? err : err?.message || JSON.stringify(err || '');
-  return (
-    err?.status === 400 ||
-    err?.status === 403 ||
+  const lower = rawMsg.toLowerCase();
+
+  if (
+    statusCode === 429 ||
+    rawMsg.includes('RESOURCE_EXHAUSTED') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota exceeded')
+  ) {
+    return {
+      status: 'UNVERIFIED',
+      reasonCode: 'RATE_LIMITED',
+      message: 'Google API rate limit or quota reached during probe. Credential status is unverified; retry later.',
+    };
+  }
+
+  if (
     rawMsg.includes('API_KEY_INVALID') ||
     rawMsg.includes('API key not valid') ||
-    rawMsg.includes('PERMISSION_DENIED')
-  );
+    statusCode === 401 ||
+    rawMsg.includes('UNAUTHENTICATED')
+  ) {
+    return {
+      status: 'INVALID',
+      reasonCode: 'INVALID_CREDENTIALS',
+      message: 'Invalid Google API key. Please check your credentials.',
+    };
+  }
+
+  if (statusCode === 403 || rawMsg.includes('PERMISSION_DENIED')) {
+    return {
+      status: 'UNVERIFIED',
+      reasonCode: 'PERMISSION_DENIED',
+      message: 'Google API denied permission for this probe or model. Check key restrictions or API enablement.',
+    };
+  }
+
+  if (
+    (typeof statusCode === 'number' && statusCode >= 500) ||
+    rawMsg.includes('"code":500') ||
+    rawMsg.includes('INTERNAL') ||
+    rawMsg.includes('UNAVAILABLE') ||
+    lower.includes('internal error')
+  ) {
+    return {
+      status: 'UNVERIFIED',
+      reasonCode: 'PROVIDER_ERROR',
+      message: `Google API returned a temporary upstream error${statusCode ? ` (HTTP ${statusCode})` : ''}. Credential status is unverified.`,
+    };
+  }
+
+  if (statusCode === 400) {
+    return {
+      status: 'UNVERIFIED',
+      reasonCode: 'BAD_REQUEST',
+      message: 'Google API rejected the probe request shape (HTTP 400) without confirming an invalid key.',
+    };
+  }
+
+  return {
+    status: 'UNVERIFIED',
+    reasonCode: 'UNKNOWN_ERROR',
+    message: 'Google API verification probe could not complete. Please retry.',
+  };
 }
 
-function isTransientInternalError(err: any): boolean {
-  const rawMsg = typeof err === 'string' ? err : err?.message || JSON.stringify(err || '');
-  return (
-    err?.status === 500 ||
-    rawMsg.includes('"code":500') ||
-    rawMsg.includes('Internal error') ||
-    rawMsg.includes('INTERNAL')
-  );
+async function withUpstreamTimeout<T>(operation: () => Promise<T>, timeoutMs: number): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return await operation();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race<T>([
+      operation(),
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          const timeoutErr: any = new Error('Upstream provider request timed out');
+          timeoutErr.status = 504;
+          timeoutErr.name = 'TimeoutError';
+          reject(timeoutErr);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDeps> = {}): express.Router {
+  const defaultLlmService = partialDeps.llmService ? undefined : new LLMService();
   const deps: KeyAndAiHelperDeps = {
-    jwtSecret: partialDeps.jwtSecret ?? JWT_SECRET,
-    llmService: partialDeps.llmService ?? di.llmService,
+    getJwtSecret:
+      partialDeps.getJwtSecret ??
+      (partialDeps.jwtSecret
+        ? () => ({ ok: true, secret: partialDeps.jwtSecret! })
+        : () => resolveStrictJwtSecret()),
+    llmService: partialDeps.llmService ?? defaultLlmService!,
     getEnvGeminiKey: partialDeps.getEnvGeminiKey ?? (() => process.env.GEMINI_API_KEY),
-    resolveOwnedKeyById: partialDeps.resolveOwnedKeyById ?? defaultResolveOwnedKeyById,
-    resolveCallerGoogleKey:
-      partialDeps.resolveCallerGoogleKey ??
-      (async (userId: string, customKey?: string) => {
-        if (typeof customKey === 'string' && customKey.trim().length > 0) {
-          return customKey.trim();
-        }
-        const callerKey = await defaultResolveCallerGoogleKey(userId, undefined);
-        if (callerKey && callerKey !== process.env.GEMINI_API_KEY) {
-          return callerKey;
-        }
-        const envKey = deps.getEnvGeminiKey();
-        return envKey && envKey.trim() !== '' ? envKey.trim() : callerKey;
-      }),
+    isSharedKeyEnabled:
+      partialDeps.isSharedKeyEnabled ?? (() => process.env.ALLOW_SHARED_SERVER_GEMINI_KEY === 'true'),
+    isSharedKeyAuthorized:
+      partialDeps.isSharedKeyAuthorized ?? ((caller) => !caller.isGuest && caller.role === 'ADMIN'),
+    resolveOwnedKeyRecord: partialDeps.resolveOwnedKeyRecord ?? defaultResolveOwnedKeyRecord,
+    resolveCallerGoogleKeyRecord: partialDeps.resolveCallerGoogleKeyRecord ?? defaultResolveCallerGoogleKeyRecord,
+    upstreamTimeoutMs: partialDeps.upstreamTimeoutMs ?? 30_000,
+    maxConcurrentPerUser: partialDeps.maxConcurrentPerUser ?? 6,
   };
 
+  const activeRequestsByUser = new Map<string, number>();
   const router = express.Router();
 
-  const authenticateBearer = async (req: express.Request): Promise<string | null> => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return null;
+  const authenticateCaller = async (
+    req: express.Request,
+  ): Promise<{
+    ok: boolean;
+    caller?: VerifiedCallerIdentity;
+    status?: 401 | 403 | 503;
+    code?: string;
+    error?: string;
+  }> => {
+    const secretResolution = deps.getJwtSecret();
+    if (!secretResolution.ok || !secretResolution.secret) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'AUTH_CONFIG_UNAVAILABLE',
+        error: 'Authentication configuration is missing or insecure.',
+      };
     }
-    const token = authHeader.slice(7).trim();
+
+    const token = extractBearerToken(req.headers.authorization);
     if (!token) {
-      return null;
+      return {
+        ok: false,
+        status: 401,
+        code: 'AUTH_REQUIRED',
+        error: 'Authentication required',
+      };
     }
-    const verified = await jose.jwtVerify(token, deps.jwtSecret).catch(() => null);
-    const id = verified?.payload?.id;
-    return typeof id === 'string' && id.trim().length > 0 ? id : null;
+
+    const verified = await verifyStrictBearerToken(token, secretResolution.secret);
+    if (!verified.ok || !verified.caller) {
+      return {
+        ok: false,
+        status: verified.status ?? 401,
+        code: 'INVALID_TOKEN',
+        error: verified.error ?? 'Invalid or expired authentication token',
+      };
+    }
+
+    if (verified.caller.isGuest) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'GUEST_FORBIDDEN',
+        error: 'Guest sessions cannot access key validation or AI helper endpoints. Please sign in.',
+      };
+    }
+
+    return { ok: true, caller: verified.caller };
   };
 
-  const resolveKeyForAiRequest = async (userId: string, customKey?: unknown): Promise<string | undefined> => {
+  const resolveKeyForAiRequest = async (
+    caller: VerifiedCallerIdentity,
+    customKey?: unknown,
+  ): Promise<{
+    ok: boolean;
+    apiKey?: string;
+    source?: 'caller_supplied' | 'caller_owned_db' | 'shared_server';
+    status?: 400 | 403 | 422 | 503;
+    code?: string;
+    error?: string;
+  }> => {
     const explicitKey = typeof customKey === 'string' && customKey.trim() !== '' ? customKey.trim() : undefined;
-    if (explicitKey) return explicitKey;
-    const callerKey = await deps.resolveCallerGoogleKey(userId, undefined);
-    if (callerKey && callerKey.trim() !== '') return callerKey.trim();
+    if (explicitKey) {
+      return { ok: true, apiKey: explicitKey, source: 'caller_supplied' };
+    }
+
+    const callerLookup = await deps.resolveCallerGoogleKeyRecord(caller.id);
+    if (callerLookup.status === 'found' && callerLookup.key) {
+      return { ok: true, apiKey: callerLookup.key, source: 'caller_owned_db' };
+    }
+    if (callerLookup.status === 'decrypt_error') {
+      return {
+        ok: false,
+        status: 422,
+        code: 'CREDENTIAL_DECRYPT_FAILED',
+        error: 'Stored Google API credential could not be decrypted. Please re-enter it in Settings.',
+      };
+    }
+    if (callerLookup.status === 'db_error') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'CREDENTIAL_STORE_UNAVAILABLE',
+        error: 'Credential store is temporarily unavailable. Shared fallback is disabled on lookup failure.',
+      };
+    }
+
+    if (!deps.isSharedKeyEnabled()) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'NO_PERSONAL_KEY',
+        error: 'No personal Google API key configured. Please add your own key in Settings.',
+      };
+    }
+
+    const authorizedForShared = await deps.isSharedKeyAuthorized(caller);
+    if (!authorizedForShared) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'SHARED_KEY_FORBIDDEN',
+        error: 'Shared server API key access is restricted to authorized accounts.',
+      };
+    }
+
     const envKey = deps.getEnvGeminiKey();
-    return envKey && envKey.trim() !== '' ? envKey.trim() : undefined;
+    if (!envKey || !envKey.trim()) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'SHARED_KEY_UNCONFIGURED',
+        error: 'Shared server API key is not configured.',
+      };
+    }
+
+    return { ok: true, apiKey: envKey.trim(), source: 'shared_server' };
+  };
+
+  const acquireUserSlot = (userId: string): boolean => {
+    const active = activeRequestsByUser.get(userId) || 0;
+    if (active >= deps.maxConcurrentPerUser) {
+      return false;
+    }
+    activeRequestsByUser.set(userId, active + 1);
+    return true;
+  };
+
+  const releaseUserSlot = (userId: string): void => {
+    const active = activeRequestsByUser.get(userId) || 0;
+    if (active <= 1) {
+      activeRequestsByUser.delete(userId);
+    } else {
+      activeRequestsByUser.set(userId, active - 1);
+    }
   };
 
   router.post('/keys/validate', async (req, res) => {
-    const userId = await authenticateBearer(req);
-    if (!userId) {
-      return res.status(401).json({ valid: false, error: 'Authentication required' });
+    const auth = await authenticateCaller(req);
+    if (!auth.ok || !auth.caller) {
+      return res.status(auth.status ?? 401).json({
+        valid: false,
+        status: 'INVALID',
+        code: auth.code,
+        error: auth.error,
+      });
     }
 
     const { key, keyId, provider = 'google', baseUrl } = req.body || {};
     const normalizedProvider = typeof provider === 'string' ? provider.trim().toLowerCase() : 'google';
     if (normalizedProvider !== 'google') {
-      return res.status(400).json({ valid: false, error: `Unsupported provider for /api/keys/validate: ${normalizedProvider}` });
+      return res.status(400).json({
+        valid: false,
+        status: 'INVALID',
+        reasonCode: 'UNSUPPORTED_PROVIDER',
+        error: `Unsupported provider for /api/keys/validate: ${normalizedProvider}`,
+      });
     }
 
-    let candidateKey: string | undefined;
-    let ownsStoredKey = true;
+    const endpointCheck = validateTrustedGoogleEndpoint(baseUrl);
+    if (!endpointCheck.ok) {
+      return res.status(400).json({
+        valid: false,
+        status: 'INVALID',
+        reasonCode: 'UNTRUSTED_ENDPOINT',
+        error: endpointCheck.error,
+      });
+    }
 
-    if (typeof key === 'string' && key.trim().length > 0) {
-      candidateKey = key.trim();
-    } else if (typeof keyId === 'string' && keyId.trim().length > 0) {
-      candidateKey = await deps.resolveOwnedKeyById(userId, keyId.trim());
-      if (!candidateKey) {
-        ownsStoredKey = false;
-      }
+    const trimmedKey = typeof key === 'string' ? key.trim() : '';
+    const trimmedKeyId = typeof keyId === 'string' ? keyId.trim() : '';
+    if (trimmedKey && trimmedKeyId) {
+      return res.status(400).json({
+        valid: false,
+        status: 'INVALID',
+        reasonCode: 'AMBIGUOUS_CREDENTIAL_INPUT',
+        error: 'Provide either a new API key or a stored keyId, not both.',
+      });
+    }
+    if (!trimmedKey && !trimmedKeyId) {
+      return res.status(400).json({
+        valid: false,
+        status: 'INVALID',
+        reasonCode: 'EMPTY_KEY',
+        error: 'API key cannot be empty',
+      });
+    }
+
+    let candidateKey: string;
+    let trustedBaseUrl: string | undefined = endpointCheck.normalizedBaseUrl;
+
+    if (trimmedKey) {
+      candidateKey = trimmedKey;
     } else {
-      return res.status(400).json({ valid: false, error: 'API key cannot be empty' });
+      const lookup = await deps.resolveOwnedKeyRecord(auth.caller.id, trimmedKeyId);
+      if (lookup.status === 'not_found') {
+        return res.status(404).json({
+          valid: false,
+          status: 'INVALID',
+          reasonCode: 'KEY_NOT_FOUND',
+          error: 'API key not found or access denied',
+        });
+      }
+      if (lookup.status === 'decrypt_error') {
+        return res.status(422).json({
+          valid: false,
+          status: 'UNVERIFIED',
+          reasonCode: 'CREDENTIAL_DECRYPT_FAILED',
+          error: 'Stored credential could not be decrypted. Please re-enter your API key.',
+        });
+      }
+      if (lookup.status === 'db_error') {
+        return res.status(503).json({
+          valid: false,
+          status: 'UNVERIFIED',
+          reasonCode: 'CREDENTIAL_STORE_UNAVAILABLE',
+          error: 'Credential store temporarily unavailable.',
+        });
+      }
+
+      const storedProvider = (lookup.provider || 'google').trim().toLowerCase();
+      if (storedProvider !== 'google') {
+        return res.status(400).json({
+          valid: false,
+          status: 'INVALID',
+          reasonCode: 'PROVIDER_MISMATCH',
+          error: 'Stored credential is not compatible with the Google provider.',
+        });
+      }
+
+      const storedEndpointCheck = validateTrustedGoogleEndpoint(lookup.baseUrl);
+      if (!storedEndpointCheck.ok) {
+        return res.status(400).json({
+          valid: false,
+          status: 'INVALID',
+          reasonCode: 'UNTRUSTED_STORED_ENDPOINT',
+          error: storedEndpointCheck.error,
+        });
+      }
+
+      candidateKey = lookup.key || '';
+      trustedBaseUrl = storedEndpointCheck.normalizedBaseUrl ?? trustedBaseUrl;
     }
 
-    if (!ownsStoredKey || !candidateKey) {
-      return res.status(404).json({ valid: false, error: 'API key not found or access denied' });
+    if (!acquireUserSlot(auth.caller.id)) {
+      return res.status(429).json({
+        valid: false,
+        status: 'UNVERIFIED',
+        reasonCode: 'RATE_LIMITED',
+        error: 'Too many concurrent validation requests. Please try again shortly.',
+      });
     }
-
-    const cleanBaseUrl = typeof baseUrl === 'string' && baseUrl.trim() !== '' ? baseUrl.trim() : undefined;
 
     try {
-      const ai = deps.llmService.getClient(candidateKey, cleanBaseUrl, 'google');
+      const ai = deps.llmService.getClient(candidateKey, trustedBaseUrl, 'google');
 
       try {
-        const pager = await ai.models.list();
-        const models: ValidatedModelSummary[] = [];
+        const models: ValidatedModelSummary[] = await withUpstreamTimeout(async () => {
+          const pager = await ai.models.list();
+          const collected: ValidatedModelSummary[] = [];
 
-        if (pager && typeof pager[Symbol.asyncIterator] === 'function') {
-          for await (const m of pager as AsyncIterable<any>) {
-            models.push({
-              id: m.name?.replace(/^models\//, '') || m.name,
-              displayName: m.displayName || m.name,
-              description: m.description || '',
-              supportedGenerationMethods: m.supportedGenerationMethods || [],
-            });
+          if (pager && typeof pager[Symbol.asyncIterator] === 'function') {
+            for await (const m of pager as AsyncIterable<any>) {
+              collected.push({
+                id: m.name?.replace(/^models\//, '') || m.name,
+                displayName: m.displayName || m.name,
+                description: m.description || '',
+                supportedGenerationMethods: m.supportedGenerationMethods || [],
+              });
+            }
+          } else if (Array.isArray(pager?.models)) {
+            for (const m of pager.models) {
+              collected.push({
+                id: m.name?.replace(/^models\//, '') || m.name,
+                displayName: m.displayName || m.name,
+                description: m.description || '',
+                supportedGenerationMethods: m.supportedGenerationMethods || [],
+              });
+            }
           }
-        } else if (Array.isArray(pager?.models)) {
-          for (const m of pager.models) {
-            models.push({
-              id: m.name?.replace(/^models\//, '') || m.name,
-              displayName: m.displayName || m.name,
-              description: m.description || '',
-              supportedGenerationMethods: m.supportedGenerationMethods || [],
-            });
-          }
-        }
+          return collected;
+        }, deps.upstreamTimeoutMs);
 
         if (models.length > 0) {
-          return res.json({ valid: true, models });
+          return res.json({
+            valid: true,
+            status: 'VALID' satisfies ValidationStatus,
+            reasonCode: 'MODELS_DISCOVERED' satisfies ValidationReasonCode,
+            models,
+            discoveredModels: models,
+          });
         }
+
+        return res.json({
+          valid: false,
+          status: 'UNVERIFIED' satisfies ValidationStatus,
+          reasonCode: 'EMPTY_MODEL_RESPONSE' satisfies ValidationReasonCode,
+          discoveredModels: [],
+          suggestedModels: SUGGESTED_GOOGLE_MODELS,
+          error: 'Google API returned an empty model list without verifiable model availability.',
+        });
       } catch (listError: any) {
-        if (isExplicitInvalidKeyError(listError)) {
+        if (!isUnsupportedListProbeError(listError)) {
+          const classified = classifyValidationError(listError);
+          console.warn(
+            '[KeyValidation] Probe failed:',
+            classified.reasonCode,
+            redactSecretFromText(listError?.message || 'Unknown error', candidateKey),
+          );
           return res.json({
             valid: false,
-            error: 'Invalid Google API key. Please check your credentials.',
+            status: classified.status,
+            reasonCode: classified.reasonCode,
+            error: classified.message,
           });
         }
 
         try {
-          await ai.models.countTokens({
-            model: 'gemini-2.5-flash',
-            contents: 'test',
+          await withUpstreamTimeout(
+            () =>
+              ai.models.countTokens({
+                model: 'gemini-2.5-flash',
+                contents: 'test',
+              }),
+            deps.upstreamTimeoutMs,
+          );
+          return res.json({
+            valid: true,
+            status: 'VALID' satisfies ValidationStatus,
+            reasonCode: 'PROBE_VERIFIED' satisfies ValidationReasonCode,
+            discoveredModels: [],
+            suggestedModels: SUGGESTED_GOOGLE_MODELS,
+            warning:
+              'Credential verified via token-count probe; live model discovery is unavailable. Suggested models are not discovered capabilities.',
           });
-          return res.json({ valid: true, models: DEFAULT_GOOGLE_MODELS });
         } catch (probeError: any) {
-          if (isExplicitInvalidKeyError(probeError)) {
-            return res.json({
-              valid: false,
-              error: 'Invalid Google API key. Please check your credentials.',
-            });
-          }
-
-          if (isTransientInternalError(listError) || isTransientInternalError(probeError)) {
-            return res.json({
-              valid: true,
-              models: DEFAULT_GOOGLE_MODELS,
-              warning: 'Google API temporarily reported an internal error (500). Credentials accepted.',
-            });
-          }
-
+          const classified = classifyValidationError(probeError);
           console.warn(
-            '[KeyValidation] Probe failed:',
+            '[KeyValidation] Fallback probe failed:',
+            classified.reasonCode,
             redactSecretFromText(probeError?.message || 'Unknown error', candidateKey),
           );
           return res.json({
             valid: false,
-            error: 'Google API connection probe failed. Please try again.',
+            status: classified.status,
+            reasonCode: classified.reasonCode,
+            error: classified.message,
           });
         }
       }
-
-      return res.json({ valid: true, models: DEFAULT_GOOGLE_MODELS });
     } catch (err: any) {
+      const classified = classifyValidationError(err);
       console.error(
-        '[KeyValidation] Error:',
-        redactSecretFromText(err?.message || 'Authentication failed', candidateKey),
+        '[KeyValidation] Unexpected error:',
+        classified.reasonCode,
+        redactSecretFromText(err?.message || 'Authentication probe failed', candidateKey),
       );
-      return res.status(500).json({
+      return res.status(502).json({
         valid: false,
-        error: 'Authentication probe failed.',
+        status: classified.status,
+        reasonCode: classified.reasonCode,
+        error: classified.message,
       });
+    } finally {
+      releaseUserSlot(auth.caller.id);
     }
   });
 
   router.post('/ai/enhance-prompt', async (req, res) => {
-    const userId = await authenticateBearer(req);
-    if (!userId) return res.status(401).json({ error: 'Authentication required' });
+    const auth = await authenticateCaller(req);
+    if (!auth.ok || !auth.caller) {
+      return res.status(auth.status ?? 401).json({ code: auth.code, error: auth.error });
+    }
 
     const { prompt, customKey } = req.body || {};
     if (typeof prompt !== 'string' || prompt.trim().length === 0) {
-      return res.status(400).json({ error: 'Prompt is required' });
+      return res.status(400).json({ code: 'INVALID_INPUT', error: 'Prompt is required' });
     }
     if (prompt.length > 100_000) {
-      return res.status(400).json({ error: 'Prompt exceeds maximum allowed length' });
+      return res.status(400).json({ code: 'INPUT_TOO_LARGE', error: 'Prompt exceeds maximum allowed length' });
     }
 
-    const apiKey = await resolveKeyForAiRequest(userId, customKey);
-    if (!apiKey) {
-      return res.status(400).json({ error: 'No API key provided. Go to Settings to add one.' });
+    const cred = await resolveKeyForAiRequest(auth.caller, customKey);
+    if (!cred.ok || !cred.apiKey) {
+      return res.status(cred.status ?? 400).json({ code: cred.code, error: cred.error });
+    }
+
+    if (!acquireUserSlot(auth.caller.id)) {
+      return res.status(429).json({
+        code: 'TOO_MANY_CONCURRENT_REQUESTS',
+        error: 'Too many concurrent AI requests. Please wait for an active request to finish.',
+      });
     }
 
     try {
-      const ai = deps.llmService.getClient(apiKey, undefined, 'google');
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
-        contents: `You are a prompt engineering expert. Rewrite the user's prompt to be more descriptive, detailed, and structured for an LLM to follow perfectly. Do not change the intent, just improve clarity and depth. Output ONLY the improved prompt text. User prompt: "${prompt}"`,
-      });
+      const ai = deps.llmService.getClient(cred.apiKey, undefined, 'google');
+      const response = await withUpstreamTimeout<any>(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-3.1-flash-lite',
+            contents: `You are a prompt engineering expert. Rewrite the user's prompt to be more descriptive, detailed, and structured for an LLM to follow perfectly. Do not change the intent, just improve clarity and depth. Output ONLY the improved prompt text. User prompt: "${prompt}"`,
+          }),
+        deps.upstreamTimeoutMs,
+      );
       return res.json({ enhancedPrompt: (response?.text || '').trim() });
     } catch (err: any) {
-      return res.status(502).json({
-        error: redactSecretFromText(err?.message || 'Failed to enhance prompt', apiKey),
+      const status = isTimeoutError(err) ? 504 : 502;
+      return res.status(status).json({
+        code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
+        error: redactSecretFromText(err?.message || 'Failed to enhance prompt', cred.apiKey),
       });
+    } finally {
+      releaseUserSlot(auth.caller.id);
     }
   });
 
   router.post('/ai/autocomplete', async (req, res) => {
-    const userId = await authenticateBearer(req);
-    if (!userId) return res.status(401).json({ error: 'Authentication required' });
+    const auth = await authenticateCaller(req);
+    if (!auth.ok || !auth.caller) {
+      return res.status(auth.status ?? 401).json({ code: auth.code, error: auth.error });
+    }
 
     const { prompt, customKey } = req.body || {};
     if (typeof prompt !== 'string') {
-      return res.status(400).json({ error: 'Prompt must be a string' });
+      return res.status(400).json({ code: 'INVALID_INPUT', error: 'Prompt must be a string' });
     }
     if (prompt.length < 3) {
       return res.json({ suggestion: '' });
     }
     if (prompt.length > 50_000) {
-      return res.status(400).json({ error: 'Prompt exceeds maximum allowed length' });
+      return res.status(400).json({ code: 'INPUT_TOO_LARGE', error: 'Prompt exceeds maximum allowed length' });
     }
 
-    const apiKey = await resolveKeyForAiRequest(userId, customKey);
-    if (!apiKey) {
-      return res.json({ suggestion: '' });
+    const cred = await resolveKeyForAiRequest(auth.caller, customKey);
+    if (!cred.ok || !cred.apiKey) {
+      return res.status(cred.status ?? 400).json({ code: cred.code, error: cred.error });
+    }
+
+    if (!acquireUserSlot(auth.caller.id)) {
+      return res.status(429).json({
+        code: 'TOO_MANY_CONCURRENT_REQUESTS',
+        error: 'Too many concurrent AI requests.',
+      });
     }
 
     try {
-      const ai = deps.llmService.getClient(apiKey, undefined, 'google');
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: `You are an AI autocomplete engine for an AI coding assistant.
+      const ai = deps.llmService.getClient(cred.apiKey, undefined, 'google');
+      const response = await withUpstreamTimeout<any>(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-3.8-flash',
+            contents: `You are an AI autocomplete engine for an AI coding assistant.
 The user is currently typing a message: "${prompt}"
 Complete their current thought/sentence contextually. 
 Output ONLY the remaining words to complete their thought, without repeating what they already typed.
 If you think the sentence is already complete or no completion makes sense, output exactly nothing (an empty string).
 Do not include quotes or intro phrases.
 `,
-      });
+          }),
+        deps.upstreamTimeoutMs,
+      );
       let text = response?.text?.trim() || '';
       if (text.startsWith('"') && text.endsWith('"') && text.length >= 2) {
         text = text.slice(1, -1);
@@ -365,49 +863,64 @@ Do not include quotes or intro phrases.
       return res.json({ suggestion: text });
     } catch {
       return res.json({ suggestion: '' });
+    } finally {
+      releaseUserSlot(auth.caller.id);
     }
   });
 
   router.post('/ai/create-skill', async (req, res) => {
-    const userId = await authenticateBearer(req);
-    if (!userId) return res.status(401).json({ error: 'Authentication required' });
+    const auth = await authenticateCaller(req);
+    if (!auth.ok || !auth.caller) {
+      return res.status(auth.status ?? 401).json({ code: auth.code, error: auth.error });
+    }
 
     const { description, customKey } = req.body || {};
     if (typeof description !== 'string' || description.trim().length === 0) {
-      return res.status(400).json({ error: 'Description is required' });
+      return res.status(400).json({ code: 'INVALID_INPUT', error: 'Description is required' });
     }
     if (description.length > 20_000) {
-      return res.status(400).json({ error: 'Description exceeds maximum allowed length' });
+      return res.status(400).json({ code: 'INPUT_TOO_LARGE', error: 'Description exceeds maximum allowed length' });
     }
 
-    const apiKey = await resolveKeyForAiRequest(userId, customKey);
-    if (!apiKey) {
-      return res.status(400).json({ error: 'No API key provided. Go to Settings to add one.' });
+    const cred = await resolveKeyForAiRequest(auth.caller, customKey);
+    if (!cred.ok || !cred.apiKey) {
+      return res.status(cred.status ?? 400).json({ code: cred.code, error: cred.error });
+    }
+
+    if (!acquireUserSlot(auth.caller.id)) {
+      return res.status(429).json({
+        code: 'TOO_MANY_CONCURRENT_REQUESTS',
+        error: 'Too many concurrent AI requests.',
+      });
     }
 
     try {
-      const ai = deps.llmService.getClient(apiKey, undefined, 'google');
+      const ai = deps.llmService.getClient(cred.apiKey, undefined, 'google');
       const Type = deps.llmService.getTypeEnum();
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING },
-              description: { type: Type.STRING },
-              systemPrompt: { type: Type.STRING },
-              icon: {
-                type: Type.STRING,
-                description: 'One of: Code2, Palette, Server, Cpu, Database, Cloud, Shield',
+      const response = await withUpstreamTimeout<any>(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-3.8-flash',
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  systemPrompt: { type: Type.STRING },
+                  icon: {
+                    type: Type.STRING,
+                    description: 'One of: Code2, Palette, Server, Cpu, Database, Cloud, Shield',
+                  },
+                },
+                required: ['name', 'description', 'systemPrompt', 'icon'],
               },
             },
-            required: ['name', 'description', 'systemPrompt', 'icon'],
-          },
-        },
-        contents: `Generate a new AI developer skill profile based on this request: "${description}".`,
-      });
+            contents: `Generate a new AI developer skill profile based on this request: "${description}".`,
+          }),
+        deps.upstreamTimeoutMs,
+      );
 
       const data = JSON.parse(response?.text || '{}');
       return res.json({
@@ -421,102 +934,121 @@ Do not include quotes or intro phrases.
         },
       });
     } catch (err: any) {
-      return res.status(502).json({
-        error: redactSecretFromText(err?.message || 'Failed to create skill', apiKey),
+      const status = isTimeoutError(err) ? 504 : 502;
+      return res.status(status).json({
+        code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
+        error: redactSecretFromText(err?.message || 'Failed to create skill', cred.apiKey),
       });
+    } finally {
+      releaseUserSlot(auth.caller.id);
     }
   });
 
   router.post('/ai/generate-image', async (req, res) => {
-    const userId = await authenticateBearer(req);
-    if (!userId) return res.status(401).json({ error: 'Authentication required' });
+    const auth = await authenticateCaller(req);
+    if (!auth.ok || !auth.caller) {
+      return res.status(auth.status ?? 401).json({ code: auth.code, error: auth.error });
+    }
 
     const { prompt, customKey } = req.body || {};
     if (typeof prompt !== 'string' || prompt.trim().length === 0) {
-      return res.status(400).json({ error: 'Prompt is required' });
+      return res.status(400).json({ code: 'INVALID_INPUT', error: 'Prompt is required' });
     }
     if (prompt.length > 20_000) {
-      return res.status(400).json({ error: 'Prompt exceeds maximum allowed length' });
+      return res.status(400).json({ code: 'INPUT_TOO_LARGE', error: 'Prompt exceeds maximum allowed length' });
     }
 
-    const apiKey = await resolveKeyForAiRequest(userId, customKey);
-    if (!apiKey) {
-      return res.status(400).json({ error: 'No API key provided. Go to Settings to add one.' });
+    const cred = await resolveKeyForAiRequest(auth.caller, customKey);
+    if (!cred.ok || !cred.apiKey) {
+      return res.status(cred.status ?? 400).json({ code: cred.code, error: cred.error });
+    }
+
+    if (!acquireUserSlot(auth.caller.id)) {
+      return res.status(429).json({
+        code: 'TOO_MANY_CONCURRENT_REQUESTS',
+        error: 'Too many concurrent AI requests.',
+      });
     }
 
     try {
-      const ai = deps.llmService.getClient(apiKey, undefined, 'google');
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.1-flash-image',
-        contents: { parts: [{ text: prompt }] },
-        config: {
-          imageConfig: { aspectRatio: '1:1' },
-        },
-      });
+      const ai = deps.llmService.getClient(cred.apiKey, undefined, 'google');
+      const response = await withUpstreamTimeout<any>(
+        () =>
+          ai.models.generateContent({
+            model: 'gemini-3.1-flash-image',
+            contents: { parts: [{ text: prompt }] },
+            config: {
+              imageConfig: { aspectRatio: '1:1' },
+            },
+          }),
+        deps.upstreamTimeoutMs,
+      );
 
       for (const part of response?.candidates?.[0]?.content?.parts || []) {
-        if (part?.inlineData?.data) {
-          return res.json({
-            imageUrl: `data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`,
+        const inlineData = part?.inlineData;
+        if (!inlineData || typeof inlineData.data !== 'string') {
+          continue;
+        }
+        const mimeType = typeof inlineData.mimeType === 'string' ? inlineData.mimeType.trim().toLowerCase() : '';
+        if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
+          continue;
+        }
+        const cleanBase64 = inlineData.data.replace(/[\r\n\s]/g, '');
+        if (!cleanBase64 || !/^[A-Za-z0-9+/=]+$/.test(cleanBase64)) {
+          continue;
+        }
+        const decodedBytes = Buffer.from(cleanBase64, 'base64').byteLength;
+        if (decodedBytes <= 0 || decodedBytes > MAX_IMAGE_BYTES) {
+          return res.status(502).json({
+            code: 'MEDIA_SIZE_OUT_OF_BOUNDS',
+            error: 'Generated image size exceeded permitted bounds.',
           });
         }
+        return res.json({
+          imageUrl: `data:${mimeType};base64,${cleanBase64}`,
+        });
       }
-      return res.status(502).json({ error: 'No image data returned from model.' });
-    } catch (err: any) {
+
       return res.status(502).json({
-        error: redactSecretFromText(err?.message || 'Image generation failed', apiKey),
+        code: 'INVALID_MEDIA_RESPONSE',
+        error: 'No valid image data returned from model.',
       });
+    } catch (err: any) {
+      const status = isTimeoutError(err) ? 504 : 502;
+      return res.status(status).json({
+        code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
+        error: redactSecretFromText(err?.message || 'Image generation failed', cred.apiKey),
+      });
+    } finally {
+      releaseUserSlot(auth.caller.id);
     }
   });
 
   router.post('/ai/generate-video', async (req, res) => {
-    const userId = await authenticateBearer(req);
-    if (!userId) return res.status(401).json({ error: 'Authentication required' });
+    const auth = await authenticateCaller(req);
+    if (!auth.ok || !auth.caller) {
+      return res.status(auth.status ?? 401).json({ code: auth.code, error: auth.error });
+    }
 
-    const { prompt, customKey } = req.body || {};
+    const { prompt } = req.body || {};
     if (typeof prompt !== 'string' || prompt.trim().length === 0) {
-      return res.status(400).json({ error: 'Prompt is required' });
+      return res.status(400).json({ code: 'INVALID_INPUT', error: 'Prompt is required' });
     }
     if (prompt.length > 20_000) {
-      return res.status(400).json({ error: 'Prompt exceeds maximum allowed length' });
+      return res.status(400).json({ code: 'INPUT_TOO_LARGE', error: 'Prompt exceeds maximum allowed length' });
     }
 
-    const apiKey = await resolveKeyForAiRequest(userId, customKey);
-    if (!apiKey) {
-      return res.status(400).json({ error: 'No API key provided. Go to Settings to add one.' });
-    }
-
-    try {
-      const ai = deps.llmService.getClient(apiKey, undefined, 'google');
-      const response = await ai.models.generateContent({
-        model: 'veo-3.1-lite-generate-preview',
-        contents: { parts: [{ text: `Generate a high-fidelity cinematic video based on this prompt: ${prompt}` }] },
-      });
-
-      for (const part of response?.candidates?.[0]?.content?.parts || []) {
-        if (part?.inlineData?.data) {
-          return res.json({
-            videoUrl: `data:${part.inlineData.mimeType || 'video/mp4'};base64,${part.inlineData.data}`,
-          });
-        }
-      }
-
-      return res.json({
-        videoUrl: 'https://storage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4',
-        fallback: true,
-      });
-    } catch (err: any) {
-      const msg = err?.message || '';
-      if (msg.includes('404') || msg.includes('NOT_FOUND') || msg.toLowerCase().includes('not found')) {
-        return res.status(403).json({
-          error:
-            'Access Denied: The Veo video model is currently in private preview. Please ensure your project is whitelisted or use standard Gemini models for text/image generation.',
-        });
-      }
-      return res.status(502).json({
-        error: redactSecretFromText(msg || 'Video generation failed', apiKey),
-      });
-    }
+    // Video generation (Veo) requires async operations (generateVideos / getVideosOperation),
+    // polling, durable jobs, and artifact storage assigned to P03-C / P04. Fail honestly without
+    // invoking generateContent or returning sample-video fallbacks.
+    return res.status(501).json({
+      status: 'DEFERRED',
+      supported: false,
+      milestone: 'P03-C / P04',
+      code: 'VIDEO_GENERATION_DEFERRED',
+      error:
+        'Video generation is currently deferred (P03-C / P04) because Veo requires asynchronous operation polling and durable artifact storage.',
+    });
   });
 
   return router;

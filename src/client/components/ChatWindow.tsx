@@ -1156,9 +1156,9 @@ export function ChatWindow(props: any) {
                                      Image
                                    </span>
                                  ) : isVideoMode ? (
-                                   <span className="inline-flex items-center gap-1.5 text-[9px] font-mono font-bold uppercase tracking-[0.15em] text-amber-500/70">
+                                   <span className="inline-flex items-center gap-1.5 text-[9px] font-mono font-bold uppercase tracking-[0.15em] text-amber-500/80">
                                      <motion.span className="w-1 h-1 rounded-full bg-amber-500" animate={{ opacity: [1, 0.3, 1] }} transition={{ repeat: Infinity, duration: 0.9 }} />
-                                     Video
+                                     Video (Deferred P03/P04)
                                    </span>
                                  ) : activeSkillIds.length > 0 ? (
                                    activeSkillIds.slice(0, 3).map(id => {
@@ -1196,7 +1196,7 @@ export function ChatWindow(props: any) {
                               <button type="button" onClick={() => { if (isImageMode) { setIsImageMode(false); } else { setIsImageMode(true); setIsVideoMode(false); setValidationStatus({ type: "success", message: "VISION MODE ACTIVE" }); setTimeout(() => setValidationStatus(null), 2000); } }} className={cn("p-2 transition-all rounded-xl shrink-0", isImageMode ? (theme === 'light' ? "text-pink-600 bg-pink-50" : "text-pink-400 bg-pink-500/10") : (theme === 'light' ? "text-slate-400 hover:text-pink-600 hover:bg-slate-100" : "text-zinc-500 hover:text-pink-400 hover:bg-white/5"))} title={isImageMode ? "Cancel Image" : "Enable Image"}>
                                 <ImageIcon size={16} />
                               </button>
-                              <button type="button" onClick={() => { if (isVideoMode) { setIsVideoMode(false); } else { setIsVideoMode(true); setIsImageMode(false); setValidationStatus({ type: "success", message: "MOTION MODE ACTIVE" }); setTimeout(() => setValidationStatus(null), 2000); } }} className={cn("p-2 transition-all rounded-xl shrink-0", isVideoMode ? (theme === 'light' ? "text-amber-600 bg-amber-50" : "text-amber-400 bg-amber-500/10") : (theme === 'light' ? "text-slate-400 hover:text-amber-600 hover:bg-slate-100" : "text-zinc-500 hover:text-amber-400 hover:bg-white/5"))} title={isVideoMode ? "Cancel Video" : "Enable Video"}>
+                              <button type="button" onClick={() => { if (isVideoMode) { setIsVideoMode(false); } else { setIsVideoMode(true); setIsImageMode(false); setValidationStatus({ type: "info", message: "VIDEO GENERATION DEFERRED (P03-C / P04)" }); setTimeout(() => setValidationStatus(null), 2500); } }} className={cn("p-2 transition-all rounded-xl shrink-0", isVideoMode ? (theme === 'light' ? "text-amber-600 bg-amber-50" : "text-amber-400 bg-amber-500/10") : (theme === 'light' ? "text-slate-400 hover:text-amber-600 hover:bg-slate-100" : "text-zinc-500 hover:text-amber-400 hover:bg-white/5"))} title={isVideoMode ? "Cancel Video" : "Video Generation (Deferred P03-C / P04)"}>
                                 <VideoIcon size={16} />
                               </button>
 

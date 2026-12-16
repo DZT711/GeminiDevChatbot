@@ -1,17 +1,17 @@
 title:: P00_Notion_Reconciliation_Proposal
 type:: [[type/task]]
-status:: #partially-synced
+status:: #synced-by-chatgpt-p01a01-review-pending
 created:: 2026-12-14
 last-synced:: 2026-12-16
 
 - # Consolidated Notion Brain Reconciliation Manifest (`[P00.1 + P00.2 + P00.3 + P00 Finalization]`)
 
 - ## 1. Canonical Authority & Governance Boundary
-  - **Canonical Master Plan**: [`/IMPLEMENTATION_PLAN.md`](../../../IMPLEMENTATION_PLAN.md) (`P00–P12`, rolling-wave depth — **`P00` & `ADR-P00-001..009` APPROVED `2026-12-16`; `P01-A-01` IMPLEMENTED PENDING REVIEW**).
+  - **Canonical Master Plan**: [`/IMPLEMENTATION_PLAN.md`](../../../IMPLEMENTATION_PLAN.md) (`P00–P12`, rolling-wave depth — **`P00` & `ADR-P00-001..009` APPROVED `2026-12-16`; `P01-A-01` Review Corrections `RC-01..09` & CI Bootstrap Implemented — Pending Independent Re-Review**).
   - **Legacy Inventory & Traceability**: [`/docs/LEGACY_ROADMAP_RECONCILIATION.md`](../../LEGACY_ROADMAP_RECONCILIATION.md) (`56` items, `0` unmapped).
   - **Preserved Audit Evidence**: [`/docs/P00_PRODUCT_TRANSITION_AUDIT.md`](../../P00_PRODUCT_TRANSITION_AUDIT.md).
-  - **Connectivity (`[VERIFIED Read-Only: 2026-12-14]`)**: Verified live via `.env` `NOTION_PAT` + `db_map.json` (`test_validate_brain.cjs` passed all 8 DB checks; paginated search verified all Tasks, Experiments, Knowledge, Decisions, Lessons, Flows, Architecture & Core pages).
-  - **Governance Rule**: ChatGPT performs final canonical Notion governance writes using this manifest. **Approved**: `ADR-P00-001..009`, `P00–P12` (`P09–P12` strictly tentative), and `P01-A/B/C`. Do **not** create duplicate ADRs or roadmap records, delete the **18 `[QUARANTINED]`** records, alter `M01–M06` historical evidence, or mark `P01-A-02`..`P01-C` / `TD-08..TD-21` resolved early.
+  - **Notion Synchronization Status (`[Acknowledged: 2026-12-16]`)**: ChatGPT completed the canonical Notion governance sync (`https://app.notion.com/p/3e9fb68a9070803cb5a2ebfcf5d67f0d`, `P01-A-01` task `https://app.notion.com/p/438fb68a907081e9b4fbcab94d955655`). No further Notion writes are performed locally; `P01-A-01` remains pending independent source re-review + hosted CI before `P01-A-02` authorization.
+  - **Governance Rule**: Do **not** create duplicate ADRs or roadmap records, delete the **18 `[QUARANTINED]`** records, alter `M01–M06` historical evidence, or mark `P01-A-02`..`P01-C` / `TD-08..TD-21` resolved early.
 
 - ## 2. Historical Records That MUST Remain Unchanged
   - `ADR 001`..`ADR 005` (`3ebfb68a...09e9`, `...2747`, `...3d5a`, `...d684`, `...c5f5`) — `Status = Accepted`.
