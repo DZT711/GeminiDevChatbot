@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { geminiService } from "@/services/geminiService";
+import { storageService } from "@/services/storageService";
 import { Provider } from "@/services/types";
 
 export const validateKeyPrefix = (provider: Provider, key: string, expectedPrefix?: string): { valid: boolean; message?: string } => {
@@ -53,6 +54,11 @@ export function useValidation(apiKeys: any[]) {
       return;
     }
 
+    if (!storageService.getSessionToken()) {
+      setApiKeyWarning(null);
+      return;
+    }
+
     const timer = setTimeout(async () => {
       try {
         const results = await Promise.all(
@@ -61,6 +67,8 @@ export function useValidation(apiKeys: any[]) {
               const res = await geminiService.checkKey(
                 keyObj.key,
                 keyObj.provider as any,
+                keyObj.baseUrl,
+                keyObj.id,
               );
               return { id: keyObj.id, valid: res.valid, error: res.error, name: keyObj.name };
             } catch (err: any) {

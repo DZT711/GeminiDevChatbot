@@ -737,6 +737,8 @@ export function KeysView(props: any) {
                                 const result = await geminiService.checkKey(
                                   k.key,
                                   k.provider,
+                                  k.baseUrl,
+                                  k.id,
                                 );
                                 if (result.valid) {
                                   const discovered = result.models || [];

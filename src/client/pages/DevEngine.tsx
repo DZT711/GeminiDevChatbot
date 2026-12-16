@@ -96,7 +96,6 @@ import { useChatContext } from "../contexts/ChatProvider";
 import { ChatMessage } from "@/components/ChatMessage";
 import { NotificationToast } from "../components/NotificationToast";
 import { cn } from "@/lib/utils";
-import { ThinkingLevel } from "@google/genai";
 import { useDropzone } from "react-dropzone";
 import JSZip from "jszip";
 

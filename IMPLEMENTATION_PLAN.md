@@ -1,14 +1,14 @@
 # DevGenie — Canonical Master Implementation Plan
 
 **Authority Status**: **`[SINGLE CANONICAL IMPLEMENTATION AUTHORITY]`** *(Supersedes the pre-P00 44-line "Refactor God Objects" draft and historical `M07–M20` IDE-centric framing)*  
-**Current Milestone**: `P00` — Product Transition, Architecture Reviews & Master Plan Approval Gate  
-**Last Updated**: `2026-12-14`  
+**Current Milestone**: `P00 Approved (2026-12-16)` → `P01-A-01` Implemented *(Pending Independent Review Gate; `P01-A-02+` Not Yet Authorized)*  
+**Last Updated**: `2026-12-16`  
 **Preserved Historical Audit & Evidence Reference**: [`docs/P00_PRODUCT_TRANSITION_AUDIT.md`](./docs/P00_PRODUCT_TRANSITION_AUDIT.md)  
 **Legacy Inventory, Traceability Matrix & Backlogs**: [`docs/LEGACY_ROADMAP_RECONCILIATION.md`](./docs/LEGACY_ROADMAP_RECONCILIATION.md)
 
 > **Knowledge & Evidence Classification Legend**  
 > Every claim in this plan distinguishes: **`[REQUIREMENT]`**, **`[EXISTING IMPLEMENTATION]`**, **`[PROPOSED IMPLEMENTATION]`**, **`[OPTIONAL ENHANCEMENT]`**, **`[DEFERRED RESEARCH]`**, **`[BLOCKED VERIFICATION]`**, and **`[HISTORICAL]`**.  
-> **Gate Rule**: Do **not** begin `P01` implementation until the user approves Section 25 (Architecture Approval Gate).
+> **Gate Rule**: User approved `P00` and authorized **`P01-A-01` only** on `2026-12-16`. Do **not** begin `P01-A-02` or later tasks until `P01-A-01` passes independent review and receives explicit user authorization.
 
 ---
 
@@ -26,18 +26,22 @@ DevGenie is transitioning from an IDE-centric AI Coding Workspace into a **Unive
 ## 2. Current Verified Implementation Baseline (`[VERIFIED / BLOCKED]`)
 
 - **Repository & Snapshot Provenance (`[VERIFIED]`)**:
-  - **Independently Reviewed Canonical Baseline**: `https://github.com/DZT711/GeminiDevChatbot`, branch `main`, commit `a91c225918c3c0e2d694398a0f098caa4d0f0a6c` (`46` modified files incl. `25` under `src/` containing accumulated M06 work + post-audit edits; changes are NOT all attributable to P00 and must NOT be auto-reverted).
-  - **Current Workspace Execution Context**: Exported **snapshot** without `.git/` (`HAS_DOT_GIT=false`; `git` binary present at `/usr/bin/git` but no repo metadata or `GITHUB_TOKEN`/`GH_TOKEN`; `AGENTS.md` & `GEMINI.md` absent; `tests/m06-*` from `docs/releases/v6.0.md` absent on disk).
-  - **Official Test Tracking**: `.gitignore` narrowed so official suites (`src/server/tests/**`, `tests/**`, `*.test.*`) are tracked while root temporary scripts (`/test_*.{ts,cjs,mjs,json,js}`) remain ignored. `src/server/tests/agentActivityPersistence.test.ts` (18 cases) is preserved verbatim as the regression baseline.
-- **Build & Typecheck (`2026-12-14`..`2026-12-16`)**: `npm run lint` (`tsc --noEmit`) **PASS** (`0` errors); `npm run build` **PASS** (`dist/index.html`, `dist/assets/*`, `dist/server.cjs`, `api/index.js`). Earlier external deployment error `"Build artifacts are empty"` remains an external CI/upload `[HYPOTHESIS]`.
-- **Bundle & Asset Findings (`dist/` & `public/`)**: Previous measured Vite build `index-BxksEMan.js` **`3,571.5 KB` raw / `1,062.7 KB` gz** (prior build `index-Dh5C2ptq.js` `4.32 MB`; initial CSS `238.8 KB` raw / `34.4 KB` gz; 60 lazy JS chunks `3,280.5 KB` raw / `901.2 KB` gz; lazy fonts `1,047.6 KB`; total JS `6,852.0 KB` raw / `1,963.9 KB` gz). **Security FAIL**: redacted scan confirmed `GEMINI_API_KEY` literal (`keyLiteralCount: 1`) + `GoogleGenAI` in earlier `dist/` client bundle. Additionally, two unreviewed AI Studio prompt files (`public/assets/aistudio/Paste_December_15__2026_-_10_58AM_c7e21b44` and `Paste_December_15__2026_-_11_32AM_e2c60b48`) exist in `public/` (`0` hardcoded secrets detected, but Vite copies `public/` verbatim into `dist/`).
-- **Database Startup, Guest Fallback & TLS Findings (`[VERIFIED 2026-12-16]`)**:
+  - **Latest Independently Verified P00 Baseline**: `https://github.com/DZT711/GeminiDevChatbot`, branch `main`, commit `7a35938d511ef37a410a8b8bd2724c93c8ce8954` (`chore: update gitignore and documentation for project baseline`, advancing from `a91c225918c3c0e2d694398a0f098caa4d0f0a6c`). ChatGPT independently verified that the final P00 docs, narrowed `.gitignore`, and all `18` original test cases of `src/server/tests/agentActivityPersistence.test.ts` match on GitHub.
+  - **Current Workspace Execution Context**: Exported **snapshot** without `.git/` (`HAS_DOT_GIT=false`; `/usr/bin/git` present without repo metadata or `GITHUB_TOKEN`/`GH_TOKEN`; `AGENTS.md` & `GEMINI.md` absent; `tests/m06-*` from `docs/releases/v6.0.md` absent on disk).
+  - **Official Test Tracking**: `.gitignore` tracks official suites (`src/server/tests/**`, `tests/**`, `*.test.*`) while root temporary scripts (`/test_*.{ts,cjs,mjs,json,js}`) remain ignored. `src/server/tests/agentActivityPersistence.test.ts` (18 cases) remains **100% untouched**; `src/server/tests/p01a01SecretIsolation.test.ts` adds focused `P01-A-01` regression coverage (`8/8` checks pass).
+- **Build & Typecheck (`2026-12-16` post-`P01-A-01`)**: `npm run lint` (`tsc --noEmit`) **PASS** (`0` errors); `npm run build` **PASS** (`dist/index.html`, `dist/assets/*`, `dist/server.cjs`, `api/index.js`). Earlier external deployment error `"Build artifacts are empty"` remains an external CI/upload `[HYPOTHESIS]`.
+- **Bundle & Asset Findings (`dist/` & `public/` post-`P01-A-01`)**:
+  - Current Vite build initial entry JS (`index-wDD3RW0X.js`): **`3,339.3 KB` raw / `1,022.1 KB` gz** (down from `3,571.5 KB` raw / `1,062.7 KB` gz; `-232.2 KB` raw, `-40.6 KB` gz); initial CSS (`index-DXZgtDuw.css`): **`244.5 KB` raw / `35.3 KB` gz**; total `dist/assets/` JS across 121 assets: **`6,698.5 KB` raw / `1,944.3 KB` gz**; `api/index.js`: **`835,622` bytes**. *(Note: `<= 400 KB` gz entry budget remains open for `P01-C-04` lazy route/IDE splitting.)*
+  - **`SEC-01` Sentinel Scan PASS**: Controlled sentinel build (`GEMINI_API_KEY="SENTINEL_..." npx vite build --outDir /tmp/p01a01_sentinel_dist`, then cleaned up) and live `dist/` (125 files), sentinel output (123 files), `api/index.js`, and `public/` contain **`0`** sentinel hits, **`0`** `@google/genai`/`GoogleGenAI` refs, **`0`** `GEMINI_API_KEY` literals, **`0`** key pattern matches, and **`0`** `Paste_*` artifacts.
+  - **`public/` Cleanup**: `public/assets/aistudio/Paste_*` relocated out of `public/` into `docs/archive/aistudio/` (verbatim bytes preserved); `public/` now contains only `public/favicon.svg`.
+- **Database Startup, Guest Fallback & TLS Findings (`[VERIFIED 2026-12-16 — STILL OPEN FOR P01-A-04 / P01-A-06 / P01-B]`)**:
   - `src/server/db/index.ts:55-59` invokes `runDatabaseMigrations(pool)` automatically on server boot whenever `DATABASE_URL` is set; `src/server/db/run-sql-migration.ts:13,16-18,61-65` destructively runs `ALTER TABLE knowledge_nodes DROP COLUMN IF EXISTS user_id CASCADE;`, weakens RLS, and seeds shared guest `'00000000-0000-0000-0000-000000000000'`.
   - `'00000000-0000-0000-0000-000000000000'` (`system_guest@devgenie.local`) + `users.limit(1)` fallbacks are active in `AgentSessionService.ts:1005-1051` and `ConversationMessageService.ts:298,388-475`.
   - `ssl: { rejectUnauthorized: false }` appears in **8** `src/server/db/*.ts` files (`index.ts`, `run-sql-migration.ts`, `run-add-model-column.ts`, `run-add-pinned-column.ts`, `run-upgrade-admin.ts`, `run-add-rating-column.ts`, `debug-proposals.ts`, `add-missing-columns.ts`).
 - **Core Purity (`[VERIFIED]`)**: `0` vendor SDK imports across `src/agent/` (`29` subdirectories).
-- **Test & Env Status (`[PARTIAL / BLOCKED]`)**:
-  - `npx tsx src/server/tests/agentActivityPersistence.test.ts`: Tests 1–6 pass via in-memory `Map`; **Test 7 FAILS at `:188`** (`DATABASE_URL` unset → DB query fails, `loadSession` falls back / returns `null`, unit/DB test assertions mixed).
+- **Test & Env Status (`[VERIFIED / BLOCKED]`)**:
+  - `npx tsx src/server/tests/p01a01SecretIsolation.test.ts`: **PASS (`8/8` checks)**.
+  - `npx tsx src/server/tests/agentActivityPersistence.test.ts`: **PARTIAL FAIL (`exit 1`, unmodified baseline)** — Tests 1–6 pass via in-memory `Map`; **Test 7 FAILS at `:188`** (`DATABASE_URL` unset → DB query fails, `loadSession` falls back / returns `null`).
   - `node test_validate_brain.cjs`: **PASS** (earlier `.env` read-only check; current workspace snapshot env flags `Boolean only`: `GEMINI_API_KEY=true`, `NOTION_PAT=false`, `DATABASE_URL=false`, `POSTGRES_URL=false`, `E2B_API_KEY=false`, `GITHUB_TOKEN=false`, `GH_TOKEN=false`, `APP_URL=false`, `JWT_SECRET=false`, `ENCRYPTION_MASTER_KEY=false`).
 
 ---
@@ -74,16 +78,16 @@ DevGenie is transitioning from an IDE-centric AI Coding Workspace into a **Unive
 - **`ADR-004` (`Accepted`)**: `ExecutionPipeline` as Strict Tool Execution Boundary.
 - **`ADR-005` (`Accepted`)**: Planning Engine Produces Directed Task Graphs Without Tool Execution.
 
-### 4.2 Proposed P00 Transition ADRs (`[PROPOSED — Pending User Approval]`)
-- **`ADR-P00-001`**: Chat-First Product Transition (demote IDE primary nav to lazy drawer in `P03-A`; keep coding/FS/Git internal).
-- **`ADR-P00-002`**: Mandatory Developer Brain Isolation (Invariant 17; preserve Dev Brain tooling strictly for developer/coding-agent use).
-- **`ADR-P00-003`**: Fail-Closed Cloud Sandbox Isolation (eliminate all host RCE/FS & Judge0 fallbacks; `E2B` is initial POC candidate behind `SandboxProvider` interface alongside alternatives like Daytona/Modal — no vendor lock-in).
-- **`ADR-P00-004`**: Supabase & Vercel Control Plane Consolidation (Express on Vercel for request-bound endpoints; Supabase Postgres + `pgvector` + Storage/`pgmq` when needed; evaluate Supabase Auth migration separately while hardening existing JWT/OAuth in `P01-A`; defer dedicated paid workers until `P04`).
-- **`ADR-P00-005`**: Model Intelligence, Free-First & Privacy Routing (unified adapters, capability probes, `usageMetadata`, verified privacy/ZDR checks where Paid/BYOK != ZDR, zero non-idempotent retries on LLM errors).
-- **`ADR-P00-006`**: Universal MCP Integration (official `@modelcontextprotocol/sdk` + `StreamableHTTPClientTransport` + OAuth PKCE per MCP capability, wired strictly via `ExecutionPipeline`).
-- **`ADR-P00-007`**: Modular Frontend Architecture, State Boundaries & `<= 400 KB` gz Entry Bundle Governance (Zustand UI state, `apiClient`, canonical `sessionId`, zero `src/server/` or `Buffer` leaks).
-- **`ADR-P00-008`**: Unified Model-to-UI Streaming Protocol (`BaseStreamEvent v1`, `rAF`/32–50ms batched reducer, transient snapshot/watermark vs durable `agent_events`, validated tool-call args before execution, zero raw hidden CoT persistence).
-- **`ADR-P00-009`**: Safe Unified Content Renderer & Design System Consolidation (typed `ContentBlock` primitives, DOMPurify, Mermaid `strict`, KaTeX `trust: false`, cross-origin sandboxed preview iframes, lazy `shiki/core` Web Worker, unified `@theme` tokens, WCAG AA).
+### 4.2 Approved P00 Transition ADRs (`[APPROVED 2026-12-16 — Including Independent Review Amendments]`)
+- **`ADR-P00-001` (`[Approved 2026-12-16]`)**: Chat-First Product Transition (demote IDE primary nav to lazy drawer in `P03-A`; keep coding/FS/Git internal).
+- **`ADR-P00-002` (`[Approved 2026-12-16]`)**: Mandatory Developer Brain Isolation (Invariant 17; preserve Dev Brain tooling strictly for developer/coding-agent use).
+- **`ADR-P00-003` (`[Approved 2026-12-16]`)**: Fail-Closed Cloud Sandbox Isolation (eliminate all host RCE/FS & Judge0 fallbacks; `E2B` is initial POC candidate behind `SandboxProvider` interface alongside alternatives like Daytona/Modal — no vendor lock-in).
+- **`ADR-P00-004` (`[Approved 2026-12-16]`)**: Supabase & Vercel Control Plane Consolidation (Express on Vercel for request-bound endpoints; Supabase Postgres + `pgvector` + Storage/`pgmq` when needed; evaluate Supabase Auth migration separately while hardening existing JWT/OAuth in `P01-A`; defer dedicated paid workers until `P04`).
+- **`ADR-P00-005` (`[Approved 2026-12-16]`)**: Model Intelligence, Free-First & Privacy Routing (unified adapters, capability probes, `usageMetadata`, verified privacy/ZDR checks where Paid/BYOK != ZDR, zero non-idempotent retries on LLM errors).
+- **`ADR-P00-006` (`[Approved 2026-12-16]`)**: Universal MCP Integration (official `@modelcontextprotocol/sdk` + `StreamableHTTPClientTransport` + OAuth PKCE per MCP capability, wired strictly via `ExecutionPipeline`).
+- **`ADR-P00-007` (`[Approved 2026-12-16]`)**: Modular Frontend Architecture, State Boundaries & `<= 400 KB` gz Entry Bundle Governance (Zustand UI state, `apiClient`, canonical `sessionId`, zero `src/server/` or `Buffer` leaks).
+- **`ADR-P00-008` (`[Approved 2026-12-16]`)**: Unified Model-to-UI Streaming Protocol (`BaseStreamEvent v1`, `rAF`/32–50ms batched reducer, transient snapshot/watermark vs durable `agent_events`, validated tool-call args before execution, zero raw hidden CoT persistence).
+- **`ADR-P00-009` (`[Approved 2026-12-16]`)**: Safe Unified Content Renderer & Design System Consolidation (typed `ContentBlock` primitives, DOMPurify, Mermaid `strict`, KaTeX `trust: false`, cross-origin sandboxed preview iframes, lazy `shiki/core` Web Worker, unified `@theme` tokens, WCAG AA).
 
 ---
 
@@ -152,14 +156,14 @@ All **56 recovered items** from `M01–M20`, `TECHNICAL_DEBT.md`, `FEATURE_INVEN
 
 *(Rolling-Wave Depth: `P01` is implementation-ready; `P02/P03` are workstream-level specs; `P04–P08` are gated objectives; `P09–P12` are tentative long-term platform/research horizons.)*
 
-### `P00` — Architecture, Legacy Reconciliation & Approval Gate *(Active)*
+### `P00` — Architecture, Legacy Reconciliation & Approval Gate *(`[APPROVED & COMPLETE — 2026-12-16]`)*
 - **User Value**: Prevents wasted rewrites, eliminates security blind spots, and preserves `M01–M06` work inside a unified plan.
 - **Deliverables**: `docs/P00_PRODUCT_TRANSITION_AUDIT.md`, `IMPLEMENTATION_PLAN.md`, `docs/LEGACY_ROADMAP_RECONCILIATION.md`, `docs/TECHNICAL_DEBT.md`, reconciled local Brain + consolidated Notion manifest.
 - **Predecessors**: None. | **Non-Goals**: Any `src/` feature/security edits, package installs, or DB mutations.
-- **Verification & Acceptance**: 22/22 completeness checks & 8/8 anti-defect checks pass; `npm run lint` & `npm run build` pass cleanly.
-- **Gate / Approval**: Explicit user sign-off on `ADR-P00-001..009`, `P01-A/B/C` scope, rejections (`LEG-USR-09`), and `P00–P12` structure.
+- **Verification & Acceptance**: 22/22 completeness checks & 8/8 anti-defect checks pass; GitHub baseline `main @ 7a35938` verified; `npm run lint` & `npm run build` pass cleanly.
+- **Gate / Approval**: **`[APPROVED 2026-12-16]`** — User formally approved `ADR-P00-001..009`, `P00–P12` roadmap (`P09–P12` tentative long-term milestones), `P01-A/B/C` plan, legacy reconciliation, and security remediation scope, authorizing `P01-A-01` only.
 
-### `P01` — Engineering Foundation (`P01-A` Security, `P01-B` Reliability, `P01-C` Frontend Foundation)
+### `P01` — Engineering Foundation (`P01-A` Security, `P01-B` Reliability, `P01-C` Frontend Foundation) *(`[ACTIVE — P01-A-01 Implemented Pending Review; P01-A-02+ Not Yet Authorized]`)*
 - **User Value**: Safe multi-tenant foundation — zero leaked keys, zero host RCE, zero client XSS, zero session wipes on reload, and `< 400 KB` gz fast startup.
 - **Deliverables**: `P01-A-01..06`, `P01-B-01..02`, `P01-C-01..04` (see Section 12).
 - **Predecessors**: `P00` Approval Gate.
@@ -211,7 +215,7 @@ All **56 recovered items** from `M01–M20`, `TECHNICAL_DEBT.md`, `FEATURE_INVEN
 - **Deliverables**: Automated model/tool/retrieval/planning/agent golden benchmark suite, regression dashboards, small-model harness optimization, per-user quotas/rate limiting, billing hooks if desired, load & multi-tenant verification.
 - **Acceptance**: Multi-tenant load test passes with zero cross-tenant leaks; golden benchmark meets target pass thresholds before public onboarding.
 
-### `P09–P12` — Tentative Long-Term Platform & Research Milestones *(Do NOT Over-Engineer Now)*
+### `P09–P12` — Tentative Long-Term Platform & Research Milestones *(`[APPROVED STRICTLY AS TENTATIVE LONG-TERM MILESTONES — NOT IMMEDIATE COMMITMENTS]`)*
 - **`P09` — External Agent Gateway & API Platform (`M17`)**: Distinct `External Clients -> DevGenie` APIs (OpenAI-compat Chat/Responses, Native Session/Task/Stream/Tool/Memory/Artifact APIs, scoped developer API keys, Kilo/Cline/Roo/Claude Code adapters, external MCP endpoints). *Gate: `P08` quotas & stable contracts.*
 - **`P10` — Advanced Multi-Agent Intelligence (`M10`)**: Specialist agents (Planner/Executor/Verifier), supervisor delegation, shared TaskGraphs/context, scoped agent memory, conflict resolution — reusing single authoritative `AgentRuntime` & permission boundaries. *Gate: `P08` single-runtime benchmarks.*
 - **`P11` — Agent OS & Platform Ecosystem (`M19`)**: Unified lifecycle across runtime, gateways, skills marketplace, persistent workspaces, user-defined profiles, and reusable workflows. *Gate: `P09` + `P10` stability.*
@@ -295,29 +299,33 @@ P00 (Audit & Approval Gate)
 
 ### 12.2 `P01-A`: Security Remediation & Configuration Provenance (6 Tasks)
 
-#### Task `P01-A-01`: Client-Side Secret Removal & Build Sanitization
+#### Task `P01-A-01`: Client-Side Secret Removal & Build Sanitization *(`[IMPLEMENTED 2026-12-16 — PENDING INDEPENDENT REVIEW]`)*
 1. **Stable Task ID**: `P01-A-01`
 2. **Objective**: Eliminate `GEMINI_API_KEY`, `@google/genai` SDK exposure, and unreviewed internal prompt artifacts from the browser Vite bundle (`dist/`), `api/index.js`, and `public/`.
-3. **Problem Statement**: `vite.config.ts` embeds `GEMINI_API_KEY` into the browser bundle (verified `keyLiteralCount: 1` in earlier build), client retains `GoogleGenAI` + dead SDK code, and `public/assets/aistudio/Paste_*` contains unreviewed internal prompt files copied verbatim into `dist/assets/`.
-4. **Source Evidence**: `vite.config.ts:10-12`, `src/client/services/geminiService.ts:6, 290-398, 496, 641-1623`, `src/client/pages/DevEngine.tsx:99`, `public/assets/aistudio/Paste_*`, redacted `dist/` scan (`keyLiteralCount: 1`).
-5. **Existing Reusable Modules**: Server `/api/chat` proxy (`ChatController.ts`), server `LLMService.getClient()`.
-6. **Proposed Changes**: Delete `define: { 'process.env.GEMINI_API_KEY': ... }` in `vite.config.ts`; add authenticated `POST /api/keys/validate` server endpoint; update Settings key validation to call `/api/keys/validate`; delete `@google/genai` imports and unreachable lines `641-1623` in `geminiService.ts` and `ThinkingLevel` SDK import in `DevEngine.tsx` (move pure types to shared types); remove/relocate `public/assets/aistudio/Paste_*` out of `public/` so Vite `dist/` never serves internal prompt artifacts; run redacted secret scanning on `dist/`, `api/index.js`, source maps, and `public/`.
-7. **Affected Files**: `vite.config.ts`, `src/client/services/geminiService.ts`, `src/client/pages/DevEngine.tsx`, `src/server/controllers/UserController.ts` (or `ModelController.ts`), `public/assets/aistudio/*`, shared type definitions.
-8. **Dependencies**: None (`P00` approval gate).
-9. **Security Implications**: Closes critical API key leakage and internal asset exposure. **Note**: Clean current build artifacts do NOT retroactively mitigate keys exposed in earlier public deployments—owner must still rotate `GEMINI_API_KEY` if ever publicly deployed.
+3. **Problem Statement**: Prior build embedded `GEMINI_API_KEY` via `vite.config.ts` (`keyLiteralCount: 1`), client retained `GoogleGenAI` + dead SDK code, and `public/assets/aistudio/Paste_*` was copied verbatim into `dist/assets/`.
+4. **Source Evidence (Pre-Fix → Fixed State)**: Fixed `vite.config.ts`, `src/client/services/geminiService.ts`, `src/client/services/types.ts`, `src/client/pages/DevEngine.tsx`, `src/client/hooks/useValidation.ts`, `src/client/components/views/KeysView.tsx`; added `src/server/controllers/KeyAndAiHelperController.ts` mounted in `src/server/api.ts`; relocated prompts to `docs/archive/aistudio/Paste_*`; added `src/server/tests/p01a01SecretIsolation.test.ts`.
+5. **Existing Reusable Modules**: Server `/api/chat` proxy (`ChatController.ts`), `apiClient`, Drizzle `txWithUser` (`utils.ts`), `jose` JWT verification.
+6. **Implemented Changes (`2026-12-16`)**:
+   - Removed `loadEnv` and `define: { 'process.env.GEMINI_API_KEY': ... }` from `vite.config.ts` (`src/client/lib/supabase.ts` reads public `VITE_*` vars only).
+   - Added authenticated `KeyAndAiHelperController.ts` (`POST /api/keys/validate`, `POST /api/ai/enhance-prompt`, `POST /api/ai/autocomplete`, `POST /api/ai/create-skill`, `POST /api/ai/generate-image`, `POST /api/ai/generate-video`) enforcing Bearer JWT (`jose.jwtVerify`, rejecting unauth & `?token=` URL queries), caller `keyId` ownership via `txWithUser` (no admin/other-user fallback), input validation, and `redactSecretFromText`.
+   - Removed all `@google/genai` imports (`GoogleGenAI`, `ThinkingLevel`, `Type`), `getAI()`, `aiInstance`, `process.env.GEMINI_API_KEY` reads, and ~840 lines of dead SDK code from `src/client/services/geminiService.ts` and `src/client/pages/DevEngine.tsx` (moved `ThinkingLevel` union type to `src/client/services/types.ts`); routed Google key validation (`useValidation.ts`, `KeysView.tsx`) and AI helpers cleanly through authenticated `apiClient.post('/api/keys/validate' | '/api/ai/*')` failing closed without a session token, while preserving `/api/chat` streaming and existing non-Google BYOK providers.
+   - Moved `public/assets/aistudio/Paste_*` out of `public/` into `docs/archive/aistudio/` (verbatim bytes preserved; `public/` now holds `public/favicon.svg` only).
+7. **Affected Files**: `vite.config.ts`, `src/server/controllers/KeyAndAiHelperController.ts`, `src/server/api.ts`, `src/client/services/geminiService.ts`, `src/client/services/types.ts`, `src/client/pages/DevEngine.tsx`, `src/client/hooks/useValidation.ts`, `src/client/components/views/KeysView.tsx`, `docs/archive/aistudio/Paste_*`, `src/server/tests/p01a01SecretIsolation.test.ts`.
+8. **Dependencies**: None (`P00` approved & `P01-A-01` authorized `2026-12-16`).
+9. **Security Implications**: Closes critical API key leakage and internal asset exposure in current source & builds. **Note**: Clean current build artifacts do NOT retroactively mitigate keys exposed in earlier public deployments—owner must still rotate `GEMINI_API_KEY` if ever publicly deployed.
 10. **Database Impact**: None.
 11. **Migration Considerations**: Zero breaking change to BYOK Settings UI (preserves validation UX cleanly via server endpoint).
 12. **Feature Flags**: None (mandatory unconditional security remediation).
 13. **Rollback Strategy**: Temporarily disable `/api/keys/validate` if buggy; never restore Vite `define` secret injection or public prompt dumps.
 14. **Required Test Environments**: Local Vite + Node build.
-15. **Unit Tests**: Mock key validation route test (`POST /api/keys/validate` invalid/valid key handling).
-16. **Integration Tests**: Express auth + key validation endpoint check.
-17. **Regression Tests**: **`SEC-01`** — build with sentinel `GEMINI_API_KEY=SENTINEL_TEST_KEY`; run redacted scan failing CI if sentinel, raw keys, `GoogleGenAI`, or internal `Paste_*` artifacts appear in `dist/`, `api/index.js`, `.map`, or `public/`.
-18. **Acceptance Criteria**: `0` matches of `GEMINI_API_KEY` sentinel, secrets, or `@google/genai` in `dist/assets/*.js`/`.map`/`api/index.js`; `0` internal prompt dumps in `public/`/`dist/`; Settings key check succeeds via `/api/keys/validate`.
-19. **Definition of Done**: `npm run lint`, `npm run build`, and `SEC-01` pass; rotation advisory acknowledged.
+15. **Unit & Endpoint Tests**: `src/server/tests/p01a01SecretIsolation.test.ts` (`8/8` checks PASS: `vite.config.ts`, `88` `src/client/` files, `public/`, redaction, `/api/keys/validate` 401/404/200/500 & `/api/ai/*` auth/ownership/redaction, `geminiService` fail-closed checks, `dist/`, `api/index.js`).
+16. **Integration Tests**: Ephemeral Express HTTP route tests inside `p01a01SecretIsolation.test.ts` (injectable deps for key decrypt & Gemini calls).
+17. **Regression Tests (`SEC-01` PASS)**: Controlled build with sentinel `GEMINI_API_KEY` → `0` sentinel hits, `0` raw key patterns, `0` `@google/genai`/`GoogleGenAI`, `0` `GEMINI_API_KEY`, and `0` `Paste_*` artifacts across sentinel `dist/` (123 files), live `dist/` (125 files), `api/index.js`, and `public/`.
+18. **Acceptance Criteria**: All `SEC-01` acceptance criteria met (`0` matches in `dist/`, `api/index.js`, `public/`, `src/client/`; `/api/keys/validate` & `/api/ai/*` fail closed).
+19. **Definition of Done**: `npm run lint` (PASS), `npm run build` (PASS), `p01a01SecretIsolation.test.ts` (`8/8` PASS), `SEC-01` sentinel scan (PASS); owner rotation advisory retained; **awaiting independent review before `P01-A-02`**.
 20. **Relative Complexity**: Low.
-21. **Blockers**: `P00` Approval Gate.
-22. **Explicit Non-Goals**: Multi-provider router expansion (`P02-A`) or deleting non-SDK chat UI (`P03-A`).
+21. **Blockers**: Independent review gate only (before `P01-A-02`).
+22. **Explicit Non-Goals**: Multi-provider router expansion (`P02-A`), deleting non-SDK chat UI (`P03-A`), or editing `P01-A-02..06` before authorization.
 
 #### Task `P01-A-02`: Fail-Closed Cloud Sandbox Execution & Host FS Isolation
 1. **Stable Task ID**: `P01-A-02`
@@ -771,17 +779,20 @@ Controlled hypotheses, metrics, and mandatory POC gates (`RES-01`..`RES-08` cove
 
 ---
 
-## 25. Architecture Approval Gate (`[STOP HERE BEFORE P01 IMPLEMENTATION]`)
+## 25. Architecture Approval Gate (`[APPROVED 2026-12-16]`)
 
-Implementation of `P01` is **paused** pending explicit user confirmation on:
-1. **All 9 Proposed ADRs (`ADR-P00-001` through `ADR-P00-009`)**.
-2. **Legacy Roadmap Reconciliation & Dispositions (`M01–M20` → `P00–P12`, incl. `LEG-USR-09` Security Rejections & Deferred/Research Backlogs)**, plus user decision if any historical `M07–M20` subtask archives exist offline outside this workspace/Notion snapshot.
-3. **`P01-A / P01-B / P01-C` Task Plan** (no large UI redesign during `P01`, immediate FE XSS fix in `P01-C-01`, config/provenance review `P01-A-06`).
-4. **Immediate Operational Actions**: Rotate exposed `GEMINI_API_KEY` (if publicly deployed) & provision dedicated test PostgreSQL `DATABASE_URL` + `JWT_SECRET`/`ENCRYPTION_MASTER_KEY`/`APP_URL` secrets before `P01-A-04`/`P01-B` verification.
+On **`2026-12-16`**, the user formally **approved**:
+1. **`ADR-P00-001` through `ADR-P00-009`**, including all independent review amendments.
+2. **Canonical `P00–P12` roadmap** (`P09–P12` strictly as tentative long-term milestones, not immediate implementation commitments).
+3. **`P01-A / P01-B / P01-C` implementation plan** (no large UI redesign during `P01`, immediate FE XSS fix in `P01-C-01`, config/provenance review in `P01-A-06`).
+4. **Legacy capability reconciliation (`56` items), deferred/research backlogs, and security remediation scope**.
+5. **Implementation Authorization**: Authorized **`P01-A-01` only**; `P01-A-02` and subsequent tasks remain paused pending `P01-A-01` independent review and explicit authorization.
+6. **Remaining Operational Actions**: Rotate exposed `GEMINI_API_KEY` (if publicly deployed prior to `P01-A-01`) & provision dedicated test PostgreSQL `DATABASE_URL` + `JWT_SECRET`/`ENCRYPTION_MASTER_KEY`/`APP_URL` secrets before `P01-A-04`/`P01-B` verification.
 
 ---
 
 ## 26. Implementation Checkpoint & Next Actionable Task
 
-- **Current Checkpoint**: `P00` Finalized (P00 Finalization amendments 3.1–3.6, test-strengthening plan, narrowed `.gitignore`, and preserved 18-case `agentActivityPersistence.test.ts` baseline complete); zero `P01` production `src/` edits made; **paused at Section 25 Approval Gate**. *(Snapshot note: remote push to `DZT711/GeminiDevChatbot` `main` requires user git clone/push since snapshot lacks `.git`.)*
-- **Recommended First Implementation Task (Immediately Upon User Approval)**: **`P01-A-01` (Client-Side Secret Removal & Build Sanitization)** followed sequentially by **`P01-A-02` (Fail-Closed Cloud Sandbox Isolation)** and **`P01-C-01` (Immediate Frontend XSS Containment)** per Section 11 priority order.
+- **Current Checkpoint**: `P00` Approved (`2026-12-16`, GitHub baseline `main @ 7a35938d511ef37a410a8b8bd2724c93c8ce8954`); **`P01-A-01` Implemented & Verified Locally — Pending Independent Review Gate** (`npm run lint` PASS, `npm run build` PASS, `SEC-01` sentinel scan PASS, `src/server/tests/p01a01SecretIsolation.test.ts` `8/8` PASS; `src/server/tests/agentActivityPersistence.test.ts` preserved 100% untouched, Tests 1–6 pass / Test 7 blocked without `DATABASE_URL`). *(Snapshot note: workspace lacks `.git`, so GitHub commits/pushes occur outside this snapshot.)*
+- **Next Gated Task (Awaiting `P01-A-01` Independent Review & Explicit User Authorization)**: **`P01-A-02` (Fail-Closed Cloud Sandbox Execution & Host FS Isolation)** followed sequentially by **`P01-C-01` (Immediate Frontend XSS Containment)** per Section 11 priority order.
+

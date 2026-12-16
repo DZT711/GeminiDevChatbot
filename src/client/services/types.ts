@@ -37,3 +37,16 @@ export interface ApiKey {
   baseUrl?: string;
   expectedPrefix?: string;
 }
+
+export type ThinkingLevel =
+  | "MINIMAL"
+  | "LOW"
+  | "MEDIUM"
+  | "HIGH"
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "extra_high";
+

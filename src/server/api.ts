@@ -8,6 +8,7 @@ import { router as modelRouter } from './controllers/ModelController.js';
 import { router as userRouter } from './controllers/UserController.js';
 import { router as workspaceRouter } from './controllers/WorkspaceController.js';
 import { router as agentSessionRouter } from './controllers/AgentSessionController.js';
+import { router as keyAndAiHelperRouter } from './controllers/KeyAndAiHelperController.js';
 
 export const apiRouter = express.Router();
 
@@ -41,4 +42,6 @@ apiRouter.use(modelRouter);
 apiRouter.use(userRouter);
 apiRouter.use(workspaceRouter);
 apiRouter.use(agentSessionRouter);
+apiRouter.use(keyAndAiHelperRouter);
+
 
