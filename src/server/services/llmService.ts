@@ -6,6 +6,29 @@ import {
   validateTrustedGoogleEndpoint,
 } from '../lib/googleEndpointGuard.js';
 
+export const SUPPORTED_SERVER_PROVIDERS = ['google', 'openai', 'openrouter'] as const;
+export type SupportedServerProvider = (typeof SUPPORTED_SERVER_PROVIDERS)[number];
+
+export class UnsupportedProviderError extends Error {
+  public readonly code = 'UNSUPPORTED_PROVIDER';
+  public readonly status = 400;
+  public readonly provider: string;
+
+  constructor(provider: string, message?: string) {
+    super(
+      message ||
+        `Provider '${provider}' does not have a supported server-side execution adapter (UNSUPPORTED_PROVIDER). Supported server providers: ${SUPPORTED_SERVER_PROVIDERS.join(', ')}.`,
+    );
+    this.name = 'UnsupportedProviderError';
+    this.provider = provider;
+  }
+}
+
+export function isSupportedServerProvider(provider?: string): boolean {
+  if (!provider || !provider.trim()) return true;
+  return (SUPPORTED_SERVER_PROVIDERS as readonly string[]).includes(provider.trim().toLowerCase());
+}
+
 export class LLMService {
   public getTypeEnum() {
     return Type;
@@ -14,6 +37,16 @@ export class LLMService {
   public getClient(apiKey: string, baseUrl?: string, provider?: string): any {
     ensureGenAiStreamPatched();
     const normalizedProvider = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+
+    // Reject explicit unsupported providers (e.g. nvidia, ollama, anthropic, unknown)
+    // immediately before any Google endpoint validation or GoogleGenAI initialization.
+    if (
+      normalizedProvider &&
+      !(SUPPORTED_SERVER_PROVIDERS as readonly string[]).includes(normalizedProvider)
+    ) {
+      throw new UnsupportedProviderError(normalizedProvider);
+    }
+
     const isExplicitOpenAiOrOpenRouter =
       normalizedProvider === 'openrouter' ||
       normalizedProvider === 'openai' ||
@@ -49,11 +82,17 @@ export class LLMService {
                 messages.push({ role, content });
               }
             }
-            const res = await openai.chat.completions.create({
-              model: params.model,
-              messages: messages as any,
-              stream: false
-            });
+            const requestOptions = params.config?.abortSignal
+              ? { signal: params.config.abortSignal as AbortSignal }
+              : undefined;
+            const res = await openai.chat.completions.create(
+              {
+                model: params.model,
+                messages: messages as any,
+                stream: false,
+              },
+              requestOptions,
+            );
             const text = res.choices[0]?.message?.content || '';
             return {
               text,
@@ -61,37 +100,43 @@ export class LLMService {
             };
           },
           generateContentStream: async function* (params: any) {
-            let messages = [];
+            const messages = [];
             if (params.config?.systemInstruction) {
-               messages.push({ role: 'system', content: params.config.systemInstruction });
+              messages.push({ role: 'system', content: params.config.systemInstruction });
             }
             if (params.contents) {
-               for (const part of params.contents) {
-                  const role = part.role === 'model' ? 'assistant' : 'user';
-                  let content = '';
-                  if (part.parts && Array.isArray(part.parts)) {
-                     content = part.parts.map((p: any) => p.text || '').join('');
-                  } else {
-                     content = part.text || '';
-                  }
-                  messages.push({ role, content });
-               }
+              for (const part of params.contents) {
+                const role = part.role === 'model' ? 'assistant' : 'user';
+                let content = '';
+                if (part.parts && Array.isArray(part.parts)) {
+                  content = part.parts.map((p: any) => p.text || '').join('');
+                } else {
+                  content = part.text || '';
+                }
+                messages.push({ role, content });
+              }
             }
-            
-            const stream = await openai.chat.completions.create({
-               model: params.model,
-               messages,
-               stream: true,
-            });
-            
+
+            const requestOptions = params.config?.abortSignal
+              ? { signal: params.config.abortSignal as AbortSignal }
+              : undefined;
+            const stream = await openai.chat.completions.create(
+              {
+                model: params.model,
+                messages,
+                stream: true,
+              },
+              requestOptions,
+            );
+
             for await (const chunk of stream) {
-               const text = chunk.choices[0]?.delta?.content || '';
-               if (text) {
-                  yield {
-                     text,
-                     candidates: [{ content: { parts: [{ text }] } }]
-                  };
-               }
+              const text = chunk.choices[0]?.delta?.content || '';
+              if (text) {
+                yield {
+                  text,
+                  candidates: [{ content: { parts: [{ text }] } }]
+                };
+              }
             }
           }
         }
@@ -115,3 +160,4 @@ export class LLMService {
     });
   }
 }
+

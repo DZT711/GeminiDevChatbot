@@ -5,17 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "tsx src/server/server.ts",
-    "build": "rm -rf dist server-build && vite build && esbuild src/server/server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=server-build/server.cjs && esbuild src/server/serverless.ts --bundle --platform=node --format=esm --packages=external --outfile=api/index.js",
+    "build": "node scripts/clean.mjs && vite build && esbuild src/server/server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=server-build/server.cjs && esbuild src/server/serverless.ts --bundle --platform=node --format=esm --packages=external --outfile=api/index.js",
     "start": "node server-build/server.cjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist server-build",
+    "clean": "node scripts/clean.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "test:unit": "tsx src/server/tests/p01a01Unit.test.ts",
     "test:security": "tsx src/server/tests/p01a01SecretIsolation.test.ts",
     "test:build-security": "node scripts/verify-build-security.mjs",
     "verify:bundle": "node scripts/verify-bundle-size.mjs",
-    "verify:ci": "npm run typecheck && npm run test:unit && npm run test:security && npm run clean && npm run build && npm run test:build-security && npm run verify:bundle"
+    "verify:ci": "node scripts/run-ci-verification.mjs"
   },
   "dependencies": {
     "@codesandbox/sandpack-react": "^2.20.0",

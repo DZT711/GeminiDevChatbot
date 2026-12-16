@@ -7,6 +7,7 @@ import {
   type JwtSecretResolution,
   type VerifiedCallerIdentity,
 } from '../lib/jwtConfig.js';
+import { CredentialDecryptionError, decryptKeyStrict } from '../lib/encryption.js';
 import { validateTrustedGoogleEndpoint } from '../lib/googleEndpointGuard.js';
 import { LLMService } from '../services/llmService.js';
 
@@ -65,6 +66,7 @@ export interface KeyAndAiHelperDeps {
   };
   getEnvGeminiKey: () => string | undefined;
   isSharedKeyEnabled: () => boolean;
+  resolveCallerRole: (userId: string) => Promise<string | null>;
   isSharedKeyAuthorized: (caller: VerifiedCallerIdentity) => boolean | Promise<boolean>;
   resolveOwnedKeyRecord: (userId: string, keyId: string) => Promise<OwnedKeyLookupResult>;
   resolveCallerGoogleKeyRecord: (userId: string) => Promise<CallerGoogleKeyLookupResult>;
@@ -107,18 +109,37 @@ export function redactSecretFromText(message: string, secret?: string): string {
   sanitized = sanitized.replace(/AIza[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]');
   sanitized = sanitized.replace(/AQ\.[A-Za-z0-9._-]{10,}/g, '[REDACTED_KEY]');
   sanitized = sanitized.replace(/sk-(?:ant-)?[A-Za-z0-9_-]{12,}/g, '[REDACTED_KEY]');
+  sanitized = sanitized.replace(/enc::[A-Za-z0-9:]+/g, '[REDACTED_CIPHERTEXT]');
   if (sanitized.length > MAX_ERROR_MESSAGE_CHARS) {
     sanitized = `${sanitized.slice(0, MAX_ERROR_MESSAGE_CHARS)}...`;
   }
   return sanitized;
 }
 
+async function defaultResolveCallerRole(userId: string): Promise<string | null> {
+  if (!process.env.DATABASE_URL) {
+    return null;
+  }
+  try {
+    const [{ db }, { users }] = await Promise.all([
+      import('../db/index.js'),
+      import('../db/schema.js'),
+    ]);
+    const [row] = await db
+      .select({ role: users.role })
+      .from(users)
+      .where(eq(users.id, userId));
+    return typeof row?.role === 'string' ? row.role.trim().toUpperCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 async function defaultResolveOwnedKeyRecord(userId: string, keyId: string): Promise<OwnedKeyLookupResult> {
   try {
-    const [{ txWithUser }, { apiKeys }, { decryptKey }] = await Promise.all([
+    const [{ txWithUser }, { apiKeys }] = await Promise.all([
       import('./utils.js'),
       import('../db/schema.js'),
-      import('../lib/encryption.js'),
     ]);
 
     const row = await txWithUser(userId, async (tx) => {
@@ -134,7 +155,7 @@ async function defaultResolveOwnedKeyRecord(userId: string, keyId: string): Prom
     }
 
     try {
-      const decrypted = decryptKey(row.key);
+      const decrypted = decryptKeyStrict(row.key);
       if (!decrypted || decrypted.trim() === '') {
         return { status: 'decrypt_error', error: 'Stored credential decrypted to empty value' };
       }
@@ -144,7 +165,10 @@ async function defaultResolveOwnedKeyRecord(userId: string, keyId: string): Prom
         provider: row.provider || 'google',
         baseUrl: row.baseUrl ?? undefined,
       };
-    } catch {
+    } catch (err) {
+      if (err instanceof CredentialDecryptionError) {
+        return { status: 'decrypt_error', error: 'Stored credential could not be decrypted' };
+      }
       return { status: 'decrypt_error', error: 'Stored credential could not be decrypted' };
     }
   } catch {
@@ -154,10 +178,9 @@ async function defaultResolveOwnedKeyRecord(userId: string, keyId: string): Prom
 
 async function defaultResolveCallerGoogleKeyRecord(userId: string): Promise<CallerGoogleKeyLookupResult> {
   try {
-    const [{ txWithUser }, { apiKeys, userPreferences }, { decryptKey }] = await Promise.all([
+    const [{ txWithUser }, { apiKeys, userPreferences }] = await Promise.all([
       import('./utils.js'),
       import('../db/schema.js'),
-      import('../lib/encryption.js'),
     ]);
 
     const selectedEncrypted = await txWithUser(userId, async (tx) => {
@@ -184,7 +207,7 @@ async function defaultResolveCallerGoogleKeyRecord(userId: string): Promise<Call
     }
 
     try {
-      const decrypted = decryptKey(selectedEncrypted);
+      const decrypted = decryptKeyStrict(selectedEncrypted);
       if (!decrypted || decrypted.trim() === '') {
         return { status: 'decrypt_error', error: 'Stored credential decrypted to empty value' };
       }
@@ -207,7 +230,26 @@ function extractStatusCode(err: any): number | undefined {
   return undefined;
 }
 
+class RequestCancelledError extends Error {
+  public readonly code = 'REQUEST_CANCELLED';
+  public readonly status = 499;
+
+  constructor(message = 'Request cancelled by client disconnect') {
+    super(message);
+    this.name = 'RequestCancelledError';
+  }
+}
+
+function isCancelledError(err: any): boolean {
+  return (
+    err instanceof RequestCancelledError ||
+    err?.code === 'REQUEST_CANCELLED' ||
+    err?.status === 499
+  );
+}
+
 function isTimeoutError(err: any): boolean {
+  if (isCancelledError(err)) return false;
   const status = extractStatusCode(err);
   const name = String(err?.name || '');
   const code = String(err?.code || '');
@@ -215,8 +257,9 @@ function isTimeoutError(err: any): boolean {
   return (
     status === 408 ||
     status === 504 ||
-    name === 'AbortError' ||
+    code === 'UPSTREAM_TIMEOUT' ||
     name === 'TimeoutError' ||
+    name === 'AbortError' ||
     code === 'ETIMEDOUT' ||
     code === 'UND_ERR_CONNECT_TIMEOUT' ||
     code === 'UND_ERR_HEADERS_TIMEOUT' ||
@@ -347,32 +390,106 @@ function classifyValidationError(err: any): ClassifiedValidationFailure {
   };
 }
 
-async function withUpstreamTimeout<T>(operation: () => Promise<T>, timeoutMs: number): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return await operation();
-  }
+interface TrackedUpstreamCall<T> {
+  promise: Promise<T>;
+  settledPromise: Promise<void>;
+}
+
+function startUpstreamOperation<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  clientSignal?: AbortSignal,
+): TrackedUpstreamCall<T> {
+  const abortController = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race<T>([
-      operation(),
+  let onClientAbort: (() => void) | undefined;
+
+  let opPromise: Promise<T>;
+  if (clientSignal?.aborted) {
+    const cancelErr = new RequestCancelledError();
+    abortController.abort(cancelErr);
+    opPromise = Promise.reject(cancelErr);
+  } else {
+    opPromise = Promise.resolve().then(() => operation(abortController.signal));
+  }
+
+  // Always attach settlement observation so orphaned slow operations never leak
+  // unhandled rejections and release their concurrency slot only upon settlement.
+  const settledPromise = opPromise.then(
+    () => undefined,
+    () => undefined,
+  );
+
+  const racePromises: Array<Promise<T>> = [opPromise];
+
+  if (clientSignal && !clientSignal.aborted) {
+    racePromises.push(
+      new Promise<T>((_, reject) => {
+        onClientAbort = () => {
+          const cancelErr = new RequestCancelledError();
+          abortController.abort(cancelErr);
+          reject(cancelErr);
+        };
+        clientSignal.addEventListener('abort', onClientAbort, { once: true });
+      }),
+    );
+  }
+
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    racePromises.push(
       new Promise<T>((_, reject) => {
         timer = setTimeout(() => {
           const timeoutErr: any = new Error('Upstream provider request timed out');
           timeoutErr.status = 504;
+          timeoutErr.code = 'UPSTREAM_TIMEOUT';
           timeoutErr.name = 'TimeoutError';
+          abortController.abort(timeoutErr);
           reject(timeoutErr);
         }, timeoutMs);
       }),
-    ]);
-  } finally {
+    );
+  }
+
+  const promise = Promise.race<T>(racePromises).finally(() => {
     if (timer !== undefined) {
       clearTimeout(timer);
     }
-  }
+    if (clientSignal && onClientAbort) {
+      clientSignal.removeEventListener('abort', onClientAbort);
+    }
+  });
+
+  return { promise, settledPromise };
+}
+
+function attachClientDisconnectSignal(req: express.Request, res: express.Response): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const handleDisconnect = () => {
+    if (!res.writableEnded) {
+      controller.abort(new RequestCancelledError());
+    }
+  };
+  const handleAborted = () => {
+    controller.abort(new RequestCancelledError());
+  };
+  res.on('close', handleDisconnect);
+  req.on('aborted', handleAborted);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      res.off('close', handleDisconnect);
+      req.off('aborted', handleAborted);
+    },
+  };
 }
 
 export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDeps> = {}): express.Router {
   const defaultLlmService = partialDeps.llmService ? undefined : new LLMService();
+  const resolveCallerRole = partialDeps.resolveCallerRole ?? defaultResolveCallerRole;
+  const hasCustomRoleResolver = typeof partialDeps.resolveCallerRole === 'function';
   const deps: KeyAndAiHelperDeps = {
     getJwtSecret:
       partialDeps.getJwtSecret ??
@@ -383,8 +500,17 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
     getEnvGeminiKey: partialDeps.getEnvGeminiKey ?? (() => process.env.GEMINI_API_KEY),
     isSharedKeyEnabled:
       partialDeps.isSharedKeyEnabled ?? (() => process.env.ALLOW_SHARED_SERVER_GEMINI_KEY === 'true'),
+    resolveCallerRole,
     isSharedKeyAuthorized:
-      partialDeps.isSharedKeyAuthorized ?? ((caller) => !caller.isGuest && caller.role === 'ADMIN'),
+      partialDeps.isSharedKeyAuthorized ??
+      (async (caller) => {
+        if (caller.isGuest) return false;
+        if (!caller.hasRoleClaim || hasCustomRoleResolver) {
+          const authoritativeRole = await resolveCallerRole(caller.id);
+          return authoritativeRole?.trim().toUpperCase() === 'ADMIN';
+        }
+        return caller.role === 'ADMIN';
+      }),
     resolveOwnedKeyRecord: partialDeps.resolveOwnedKeyRecord ?? defaultResolveOwnedKeyRecord,
     resolveCallerGoogleKeyRecord: partialDeps.resolveCallerGoogleKeyRecord ?? defaultResolveCallerGoogleKeyRecord,
     upstreamTimeoutMs: partialDeps.upstreamTimeoutMs ?? 30_000,
@@ -648,16 +774,30 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
       });
     }
 
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement: Promise<void> = Promise.resolve();
+    const runUpstream = <T>(op: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+      const tracked = startUpstreamOperation(op, deps.upstreamTimeoutMs, disconnect.signal);
+      pendingUpstreamSettlement = pendingUpstreamSettlement.then(
+        () => tracked.settledPromise,
+        () => tracked.settledPromise,
+      );
+      return tracked.promise;
+    };
+
     try {
       const ai = deps.llmService.getClient(candidateKey, trustedBaseUrl, 'google');
 
       try {
-        const models: ValidatedModelSummary[] = await withUpstreamTimeout(async () => {
-          const pager = await ai.models.list();
+        const models: ValidatedModelSummary[] = await runUpstream(async (signal) => {
+          const pager = await ai.models.list({ config: { abortSignal: signal } });
           const collected: ValidatedModelSummary[] = [];
 
           if (pager && typeof pager[Symbol.asyncIterator] === 'function') {
             for await (const m of pager as AsyncIterable<any>) {
+              if (signal.aborted) {
+                throw signal.reason instanceof Error ? signal.reason : new RequestCancelledError();
+              }
               collected.push({
                 id: m.name?.replace(/^models\//, '') || m.name,
                 displayName: m.displayName || m.name,
@@ -676,7 +816,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
             }
           }
           return collected;
-        }, deps.upstreamTimeoutMs);
+        });
 
         if (models.length > 0) {
           return res.json({
@@ -697,6 +837,18 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
           error: 'Google API returned an empty model list without verifiable model availability.',
         });
       } catch (listError: any) {
+        if (isCancelledError(listError)) {
+          if (!res.writableEnded) {
+            return res.status(499).json({
+              valid: false,
+              status: 'UNVERIFIED',
+              reasonCode: 'UNKNOWN_ERROR',
+              code: 'REQUEST_CANCELLED',
+              error: 'Validation request was cancelled.',
+            });
+          }
+          return;
+        }
         if (!isUnsupportedListProbeError(listError)) {
           const classified = classifyValidationError(listError);
           console.warn(
@@ -713,13 +865,12 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
         }
 
         try {
-          await withUpstreamTimeout(
-            () =>
-              ai.models.countTokens({
-                model: 'gemini-2.5-flash',
-                contents: 'test',
-              }),
-            deps.upstreamTimeoutMs,
+          await runUpstream((signal) =>
+            ai.models.countTokens({
+              model: 'gemini-2.5-flash',
+              contents: 'test',
+              config: { abortSignal: signal },
+            }),
           );
           return res.json({
             valid: true,
@@ -731,6 +882,18 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
               'Credential verified via token-count probe; live model discovery is unavailable. Suggested models are not discovered capabilities.',
           });
         } catch (probeError: any) {
+          if (isCancelledError(probeError)) {
+            if (!res.writableEnded) {
+              return res.status(499).json({
+                valid: false,
+                status: 'UNVERIFIED',
+                reasonCode: 'UNKNOWN_ERROR',
+                code: 'REQUEST_CANCELLED',
+                error: 'Validation request was cancelled.',
+              });
+            }
+            return;
+          }
           const classified = classifyValidationError(probeError);
           console.warn(
             '[KeyValidation] Fallback probe failed:',
@@ -746,6 +909,17 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
         }
       }
     } catch (err: any) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({
+            valid: false,
+            status: 'UNVERIFIED',
+            code: 'REQUEST_CANCELLED',
+            error: 'Validation request was cancelled.',
+          });
+        }
+        return;
+      }
       const classified = classifyValidationError(err);
       console.error(
         '[KeyValidation] Unexpected error:',
@@ -759,7 +933,10 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
         error: classified.message,
       });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller!.id);
+      });
     }
   });
 
@@ -789,25 +966,40 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
       });
     }
 
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement: Promise<void> = Promise.resolve();
     try {
       const ai = deps.llmService.getClient(cred.apiKey, undefined, 'google');
-      const response = await withUpstreamTimeout<any>(
-        () =>
+      const tracked = startUpstreamOperation<any>(
+        (signal) =>
           ai.models.generateContent({
             model: 'gemini-3.1-flash-lite',
             contents: `You are a prompt engineering expert. Rewrite the user's prompt to be more descriptive, detailed, and structured for an LLM to follow perfectly. Do not change the intent, just improve clarity and depth. Output ONLY the improved prompt text. User prompt: "${prompt}"`,
+            config: { abortSignal: signal },
           }),
         deps.upstreamTimeoutMs,
+        disconnect.signal,
       );
+      pendingUpstreamSettlement = tracked.settledPromise;
+      const response = await tracked.promise;
       return res.json({ enhancedPrompt: (response?.text || '').trim() });
     } catch (err: any) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({ code: 'REQUEST_CANCELLED', error: 'Request cancelled.' });
+        }
+        return;
+      }
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
         error: redactSecretFromText(err?.message || 'Failed to enhance prompt', cred.apiKey),
       });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller!.id);
+      });
     }
   });
 
@@ -840,10 +1032,12 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
       });
     }
 
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement: Promise<void> = Promise.resolve();
     try {
       const ai = deps.llmService.getClient(cred.apiKey, undefined, 'google');
-      const response = await withUpstreamTimeout<any>(
-        () =>
+      const tracked = startUpstreamOperation<any>(
+        (signal) =>
           ai.models.generateContent({
             model: 'gemini-3.8-flash',
             contents: `You are an AI autocomplete engine for an AI coding assistant.
@@ -853,18 +1047,34 @@ Output ONLY the remaining words to complete their thought, without repeating wha
 If you think the sentence is already complete or no completion makes sense, output exactly nothing (an empty string).
 Do not include quotes or intro phrases.
 `,
+            config: { abortSignal: signal },
           }),
         deps.upstreamTimeoutMs,
+        disconnect.signal,
       );
+      pendingUpstreamSettlement = tracked.settledPromise;
+      const response = await tracked.promise;
       let text = response?.text?.trim() || '';
       if (text.startsWith('"') && text.endsWith('"') && text.length >= 2) {
         text = text.slice(1, -1);
       }
       return res.json({ suggestion: text });
-    } catch {
+    } catch (err: any) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({ code: 'REQUEST_CANCELLED', error: 'Request cancelled.' });
+        }
+        return;
+      }
+      if (isTimeoutError(err)) {
+        return res.status(504).json({ code: 'UPSTREAM_TIMEOUT', error: 'Upstream autocomplete request timed out.' });
+      }
       return res.json({ suggestion: '' });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller!.id);
+      });
     }
   });
 
@@ -894,14 +1104,17 @@ Do not include quotes or intro phrases.
       });
     }
 
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement: Promise<void> = Promise.resolve();
     try {
       const ai = deps.llmService.getClient(cred.apiKey, undefined, 'google');
       const Type = deps.llmService.getTypeEnum();
-      const response = await withUpstreamTimeout<any>(
-        () =>
+      const tracked = startUpstreamOperation<any>(
+        (signal) =>
           ai.models.generateContent({
             model: 'gemini-3.8-flash',
             config: {
+              abortSignal: signal,
               responseMimeType: 'application/json',
               responseSchema: {
                 type: Type.OBJECT,
@@ -920,7 +1133,10 @@ Do not include quotes or intro phrases.
             contents: `Generate a new AI developer skill profile based on this request: "${description}".`,
           }),
         deps.upstreamTimeoutMs,
+        disconnect.signal,
       );
+      pendingUpstreamSettlement = tracked.settledPromise;
+      const response = await tracked.promise;
 
       const data = JSON.parse(response?.text || '{}');
       return res.json({
@@ -934,13 +1150,22 @@ Do not include quotes or intro phrases.
         },
       });
     } catch (err: any) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({ code: 'REQUEST_CANCELLED', error: 'Request cancelled.' });
+        }
+        return;
+      }
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
         error: redactSecretFromText(err?.message || 'Failed to create skill', cred.apiKey),
       });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller!.id);
+      });
     }
   });
 
@@ -970,19 +1195,25 @@ Do not include quotes or intro phrases.
       });
     }
 
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement: Promise<void> = Promise.resolve();
     try {
       const ai = deps.llmService.getClient(cred.apiKey, undefined, 'google');
-      const response = await withUpstreamTimeout<any>(
-        () =>
+      const tracked = startUpstreamOperation<any>(
+        (signal) =>
           ai.models.generateContent({
             model: 'gemini-3.1-flash-image',
             contents: { parts: [{ text: prompt }] },
             config: {
+              abortSignal: signal,
               imageConfig: { aspectRatio: '1:1' },
             },
           }),
         deps.upstreamTimeoutMs,
+        disconnect.signal,
       );
+      pendingUpstreamSettlement = tracked.settledPromise;
+      const response = await tracked.promise;
 
       for (const part of response?.candidates?.[0]?.content?.parts || []) {
         const inlineData = part?.inlineData;
@@ -1014,13 +1245,22 @@ Do not include quotes or intro phrases.
         error: 'No valid image data returned from model.',
       });
     } catch (err: any) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({ code: 'REQUEST_CANCELLED', error: 'Request cancelled.' });
+        }
+        return;
+      }
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
         error: redactSecretFromText(err?.message || 'Image generation failed', cred.apiKey),
       });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller!.id);
+      });
     }
   });
 

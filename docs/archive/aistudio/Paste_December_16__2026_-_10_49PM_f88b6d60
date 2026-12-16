@@ -1,0 +1,1344 @@
+# DevGenie — P01-A-01 Final Acceptance Fix & Roadmap Reconciliation
+
+Act as the lead software engineer responsible for implementing the approved DevGenie Master Implementation Plan.
+
+ChatGPT has independently reviewed the P01-A-01 Review Corrections & CI Bootstrap implementation.
+
+Current review status:
+
+P01-A-01 — CI FAILED / FOLLOW-UP CORRECTIONS REQUIRED
+
+Your objective is to resolve the remaining implementation defects, establish reproducible CI verification, and reconcile newly approved backlog requirements.
+
+This is a focused final acceptance checkpoint.
+
+Do not repeat the architecture audit, recreate the Master Implementation Plan, or begin P01-A-02.
+
+## 1. Canonical Repository & Verified Evidence
+
+Repository:
+
+https://github.com/DZT711/GeminiDevChatbot
+
+Branch: main
+
+Approved P00 baseline:
+
+7a35938d511ef37a410a8b8bd2724c93c8ce8954
+
+Original P01-A-01 implementation:
+
+9fab9828cd01f374df238d14f406caf0d77da870
+
+Latest independently reviewed implementation:
+
+7222ea667336c701c3a3e4c81179be2b5b8579ab
+
+GitHub Actions run:
+
+https://github.com/DZT711/GeminiDevChatbot/actions/runs/49836867993
+
+Independently verified CI result:
+
+- Checkout: PASS
+- Node.js 22 setup: PASS
+- npm ci: FAIL
+- All subsequent verification steps: SKIPPED
+
+The hosted CI failure was independently confirmed through GitHub Actions job logs.
+
+Do not report hosted CI as successful.
+
+If running in an exported AI Studio workspace:
+
+- Record HAS_DOT_GIT=false where applicable.
+- Do not fabricate commit provenance.
+- Do not initialize an unrelated repository.
+- Distinguish local verification from hosted CI verification.
+- Inspect whether package-lock.json changes are included in the exported project.
+
+## 2. Retrieve Relevant Project Context
+
+Read the relevant portions of:
+
+- IMPLEMENTATION_PLAN.md
+- docs/TECHNICAL_DEBT.md
+- docs/LEGACY_ROADMAP_RECONCILIATION.md
+- docs/brain/pages/Project State.md
+- docs/brain/pages/Tasks.md
+- docs/brain/pages/Decisions.md
+- docs/brain/pages/Skills_Auto_Use_Guide.md
+- .github/workflows/ci.yml
+
+Automatically discover and utilize relevant installed skills, MCP servers, plugins, connectors, and development tools.
+
+Prefer existing capabilities for:
+
+- Systematic debugging.
+- Test-driven development.
+- Security review.
+- Dependency management.
+- GitHub Actions verification.
+- Verification before completion.
+
+Do not install unnecessary dependencies or skills.
+
+Preserve the approved architecture and existing regression tests.
+
+## 3. Preserve Previously Corrected Behavior
+
+The following implementation directions have been independently reviewed and must be retained:
+
+- Removal of browser-side GEMINI_API_KEY injection.
+- Removal of GoogleGenAI SDK from browser execution paths.
+- Strict Google endpoint validation.
+- Stored credential ownership checks.
+- Rejection of ambiguous key + keyId payloads.
+- Authenticated AI helper endpoints.
+- Guest restrictions.
+- Disabled implicit shared-key fallback.
+- VALID / INVALID / UNVERIFIED key validation semantics.
+- Removal of fabricated video output and progress.
+- Default prevention of non-idempotent request retries.
+- Separation of public and private server build outputs.
+- Mandatory build artifact verification.
+- GitHub Actions CI infrastructure.
+
+Do not revert these improvements to restore historical compatibility.
+
+## 4. FINAL-01 — Fix Reproducible Dependency Installation
+
+Priority: Blocking
+
+The first hosted GitHub Actions run failed with npm EUSAGE:
+
+npm ci can only install packages when package.json and package-lock.json are in sync.
+
+Confirmed discrepancies include:
+
+- Missing @types/katex.
+- Incompatible katex versions.
+- Missing rehype-katex.
+- Missing remark-math.
+- Incompatible commander versions.
+- Missing transitive math and HTML parsing dependencies.
+
+### Required corrections
+
+1. Inspect package.json and package-lock.json.
+2. Determine the intended dependency versions.
+3. Reconcile the lockfile using Node.js 22 and compatible npm tooling.
+4. Preserve intended dependency versions wherever possible.
+5. Avoid unrelated dependency upgrades.
+6. Verify a genuinely clean dependency installation.
+
+Recommended commands:
+
+npm install --package-lock-only
+npm ci
+npm run verify:ci
+
+Do not replace npm ci with npm install in GitHub Actions.
+
+Do not use --force or --legacy-peer-deps merely to conceal dependency resolution problems.
+
+If dependency conflicts exist, identify and resolve their actual cause.
+
+Ensure package-lock.json is included in the final repository change inventory.
+
+### Acceptance criteria
+
+- package.json and package-lock.json are synchronized.
+- npm ci succeeds in a clean environment.
+- No dependency is available solely because it existed in the previous node_modules directory.
+- Typecheck, tests, and build succeed after the clean installation.
+- The corrected lockfile can reproduce the build on GitHub Actions.
+
+## 5. FINAL-02 — Prevent Incorrect Provider Routing
+
+Priority: High
+
+Affected source:
+
+- src/server/services/llmService.ts
+- src/server/controllers/ChatController.ts
+- src/server/services/agentIntegration/planning/PlanExecutionService.ts
+- src/server/utils/agentErrorFormatter.ts
+- src/client/utils/agentErrorDiagnostics.ts
+- Relevant provider configurations and tests.
+
+### Independent findings
+
+LLMService.getClient currently recognizes OpenAI and OpenRouter explicitly.
+
+Other provider identifiers may fall through to the GoogleGenAI path.
+
+The newly introduced Google endpoint guard may therefore reject legitimate non-Google provider configurations instead of correctly routing them.
+
+Observed user-facing defect:
+
+Selected model:
+
+nvidia/nemotron-3-nano-30b-a3b
+
+Selected provider:
+
+NVIDIA NIM
+
+Displayed error:
+
+Google AI rejected the request due to an invalid or unconfigured API key.
+
+Suggested action:
+
+Verify your Gemini API key.
+
+The screenshot proves incorrect provider-specific guidance.
+
+It does not independently establish the actual upstream destination or the original provider error.
+
+### Immediate correction scope
+
+Implement the minimum safe containment necessary:
+
+- Explicitly distinguish supported provider identifiers.
+- Never silently treat an unknown or unsupported provider as Google.
+- Never infer a provider from an arbitrary URL substring.
+- Never send a non-Google credential to Google through an accidental fallback.
+- Preserve existing verified Google, OpenAI, and OpenRouter execution paths.
+- Preserve existing supported non-Google paths where they are already safe.
+- Return a structured UNSUPPORTED_PROVIDER error when no compatible execution path exists.
+- Ensure unsupported providers are rejected before SDK initialization or upstream requests.
+- Do not present unsupported provider operations as functioning capabilities.
+- Remove unconditional Google-specific error guidance from generic provider errors.
+
+For NVIDIA and other providers whose full server-side support remains incomplete, document the exact supported and unsupported operations.
+
+Do not attempt to implement the complete Unified Model Gateway during this checkpoint.
+
+Full provider adapters, normalized routing and model capability management belong to P02-A.
+
+### Regression tests
+
+Cover:
+
+- Explicit Google provider.
+- Explicit OpenAI provider.
+- Explicit OpenRouter provider.
+- Unknown provider.
+- NVIDIA provider without a supported server adapter.
+- Other OpenAI-compatible providers without a supported server adapter.
+- No accidental Google SDK initialization for unsupported providers.
+- No upstream calls after unsupported-provider rejection.
+- No Google-specific error advice for an unrelated provider.
+- Invalid request parameters are not automatically classified as invalid API keys.
+
+Use mocked upstream providers.
+
+Do not make live paid API requests.
+
+## 6. FINAL-03 — Deterministic Fail-Closed JWT Configuration
+
+Priority: High
+
+Affected source:
+
+- src/server/lib/jwtConfig.ts
+- src/server/controllers/utils.ts
+- src/server/controllers/AuthController.ts
+- Relevant authentication middleware and tests.
+
+### Independent finding
+
+The current legacy controller JWT configuration uses:
+
+crypto.randomBytes(32)
+
+when production JWT_SECRET is missing or invalid.
+
+Although this prevents verification using a known hardcoded fallback, it creates a different signing secret across process starts or server instances.
+
+This can cause inconsistent authentication behavior, invalid sessions, and misleading login success.
+
+### Required corrections
+
+- Do not generate temporary random JWT signing secrets during normal production startup.
+- Require explicitly configured, valid signing configuration.
+- Reject authentication-dependent operations when JWT configuration is unavailable or insecure.
+- Use a consistent signing and verification configuration.
+- Avoid issuing tokens that other application instances cannot verify.
+- Preserve valid existing sessions when a valid unchanged secret is configured.
+- Clearly distinguish configuration failure from invalid credentials.
+- Ensure missing production authentication configuration produces an explicit readiness failure or controlled service-unavailable response.
+- Keep test-only secrets explicitly scoped to tests.
+- Never use a known insecure fallback outside isolated test execution.
+- Never print JWT secret values.
+
+Do not perform a complete authentication architecture rewrite.
+
+Supabase Auth migration, comprehensive RBAC, OAuth redesign, and session lifecycle architecture remain outside this checkpoint.
+
+### Shared credential authorization compatibility
+
+The new helper controller restricts shared application key usage to ADMIN callers.
+
+However, existing login tokens may contain id and email without a role claim.
+
+Do not assume missing role claims mean the current authenticated user is an administrator.
+
+Either:
+
+- Resolve authorization through an appropriate trusted source; or
+- Keep shared application credential usage explicitly unavailable until authoritative role resolution is implemented.
+
+Do not enable shared-key usage merely by trusting client-provided role values.
+
+### Regression tests
+
+Cover:
+
+- Missing production JWT configuration.
+- Weak production JWT configuration.
+- No random production secret fallback.
+- Stable signing/verification with valid configuration.
+- Consistent behavior across separate service instances.
+- Invalid and expired tokens.
+- Guest restrictions.
+- Configuration failure distinguished from credential rejection.
+- Shared-key authorization with missing role claims.
+
+## 7. FINAL-04 — Strict Credential Decryption
+
+Priority: High
+
+Affected source:
+
+- src/server/lib/encryption.ts
+- src/server/controllers/KeyAndAiHelperController.ts
+- Relevant credential resolution tests.
+
+### Independent finding
+
+The legacy decryptKey() implementation returns the original encrypted value when decryption fails.
+
+The new helper controller may interpret this non-empty value as a successfully decrypted API key.
+
+Therefore, its decrypt_error branch does not reliably represent actual decryption failures.
+
+### Required corrections
+
+Introduce a strict credential decryption path for the affected secure endpoints.
+
+Requirements:
+
+- Successfully decrypted credentials must be distinguished from failures.
+- Invalid ciphertext must produce an explicit error.
+- Malformed encrypted records must not be treated as usable API keys.
+- Incorrect encryption configuration must not silently return ciphertext.
+- Do not send encrypted credential records to upstream providers.
+- Do not fall back to shared application credentials after decryption failure.
+- Preserve legitimate historical plaintext credential compatibility only where explicitly justified.
+- Never silently convert corrupted encrypted records into plaintext records.
+- Never log decrypted credentials or ciphertext contents.
+
+Use the smallest compatible implementation.
+
+Do not perform the full AES-256-GCM migration now.
+
+That migration, credential vault redesign, and comprehensive tenant isolation remain P01-A-04 responsibilities.
+
+### Regression tests
+
+Cover:
+
+- Valid encrypted credential.
+- Malformed encrypted credential.
+- Incorrect decryption key.
+- Corrupted ciphertext.
+- Empty decrypted value.
+- Explicitly supported historical plaintext credential.
+- No provider call on decryption failure.
+- No shared credential fallback after decryption failure.
+
+## 8. FINAL-05 — Real Timeout & Retry Safety
+
+Priority: High
+
+Affected source:
+
+- KeyAndAiHelperController.ts
+- llmService.ts
+- apiClient.ts
+- Relevant timeout and concurrency tests.
+
+### Independent finding
+
+withUpstreamTimeout() currently uses Promise.race().
+
+This can return a timeout response while the actual upstream provider operation continues running.
+
+The per-user concurrency slot may then be released even though the upstream operation has not terminated.
+
+### Required corrections
+
+Where supported by the installed SDK:
+
+- Use actual request cancellation.
+- Propagate AbortSignal or the supported equivalent.
+- Ensure timeout configuration applies to the underlying network operation.
+- Distinguish timeout, user cancellation, and upstream failure.
+- Release concurrency reservations only when safe.
+- Handle client disconnects according to operation semantics.
+- Avoid leaving orphaned provider operations running without tracking.
+
+Where reliable cancellation is not supported:
+
+- Do not claim that the upstream operation was cancelled.
+- Preserve appropriate accounting until the operation terminates.
+- Document the remaining limitation.
+- Apply conservative resource controls.
+
+An HTTP timeout does not necessarily mean the provider stopped processing or charging for a request.
+
+### Retry policy
+
+The current apiClient supports explicit retry with an idempotency key.
+
+An idempotency header alone does not establish server-side deduplication.
+
+Therefore:
+
+- Keep non-idempotent requests non-retryable by default.
+- Do not enable POST retries merely because an arbitrary idempotency key is present.
+- Permit such retries only for operations with verified end-to-end idempotency support.
+- Preserve safe GET retry behavior.
+- Never blindly retry image generation, tool execution, or external side effects.
+
+Do not implement the full durable execution or idempotency architecture during this checkpoint.
+
+### Regression tests
+
+Cover:
+
+- Actual supported cancellation behavior.
+- Upstream timeout.
+- Concurrency reservation lifecycle.
+- Late upstream completion.
+- No duplicate paid or side-effecting request.
+- Safe GET retry.
+- Non-idempotent POST retry rejection.
+- Idempotency key without server-side support does not authorize retry.
+
+Use deterministic mocks.
+
+## 9. FINAL-06 — Complete Build Secret Scanning
+
+Priority: High
+
+Affected source:
+
+- scripts/verify-build-security.mjs
+- package.json
+- .github/workflows/ci.yml
+
+### Independent findings
+
+The scanner does not fully cover ENCRYPTION_MASTER_KEY.
+
+Private server source maps are checked for existence but their contents are not fully included in the secret-value scan.
+
+Local verify:ci does not necessarily exercise the same sentinel verification as hosted CI.
+
+### Required corrections
+
+Extend the scanner to cover relevant configured secret values, including:
+
+- GEMINI_API_KEY
+- JWT_SECRET
+- ENCRYPTION_MASTER_KEY
+- ENCRYPTION_KEY, where historically applicable
+- DATABASE_URL
+- NOTION_PAT
+- E2B_API_KEY
+- GITHUB_CLIENT_SECRET
+- GOOGLE_CLIENT_SECRET
+- CI sentinel values
+- Other explicitly identified server-only credentials
+
+Scan appropriate artifact categories:
+
+- Browser HTML, JavaScript, CSS and other relevant assets.
+- Private Node server bundle.
+- Private server source maps.
+- Vercel serverless entry.
+- Public configuration files.
+
+Keep browser exposure checks separate from private server hardcoded-secret checks.
+
+Do not classify harmless server-side environment variable references as actual credential leakage.
+
+### Reproducible sentinel verification
+
+Create one shared verification approach usable locally and in GitHub Actions.
+
+Requirements:
+
+- A dedicated security verification command must configure synthetic sentinel secrets.
+- The same sentinel values must be available during build and verification.
+- Required sentinel verification must not silently fall back to patterns-only scanning.
+- Missing required build artifacts must fail the check.
+- Missing required sentinel configuration must fail the CI security check.
+- Existing actual credential values must never be printed.
+- Report only secret identifiers, artifact paths, and occurrence counts.
+- Ensure sentinel setup cannot unintentionally activate live provider calls.
+
+Prefer a small cross-platform Node.js verification script over duplicated shell-specific logic.
+
+### Windows compatibility
+
+The project owner may develop on Windows.
+
+Inspect existing build and clean scripts that use rm -rf.
+
+Where necessary, replace shell-specific cleanup with a small dependency-free Node.js script using fs.rmSync.
+
+Preserve Linux CI compatibility.
+
+Do not introduce a new dependency solely to remove directories.
+
+### Regression tests
+
+Verify that the scanner:
+
+- Rejects a missing required artifact.
+- Rejects an intentionally leaked synthetic sentinel.
+- Detects a synthetic secret inside a private server source map.
+- Detects an unexpected public server bundle.
+- Accepts clean artifacts.
+- Does not expose the tested secret in its output.
+
+Use isolated temporary fixtures.
+
+Do not modify production artifacts merely to simulate test failures.
+
+## 10. FINAL-07 — Honest Dependency Audit Reporting
+
+Priority: Medium
+
+Affected source:
+
+.github/workflows/ci.yml
+
+The current dependency audit summary may report zero vulnerabilities if npm audit fails or returns invalid JSON.
+
+This is misleading.
+
+### Required corrections
+
+Distinguish:
+
+- AUDIT_COMPLETED
+- AUDIT_FOUND_VULNERABILITIES
+- AUDIT_UNAVAILABLE
+- AUDIT_FAILED
+
+Requirements:
+
+- Validate the expected npm audit JSON schema.
+- Distinguish vulnerability-related nonzero exit codes from tool/service failures.
+- Never replace missing audit metadata with zero vulnerabilities.
+- Preserve informational reporting for known historical debt during CI bootstrap.
+- Document why dependency audit is currently non-blocking.
+- Report new findings and existing baseline separately where reliable.
+- Avoid exposing sensitive registry configuration in logs.
+
+Reported historical baseline:
+
+- Critical: 3
+- High: 12
+- Moderate: 12
+- Low: 2
+- Total: 29
+
+Treat these as historical reported counts, not verified current counts.
+
+After lockfile reconciliation, collect a fresh dependency vulnerability assessment.
+
+Identify:
+
+- Affected package.
+- Direct or transitive dependency.
+- Runtime or development dependency.
+- Applicable vulnerability.
+- Whether the affected functionality is reachable.
+- Available compatible fix.
+- Assigned remediation task.
+
+Do not run npm audit fix --force.
+
+Do not perform broad dependency upgrades.
+
+Do not claim that a successful CI run establishes the absence of dependency vulnerabilities.
+
+If a newly introduced critical runtime vulnerability directly affects the current security correction, resolve it safely or explicitly block acceptance.
+
+Other historical debt remains tracked under TD-07 and the approved remediation roadmap.
+
+## 11. FINAL-08 — Strengthen CI Reproducibility
+
+Preserve the existing workflow:
+
+.github/workflows/ci.yml
+
+Keep the current triggers:
+
+- Push to main.
+- Pull request targeting main.
+- workflow_dispatch.
+
+Keep minimal permissions and isolated synthetic credentials.
+
+### Required improvements
+
+- Preserve npm ci.
+- Keep Node.js 22 LTS unless compatibility evidence requires a change.
+- Document the canonical supported Node.js and npm versions.
+- Ensure local and hosted CI execute equivalent verification commands.
+- Print the exact checked-out commit SHA.
+- Report actual test counts.
+- Report skipped and blocked tests explicitly.
+- Require the sentinel build and artifact checks.
+- Keep database-dependent tests separate.
+- Do not expose production credentials.
+- Do not run production migrations.
+- Do not deploy from CI.
+- Avoid unsafe direct interpolation of untrusted workflow context into shell scripts.
+- Ensure CI summaries cannot report success for unexecuted checks.
+
+Preserve the original historical regression suite:
+
+src/server/tests/agentActivityPersistence.test.ts
+
+Do not rewrite or weaken its 18 historical acceptance requirements.
+
+Live PostgreSQL, RLS, and E2B verification remain blocked until their dedicated prerequisites are implemented.
+
+### GitHub Actions acceptance
+
+If authorized Git access is unavailable:
+
+- Complete local verification.
+- Prepare the corrected repository files.
+- Report hosted CI as PENDING PUSH.
+- Do not fabricate a successful GitHub Actions run.
+
+Once the owner pushes the corrected commit, ChatGPT will verify the actual hosted run and its checkout provenance.
+
+## 12. FINAL-09 — Reconcile Adaptive Token Budget Management
+
+This is a documentation and planning amendment only.
+
+Do not implement the full Adaptive Token Budget Manager during P01-A-01.
+
+The project owner has requested this capability and ChatGPT has already recorded it in Notion Brain.
+
+Canonical Notion task:
+
+https://app.notion.com/p/437fb68a907081af990bfc7d50308f96
+
+Canonical roadmap:
+
+https://app.notion.com/p/437fb68a9070818b8840c202cbc927d2
+
+### Observed problem
+
+The user sent a simple greeting through an OpenRouter model.
+
+The provider returned HTTP 402:
+
+Requested maximum output: 65,536 tokens.
+
+Reported affordable maximum at that moment: 10,665 tokens.
+
+This is observed provider-reported affordability, not a verified permanent context limit or free-tier output limit.
+
+### Required Master Plan amendment
+
+Add Adaptive Token Budget Management under P02-A.
+
+Integrate it into the existing Model Gateway architecture.
+
+Do not create a separate milestone.
+
+#### 12.1 Model Capability Registry
+
+Maintain normalized model/provider metadata:
+
+- Provider identifier.
+- Model identifier.
+- Effective context window.
+- Maximum input tokens, where known.
+- Maximum completion/output tokens.
+- Supported reasoning parameters.
+- Supported generation parameters.
+- Tool and structured-output capabilities.
+- Pricing metadata.
+- Relevant quota information where available.
+- Metadata source.
+- Verification timestamp.
+- Conservative fallback policy when metadata is unknown.
+
+Do not hardcode one universal token limit.
+
+Do not assume every route exposing the same model has identical capabilities.
+
+#### 12.2 Full Request Token Estimation
+
+Account for:
+
+- System instructions.
+- Conversation history.
+- Current user request.
+- Memory.
+- Retrieved documents.
+- Tool definitions.
+- Tool results.
+- Attachments.
+- Multimodal overhead.
+- Provider-specific serialization overhead.
+- Reasoning budget where applicable.
+
+Prefer provider-native token counting or a matching tokenizer where supported.
+
+Clearly distinguish estimates from exact provider-reported usage.
+
+#### 12.3 Adaptive Output Budget
+
+Before each model invocation, calculate an effective output budget constrained by:
+
+- Task requirements.
+- User-selected limit.
+- Application policy.
+- Model output limit.
+- Provider-specific constraints.
+- Remaining context capacity.
+- Safety margin.
+- Known affordable credit/token budget.
+- Remaining execution-wide resource budget.
+
+Conceptual policy:
+
+effectiveOutputBudget = minimum(
+    taskRequestedOutput,
+    userConfiguredCap,
+    applicationPolicyCap,
+    modelOutputLimit,
+    remainingContextCapacity,
+    knownAffordableOutputBudget,
+    remainingExecutionBudget
+)
+
+Only include a constraint when it is known and applicable.
+
+Unknown affordability must not be represented as zero or invented unlimited credits.
+
+Handle model-specific reasoning and output accounting correctly.
+
+Translate the normalized budget into supported provider-specific fields.
+
+Examples:
+
+- max_tokens
+- max_completion_tokens
+- maxOutputTokens
+
+Do not send unsupported parameters.
+
+#### 12.4 Adaptive Presets
+
+Plan support for:
+
+- Auto: default task-aware budget.
+- Economy.
+- Balanced.
+- Coding.
+- Deep Research.
+- Maximum within available constraints.
+- Custom user cap.
+
+These are configurable policies, not universal hardcoded limits.
+
+A greeting must not automatically request 65,536 output tokens.
+
+Recalculate budgets whenever:
+
+- The model changes.
+- The provider changes.
+- The task stage changes.
+- Context grows.
+- A tool returns additional data.
+- An eligible fallback occurs.
+- The remaining budget changes.
+
+#### 12.5 Credit and Quota-Aware Recovery
+
+Normalize:
+
+- HTTP 402 insufficient credits or affordability.
+- HTTP 429 rate limits.
+- Context overflow.
+- Completion limit violations.
+- Unsupported generation parameters.
+
+A definitive pre-execution affordability rejection may permit one bounded recalculation and retry.
+
+Do not blindly retry ambiguous or partially executed operations.
+
+Never:
+
+- Automatically upgrade to a paid provider.
+- Switch to another user's credential.
+- Invent quota information.
+- Ignore privacy policy.
+- Circumvent provider restrictions.
+- Treat truncated output as successful task completion.
+
+#### 12.6 Milestone Ownership
+
+P02-A:
+
+- Capability registry.
+- Token estimator.
+- Adaptive budget policy.
+- Provider parameter mapping.
+- Credit/quota-aware routing.
+
+P02-C:
+
+- Actual token usage.
+- Effective versus requested output budget.
+- Finish reason normalization.
+- Truncation handling.
+- Streaming usage metadata.
+
+P05:
+
+- Advanced context compression.
+- Context-aware memory and RAG selection.
+- Long-running execution context management.
+
+P08:
+
+- Token efficiency evaluations.
+- Cost and reliability metrics.
+
+#### 12.7 Required Future Acceptance Tests
+
+Document future regression cases covering:
+
+- Small greeting on a large-context model.
+- Models with different output limits.
+- Unknown model metadata.
+- Nearly exhausted context.
+- HTTP 402 affordability rejection.
+- Exhausted credits.
+- Free-model pricing.
+- HTTP 429.
+- Reasoning token accounting.
+- Unsupported token parameters.
+- Multi-step agent execution budgets.
+- Concurrent request reservations.
+- User-configured limits.
+- Model switching.
+- Output truncation.
+
+## 13. FINAL-10 — Reconcile Provider Reliability & Incremental Refactoring
+
+This is a documentation and planning amendment.
+
+The user has reported recurring application defects and requested a systematic reliability-oriented refactor.
+
+ChatGPT has already recorded this requirement in Notion:
+
+P01 engineering foundation:
+
+https://app.notion.com/p/437fb68a907081f08891cda9b976f4e7
+
+P02–P03:
+
+https://app.notion.com/p/437fb68a907081af990bfc7d50308f96
+
+### Architectural objective
+
+Evolve DevGenie from a historically Gemini-centric application into a genuinely provider-agnostic personal AI agent.
+
+Do not perform a big-bang rewrite.
+
+Preserve useful existing implementation and migrate incrementally.
+
+### 13.1 P01-B — Runtime Reliability
+
+Expand acceptance requirements for:
+
+- Deterministic session persistence.
+- Explicit execution states.
+- Accurate cancellation outcomes.
+- Recovery after interruption.
+- Consistent error outcomes.
+- Prevention of lost or duplicated records.
+- Independent restoration of messages, activities and execution results.
+
+### 13.2 P01-C-02 — Unified API Transport
+
+Plan:
+
+- Centralized authenticated API transport.
+- Consistent typed error envelopes.
+- Common request configuration.
+- Explicit timeout policies.
+- Safe retry policies.
+- Unified SSE decoding foundation.
+- Removal of duplicate client request implementations where practical.
+- Compatibility adapters for existing features.
+
+Avoid full frontend redesign.
+
+### 13.3 P01-C-03 — Canonical Frontend State
+
+Plan:
+
+- Single source of truth for provider/model selection.
+- Atomic provider, model and credential configuration.
+- Consistent session identity.
+- Runtime configuration validation.
+- Protection against stale asynchronous state updates.
+- Prevention of cross-session state contamination.
+- Separation of UI, server and streaming state.
+- Explicit loading, empty, error, cancelled and completed states.
+
+Do not duplicate authoritative model settings across unrelated components.
+
+### 13.4 P02-A — Unified Model Gateway
+
+Extend the existing gateway specification with:
+
+- Provider registry.
+- Model capability registry.
+- Credential resolver.
+- Adaptive token budget manager.
+- Explicit routing policy.
+- Provider adapters.
+- Error normalization.
+- Retry and fallback policy.
+- Usage and cost accounting.
+
+Every applicable model invocation must pass through a consistent policy boundary.
+
+Cover:
+
+- Chat.
+- Planning.
+- Classification.
+- Coding.
+- Tool loops.
+- Reflection.
+- AI helper operations.
+- Research.
+
+Use a validated per-invocation execution context containing:
+
+- Requested provider and model.
+- Effective provider and model.
+- Task stage.
+- Caller identity.
+- Credential reference.
+- Capability requirements.
+- Token budget.
+- Privacy and resource policy.
+
+Never silently route unsupported providers to Gemini.
+
+Never silently substitute credentials.
+
+Never disclose raw credentials in execution metadata.
+
+Internal model routing may differ from the selected model only under explicit, authorized and observable policy.
+
+### 13.5 P02-A/C — Unified Error Contract
+
+Define a normalized error contract shared across backend, streaming and frontend.
+
+Suggested fields:
+
+- code
+- origin
+- stage
+- provider
+- requestedModel
+- effectiveModel
+- upstreamStatus
+- safeMessage
+- retryable
+- retryAfter
+- traceId
+
+Support distinct error categories:
+
+- APP_AUTH_REQUIRED
+- APP_SESSION_EXPIRED
+- PROVIDER_CREDENTIAL_INVALID
+- PROVIDER_PERMISSION_DENIED
+- INVALID_REQUEST
+- UNSUPPORTED_PROVIDER
+- UNSUPPORTED_CAPABILITY
+- MODEL_NOT_FOUND
+- INSUFFICIENT_CREDITS
+- QUOTA_EXCEEDED
+- RATE_LIMITED
+- CONTEXT_OVERFLOW
+- OUTPUT_LIMIT_EXCEEDED
+- UPSTREAM_TIMEOUT
+- PROVIDER_UNAVAILABLE
+- STREAM_INTERRUPTED
+- TOOL_EXECUTION_FAILED
+- CANCELLED
+- PARTIAL_OUTPUT
+- UNKNOWN_ERROR
+
+These names are planning examples.
+
+Reuse or extend existing contracts when appropriate.
+
+Requirements:
+
+- HTTP 400 must not automatically mean invalid API key.
+- Application authentication failures must be distinguished from provider authentication failures.
+- HTTP 402 must not become a generic execution failure.
+- HTTP 429 rate limits and quota exhaustion must be distinguished where evidence permits.
+- Unknown errors remain unknown.
+- Provider-specific guidance must reflect the actual failing provider.
+- Do not fabricate retries, fallback attempts, progress, capabilities, or successful results.
+- Raw upstream errors must be sanitized before user-facing display.
+- Frontend must not independently reinterpret already normalized backend errors into contradictory diagnoses.
+
+### 13.6 P02-D — Provider Contract & Reliability Testing
+
+Plan a reusable provider contract test suite.
+
+Each supported adapter must pass applicable tests for:
+
+- Authentication.
+- Correct destination.
+- Model selection.
+- Request serialization.
+- Generation parameter mapping.
+- Text generation.
+- Streaming.
+- Usage reporting.
+- Tool calls where supported.
+- Structured output where supported.
+- Error normalization.
+- Timeout.
+- Cancellation.
+- Rate limits.
+- Context limits.
+- Unsupported capability handling.
+
+Use mocked providers in required CI.
+
+Live provider smoke tests must be optional, controlled and owner-authorized.
+
+Do not claim complete provider support based only on successful API key validation.
+
+### 13.7 P03 — User-Facing Diagnostics
+
+Plan:
+
+- Clear requested/effective provider display.
+- Actionable error explanations.
+- Safe request trace identifiers.
+- Token budget and actual usage display.
+- Relevant retry actions.
+- Explicit unavailable capability notices.
+- Consistent loading and execution states.
+- Diagnostic details in the Task Inspector.
+
+Do not expose raw secrets, user-private data, or hidden reasoning.
+
+### 13.8 P08 — Reliability Evaluation
+
+Plan measurement of:
+
+- Successful task completion rate.
+- Provider routing correctness.
+- Error classification accuracy.
+- Regression recurrence.
+- Recovery success.
+- Duplicate execution frequency.
+- Token efficiency.
+- Latency.
+- Resource consumption.
+
+### 13.9 Cross-Cutting Engineering Principles
+
+Add explicit engineering requirements:
+
+- Incremental refactoring.
+- Single source of truth.
+- Clear module responsibilities.
+- Strong TypeScript contracts.
+- Runtime validation at external boundaries.
+- Provider-agnostic architecture.
+- Testable dependency injection.
+- Regression-driven bug fixes.
+- Deterministic verification.
+- Fail-closed security.
+- Observable and truthful execution.
+- Backward compatibility where safe.
+- Feature flags and rollback where justified.
+
+Every reproducible defect should result in an appropriate regression test.
+
+A passing build is not sufficient evidence that a user-facing defect has been resolved.
+
+Avoid large speculative abstractions.
+
+Introduce abstractions only when they remove actual duplication, establish necessary boundaries, or improve verified reliability.
+
+## 14. Update Canonical Documentation
+
+Amend existing files:
+
+- IMPLEMENTATION_PLAN.md
+- docs/TECHNICAL_DEBT.md
+- docs/brain/pages/Project State.md
+- docs/brain/pages/Tasks.md
+- docs/brain/pages/Decisions.md
+- docs/brain/pages/P00_Notion_Reconciliation_Proposal.md
+
+Preserve:
+
+- Existing 26-section Master Plan structure.
+- Approved ADR-P00-001 through ADR-P00-009.
+- P00–P12 roadmap.
+- Existing 56 legacy reconciliation entries.
+- Historical implementation evidence.
+- All deferred capabilities.
+- Research and experiment backlogs.
+- Existing security debt.
+- Previously approved architectural invariants.
+
+Record:
+
+- CI run 49836867993 failed during npm ci.
+- Independently verified lockfile discrepancies.
+- FINAL-01 through FINAL-08 corrections and actual evidence.
+- Adaptive Token Budget Management backlog.
+- Provider Reliability and Incremental Refactoring backlog.
+- Exact milestone ownership.
+- Hosted CI acceptance still pending until verified.
+- P01-A-01 remains pending independent acceptance.
+
+Do not create a duplicate Master Implementation Plan.
+
+Do not classify backlog requirements as implemented.
+
+Do not perform Notion writes.
+
+ChatGPT has already recorded the new requirements in canonical Notion Brain.
+
+This task synchronizes those requirements into the Git-tracked Master Plan and local Brain mirror.
+
+If a Notion connector is unavailable, the detailed requirements in Sections 12 and 13 of this prompt are sufficient to perform the planning amendment.
+
+## 15. Verification Requirements
+
+Execute verification using a clean dependency installation.
+
+Required commands or their equivalent:
+
+node --version
+npm --version
+npm ci
+npm run typecheck
+npm run test:unit
+npm run test:security
+npm run build
+npm run test:build-security
+npm run verify:bundle
+npm run verify:ci
+
+Ensure the actual verification sequence includes synthetic sentinel configuration.
+
+Additionally verify:
+
+- Updated regression tests.
+- Strict JWT configuration behavior.
+- Unsupported provider containment.
+- Strict credential decryption.
+- Upstream timeout/cancellation behavior.
+- Non-idempotent retry restrictions.
+- Server source-map scanning.
+- Missing-artifact failure behavior.
+- Dependency audit failure reporting.
+- Workflow syntax.
+- Windows-compatible scripts where applicable.
+
+Record:
+
+- Exact commands.
+- Exit codes.
+- Test counts.
+- Failed tests.
+- Skipped checks.
+- Blocked integration requirements.
+- Build artifacts.
+- Redacted secret scan results.
+- Current dependency vulnerability assessment.
+- Bundle sizes.
+
+Never fabricate results.
+
+Do not run tests against a production database.
+
+Do not invoke paid providers.
+
+Do not use production credentials.
+
+## 16. Scope Restrictions
+
+Authorized:
+
+- FINAL-01 through FINAL-08 implementation corrections.
+- Focused regression test improvements.
+- Lockfile reconciliation.
+- CI corrections.
+- Build verification corrections.
+- Minimal safe provider-routing containment.
+- Strict credential decryption for affected endpoints.
+- Canonical planning amendments from Sections 12 and 13.
+- Local Brain documentation updates.
+- Safe local verification.
+
+Not authorized:
+
+- P01-A-02 sandbox implementation.
+- Complete P01-A-03 authentication/SSRF architecture.
+- Complete P01-A-04 credential vault or RLS migration.
+- Full AES-256-GCM migration.
+- Full frontend rewrite.
+- Unified Model Gateway implementation.
+- Adaptive Token Budget Manager implementation.
+- Advanced context compression.
+- Durable job infrastructure.
+- Full provider adapter migration.
+- Production database migrations.
+- Broad dependency upgrades.
+- Notion mutations.
+- Production deployment.
+- Credential rotation.
+- GitHub push without separate authorization.
+
+If a correction requires later-stage infrastructure, implement safe containment and document the exact remaining prerequisite.
+
+Do not preserve unsafe behavior to avoid temporary feature restrictions.
+
+## 17. Commit Preparation
+
+If Git metadata is available, prepare isolated coherent commits.
+
+Suggested messages:
+
+fix(deps): synchronize npm lockfile for reproducible CI
+
+fix(security): close remaining P01-A-01 acceptance findings
+
+ci: strengthen sentinel verification and dependency audit reporting
+
+docs: reconcile adaptive token budgets and provider reliability roadmap
+
+Combine commits if necessary to preserve atomic build compatibility.
+
+Ensure:
+
+- package-lock.json is included.
+- All required CI files are included.
+- Official regression tests are tracked.
+- No unrelated source changes are staged.
+- No secrets are staged.
+- No unnecessary generated artifacts are staged.
+- Existing repository history is preserved.
+
+Never force-push.
+
+If Git metadata is unavailable, provide a precise file inventory and suggested commit grouping.
+
+Explicitly flag any package-lock.json export or synchronization limitation.
+
+## 18. Final Acceptance Criteria
+
+The checkpoint may be submitted for independent acceptance only when:
+
+- Clean npm ci succeeds.
+- Lockfile changes are preserved.
+- Typecheck passes.
+- Required regression tests pass.
+- Unsupported providers cannot accidentally route to Google.
+- Production JWT configuration no longer generates ephemeral fallback secrets.
+- Credential decryption failures fail closed.
+- Timeout and concurrency behavior is accurately enforced or explicitly limited.
+- Non-idempotent retry policy is safe.
+- Required sentinel verification is reproducible.
+- Private server source maps are scanned for embedded secrets.
+- Dependency audit cannot falsely report zero vulnerabilities after failure.
+- Public/server build separation remains intact.
+- Historical regression tests remain preserved.
+- Adaptive Token Budget Management is included in P02-A planning.
+- Provider Reliability is integrated into P01-B/C, P02-A/C/D, P03 and P08.
+- All remaining limitations are explicitly documented.
+
+Independent hosted CI verification is still required after the owner pushes the corrected revision.
+
+Do not mark the milestone accepted yourself.
+
+## 19. Final Report
+
+Return a concise evidence-based report containing:
+
+1. Current repository and workspace provenance.
+2. Exact cause of the previous GitHub Actions failure.
+3. package-lock.json reconciliation details.
+4. FINAL-01 through FINAL-08 correction status.
+5. Remaining implementation limitations.
+6. Authentication and credential resolution results.
+7. Provider-routing containment results.
+8. Timeout and retry behavior.
+9. Secret scan improvements.
+10. Current dependency vulnerability assessment.
+11. Actual test counts.
+12. Clean npm ci result.
+13. Typecheck and build results.
+14. Local CI verification result.
+15. Hosted CI execution status.
+16. Browser bundle measurements.
+17. Historical 18-case regression baseline status.
+18. Adaptive Token Budget planning amendments.
+19. Provider Reliability planning amendments.
+20. Modified files.
+21. Local Brain updates.
+22. Commit candidates or exported snapshot inventory.
+23. Remaining operational requirements.
+
+Use:
+
+PASS / FAIL / SKIPPED / BLOCKED / NOT EXECUTED
+
+Conclude with exactly one status:
+
+- P01-A-01 FINAL ACCEPTANCE FIX COMPLETE — HOSTED CI VERIFICATION PENDING
+- P01-A-01 FINAL ACCEPTANCE FIX PARTIAL — SPECIFIC BLOCKERS REMAIN
+- P01-A-01 FINAL ACCEPTANCE BLOCKED — SECURITY OR REPRODUCIBILITY FAILURE
+
+Stop at the independent acceptance gate.
+
+Do not begin P01-A-02 until ChatGPT independently reviews the corrected source, verifies hosted GitHub Actions evidence, and the user authorizes continuation.

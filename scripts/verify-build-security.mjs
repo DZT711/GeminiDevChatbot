@@ -1,12 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-
-const ROOT_DIR = process.cwd();
-const DIST_DIR = path.join(ROOT_DIR, 'dist');
-const SERVER_BUILD_DIR = path.join(ROOT_DIR, 'server-build');
-const SERVER_BUNDLE = path.join(SERVER_BUILD_DIR, 'server.cjs');
-const SERVER_MAP = path.join(SERVER_BUILD_DIR, 'server.cjs.map');
-const API_INDEX = path.join(ROOT_DIR, 'api', 'index.js');
+import { pathToFileURL } from 'node:url';
 
 function walkFiles(dir) {
   const results = [];
@@ -39,27 +33,34 @@ function countRegexMatches(haystack, regex) {
   return matches ? matches.length : 0;
 }
 
-function collectSensitiveEnvValues() {
+export const MONITORED_SECRET_ENV_KEYS = [
+  'GEMINI_API_KEY',
+  'JWT_SECRET',
+  'ENCRYPTION_MASTER_KEY',
+  'ENCRYPTION_KEY',
+  'SESSION_SECRET',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'OPENROUTER_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'DATABASE_URL',
+  'NOTION_PAT',
+  'E2B_API_KEY',
+  'GITHUB_TOKEN',
+  'GITHUB_CLIENT_SECRET',
+  'GOOGLE_CLIENT_SECRET',
+];
+
+export function collectSensitiveEnvValues(env = process.env) {
   const candidates = [];
-  const sentinel = process.env.CI_SENTINEL_SECRET;
+  const sentinel = env.CI_SENTINEL_SECRET;
   if (typeof sentinel === 'string' && sentinel.trim().length >= 8) {
     candidates.push({ id: 'CI_SENTINEL_SECRET', value: sentinel.trim() });
   }
 
-  const envKeysToCheck = [
-    'GEMINI_API_KEY',
-    'JWT_SECRET',
-    'ENCRYPTION_KEY',
-    'DATABASE_URL',
-    'NOTION_PAT',
-    'E2B_API_KEY',
-    'GITHUB_CLIENT_SECRET',
-    'GOOGLE_CLIENT_SECRET',
-  ];
-
   const placeholderPrefixes = ['your_', 'dummy', 'example', 'changeme', 'test_only', 'placeholder'];
-  for (const keyName of envKeysToCheck) {
-    const raw = process.env[keyName];
+  for (const keyName of MONITORED_SECRET_ENV_KEYS) {
+    const raw = env[keyName];
     if (typeof raw !== 'string') continue;
     const val = raw.trim();
     if (val.length < 12) continue;
@@ -71,145 +72,214 @@ function collectSensitiveEnvValues() {
   return candidates;
 }
 
-const findings = [];
+export function runBuildSecurityScan(options = {}) {
+  const rootDir = path.resolve(options.rootDir || process.cwd());
+  const env = options.env || process.env;
+  const requireSentinels = Boolean(options.requireSentinels || env.CI_REQUIRE_SENTINELS === 'true');
+  const distDir = path.join(rootDir, 'dist');
+  const serverBuildDir = path.join(rootDir, 'server-build');
+  const serverBundle = path.join(serverBuildDir, 'server.cjs');
+  const serverMap = path.join(serverBuildDir, 'server.cjs.map');
+  const apiIndex = path.join(rootDir, 'api', 'index.js');
 
-function recordFinding(category, identifier, filePath, count = 1) {
-  findings.push({
-    category,
-    identifier,
-    path: path.relative(ROOT_DIR, filePath),
-    count,
-  });
-}
+  const findings = [];
+  const recordFinding = (category, identifier, filePath, count = 1) => {
+    findings.push({
+      category,
+      identifier,
+      path: path.relative(rootDir, filePath) || path.basename(filePath),
+      count,
+    });
+  };
 
-// 1. Mandatory build artifact existence checks (fail closed on missing outputs)
-const requiredPaths = [
-  { p: DIST_DIR, type: 'dir', name: 'dist/' },
-  { p: path.join(DIST_DIR, 'index.html'), type: 'file', name: 'dist/index.html' },
-  { p: path.join(DIST_DIR, 'assets'), type: 'dir', name: 'dist/assets/' },
-  { p: SERVER_BUILD_DIR, type: 'dir', name: 'server-build/' },
-  { p: SERVER_BUNDLE, type: 'file', name: 'server-build/server.cjs' },
-  { p: SERVER_MAP, type: 'file', name: 'server-build/server.cjs.map' },
-  { p: API_INDEX, type: 'file', name: 'api/index.js' },
-];
+  // 1. Mandatory build artifact existence checks (fail closed on missing outputs)
+  const requiredPaths = [
+    { p: distDir, type: 'dir', name: 'dist/' },
+    { p: path.join(distDir, 'index.html'), type: 'file', name: 'dist/index.html' },
+    { p: path.join(distDir, 'assets'), type: 'dir', name: 'dist/assets/' },
+    { p: serverBuildDir, type: 'dir', name: 'server-build/' },
+    { p: serverBundle, type: 'file', name: 'server-build/server.cjs' },
+    { p: serverMap, type: 'file', name: 'server-build/server.cjs.map' },
+    { p: apiIndex, type: 'file', name: 'api/index.js' },
+  ];
 
-for (const req of requiredPaths) {
-  if (!fs.existsSync(req.p)) {
-    console.error(`BUILD SECURITY ERROR: Required build artifact missing: ${req.name}`);
-    process.exit(1);
-  }
-  const stat = fs.statSync(req.p);
-  if (req.type === 'dir' && !stat.isDirectory()) {
-    console.error(`BUILD SECURITY ERROR: Expected directory for ${req.name}`);
-    process.exit(1);
-  }
-  if (req.type === 'file' && (!stat.isFile() || stat.size === 0)) {
-    console.error(`BUILD SECURITY ERROR: Required artifact is empty or not a file: ${req.name}`);
-    process.exit(1);
-  }
-}
-
-// 2. Verify browser-deliverable assets in dist/
-const distFiles = walkFiles(DIST_DIR);
-if (distFiles.length === 0) {
-  console.error('BUILD SECURITY ERROR: dist/ contains zero files.');
-  process.exit(1);
-}
-
-const secretValues = collectSensitiveEnvValues();
-const browserCredentialPatterns = [
-  { id: 'PATTERN:GOOGLE_AI_KEY', regex: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g },
-  { id: 'PATTERN:GOOGLE_AQ_KEY', regex: /(?<![A-Za-z0-9_.-])AQ\.[0-9A-Za-z._-]{16,}/g },
-  { id: 'PATTERN:SK_CREDENTIAL', regex: /(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|live|test)-[0-9A-Za-z_-]{16,}|[0-9A-Za-z]{20,})/g },
-  { id: 'PATTERN:GITHUB_TOKEN', regex: /(?<![A-Za-z0-9_-])gh[pousr]_[0-9A-Za-z]{20,}/g },
-  { id: 'PATTERN:NOTION_TOKEN', regex: /(?<![A-Za-z0-9_-])ntn_[0-9A-Za-z]{20,}/g },
-];
-
-const browserForbiddenIdentifiers = [
-  { id: 'SDK:GoogleGenAI', needle: 'GoogleGenAI' },
-  { id: 'SDK:@google/genai', needle: '@google/genai' },
-  { id: 'ENV_REF:GEMINI_API_KEY', needle: 'GEMINI_API_KEY' },
-  { id: 'ENV_REF:ALLOW_SHARED_SERVER_GEMINI_KEY', needle: 'ALLOW_SHARED_SERVER_GEMINI_KEY' },
-  { id: 'ENV_REF:ENCRYPTION_KEY', needle: 'ENCRYPTION_KEY' },
-  { id: 'ENV_REF:DATABASE_URL', needle: 'DATABASE_URL' },
-];
-
-for (const df of distFiles) {
-  const rel = path.relative(ROOT_DIR, df);
-  const base = path.basename(df);
-
-  if (
-    rel.endsWith('.cjs') ||
-    rel.endsWith('.map') ||
-    /server-build/i.test(rel) ||
-    /Paste_/i.test(base) ||
-    /aistudio/i.test(rel) ||
-    /^\.env/i.test(base)
-  ) {
-    recordFinding('PUBLIC_ARTIFACT_BOUNDARY', `FORBIDDEN_PUBLIC_FILE:${base}`, df, 1);
+  for (const req of requiredPaths) {
+    if (!fs.existsSync(req.p)) {
+      return {
+        ok: false,
+        error: `BUILD SECURITY ERROR: Required build artifact missing: ${req.name}`,
+        findings,
+        distFileCount: 0,
+        checkedIdentifiers: [],
+      };
+    }
+    const stat = fs.statSync(req.p);
+    if (req.type === 'dir' && !stat.isDirectory()) {
+      return {
+        ok: false,
+        error: `BUILD SECURITY ERROR: Expected directory for ${req.name}`,
+        findings,
+        distFileCount: 0,
+        checkedIdentifiers: [],
+      };
+    }
+    if (req.type === 'file' && (!stat.isFile() || stat.size === 0)) {
+      return {
+        ok: false,
+        error: `BUILD SECURITY ERROR: Required artifact is empty or not a file: ${req.name}`,
+        findings,
+        distFileCount: 0,
+        checkedIdentifiers: [],
+      };
+    }
   }
 
-  if (/\.(js|mjs|cjs|css|html|json|svg|txt)$/i.test(df)) {
-    const content = fs.readFileSync(df, 'utf-8');
+  const distFiles = walkFiles(distDir);
+  if (distFiles.length === 0) {
+    return {
+      ok: false,
+      error: 'BUILD SECURITY ERROR: dist/ contains zero files.',
+      findings,
+      distFileCount: 0,
+      checkedIdentifiers: [],
+    };
+  }
 
+  const secretValues = collectSensitiveEnvValues(env);
+  if (requireSentinels && !secretValues.some((s) => s.id === 'CI_SENTINEL_SECRET' || s.id === 'ENV:GEMINI_API_KEY')) {
+    return {
+      ok: false,
+      error: 'BUILD SECURITY ERROR: --require-sentinels enabled, but CI_SENTINEL_SECRET or sentinel GEMINI_API_KEY is missing.',
+      findings,
+      distFileCount: distFiles.length,
+      checkedIdentifiers: secretValues.map((s) => s.id),
+    };
+  }
+
+  const browserCredentialPatterns = [
+    { id: 'PATTERN:GOOGLE_AI_KEY', regex: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g },
+    { id: 'PATTERN:GOOGLE_AQ_KEY', regex: /(?<![A-Za-z0-9_.-])AQ\.[0-9A-Za-z._-]{16,}/g },
+    { id: 'PATTERN:SK_CREDENTIAL', regex: /(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|live|test)-[0-9A-Za-z_-]{16,}|[0-9A-Za-z]{20,})/g },
+    { id: 'PATTERN:GITHUB_TOKEN', regex: /(?<![A-Za-z0-9_-])gh[pousr]_[0-9A-Za-z]{20,}/g },
+    { id: 'PATTERN:NOTION_TOKEN', regex: /(?<![A-Za-z0-9_-])ntn_[0-9A-Za-z]{20,}/g },
+    { id: 'PATTERN:PRIVATE_KEY_PEM', regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
+  ];
+
+  const browserForbiddenIdentifiers = [
+    { id: 'SDK:GoogleGenAI', needle: 'GoogleGenAI' },
+    { id: 'SDK:@google/genai', needle: '@google/genai' },
+    { id: 'ENV_REF:GEMINI_API_KEY', needle: 'GEMINI_API_KEY' },
+    { id: 'ENV_REF:ALLOW_SHARED_SERVER_GEMINI_KEY', needle: 'ALLOW_SHARED_SERVER_GEMINI_KEY' },
+    { id: 'ENV_REF:ENCRYPTION_MASTER_KEY', needle: 'ENCRYPTION_MASTER_KEY' },
+    { id: 'ENV_REF:ENCRYPTION_KEY', needle: 'ENCRYPTION_KEY' },
+    { id: 'ENV_REF:SESSION_SECRET', needle: 'SESSION_SECRET' },
+    { id: 'ENV_REF:SUPABASE_SERVICE_ROLE_KEY', needle: 'SUPABASE_SERVICE_ROLE_KEY' },
+    { id: 'ENV_REF:OPENROUTER_API_KEY', needle: 'OPENROUTER_API_KEY' },
+    { id: 'ENV_REF:OPENAI_API_KEY', needle: 'OPENAI_API_KEY' },
+    { id: 'ENV_REF:DATABASE_URL', needle: 'DATABASE_URL' },
+  ];
+
+  for (const df of distFiles) {
+    const rel = path.relative(rootDir, df);
+    const base = path.basename(df);
+
+    if (
+      rel.endsWith('.cjs') ||
+      rel.endsWith('.map') ||
+      /server-build/i.test(rel) ||
+      /Paste_/i.test(base) ||
+      /aistudio/i.test(rel) ||
+      /^\.env/i.test(base)
+    ) {
+      recordFinding('PUBLIC_ARTIFACT_BOUNDARY', `FORBIDDEN_PUBLIC_FILE:${base}`, df, 1);
+    }
+
+    if (/\.(js|mjs|cjs|css|html|json|svg|txt)$/i.test(df)) {
+      const content = fs.readFileSync(df, 'utf-8');
+
+      for (const { id, value } of secretValues) {
+        const count = countOccurrences(content, value);
+        if (count > 0) {
+          recordFinding('BROWSER_SECRET_LEAK', id, df, count);
+        }
+      }
+
+      for (const { id, needle } of browserForbiddenIdentifiers) {
+        const count = countOccurrences(content, needle);
+        if (count > 0) {
+          recordFinding('BROWSER_PRIVILEGED_MARKER', id, df, count);
+        }
+      }
+
+      for (const { id, regex } of browserCredentialPatterns) {
+        const count = countRegexMatches(content, regex);
+        if (count > 0) {
+          recordFinding('BROWSER_CREDENTIAL_PATTERN', id, df, count);
+        }
+      }
+    }
+  }
+
+  // 3. Scan private Node server, server sourcemap, and Vercel serverless bundles
+  //    for actual leaked secrets (never echo actual values).
+  const serverCredentialPatterns = [
+    { id: 'PATTERN:GOOGLE_AI_KEY', regex: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g },
+    { id: 'PATTERN:GOOGLE_AQ_KEY', regex: /(?<![A-Za-z0-9_.-])AQ\.[0-9A-Za-z._-]{16,}/g },
+    { id: 'PATTERN:GITHUB_TOKEN', regex: /(?<![A-Za-z0-9_-])gh[pousr]_[0-9A-Za-z]{20,}/g },
+    { id: 'PATTERN:NOTION_TOKEN', regex: /(?<![A-Za-z0-9_-])ntn_[0-9A-Za-z]{20,}/g },
+    { id: 'PATTERN:PRIVATE_KEY_PEM', regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g },
+  ];
+
+  for (const serverFile of [serverBundle, serverMap, apiIndex]) {
+    const content = fs.readFileSync(serverFile, 'utf-8');
+    const isMap = serverFile.endsWith('.map');
     for (const { id, value } of secretValues) {
       const count = countOccurrences(content, value);
       if (count > 0) {
-        recordFinding('BROWSER_SECRET_LEAK', id, df, count);
+        recordFinding(isMap ? 'SOURCEMAP_EMBEDDED_SECRET' : 'SERVER_EMBEDDED_SECRET', id, serverFile, count);
       }
     }
-
-    for (const { id, needle } of browserForbiddenIdentifiers) {
-      const count = countOccurrences(content, needle);
-      if (count > 0) {
-        recordFinding('BROWSER_PRIVILEGED_MARKER', id, df, count);
-      }
-    }
-
-    for (const { id, regex } of browserCredentialPatterns) {
+    for (const { id, regex } of serverCredentialPatterns) {
       const count = countRegexMatches(content, regex);
       if (count > 0) {
-        recordFinding('BROWSER_CREDENTIAL_PATTERN', id, df, count);
+        recordFinding(isMap ? 'SOURCEMAP_CREDENTIAL_PATTERN' : 'SERVER_CREDENTIAL_PATTERN', id, serverFile, count);
       }
     }
   }
+
+  return {
+    ok: findings.length === 0,
+    error: findings.length > 0 ? 'BUILD SECURITY SCAN FAILED. Redacted findings (no secret values printed):' : undefined,
+    findings,
+    distFileCount: distFiles.length,
+    checkedIdentifiers: secretValues.map((s) => s.id),
+  };
 }
 
-// 3. Scan private Node server & Vercel serverless bundles for actual leaked secrets
-//    (without flagging harmless process.env.* references)
-const serverCredentialPatterns = [
-  { id: 'PATTERN:GOOGLE_AI_KEY', regex: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g },
-  { id: 'PATTERN:GOOGLE_AQ_KEY', regex: /(?<![A-Za-z0-9_.-])AQ\.[0-9A-Za-z._-]{16,}/g },
-  { id: 'PATTERN:GITHUB_TOKEN', regex: /(?<![A-Za-z0-9_-])gh[pousr]_[0-9A-Za-z]{20,}/g },
-  { id: 'PATTERN:NOTION_TOKEN', regex: /(?<![A-Za-z0-9_-])ntn_[0-9A-Za-z]{20,}/g },
-];
+const isCliEntry =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
-for (const serverFile of [SERVER_BUNDLE, API_INDEX]) {
-  const content = fs.readFileSync(serverFile, 'utf-8');
-  for (const { id, value } of secretValues) {
-    const count = countOccurrences(content, value);
-    if (count > 0) {
-      recordFinding('SERVER_EMBEDDED_SECRET', id, serverFile, count);
+if (isCliEntry) {
+  const requireSentinels = process.argv.includes('--require-sentinels');
+  const result = runBuildSecurityScan({ requireSentinels });
+
+  if (!result.ok) {
+    console.error(result.error);
+    for (const f of result.findings) {
+      console.error(`  - [${f.category}] identifier=${f.identifier} path=${f.path} occurrences=${f.count}`);
     }
+    process.exit(1);
   }
-  for (const { id, regex } of serverCredentialPatterns) {
-    const count = countRegexMatches(content, regex);
-    if (count > 0) {
-      recordFinding('SERVER_CREDENTIAL_PATTERN', id, serverFile, count);
-    }
-  }
+
+  console.log('BUILD SECURITY VERIFICATION PASSED:');
+  console.log(
+    `  - Browser assets scanned (dist/): ${result.distFileCount} files (0 server artifacts, 0 prompt dumps, 0 env files)`,
+  );
+  console.log('  - Private Node bundle & sourcemap verified: server-build/server.cjs, server-build/server.cjs.map');
+  console.log('  - Serverless entry verified: api/index.js');
+  console.log(
+    `  - Sensitive secret identifiers checked (redacted): ${result.checkedIdentifiers.join(', ') || 'patterns-only'}`,
+  );
 }
 
-if (findings.length > 0) {
-  console.error('BUILD SECURITY SCAN FAILED. Redacted findings (no secret values printed):');
-  for (const f of findings) {
-    console.error(`  - [${f.category}] identifier=${f.identifier} path=${f.path} occurrences=${f.count}`);
-  }
-  process.exit(1);
-}
-
-console.log('BUILD SECURITY VERIFICATION PASSED:');
-console.log(`  - Browser assets scanned (dist/): ${distFiles.length} files (0 server artifacts, 0 prompt dumps, 0 env files)`);
-console.log('  - Private Node bundle verified: server-build/server.cjs (+ server.cjs.map)');
-console.log('  - Serverless entry verified: api/index.js');
-console.log(`  - Sensitive secret identifiers checked (redacted): ${secretValues.map((s) => s.id).join(', ') || 'patterns-only'}`);

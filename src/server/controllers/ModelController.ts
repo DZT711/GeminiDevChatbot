@@ -9,7 +9,7 @@ import { users, accounts, userPreferences, apiKeys, customSkills, sessions, mess
 import { encryptKey, decryptKey } from '../lib/encryption.js';
 import { CLASSIFICATION_MODEL, EMBEDDING_MODEL } from '../agent/agent.config.js';
 import { di } from "../di.js";
-import { JWT_SECRET, getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy } from './utils.js';
+import { txWithUser } from './utils.js';
 import { resolveModelReleaseNoticeUrl } from '../lib/modelReleaseNotices.js';
 import { completeTruncatedDescription } from '../lib/modelDescriptions.js';
 

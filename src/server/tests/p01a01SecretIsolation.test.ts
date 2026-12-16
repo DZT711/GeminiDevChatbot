@@ -4,13 +4,16 @@ import path from 'node:path';
 import http from 'node:http';
 import express from 'express';
 import * as jose from 'jose';
+import os from 'node:os';
 import {
   createKeyAndAiHelperRouter,
   type KeyAndAiHelperDeps,
   type OwnedKeyLookupResult,
   type CallerGoogleKeyLookupResult,
 } from '../controllers/KeyAndAiHelperController.js';
+import { router as chatRouter } from '../controllers/ChatController.js';
 import { resolveStrictJwtSecret } from '../lib/jwtConfig.js';
+import { runBuildSecurityScan } from '../../../scripts/verify-build-security.mjs';
 
 const ROOT_DIR = process.cwd();
 
@@ -730,6 +733,224 @@ async function runTests() {
     }
 
     await assert.rejects(() => geminiService.enhancePrompt('hello world'), /Authentication required/i);
+  });
+
+  // FINAL-03: Missing role claim fails closed unless authoritative DB/resolver confirms ADMIN
+  await runCase('FINAL-03: Token omitting role claim fails closed (403) on shared key unless authoritative resolver confirms ADMIN', async () => {
+    const calls: Array<{ apiKey: string }> = [];
+    const legacyNoRoleToken = await signToken({ id: 'legacy-admin-or-user', email: 'u@example.com' });
+
+    await withTestServer(
+      {
+        jwtSecret: testSecret,
+        getEnvGeminiKey: () => 'AIzaSyServerSharedSecret99999',
+        isSharedKeyEnabled: () => true,
+        resolveCallerGoogleKeyRecord: async () => ({ status: 'not_found' }),
+        resolveCallerRole: async () => 'USER',
+        llmService: createMockLlm(calls),
+      },
+      async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/ai/enhance-prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${legacyNoRoleToken}` },
+          body: JSON.stringify({ prompt: 'upgrade', role: 'ADMIN' }),
+        });
+        assert.equal(res.status, 403);
+        assert.equal(calls.length, 0);
+      },
+    );
+
+    await withTestServer(
+      {
+        jwtSecret: testSecret,
+        getEnvGeminiKey: () => 'AIzaSyServerSharedSecret99999',
+        isSharedKeyEnabled: () => true,
+        resolveCallerGoogleKeyRecord: async () => ({ status: 'not_found' }),
+        resolveCallerRole: async () => 'ADMIN',
+        llmService: createMockLlm(calls),
+      },
+      async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/ai/enhance-prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${legacyNoRoleToken}` },
+          body: JSON.stringify({ prompt: 'upgrade' }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(calls.length, 1);
+      },
+    );
+  });
+
+  // FINAL-05: Timeout aborts AbortSignal and concurrency slot remains held until slow operation settles
+  await runCase('FINAL-05: Upstream timeout propagates AbortSignal and holds per-user slot until unsettled call settles', async () => {
+    const observedSignals: AbortSignal[] = [];
+    let releaseSlowOp: (() => void) | null = null;
+    const slowSettlement = new Promise<void>((resolve) => {
+      releaseSlowOp = resolve;
+    });
+
+    await withTestServer(
+      {
+        jwtSecret: testSecret,
+        upstreamTimeoutMs: 40,
+        maxConcurrentPerUser: 1,
+        resolveCallerGoogleKeyRecord: async () => ({ status: 'found', key: 'AIzaSySlowSlotTestKey123456' }),
+        llmService: {
+          getTypeEnum: () => ({ OBJECT: 'OBJECT', STRING: 'STRING' }),
+          getClient: () => ({
+            models: {
+              generateContent: async (params: any) => {
+                const signal = params?.config?.abortSignal as AbortSignal | undefined;
+                if (signal) observedSignals.push(signal);
+                if (String(params?.contents || '').includes('slow-call')) {
+                  await slowSettlement;
+                }
+                return { text: 'done' };
+              },
+            },
+          }),
+        },
+      },
+      async (baseUrl) => {
+        // First request times out at 40ms while slowSettlement stays pending
+        const timedOutRes = await fetch(`${baseUrl}/api/ai/enhance-prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+          body: JSON.stringify({ prompt: 'slow-call' }),
+        });
+        assert.equal(timedOutRes.status, 504);
+        assert.equal(observedSignals.length, 1);
+        assert.equal(observedSignals[0].aborted, true, 'Upstream AbortSignal must abort on timeout');
+
+        // Immediately sending a second request while slow-call has NOT settled yet must return 429
+        const blockedRes = await fetch(`${baseUrl}/api/ai/enhance-prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+          body: JSON.stringify({ prompt: 'fast-call' }),
+        });
+        assert.equal(blockedRes.status, 429, 'User slot must remain occupied until underlying operation settles');
+
+        // Settle the slow call, allow microtask release, and verify slot recovers cleanly
+        releaseSlowOp!();
+        await new Promise((r) => setTimeout(r, 25));
+
+        const recoveredRes = await fetch(`${baseUrl}/api/ai/enhance-prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+          body: JSON.stringify({ prompt: 'fast-call' }),
+        });
+        assert.equal(recoveredRes.status, 200);
+      },
+    );
+  });
+
+  // FINAL-02: Express /api/chat fails closed on unsupported provider BEFORE key resolution or LLM init
+  await runCase('FINAL-02: POST /api/chat rejects unsupported provider (nvidia/ollama) fail-closed with UNSUPPORTED_PROVIDER', async () => {
+    const prevJwt = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = 'test-jwt-secret-for-p01a01-regression-only';
+    const app = express();
+    app.use(express.json());
+    app.use('/api', chatRouter);
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      for (const badProvider of ['nvidia', 'ollama']) {
+        const res = await fetch(`${baseUrl}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+          body: JSON.stringify({
+            prompt: 'hello',
+            provider: badProvider,
+            model: 'nvidia/nemotron-3-nano-30b-a3b',
+            customBaseUrl: 'http://127.0.0.1:9999/v1',
+          }),
+        });
+        assert.equal(res.status, 400);
+        const body = await res.json();
+        assert.equal(body.code, 'UNSUPPORTED_PROVIDER');
+        assert.equal(body.provider, badProvider);
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (prevJwt === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwt;
+    }
+  });
+
+  // FINAL-06: Isolated temp-directory fixture tests for build secret scanner (zero secret leakage in output)
+  await runCase('FINAL-06: Build security scanner verifies required artifacts, sourcemaps, dist boundary, and sentinels without leaking values', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'devgenie-scan-fixture-'));
+    try {
+      const makeFixture = (name: string) => {
+        const root = path.join(tmpBase, name);
+        fs.mkdirSync(path.join(root, 'dist', 'assets'), { recursive: true });
+        fs.mkdirSync(path.join(root, 'server-build'), { recursive: true });
+        fs.mkdirSync(path.join(root, 'api'), { recursive: true });
+        fs.writeFileSync(path.join(root, 'dist', 'index.html'), '<html><body>app</body></html>', 'utf-8');
+        fs.writeFileSync(path.join(root, 'dist', 'assets', 'index.js'), 'console.log("clean");', 'utf-8');
+        fs.writeFileSync(path.join(root, 'server-build', 'server.cjs'), 'console.log("server");', 'utf-8');
+        fs.writeFileSync(path.join(root, 'server-build', 'server.cjs.map'), '{"version":3,"sources":["server.ts"]}', 'utf-8');
+        fs.writeFileSync(path.join(root, 'api', 'index.js'), 'export default function handler() {}', 'utf-8');
+        return root;
+      };
+
+      const testSentinel = 'CI_SENTINEL_FIXTURE_ONLY_9988776655';
+      const testMasterKey = 'fixture-master-encryption-secret-value-123456';
+      const env = {
+        CI_SENTINEL_SECRET: testSentinel,
+        GEMINI_API_KEY: testSentinel,
+        ENCRYPTION_MASTER_KEY: testMasterKey,
+      };
+
+      // 1. Clean fixture passes with sentinels required
+      const cleanRoot = makeFixture('clean');
+      const cleanRes = runBuildSecurityScan({ rootDir: cleanRoot, env, requireSentinels: true });
+      assert.equal(cleanRes.ok, true);
+
+      // 2. Missing required artifact (server.cjs.map) fails closed
+      const missingMapRoot = makeFixture('missing-map');
+      fs.unlinkSync(path.join(missingMapRoot, 'server-build', 'server.cjs.map'));
+      const missingMapRes = runBuildSecurityScan({ rootDir: missingMapRoot, env, requireSentinels: true });
+      assert.equal(missingMapRes.ok, false);
+      assert.ok(missingMapRes.error?.includes('server.cjs.map'));
+
+      // 3. Synthetic sentinel leak in dist/ fails & never echoes secret value
+      const distLeakRoot = makeFixture('dist-leak');
+      fs.writeFileSync(path.join(distLeakRoot, 'dist', 'assets', 'index.js'), `const k = "${testSentinel}";`, 'utf-8');
+      const distLeakRes = runBuildSecurityScan({ rootDir: distLeakRoot, env, requireSentinels: true });
+      assert.equal(distLeakRes.ok, false);
+      assert.ok(distLeakRes.findings.some((f) => f.category === 'BROWSER_SECRET_LEAK'));
+      assert.equal(JSON.stringify(distLeakRes).includes(testSentinel), false);
+
+      // 4. Secret embedded in server.cjs.map fails closed & never echoes secret value
+      const mapLeakRoot = makeFixture('map-leak');
+      fs.writeFileSync(
+        path.join(mapLeakRoot, 'server-build', 'server.cjs.map'),
+        `{"version":3,"sourcesContent":["const m='${testMasterKey}';"]}`,
+        'utf-8',
+      );
+      const mapLeakRes = runBuildSecurityScan({ rootDir: mapLeakRoot, env, requireSentinels: true });
+      assert.equal(mapLeakRes.ok, false);
+      assert.ok(mapLeakRes.findings.some((f) => f.category === 'SOURCEMAP_EMBEDDED_SECRET'));
+      assert.equal(JSON.stringify(mapLeakRes).includes(testMasterKey), false);
+
+      // 5. Forbidden server bundle placed in dist/ fails closed
+      const boundaryRoot = makeFixture('boundary');
+      fs.writeFileSync(path.join(boundaryRoot, 'dist', 'server.cjs'), 'module.exports = {};', 'utf-8');
+      const boundaryRes = runBuildSecurityScan({ rootDir: boundaryRoot, env, requireSentinels: true });
+      assert.equal(boundaryRes.ok, false);
+      assert.ok(boundaryRes.findings.some((f) => f.category === 'PUBLIC_ARTIFACT_BOUNDARY'));
+
+      // 6. --require-sentinels fails closed when sentinel env vars are absent
+      const noSentinelRes = runBuildSecurityScan({ rootDir: cleanRoot, env: {}, requireSentinels: true });
+      assert.equal(noSentinelRes.ok, false);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 
   const passedCount = results.filter((r) => r.passed).length;

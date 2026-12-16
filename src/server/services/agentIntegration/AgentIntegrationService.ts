@@ -13,6 +13,8 @@ import { di } from '../../di.js';
 import { appendSystemLog } from '../../logInterceptor.js';
 import { AgentRuntime } from '../../../agent/runtime/AgentRuntime.js';
 import { activeCommandRegistry } from '../../workspace/activeCommandRegistry.js';
+import { UnsupportedProviderError, isSupportedServerProvider } from '../llmService.js';
+import { formatAgentError } from '../../utils/agentErrorFormatter.js';
 
 export interface ActiveAgentExecution {
     executionId: string;
@@ -26,8 +28,12 @@ export interface ActiveAgentExecution {
 }
 
 export function sanitizeModel(model?: string, provider?: string): string {
-    if (provider === 'openrouter') {
+    const normalizedProvider = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+    if (normalizedProvider === 'openrouter') {
         return model || 'google/gemini-2.5-flash';
+    }
+    if (normalizedProvider && normalizedProvider !== 'google') {
+        return model || '';
     }
     if (!model) return DEFAULT_CHAT_MODEL;
 
@@ -229,10 +235,18 @@ export class AgentIntegrationService {
             }
         };
 
-        let activeModel = sanitizeModel(request.model || request.rawModel, request.provider);
+        const requestedProvider = typeof request.provider === 'string' && request.provider.trim()
+            ? request.provider.trim().toLowerCase()
+            : undefined;
+        let activeModel = sanitizeModel(request.model || request.rawModel, requestedProvider);
         let accumulatedFinalText = '';
 
         try {
+            if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
+                throw new UnsupportedProviderError(requestedProvider);
+            }
+            const aiInstance = di.llmService.getClient(request.apiKey, request.customBaseUrl, requestedProvider);
+
             await runtime.startExecution(executionId);
             const baseSystemPrompt = `You are GeminiDevChatbot, an elite AI Software Engineering Assistant explicitly customized for the development, maintenance, and optimization of this repository.
 
@@ -333,9 +347,8 @@ DO NOT merely answer with speculative or assumed textual output without running 
 
             // 4. Set up LLM client
             const Type = di.llmService.getTypeEnum();
-            const aiInstance = di.llmService.getClient(request.apiKey, request.customBaseUrl, request.provider);
             const originalRequestedModel = request.rawModel || request.model || DEFAULT_CHAT_MODEL;
-            activeModel = sanitizeModel(request.model || request.rawModel, request.provider);
+            activeModel = sanitizeModel(request.model || request.rawModel, requestedProvider);
             let hasEmittedInitialNormalization = false;
 
             if (activeModel !== originalRequestedModel) {
@@ -589,14 +602,17 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     });
                 }
 
-                const modelsToTry = [
-                    activeModel,
-                    FLASH_3_8_CHAT_MODEL,
-                    DEFAULT_CHAT_MODEL,
-                    FALLBACK_CHAT_MODEL,
-                    PRO_CHAT_MODEL
-                ];
-                const uniqueModels = Array.from(new Set(modelsToTry));
+                const isGoogleProvider = !requestedProvider || requestedProvider === 'google';
+                const modelsToTry = isGoogleProvider
+                    ? [
+                        activeModel,
+                        FLASH_3_8_CHAT_MODEL,
+                        DEFAULT_CHAT_MODEL,
+                        FALLBACK_CHAT_MODEL,
+                        PRO_CHAT_MODEL
+                    ]
+                    : [activeModel];
+                const uniqueModels = Array.from(new Set(modelsToTry.filter(Boolean)));
                 let responseStream: any = null;
                 let lastStreamError: any = null;
                 const candidate503Retries = new Set<string>();
@@ -638,18 +654,22 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         }
                         break;
                     } catch (streamErr: any) {
+                        if (streamErr instanceof UnsupportedProviderError || streamErr?.code === 'UNSUPPORTED_PROVIDER') {
+                            throw streamErr;
+                        }
                         lastStreamError = streamErr;
                         const errText = streamErr?.message || String(streamErr);
                         const causeText = streamErr?.cause?.message || String(streamErr?.cause || '');
                         const combinedErrText = `${errText} ${causeText}`;
                         const errLower = combinedErrText.toLowerCase();
                         const isThoughtSigError =
-                            errLower.includes('thought_signature') ||
-                            errLower.includes('thoughtsignature') ||
-                            errLower.includes('thought signature') ||
-                            errLower.includes('missing thought') ||
-                            errLower.includes('invalid thought') ||
-                            errLower.includes('thought_context');
+                            isGoogleProvider &&
+                            (errLower.includes('thought_signature') ||
+                                errLower.includes('thoughtsignature') ||
+                                errLower.includes('thought signature') ||
+                                errLower.includes('missing thought') ||
+                                errLower.includes('invalid thought') ||
+                                errLower.includes('thought_context'));
 
                         // If user switched models and hits a thought signature mismatch from earlier turns,
                         // adapt previous tool turns into narrative context transcripts and retry immediately
@@ -1058,22 +1078,13 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     console.warn('[AgentIntegrationService] Failed to set ERROR status:', statusErr);
                 }
             }
-            const is503 = (errStr.includes('503') || errStr.includes('UNAVAILABLE') || errStr.includes('RESOURCE_EXHAUSTED')) && !errStr.includes('No such file') && !errStr.includes('ENOENT');
-            const isTimeoutOrFetch = errStr.includes('fetch failed') || errStr.includes('HeadersTimeoutError') || errStr.includes('headers timeout') || errStr.includes('connecttimeout') || errStr.includes('timeout') || errStr.includes('ETIMEDOUT') || errStr.includes('ECONNRESET');
-            let friendlyError = e.message || 'An unexpected error occurred in backend chat pipeline.';
-            if (is503) {
-                friendlyError = 'AI Model cluster is currently experiencing extremely high demand. We cascaded through all fallback models but they are currently unavailable. Please try again shortly.';
-            } else if (isTimeoutOrFetch) {
-                friendlyError = 'The upstream AI model connection timed out while processing your request. Please try your request again or select another model in settings.';
-            } else if (isIncompleteJson) {
-                friendlyError = 'The model streaming connection closed prematurely or encountered a network drop. Please retry your request.';
-            } else if (typeof friendlyError === 'string' && friendlyError.includes('Missing Authentication header')) {
-                friendlyError = "API Error (401): Missing Authentication header. If you are using Google Gemini natively, please ensure your Custom Base URL in Key Settings is empty. If you are using OpenRouter, ensure your key is valid and Provider is set to OpenRouter.";
-            } else if (typeof friendlyError === 'string' && friendlyError.includes('User not found')) {
-                friendlyError = "API Error (401): User not found. Your OpenRouter API key is invalid.";
-            } else if (typeof friendlyError === 'string' && friendlyError.includes('API key not valid')) {
-                friendlyError = "API Error (400): Google Gemini API key not valid. Please ensure your API key is correct in Settings.";
-            }
+            const diag = formatAgentError(e);
+            const friendlyError =
+                e instanceof UnsupportedProviderError || e?.code === 'UNSUPPORTED_PROVIDER'
+                    ? (e.message || diag.message)
+                    : isIncompleteJson
+                    ? 'The model streaming connection closed prematurely or encountered a network drop. Please retry your request.'
+                    : diag.message || e?.message || 'An unexpected error occurred in backend chat pipeline.';
 
             // Canonical persistence of error assistant message
             if (request.sessionId && !activeExecution.cancelled) {

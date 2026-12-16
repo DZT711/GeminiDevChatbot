@@ -5,6 +5,8 @@
  */
 
 export type AgentErrorCategory =
+  | 'UNSUPPORTED_PROVIDER'
+  | 'BAD_REQUEST'
   | 'MODEL_HIGH_DEMAND_503'
   | 'QUOTA_EXCEEDED_429'
   | 'RATE_LIMIT_429'
@@ -43,7 +45,9 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       return {
         category: (d.code as AgentErrorCategory) || 'GENERAL_AGENT_ERROR',
         statusCode: typeof d.statusCode === 'number' ? d.statusCode : undefined,
-        badge: d.code === 'MODEL_HIGH_DEMAND_503' ? '503 HIGH DEMAND' :
+        badge: d.code === 'UNSUPPORTED_PROVIDER' ? 'UNSUPPORTED PROVIDER' :
+               d.code === 'BAD_REQUEST' ? '400 BAD REQUEST' :
+               d.code === 'MODEL_HIGH_DEMAND_503' ? '503 HIGH DEMAND' :
                d.code === 'QUOTA_EXCEEDED_429' ? 'QUOTA EXCEEDED' :
                d.code === 'RATE_LIMIT_EXCEEDED_429' ? 'RATE LIMITED' :
                d.code === 'INVALID_API_KEY_400' ? 'API KEY INVALID' :
@@ -60,7 +64,9 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
     rawStr = String(err || 'Unknown execution error');
   }
 
-  // Check if string contains embedded JSON (e.g. from Google GenAI SDK)
+  // Check if string contains embedded JSON (e.g. from provider SDKs)
+  let parsedCode: number | undefined;
+  let parsedStatus: string | undefined;
   if (rawStr.includes('{') && rawStr.includes('}')) {
     try {
       const start = rawStr.indexOf('{');
@@ -68,6 +74,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       if (start !== -1 && end > start) {
         const parsed = JSON.parse(rawStr.substring(start, end + 1));
         const inner = parsed.error || parsed;
+        if (typeof inner?.code === 'number') parsedCode = inner.code;
+        if (typeof inner?.status === 'string') parsedStatus = inner.status;
         if (inner && inner.message) {
           rawStr = `[${inner.code || 500} ${inner.status || 'ERROR'}] ${inner.message}`;
         }
@@ -78,9 +86,30 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
   }
 
   const lower = rawStr.toLowerCase();
+  const isGoogleMentioned = lower.includes('google') || lower.includes('gemini') || lower.includes('generativelanguage');
+
+  // 0. Unsupported Provider
+  if (
+    lower.includes('unsupported_provider') ||
+    lower.includes('does not have a supported server-side execution adapter') ||
+    lower.includes('unsupported provider')
+  ) {
+    return {
+      category: 'UNSUPPORTED_PROVIDER',
+      statusCode: 400,
+      badge: 'UNSUPPORTED PROVIDER',
+      title: 'Unsupported Server Provider',
+      description: rawStr || 'The selected provider does not have a supported server-side execution adapter.',
+      suggestion: 'Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.',
+      isRetryable: false,
+      rawMessage: rawStr
+    };
+  }
 
   // 1. Situation: 503 Service Unavailable / High Demand
   if (
+    parsedCode === 503 ||
+    parsedStatus === 'UNAVAILABLE' ||
     lower.includes('503') ||
     lower.includes('unavailable') ||
     lower.includes('high demand') ||
@@ -93,8 +122,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 503,
       badge: '503 HIGH DEMAND',
       title: 'AI Model High Demand',
-      description: 'The Google AI model cluster is currently experiencing high demand spikes. The system attempted automatic retries and fallback models, but the cluster is temporarily congested.',
-      suggestion: 'Spikes in demand are temporary. Please click "Retry Execution" in a moment, or switch to Flash in Settings.',
+      description: 'The AI provider is currently experiencing high demand spikes. The system attempted automatic retries and fallback options, but the service is temporarily congested.',
+      suggestion: 'Spikes in demand are temporary. Please click "Retry Execution" in a moment, or switch to a lighter model in Settings.',
       isRetryable: true,
       rawMessage: rawStr
     };
@@ -113,7 +142,9 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       badge: 'QUOTA EXCEEDED',
       title: 'Quota Exceeded',
       description: 'The API quota limit for this project or key has been exhausted.',
-      suggestion: 'Check your Google AI Studio billing and quota details, or configure a new API key in Key Settings.',
+      suggestion: isGoogleMentioned
+        ? 'Check your Google AI Studio billing and quota details, or configure a new API key in Key Settings.'
+        : 'Check your active provider billing and quota details, or configure a new API key in Key Settings.',
       isRetryable: false,
       rawMessage: rawStr
     };
@@ -121,6 +152,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
 
   // 3. Situation: 429 Rate Limit Exceeded
   if (
+    parsedCode === 429 ||
+    parsedStatus === 'RESOURCE_EXHAUSTED' ||
     lower.includes('rate limit') ||
     lower.includes('rate_limit') ||
     lower.includes('rate-limit') ||
@@ -140,7 +173,7 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
     };
   }
 
-  // 4. Situation: 400 / 401 / Invalid API Key
+  // 4. Situation: Explicit Invalid API Key / Authentication Failure
   if (
     lower.includes('api key not valid') ||
     lower.includes('api_key_invalid') ||
@@ -148,27 +181,54 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
     lower.includes('api key invalid') ||
     lower.includes('api key is not valid') ||
     lower.includes('key not valid') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('invalid_api_key') ||
     lower.includes('gemini_api_key is not configured') ||
     lower.includes('missing authentication') ||
     lower.includes('unauthenticated') ||
-    lower.includes('user not found') ||
-    (lower.includes('400') && (lower.includes('key') || lower.includes('auth'))) ||
-    (lower.includes('401') && (lower.includes('key') || lower.includes('auth')))
+    parsedCode === 401 ||
+    (lower.includes('401') && (lower.includes('key') || lower.includes('auth') || lower.includes('unauthorized')))
   ) {
     return {
       category: 'INVALID_API_KEY_400',
-      statusCode: 400,
+      statusCode: parsedCode || 400,
       badge: 'API KEY INVALID',
       title: 'API Key Invalid',
-      description: 'Google AI rejected the request due to an invalid or unconfigured API key.',
-      suggestion: 'Open Key Settings from the sidebar, verify your Gemini API key, and test connectivity.',
+      description: isGoogleMentioned
+        ? 'Google AI rejected the request due to an invalid or unconfigured API key.'
+        : 'The AI provider rejected the request due to an invalid or unconfigured API key.',
+      suggestion: isGoogleMentioned
+        ? 'Open Key Settings from the sidebar, verify your Gemini API key, and test connectivity.'
+        : 'Open Key Settings from the sidebar, verify the API key for your active provider, and test connectivity.',
       isRetryable: false,
       rawMessage: rawStr
     };
   }
 
-  // 4. Situation: 403 Forbidden / Location or Permissions
+  // 4b. Situation: Generic HTTP 400 / Bad Request (not a credential failure)
   if (
+    parsedCode === 400 ||
+    parsedStatus === 'INVALID_ARGUMENT' ||
+    /\b400\b/.test(lower) ||
+    lower.includes('bad request') ||
+    lower.includes('invalid_argument')
+  ) {
+    return {
+      category: 'BAD_REQUEST',
+      statusCode: 400,
+      badge: '400 BAD REQUEST',
+      title: 'Invalid Request Parameters (400)',
+      description: rawStr || 'The AI provider rejected the request parameters (HTTP 400).',
+      suggestion: 'Verify your selected provider, model ID, and request parameters in Settings.',
+      isRetryable: false,
+      rawMessage: rawStr
+    };
+  }
+
+  // 4c. Situation: 403 Forbidden / Location or Permissions
+  if (
+    parsedCode === 403 ||
+    parsedStatus === 'PERMISSION_DENIED' ||
     lower.includes('403') ||
     lower.includes('permission_denied') ||
     lower.includes('permission denied') ||
@@ -179,8 +239,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 403,
       badge: '403 FORBIDDEN',
       title: 'Permission Denied',
-      description: 'Access to this model or service region is restricted for your current project credentials.',
-      suggestion: 'Verify your Google Cloud project permissions or API access controls.',
+      description: 'Access to this model or service region is restricted for your current account credentials.',
+      suggestion: 'Verify your active provider account permissions or API key access controls.',
       isRetryable: false,
       rawMessage: rawStr
     };

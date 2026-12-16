@@ -6,10 +6,12 @@ import { eq, sql, inArray } from 'drizzle-orm';
 import path from 'path';
 import { db } from '../db/index.js';
 import { users, accounts, userPreferences, apiKeys, customSkills, sessions, messages, modelInformation } from '../db/schema.js';
-import { encryptKey, decryptKey } from '../lib/encryption.js';
+import { encryptKey, decryptKey, CredentialDecryptionError } from '../lib/encryption.js';
 import { CLASSIFICATION_MODEL, EMBEDDING_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL, FLASH_3_8_CHAT_MODEL, isThoughtSignatureModel, getThinkingConfigForModel } from '../agent/agent.config.js';
 import { di } from "../di.js";
-import { JWT_SECRET, getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy } from './utils.js';
+import { UnsupportedProviderError, isSupportedServerProvider } from '../services/llmService.js';
+import { formatAgentError } from '../utils/agentErrorFormatter.js';
+import { getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy, verifyControllerJwt, isAuthConfigError } from './utils.js';
 import { AgentFeatureFlags } from '../services/agentIntegration/AgentFeatureFlags.js';
 import { AgentAdapter } from '../services/agentIntegration/AgentAdapter.js';
 import { AgentIntegrationService, adaptContentsForModelSwitch, sanitizeAllToolTurnsToText } from '../services/agentIntegration/AgentIntegrationService.js';
@@ -26,18 +28,29 @@ router.post('/summarize-memory', async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET).catch(() => ({ payload: null }));
+    const { payload } = await verifyControllerJwt(token).catch((err) => {
+      if (isAuthConfigError(err)) throw err;
+      return { payload: null };
+    });
     if (!payload || !payload.id) return res.status(401).json({ error: 'Invalid token' });
 
     const { logs, existingSummary } = req.body;
     
-    const apiKey = await resolveGoogleApiKey(payload.id as string) || process.env.GEMINI_API_KEY;
+    let apiKey: string | undefined;
+    try {
+      apiKey = await resolveGoogleApiKey(payload.id as string, undefined, 'google');
+    } catch (err: any) {
+      if (err instanceof CredentialDecryptionError) {
+        return res.status(422).json({ code: err.code, error: 'Stored credential could not be decrypted. Please re-enter it in Settings.' });
+      }
+      throw err;
+    }
     if (!apiKey || apiKey.trim() === '') {
       return res.status(400).json({ error: 'No API key configured for compaction agent. Please add an API key in settings.' });
     }
     
     // We use DEFAULT_CHAT_MODEL as background compaction agent
-    const ai = di.llmService.getClient(apiKey);
+    const ai = di.llmService.getClient(apiKey, undefined, 'google');
     
     const instruction = 'Act as a memory compaction agent. Summarize the technical decisions, codebase changes, architecture paths, and fixed bugs from these logs into a single high-density paragraph. Preserve absolute pathnames and system configurations.' 
       + (existingSummary ? '\n\nPreviously summarized context:\n' + existingSummary : '');
@@ -52,6 +65,9 @@ router.post('/summarize-memory', async (req, res) => {
 
     res.json({ summary: response.text });
   } catch (err: any) {
+    if (isAuthConfigError(err)) {
+      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: 'Authentication configuration is missing or insecure.' });
+    }
     const is503 = err?.message?.includes('503') || err?.message?.includes('UNAVAILABLE');
     if (is503) {
       console.info('Compaction failed due to high demand (503). Retrying later.');
@@ -76,7 +92,10 @@ router.post('/execute', async (req, res) => {
     
     // Quick verification
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET).catch(() => ({ payload: null }));
+    const { payload } = await verifyControllerJwt(token).catch((err) => {
+      if (isAuthConfigError(err)) throw err;
+      return { payload: null };
+    });
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -186,6 +205,9 @@ router.post('/execute', async (req, res) => {
     }
 
   } catch (e: any) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: 'Authentication configuration is missing or insecure.' });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -200,21 +222,55 @@ router.post('/chat', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    let payload: any;
+    try {
+      ({ payload } = await verifyControllerJwt(token));
+    } catch (authErr) {
+      if (isAuthConfigError(authErr)) {
+        return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: 'Authentication configuration is missing or insecure.' });
+      }
+      return res.status(401).json({ error: 'Invalid token' });
+    }
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
-    console.log("[CHAT_REQ] provider:", req.body.provider, "model:", req.body.model, "customKey:", !!req.body.customKey);
     const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider } = req.body;
+    const requestedProvider = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : undefined;
+    console.log("[CHAT_REQ] provider:", requestedProvider || 'default', "model:", model, "customKey:", !!customKey);
+
     if (!prompt) {
       return res.status(400).json({ error: 'Prompt is required' });
     }
 
+    // Fail closed BEFORE key resolution, RAG routing, or LLM client construction for unsupported providers.
+    if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
+      const err = new UnsupportedProviderError(requestedProvider);
+      return res.status(400).json({
+        code: err.code,
+        provider: requestedProvider,
+        error: err.message,
+      });
+    }
+
     const userId = payload.id as string;
-    const apiKey = await resolveGoogleApiKey(userId, customKey, provider);
+    let apiKey: string | undefined;
+    try {
+      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider);
+    } catch (credErr: any) {
+      if (credErr instanceof CredentialDecryptionError) {
+        return res.status(422).json({
+          code: credErr.code,
+          error: 'Stored credential could not be decrypted. Please re-enter it in Settings.',
+        });
+      }
+      throw credErr;
+    }
     if (!apiKey) {
-      return res.status(400).json({ error: 'API key not configured. Please add an API key in active settings.' });
+      return res.status(400).json({
+        code: 'NO_API_KEY',
+        error: `API key not configured for provider '${requestedProvider || 'google'}'. Please add a matching API key in Settings.`,
+      });
     }
 
     // Set Server-Sent Events headers for high performance streaming
@@ -486,12 +542,13 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
           }
 
           let loopApiKey = apiKey;
-          // Dynamically resolve key again if we switched providers during fallback
-          if (loopProvider !== provider) {
-             loopApiKey = await resolveGoogleApiKey(userId, customKey, loopProvider) || apiKey;
+          if (loopProvider !== requestedProvider) {
+             loopApiKey = await resolveGoogleApiKey(userId, customKey, loopProvider);
+             if (!loopApiKey) {
+               throw new Error(`API key not configured for provider '${loopProvider}'.`);
+             }
           }
           
-          // Re-create aiInstance per loop in case we fell back from OpenRouter to Google
           loopAiInstance = di.llmService.getClient(loopApiKey, customBaseUrl, loopProvider);
           
           actualModel = finalModelUsed;
@@ -549,6 +606,9 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
           responseStream = wrappedStream();
           streamSuccess = true;
         } catch (streamError: any) {
+          if (streamError instanceof UnsupportedProviderError || streamError?.code === 'UNSUPPORTED_PROVIDER') {
+            throw streamError;
+          }
           lastStreamError = streamError;
           console.error("[CHAT_STREAM_ERROR]", streamError);
           const errorMsg = streamError.message || streamError.toString() || '';
@@ -557,6 +617,9 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
           if ((errorMsg.includes('401') || errorMsg.includes('Authentication')) && loopProvider === 'openrouter') {
               throw new Error("OpenRouter API Key is missing or invalid. Please add your OpenRouter key in Settings -> API Keys.");
           }
+
+          const isGoogleProvider = !loopProvider || loopProvider === 'google';
+          const isOpenRouterProvider = loopProvider === 'openrouter';
 
           const isQuotaExceeded = errorMsg.includes('429') || 
                                  errorMsg.includes('RESOURCE_EXHAUSTED') || 
@@ -581,26 +644,21 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
             errLower.includes('und_err') ||
             errLower.includes('network');
           const isThoughtSignatureError =
-            errLower.includes('thought_signature') ||
-            errLower.includes('thoughtsignature') ||
-            errLower.includes('thought signature') ||
-            errLower.includes('missing thought') ||
-            errLower.includes('invalid thought') ||
-            errLower.includes('thought_context');
+            isGoogleProvider &&
+            (errLower.includes('thought_signature') ||
+              errLower.includes('thoughtsignature') ||
+              errLower.includes('thought signature') ||
+              errLower.includes('missing thought') ||
+              errLower.includes('invalid thought') ||
+              errLower.includes('thought_context'));
 
-          // If thought signature error occurs on the user selected model, sanitize history turns into clean context
+          // If thought signature error occurs on the user selected Google model, sanitize history turns into clean context
           // and retry immediately on the same model!
           if (isThoughtSignatureError) {
             console.warn(`[CHAT] Detected thought_signature mismatch on model '${finalModelUsed}'. Converting history into context transcripts and retrying '${finalModelUsed}'...`);
             formattedContents = sanitizeAllToolTurnsToText(formattedContents);
             try {
               let retryContents = [...formattedContents];
-              if (finalSystemPrompt && loopProvider === 'openrouter') {
-                retryContents = [
-                  { role: 'user', parts: [{ text: "System Instructions:\n" + finalSystemPrompt + "\n\n--- END SYSTEM INSTRUCTIONS ---\n\n" }] },
-                  ...retryContents
-                ];
-              }
               const retryConfig = { ...finalConfig };
               const retryThinkingConfig = getThinkingConfigForModel(actualModel, typeof thinkingLevel === 'string' ? thinkingLevel : undefined);
               if (retryThinkingConfig) {
@@ -631,17 +689,21 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
             }
           }
 
+          if (!isGoogleProvider && !isOpenRouterProvider) {
+            throw streamError;
+          }
+
           const isIncompleteJson = errorMsg.includes('Incomplete JSON segment at the end');
           const needsFallback = isQuotaExceeded || isModelNotFound || isUnavailable || isThoughtSignatureError || isIncompleteJson || isTimeoutOrNetwork;
           const normalizedModel = finalModelUsed.replace('models/', '');
           
-          const isOpenRouterUpstreamError = loopProvider === 'openrouter' && (errorMsg.includes('API key not valid') || errorMsg.includes('400') && errorMsg.includes('type.googleapis.com'));
+          const isOpenRouterUpstreamError = isOpenRouterProvider && (errorMsg.includes('API key not valid') || (errorMsg.includes('400') && errorMsg.includes('type.googleapis.com')));
           const reallyNeedsFallback = needsFallback || isOpenRouterUpstreamError;
           
-          let fb1 = loopProvider === 'openrouter' ? 'google/gemini-2.5-flash' : 'gemini-3.8-flash';
-          let fb2 = loopProvider === 'openrouter' ? 'meta-llama/llama-3.3-70b-instruct' : 'gemini-3.1-flash-lite';
-          let fb3 = loopProvider === 'openrouter' ? 'google/gemini-2.0-flash-exp:free' : 'gemini-2.5-flash';
-          let fb4 = loopProvider === 'openrouter' ? 'google/gemini-2.0-pro-exp-02-05:free' : 'gemini-3.1-pro-preview';
+          let fb1 = isOpenRouterProvider ? 'google/gemini-2.5-flash' : 'gemini-3.8-flash';
+          let fb2 = isOpenRouterProvider ? 'meta-llama/llama-3.3-70b-instruct' : 'gemini-3.1-flash-lite';
+          let fb3 = isOpenRouterProvider ? 'google/gemini-2.0-flash-exp:free' : 'gemini-2.5-flash';
+          let fb4 = isOpenRouterProvider ? 'google/gemini-2.0-pro-exp-02-05:free' : 'gemini-3.1-pro-preview';
           
           const failureReason = isTimeoutOrNetwork ? 'Network / Headers Timeout' : isModelNotFound ? '404 Not Found' : isQuotaExceeded ? '429 Quota Exceeded' : isUnavailable ? '503 High Demand' : isThoughtSignatureError ? 'Thought Signature Mismatch' : 'Endpoint Error';
 
@@ -1114,23 +1176,22 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
     res.write('event: end\ndata: {}\n\n');
     res.end();
   } catch (e: any) {
-    const errStr = e?.message || String(e) || '';
-    const is503 = (errStr.includes('503') || errStr.includes('UNAVAILABLE') || errStr.includes('RESOURCE_EXHAUSTED')) && !errStr.includes('No such file') && !errStr.includes('ENOENT');
-    if (is503) {
-      console.error('[AI Query Router ERROR]: AI Model cluster is currently experiencing high demand. Please try again shortly.');
-      res.write(`data: ${JSON.stringify({ type: 'error', data: 'AI Model cluster is currently experiencing extremely high demand. We cascaded through all fallback models but they are currently unavailable. Please try again shortly.' })}\n\n`);
-    } else {
-      let friendlyError = e.message || 'An unexpected error occurred in backend chat pipeline.';
-      if (typeof friendlyError === 'string' && friendlyError.includes('Missing Authentication header')) {
-         friendlyError = "API Error (401): Missing Authentication header. If you are using Google Gemini natively, please ensure your Custom Base URL in Key Settings is empty. If you are using OpenRouter, ensure your key is valid and Provider is set to OpenRouter.";
-      } else if (typeof friendlyError === 'string' && friendlyError.includes('User not found')) {
-         friendlyError = "API Error (401): User not found. Your OpenRouter API key is invalid.";
-      } else if (typeof friendlyError === 'string' && friendlyError.includes('API key not valid')) {
-         friendlyError = "API Error (400): Google Gemini API key not valid. Please ensure your API key is correct in Settings.";
+    if (e instanceof UnsupportedProviderError || e?.code === 'UNSUPPORTED_PROVIDER') {
+      const msg = e.message || 'Selected provider is not supported for server chat execution.';
+      if (!res.headersSent) {
+        return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', error: msg });
       }
-      console.error('[AI Query Router ERROR]:', e.message || e);
-      res.write(`data: ${JSON.stringify({ type: 'error', data: friendlyError })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'error', data: msg })}\n\n`);
+      res.write('event: end\ndata: {}\n\n');
+      return res.end();
     }
+    const diag = formatAgentError(e);
+    console.error('[AI Query Router ERROR]:', e?.message || e);
+    const errMsg = diag.message || e?.message || 'An unexpected error occurred in backend chat pipeline.';
+    if (!res.headersSent) {
+      return res.status(diag.statusCode || 500).json({ code: diag.code, error: errMsg });
+    }
+    res.write(`data: ${JSON.stringify({ type: 'error', data: errMsg })}\n\n`);
     res.write('event: end\ndata: {}\n\n');
     res.end();
   }
@@ -1146,7 +1207,15 @@ router.post('/messages/query', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    let payload: any;
+    try {
+      ({ payload } = await verifyControllerJwt(token));
+    } catch (authErr) {
+      if (isAuthConfigError(authErr)) {
+        return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: 'Authentication configuration is missing or insecure.' });
+      }
+      return res.status(401).json({ error: 'Invalid token' });
+    }
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -1258,7 +1327,15 @@ router.put('/messages/:id/rating', async (req, res) => {
       return res.status(401).json({ error: 'No token' });
     }
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    let payload: any;
+    try {
+      ({ payload } = await verifyControllerJwt(token));
+    } catch (authErr) {
+      if (isAuthConfigError(authErr)) {
+        return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: 'Authentication configuration is missing or insecure.' });
+      }
+      return res.status(401).json({ error: 'Invalid token' });
+    }
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }

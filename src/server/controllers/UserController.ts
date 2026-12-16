@@ -9,7 +9,7 @@ import { users, accounts, userPreferences, apiKeys, customSkills, sessions, mess
 import { encryptKey, decryptKey } from '../lib/encryption.js';
 import { CLASSIFICATION_MODEL, EMBEDDING_MODEL } from '../agent/agent.config.js';
 import { di } from "../di.js";
-import { JWT_SECRET, getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy } from './utils.js';
+import { isAuthConfigError, txWithUser, verifyControllerJwt } from './utils.js';
 
 export const router = express.Router();
 
@@ -18,7 +18,7 @@ router.get('/user/state', async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) return res.status(401).json({ error: 'Invalid token' });
     const userId = payload.id as string;
 
@@ -70,6 +70,9 @@ router.get('/user/state', async (req, res) => {
       sessions: formattedSessions,
     });
   } catch (e: any) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -80,7 +83,7 @@ router.put('/user/state', async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ error: 'No token' });
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) return res.status(401).json({ error: 'Invalid token' });
     const userId = payload.id as string;
 

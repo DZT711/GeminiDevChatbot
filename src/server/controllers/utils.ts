@@ -1,10 +1,27 @@
+import express from 'express';
+import * as jose from 'jose';
 import { db } from '../db/index.js';
-import { apiKeys } from '../db/schema.js';
 import { eq, sql } from 'drizzle-orm';
-import { decryptKey } from '../lib/encryption.js';
-import { Type } from '@google/genai';
+import { decryptKeyStrict, CredentialDecryptionError } from '../lib/encryption.js';
 import { di } from '../di.js';
 import { CLASSIFICATION_MODEL, DEFAULT_CHAT_MODEL } from '../agent/agent.config.js';
+import { isSupportedServerProvider } from '../services/llmService.js';
+import {
+  AuthConfigUnavailableError,
+  resolveStrictJwtSecret,
+  type JwtSecretResolution,
+} from '../lib/jwtConfig.js';
+
+export { AuthConfigUnavailableError };
+
+export function isAuthConfigError(err: unknown): err is AuthConfigUnavailableError {
+  return (
+    err instanceof AuthConfigUnavailableError ||
+    (typeof err === 'object' &&
+      err !== null &&
+      (err as { code?: string }).code === 'AUTH_CONFIG_UNAVAILABLE')
+  );
+}
 
 export async function txWithUser<T>(userId: string, callback: (tx: any) => Promise<T>): Promise<T> {
   return await db.transaction(async (tx) => {
@@ -13,33 +30,43 @@ export async function txWithUser<T>(userId: string, callback: (tx: any) => Promi
   });
 }
 
+function matchesRequestedProvider(storedProvider: string | null | undefined, requestedProvider?: string): boolean {
+  const normalizedReq = typeof requestedProvider === 'string' ? requestedProvider.trim().toLowerCase() : '';
+  const normalizedStored = typeof storedProvider === 'string' ? storedProvider.trim().toLowerCase() : 'google';
+  if (!normalizedReq) return true;
+  return normalizedStored === normalizedReq;
+}
+
 export async function resolveGoogleApiKey(userId: string, customKey?: string, provider?: string): Promise<string | undefined> {
   if (customKey) return customKey;
 
-  // Query database first for configured user-specific keys
+  const normalizedProvider = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : undefined;
+  const isGoogleTarget = !normalizedProvider || normalizedProvider === 'google';
+
+  // Query database first for configured user-specific keys matching the requested provider
   try {
     const dbKey = await txWithUser(userId, async (tx) => {
       const { userPreferences, apiKeys } = await import('../db/schema.js');
       const [prefs] = await tx.select().from(userPreferences).where(eq(userPreferences.userId, userId));
       if (prefs?.activeKeyId) {
         const [userKey] = await tx.select().from(apiKeys).where(eq(apiKeys.id, prefs.activeKeyId));
-        if (userKey && userKey.key) {
-          if (!provider || userKey.provider === provider || userKey.provider?.toLowerCase() === provider?.toLowerCase()) {
-             return decryptKey(userKey.key);
-          }
+        if (userKey && userKey.key && matchesRequestedProvider(userKey.provider, normalizedProvider)) {
+          return decryptKeyStrict(userKey.key);
         }
       }
-      
+
       const userKeys = await tx.select().from(apiKeys).where(eq(apiKeys.userId, userId));
-      if (provider) {
-         const matchingKey = userKeys.find(k => k.provider === provider || k.provider?.toLowerCase() === provider?.toLowerCase());
-         if (matchingKey && matchingKey.key) {
-           return decryptKey(matchingKey.key);
-         }
+      if (normalizedProvider) {
+        const matchingKey = userKeys.find((k) => matchesRequestedProvider(k.provider, normalizedProvider));
+        if (matchingKey && matchingKey.key) {
+          return decryptKeyStrict(matchingKey.key);
+        }
+        return undefined;
       }
-      const anyKey = userKeys[0];
-      if (anyKey && anyKey.key) {
-        return decryptKey(anyKey.key);
+
+      const anyGoogleKey = userKeys.find((k) => !k.provider || k.provider.toLowerCase() === 'google') ?? userKeys[0];
+      if (anyGoogleKey && anyGoogleKey.key) {
+        return decryptKeyStrict(anyGoogleKey.key);
       }
       return undefined;
     });
@@ -47,44 +74,61 @@ export async function resolveGoogleApiKey(userId: string, customKey?: string, pr
     if (dbKey) {
       return dbKey;
     }
-  } catch {
-    // If user tx failed or RLS blocked, continue to system key resolution
+  } catch (err) {
+    if (err instanceof CredentialDecryptionError) {
+      throw err;
+    }
+    // If user tx failed or RLS blocked, continue only when resolving Google system keys
   }
 
-  // Query database for any active/admin configured key (fallback for guest/default users)
+  // Never hand out Google/Admin/env GEMINI_API_KEY credentials for non-Google providers
+  if (!isGoogleTarget) {
+    return undefined;
+  }
+
+  // Query database for any active/admin configured Google key (fallback for Google paths)
   try {
     const { apiKeys: apiKeysTable, users: usersTable, userPreferences: prefsTable } = await import('../db/schema.js');
-    // First try ADMIN users' active keys
     const adminUsers = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.role, 'ADMIN'));
     for (const admin of adminUsers) {
       const [adminPref] = await db.select().from(prefsTable).where(eq(prefsTable.userId, admin.id));
       if (adminPref?.activeKeyId) {
         const [k] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, adminPref.activeKeyId));
-        if (k?.key && (!provider || k.provider === provider || k.provider?.toLowerCase() === provider?.toLowerCase())) {
-          const dec = decryptKey(k.key);
-          if (dec && dec.trim() !== '') return dec;
+        if (k?.key && matchesRequestedProvider(k.provider, 'google')) {
+          try {
+            const dec = decryptKeyStrict(k.key);
+            if (dec && dec.trim() !== '') return dec;
+          } catch {
+            // Skip unreadable admin key
+          }
         }
       }
       const adminKeys = await db.select().from(apiKeysTable).where(eq(apiKeysTable.userId, admin.id));
-      const match = adminKeys.find(k => !provider || k.provider === provider || k.provider?.toLowerCase() === provider?.toLowerCase());
+      const match = adminKeys.find((k) => matchesRequestedProvider(k.provider, 'google'));
       if (match?.key) {
-        const dec = decryptKey(match.key);
-        if (dec && dec.trim() !== '') return dec;
+        try {
+          const dec = decryptKeyStrict(match.key);
+          if (dec && dec.trim() !== '') return dec;
+        } catch {
+          // Skip unreadable key
+        }
       }
     }
 
-    // Next try any key in apiKeys matching the provider
     const allKeys = await db.select().from(apiKeysTable);
-    const candidate = allKeys.find(k => !provider || k.provider === provider || k.provider?.toLowerCase() === provider?.toLowerCase());
+    const candidate = allKeys.find((k) => matchesRequestedProvider(k.provider, 'google'));
     if (candidate?.key) {
-      const dec = decryptKey(candidate.key);
-      if (dec && dec.trim() !== '') return dec;
+      try {
+        const dec = decryptKeyStrict(candidate.key);
+        if (dec && dec.trim() !== '') return dec;
+      } catch {
+        // Skip unreadable key
+      }
     }
   } catch {
     // Continue to env fallback
   }
 
-  // Fallback to process.env if no DB credentials exist
   return process.env.GEMINI_API_KEY;
 }
 
@@ -93,10 +137,14 @@ export async function resolveFallbackGoogleApiKey(failedKey?: string): Promise<s
     const { apiKeys: apiKeysTable } = await import('../db/schema.js');
     const allKeys = await db.select().from(apiKeysTable);
     for (const k of allKeys) {
-      if ((!k.provider || k.provider === 'google' || k.provider?.toLowerCase() === 'google') && k.key) {
-        const dec = decryptKey(k.key);
-        if (dec && dec !== failedKey && dec.length > 10 && !dec.startsWith('dummy') && !dec.startsWith('your_')) {
-          return dec;
+      if ((!k.provider || k.provider.toLowerCase() === 'google') && k.key) {
+        try {
+          const dec = decryptKeyStrict(k.key);
+          if (dec && dec !== failedKey && dec.length > 10 && !dec.startsWith('dummy') && !dec.startsWith('your_')) {
+            return dec;
+          }
+        } catch {
+          // Never treat failed decryption ciphertext as a fallback key
         }
       }
     }
@@ -108,21 +156,25 @@ export async function resolveFallbackGoogleApiKey(failedKey?: string): Promise<s
 
 export async function determineRoutingStrategy(userQuery: string, apiKey: string, provider?: string, customBaseUrl?: string, userId?: string): Promise<'USE_RAG' | 'DIRECT_CHAT'> {
   try {
+    if (provider && !isSupportedServerProvider(provider)) {
+      return 'DIRECT_CHAT';
+    }
+
     let routeApiKey = apiKey;
     let routeProvider = provider;
     let routeBaseUrl = customBaseUrl;
-    
-    if (provider && provider !== 'google') {
-       const googleKey = userId ? await resolveGoogleApiKey(userId, undefined, 'google') : undefined;
-       if (googleKey) {
-          routeApiKey = googleKey;
-          routeProvider = 'google';
-          routeBaseUrl = undefined;
-       } else {
-          return 'DIRECT_CHAT';
-       }
+
+    if (provider && provider.trim().toLowerCase() !== 'google') {
+      const googleKey = userId ? await resolveGoogleApiKey(userId, undefined, 'google').catch(() => undefined) : undefined;
+      if (googleKey) {
+        routeApiKey = googleKey;
+        routeProvider = 'google';
+        routeBaseUrl = undefined;
+      } else {
+        return 'DIRECT_CHAT';
+      }
     }
-    
+
     const aiInstance = di.llmService.getClient(routeApiKey, routeBaseUrl, routeProvider);
     const systemPrompt = `You are an elite AI Router designed to analyze developer queries and routing them accurately to either RAG or DIRECT chat paths.
 Determine whether the user query is specific to this codebase/repository context, or if it is a general coding question/normal conversation.
@@ -177,26 +229,34 @@ You MUST follow these rules strictly:
   }
 }
 
-import express from 'express';
-import crypto from 'crypto';
-import { validateJwtSecretValue } from '../lib/jwtConfig.js';
-
-function resolveLegacyControllerJwtSecret(): Uint8Array {
-  const strict = validateJwtSecretValue(process.env.JWT_SECRET);
-  if (strict.ok) {
-    return strict.secret;
-  }
-  if (process.env.NODE_ENV === 'production') {
-    // Fail closed in production so forged tokens signed with known dev literals never verify
-    return crypto.randomBytes(32);
-  }
-  const envVal = typeof process.env.JWT_SECRET === 'string' && process.env.JWT_SECRET.trim()
-    ? process.env.JWT_SECRET.trim()
-    : 'fallback-secret-for-dev-123456';
-  return new TextEncoder().encode(envVal);
+export function getControllerJwtSecret(): JwtSecretResolution {
+  return resolveStrictJwtSecret();
 }
 
-export const JWT_SECRET = resolveLegacyControllerJwtSecret();
+export function requireControllerJwtSecret(): Uint8Array {
+  const strict = resolveStrictJwtSecret();
+  if (!strict.ok || !strict.secret) {
+    throw new AuthConfigUnavailableError(strict.reason);
+  }
+  return strict.secret;
+}
+
+export async function signControllerJwt(
+  payload: jose.JWTPayload,
+  expiresIn: string = '7d',
+): Promise<string> {
+  const secret = requireControllerJwtSecret();
+  return await new jose.SignJWT(payload)
+    .setProtectedHeader({ alg: 'HS256' })
+    .setIssuedAt()
+    .setExpirationTime(expiresIn)
+    .sign(secret);
+}
+
+export async function verifyControllerJwt(token: string) {
+  const secret = requireControllerJwtSecret();
+  return await jose.jwtVerify(token, secret, { algorithms: ['HS256'] });
+}
 
 export const getBaseUrl = (req: express.Request): string => {
   if (process.env.APP_URL) {
@@ -209,3 +269,4 @@ export const getBaseUrl = (req: express.Request): string => {
   const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3000';
   return `${proto}://${host}`;
 };
+

@@ -70,10 +70,21 @@ export function extractBearerToken(authHeader: unknown): string | null {
   return token;
 }
 
+export class AuthConfigUnavailableError extends Error {
+  public readonly code = 'AUTH_CONFIG_UNAVAILABLE';
+  public readonly status = 503;
+
+  constructor(message = 'Authentication configuration is missing or insecure.') {
+    super(message);
+    this.name = 'AuthConfigUnavailableError';
+  }
+}
+
 export interface VerifiedCallerIdentity {
   id: string;
   email?: string;
   role: string;
+  hasRoleClaim: boolean;
   isGuest: boolean;
 }
 
@@ -119,9 +130,8 @@ export async function verifyStrictBearerToken(
   }
 
   const isGuest = isGuestIdentityClaims(payload);
-  const role = typeof payload.role === 'string' && payload.role.trim()
-    ? payload.role.trim().toUpperCase()
-    : 'USER';
+  const hasRoleClaim = typeof payload.role === 'string' && payload.role.trim().length > 0;
+  const role = hasRoleClaim ? (payload.role as string).trim().toUpperCase() : 'USER';
 
   return {
     ok: true,
@@ -129,7 +139,9 @@ export async function verifyStrictBearerToken(
       id,
       email: typeof payload.email === 'string' ? payload.email : undefined,
       role,
+      hasRoleClaim,
       isGuest,
     },
   };
 }
+

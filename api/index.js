@@ -320,6 +320,124 @@ var init_schema = __esm({
   }
 });
 
+// src/server/lib/encryption.ts
+import crypto2 from "crypto";
+function resolveRawEncryptionSecret(explicitSecret) {
+  if (typeof explicitSecret === "string") {
+    const trimmed = explicitSecret.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const candidates = [
+    process.env.ENCRYPTION_MASTER_KEY,
+    process.env.ENCRYPTION_KEY,
+    process.env.JWT_SECRET
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) {
+      const trimmed = candidate.trim();
+      if (!KNOWN_INSECURE_ENCRYPTION_VALUES.has(trimmed.toLowerCase())) {
+        return trimmed;
+      }
+    }
+  }
+  return null;
+}
+function deriveAes256Key(rawSecret) {
+  return crypto2.createHash("sha256").update(rawSecret, "utf8").digest();
+}
+function containsInvalidCredentialChars(value) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 65533 || code === 0 || code < 32 && code !== 9 && code !== 10 && code !== 13 || code === 127) {
+      return true;
+    }
+  }
+  return false;
+}
+function encryptKey(text2, keyMaterial) {
+  if (!text2) return "";
+  if (text2.startsWith("enc::")) return text2;
+  const secret = resolveRawEncryptionSecret(keyMaterial);
+  if (!secret) {
+    throw new CredentialDecryptionError(
+      "Encryption key configuration is missing or insecure (ENCRYPTION_MASTER_KEY / ENCRYPTION_KEY / JWT_SECRET)."
+    );
+  }
+  const key = deriveAes256Key(secret);
+  const iv = crypto2.randomBytes(IV_LENGTH);
+  const cipher = crypto2.createCipheriv(ALGORITHM, key, iv);
+  let encrypted = cipher.update(text2, "utf8", "hex");
+  encrypted += cipher.final("hex");
+  return `enc::${iv.toString("hex")}:${encrypted}`;
+}
+function decryptKeyStrict(encryptedText, options = {}) {
+  if (typeof encryptedText !== "string" || encryptedText.trim().length === 0) {
+    throw new CredentialDecryptionError("Stored credential record is empty.");
+  }
+  const trimmedInput = encryptedText.trim();
+  const allowLegacyPlaintext = options.allowLegacyPlaintext !== false;
+  if (!trimmedInput.startsWith("enc::")) {
+    if (trimmedInput.startsWith("enc:") || !allowLegacyPlaintext) {
+      throw new CredentialDecryptionError("Malformed encrypted credential prefix.");
+    }
+    return trimmedInput;
+  }
+  const payload = trimmedInput.slice(5);
+  const parts = payload.split(":");
+  if (parts.length !== 2) {
+    throw new CredentialDecryptionError("Malformed encrypted credential payload.");
+  }
+  const [ivHex, cipherHex] = parts;
+  if (!/^[0-9a-fA-F]{32}$/.test(ivHex) || !cipherHex || cipherHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(cipherHex)) {
+    throw new CredentialDecryptionError("Malformed encrypted credential encoding.");
+  }
+  const secret = resolveRawEncryptionSecret(options.keyMaterial);
+  if (!secret) {
+    throw new CredentialDecryptionError("Encryption key configuration is missing or insecure.");
+  }
+  let decrypted;
+  try {
+    const key = deriveAes256Key(secret);
+    const iv = Buffer.from(ivHex, "hex");
+    const decipher = crypto2.createDecipheriv(ALGORITHM, key, iv);
+    decrypted = decipher.update(cipherHex, "hex", "utf8");
+    decrypted += decipher.final("utf8");
+  } catch {
+    throw new CredentialDecryptionError("Stored credential could not be decrypted.");
+  }
+  if (!decrypted || decrypted.trim().length === 0 || containsInvalidCredentialChars(decrypted)) {
+    throw new CredentialDecryptionError("Decrypted credential value is empty or corrupted.");
+  }
+  return decrypted;
+}
+function decryptKey(encryptedText) {
+  if (!encryptedText) return "";
+  try {
+    return decryptKeyStrict(encryptedText, { allowLegacyPlaintext: true });
+  } catch {
+    return "";
+  }
+}
+var ALGORITHM, IV_LENGTH, CredentialDecryptionError, KNOWN_INSECURE_ENCRYPTION_VALUES;
+var init_encryption = __esm({
+  "src/server/lib/encryption.ts"() {
+    ALGORITHM = "aes-256-cbc";
+    IV_LENGTH = 16;
+    CredentialDecryptionError = class extends Error {
+      constructor(message = "Stored credential could not be decrypted.") {
+        super(message);
+        this.code = "CREDENTIAL_DECRYPT_FAILED";
+        this.name = "CredentialDecryptionError";
+      }
+    };
+    KNOWN_INSECURE_ENCRYPTION_VALUES = /* @__PURE__ */ new Set([
+      "fallback-encryption-key-for-dev-123456",
+      "fallback-secret-for-dev-123456",
+      "fallback-secret-for-development-do-not-use-in-prod"
+    ]);
+  }
+});
+
 // src/agent/agent.config.ts
 function normalizeConfigModel(model) {
   if (!model) return DEFAULT_CHAT_MODEL;
@@ -639,11 +757,27 @@ var init_googleEndpointGuard = __esm({
 // src/server/services/llmService.ts
 import { GoogleGenAI as GoogleGenAI2, Type } from "@google/genai";
 import OpenAI from "openai";
-var LLMService;
+function isSupportedServerProvider(provider) {
+  if (!provider || !provider.trim()) return true;
+  return SUPPORTED_SERVER_PROVIDERS.includes(provider.trim().toLowerCase());
+}
+var SUPPORTED_SERVER_PROVIDERS, UnsupportedProviderError, LLMService;
 var init_llmService = __esm({
   "src/server/services/llmService.ts"() {
     init_genAiStreamPatch();
     init_googleEndpointGuard();
+    SUPPORTED_SERVER_PROVIDERS = ["google", "openai", "openrouter"];
+    UnsupportedProviderError = class extends Error {
+      constructor(provider, message) {
+        super(
+          message || `Provider '${provider}' does not have a supported server-side execution adapter (UNSUPPORTED_PROVIDER). Supported server providers: ${SUPPORTED_SERVER_PROVIDERS.join(", ")}.`
+        );
+        this.code = "UNSUPPORTED_PROVIDER";
+        this.status = 400;
+        this.name = "UnsupportedProviderError";
+        this.provider = provider;
+      }
+    };
     LLMService = class {
       getTypeEnum() {
         return Type;
@@ -651,6 +785,9 @@ var init_llmService = __esm({
       getClient(apiKey, baseUrl, provider) {
         ensureGenAiStreamPatched();
         const normalizedProvider = typeof provider === "string" ? provider.trim().toLowerCase() : "";
+        if (normalizedProvider && !SUPPORTED_SERVER_PROVIDERS.includes(normalizedProvider)) {
+          throw new UnsupportedProviderError(normalizedProvider);
+        }
         const isExplicitOpenAiOrOpenRouter = normalizedProvider === "openrouter" || normalizedProvider === "openai" || !normalizedProvider && isExactOpenRouterBaseUrl(baseUrl);
         if (isExplicitOpenAiOrOpenRouter) {
           const useOpenRouterHeaders = normalizedProvider === "openrouter" || isExactOpenRouterBaseUrl(baseUrl);
@@ -681,11 +818,15 @@ var init_llmService = __esm({
                     messages5.push({ role, content });
                   }
                 }
-                const res = await openai.chat.completions.create({
-                  model: params.model,
-                  messages: messages5,
-                  stream: false
-                });
+                const requestOptions = params.config?.abortSignal ? { signal: params.config.abortSignal } : void 0;
+                const res = await openai.chat.completions.create(
+                  {
+                    model: params.model,
+                    messages: messages5,
+                    stream: false
+                  },
+                  requestOptions
+                );
                 const text2 = res.choices[0]?.message?.content || "";
                 return {
                   text: text2,
@@ -693,7 +834,7 @@ var init_llmService = __esm({
                 };
               },
               generateContentStream: async function* (params) {
-                let messages5 = [];
+                const messages5 = [];
                 if (params.config?.systemInstruction) {
                   messages5.push({ role: "system", content: params.config.systemInstruction });
                 }
@@ -709,11 +850,15 @@ var init_llmService = __esm({
                     messages5.push({ role, content });
                   }
                 }
-                const stream = await openai.chat.completions.create({
-                  model: params.model,
-                  messages: messages5,
-                  stream: true
-                });
+                const requestOptions = params.config?.abortSignal ? { signal: params.config.abortSignal } : void 0;
+                const stream = await openai.chat.completions.create(
+                  {
+                    model: params.model,
+                    messages: messages5,
+                    stream: true
+                  },
+                  requestOptions
+                );
                 for await (const chunk of stream) {
                   const text2 = chunk.choices[0]?.delta?.content || "";
                   if (text2) {
@@ -827,6 +972,11 @@ var init_run_sql_migration = __esm({
 });
 
 // src/server/db/index.ts
+var db_exports = {};
+__export(db_exports, {
+  db: () => db,
+  pool: () => pool
+});
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg2 from "pg";
 import dotenv2 from "dotenv";
@@ -6169,50 +6319,6 @@ var init_implementation = __esm({
   }
 });
 
-// src/server/lib/encryption.ts
-var encryption_exports = {};
-__export(encryption_exports, {
-  decryptKey: () => decryptKey,
-  encryptKey: () => encryptKey
-});
-import crypto2 from "crypto";
-function encryptKey(text2) {
-  if (!text2) return "";
-  if (text2.startsWith("enc::")) return text2;
-  const iv = crypto2.randomBytes(IV_LENGTH);
-  const cipher = crypto2.createCipheriv(ALGORITHM, ENCRYPTION_KEY, iv);
-  let encrypted = cipher.update(text2, "utf8", "hex");
-  encrypted += cipher.final("hex");
-  return `enc::${iv.toString("hex")}:${encrypted}`;
-}
-function decryptKey(encryptedText) {
-  if (!encryptedText) return "";
-  if (!encryptedText.startsWith("enc::")) {
-    return encryptedText;
-  }
-  try {
-    const parts = encryptedText.slice(5).split(":");
-    if (parts.length !== 2) return encryptedText;
-    const iv = Buffer.from(parts[0], "hex");
-    const encrypted = parts[1];
-    const decipher = crypto2.createDecipheriv(ALGORITHM, ENCRYPTION_KEY, iv);
-    let decrypted = decipher.update(encrypted, "hex", "utf8");
-    decrypted += decipher.final("utf8");
-    return decrypted;
-  } catch (err) {
-    console.error("Failed to decrypt API key:", err);
-    return encryptedText;
-  }
-}
-var ALGORITHM, ENCRYPTION_KEY, IV_LENGTH;
-var init_encryption = __esm({
-  "src/server/lib/encryption.ts"() {
-    ALGORITHM = "aes-256-cbc";
-    ENCRYPTION_KEY = crypto2.createHash("sha256").update(process.env.JWT_SECRET || "fallback-encryption-key-for-dev-123456").digest();
-    IV_LENGTH = 16;
-  }
-});
-
 // src/server/lib/jwtConfig.ts
 import * as jose from "jose";
 function validateJwtSecretValue(rawSecret) {
@@ -6279,18 +6385,20 @@ async function verifyStrictBearerToken(token, secret) {
     return { ok: false, status: 401, error: "Authentication token missing required expiration claim" };
   }
   const isGuest = isGuestIdentityClaims(payload);
-  const role = typeof payload.role === "string" && payload.role.trim() ? payload.role.trim().toUpperCase() : "USER";
+  const hasRoleClaim = typeof payload.role === "string" && payload.role.trim().length > 0;
+  const role = hasRoleClaim ? payload.role.trim().toUpperCase() : "USER";
   return {
     ok: true,
     caller: {
       id,
       email: typeof payload.email === "string" ? payload.email : void 0,
       role,
+      hasRoleClaim,
       isGuest
     }
   };
 }
-var KNOWN_INSECURE_JWT_SECRETS, MIN_JWT_SECRET_LENGTH;
+var KNOWN_INSECURE_JWT_SECRETS, MIN_JWT_SECRET_LENGTH, AuthConfigUnavailableError;
 var init_jwtConfig = __esm({
   "src/server/lib/jwtConfig.ts"() {
     KNOWN_INSECURE_JWT_SECRETS = /* @__PURE__ */ new Set([
@@ -6307,58 +6415,87 @@ var init_jwtConfig = __esm({
       "test"
     ]);
     MIN_JWT_SECRET_LENGTH = 32;
+    AuthConfigUnavailableError = class extends Error {
+      constructor(message = "Authentication configuration is missing or insecure.") {
+        super(message);
+        this.code = "AUTH_CONFIG_UNAVAILABLE";
+        this.status = 503;
+        this.name = "AuthConfigUnavailableError";
+      }
+    };
   }
 });
 
 // src/server/controllers/utils.ts
 var utils_exports = {};
 __export(utils_exports, {
-  JWT_SECRET: () => JWT_SECRET,
+  AuthConfigUnavailableError: () => AuthConfigUnavailableError,
   determineRoutingStrategy: () => determineRoutingStrategy,
   getBaseUrl: () => getBaseUrl,
+  getControllerJwtSecret: () => getControllerJwtSecret,
+  isAuthConfigError: () => isAuthConfigError,
+  requireControllerJwtSecret: () => requireControllerJwtSecret,
   resolveFallbackGoogleApiKey: () => resolveFallbackGoogleApiKey,
   resolveGoogleApiKey: () => resolveGoogleApiKey,
-  txWithUser: () => txWithUser
+  signControllerJwt: () => signControllerJwt,
+  txWithUser: () => txWithUser,
+  verifyControllerJwt: () => verifyControllerJwt
 });
+import * as jose2 from "jose";
 import { eq, sql as sql2 } from "drizzle-orm";
-import crypto3 from "crypto";
+function isAuthConfigError(err) {
+  return err instanceof AuthConfigUnavailableError || typeof err === "object" && err !== null && err.code === "AUTH_CONFIG_UNAVAILABLE";
+}
 async function txWithUser(userId, callback) {
   return await db.transaction(async (tx) => {
     await tx.execute(sql2`SELECT set_config('app.current_user_id', ${userId}, true)`);
     return await callback(tx);
   });
 }
+function matchesRequestedProvider(storedProvider, requestedProvider) {
+  const normalizedReq = typeof requestedProvider === "string" ? requestedProvider.trim().toLowerCase() : "";
+  const normalizedStored = typeof storedProvider === "string" ? storedProvider.trim().toLowerCase() : "google";
+  if (!normalizedReq) return true;
+  return normalizedStored === normalizedReq;
+}
 async function resolveGoogleApiKey(userId, customKey, provider) {
   if (customKey) return customKey;
+  const normalizedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
+  const isGoogleTarget = !normalizedProvider || normalizedProvider === "google";
   try {
     const dbKey = await txWithUser(userId, async (tx) => {
       const { userPreferences: userPreferences6, apiKeys: apiKeys6 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
       const [prefs] = await tx.select().from(userPreferences6).where(eq(userPreferences6.userId, userId));
       if (prefs?.activeKeyId) {
         const [userKey] = await tx.select().from(apiKeys6).where(eq(apiKeys6.id, prefs.activeKeyId));
-        if (userKey && userKey.key) {
-          if (!provider || userKey.provider === provider || userKey.provider?.toLowerCase() === provider?.toLowerCase()) {
-            return decryptKey(userKey.key);
-          }
+        if (userKey && userKey.key && matchesRequestedProvider(userKey.provider, normalizedProvider)) {
+          return decryptKeyStrict(userKey.key);
         }
       }
       const userKeys = await tx.select().from(apiKeys6).where(eq(apiKeys6.userId, userId));
-      if (provider) {
-        const matchingKey = userKeys.find((k) => k.provider === provider || k.provider?.toLowerCase() === provider?.toLowerCase());
+      if (normalizedProvider) {
+        const matchingKey = userKeys.find((k) => matchesRequestedProvider(k.provider, normalizedProvider));
         if (matchingKey && matchingKey.key) {
-          return decryptKey(matchingKey.key);
+          return decryptKeyStrict(matchingKey.key);
         }
+        return void 0;
       }
-      const anyKey = userKeys[0];
-      if (anyKey && anyKey.key) {
-        return decryptKey(anyKey.key);
+      const anyGoogleKey = userKeys.find((k) => !k.provider || k.provider.toLowerCase() === "google") ?? userKeys[0];
+      if (anyGoogleKey && anyGoogleKey.key) {
+        return decryptKeyStrict(anyGoogleKey.key);
       }
       return void 0;
     });
     if (dbKey) {
       return dbKey;
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof CredentialDecryptionError) {
+      throw err;
+    }
+  }
+  if (!isGoogleTarget) {
+    return void 0;
   }
   try {
     const { apiKeys: apiKeysTable, users: usersTable, userPreferences: prefsTable } = await Promise.resolve().then(() => (init_schema(), schema_exports));
@@ -6367,23 +6504,32 @@ async function resolveGoogleApiKey(userId, customKey, provider) {
       const [adminPref] = await db.select().from(prefsTable).where(eq(prefsTable.userId, admin.id));
       if (adminPref?.activeKeyId) {
         const [k] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, adminPref.activeKeyId));
-        if (k?.key && (!provider || k.provider === provider || k.provider?.toLowerCase() === provider?.toLowerCase())) {
-          const dec = decryptKey(k.key);
-          if (dec && dec.trim() !== "") return dec;
+        if (k?.key && matchesRequestedProvider(k.provider, "google")) {
+          try {
+            const dec = decryptKeyStrict(k.key);
+            if (dec && dec.trim() !== "") return dec;
+          } catch {
+          }
         }
       }
       const adminKeys = await db.select().from(apiKeysTable).where(eq(apiKeysTable.userId, admin.id));
-      const match = adminKeys.find((k) => !provider || k.provider === provider || k.provider?.toLowerCase() === provider?.toLowerCase());
+      const match = adminKeys.find((k) => matchesRequestedProvider(k.provider, "google"));
       if (match?.key) {
-        const dec = decryptKey(match.key);
-        if (dec && dec.trim() !== "") return dec;
+        try {
+          const dec = decryptKeyStrict(match.key);
+          if (dec && dec.trim() !== "") return dec;
+        } catch {
+        }
       }
     }
     const allKeys = await db.select().from(apiKeysTable);
-    const candidate = allKeys.find((k) => !provider || k.provider === provider || k.provider?.toLowerCase() === provider?.toLowerCase());
+    const candidate = allKeys.find((k) => matchesRequestedProvider(k.provider, "google"));
     if (candidate?.key) {
-      const dec = decryptKey(candidate.key);
-      if (dec && dec.trim() !== "") return dec;
+      try {
+        const dec = decryptKeyStrict(candidate.key);
+        if (dec && dec.trim() !== "") return dec;
+      } catch {
+      }
     }
   } catch {
   }
@@ -6394,10 +6540,13 @@ async function resolveFallbackGoogleApiKey(failedKey) {
     const { apiKeys: apiKeysTable } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const allKeys = await db.select().from(apiKeysTable);
     for (const k of allKeys) {
-      if ((!k.provider || k.provider === "google" || k.provider?.toLowerCase() === "google") && k.key) {
-        const dec = decryptKey(k.key);
-        if (dec && dec !== failedKey && dec.length > 10 && !dec.startsWith("dummy") && !dec.startsWith("your_")) {
-          return dec;
+      if ((!k.provider || k.provider.toLowerCase() === "google") && k.key) {
+        try {
+          const dec = decryptKeyStrict(k.key);
+          if (dec && dec !== failedKey && dec.length > 10 && !dec.startsWith("dummy") && !dec.startsWith("your_")) {
+            return dec;
+          }
+        } catch {
         }
       }
     }
@@ -6407,11 +6556,14 @@ async function resolveFallbackGoogleApiKey(failedKey) {
 }
 async function determineRoutingStrategy(userQuery, apiKey, provider, customBaseUrl, userId) {
   try {
+    if (provider && !isSupportedServerProvider(provider)) {
+      return "DIRECT_CHAT";
+    }
     let routeApiKey = apiKey;
     let routeProvider = provider;
     let routeBaseUrl = customBaseUrl;
-    if (provider && provider !== "google") {
-      const googleKey = userId ? await resolveGoogleApiKey(userId, void 0, "google") : void 0;
+    if (provider && provider.trim().toLowerCase() !== "google") {
+      const googleKey = userId ? await resolveGoogleApiKey(userId, void 0, "google").catch(() => void 0) : void 0;
       if (googleKey) {
         routeApiKey = googleKey;
         routeProvider = "google";
@@ -6472,26 +6624,33 @@ You MUST follow these rules strictly:
     return "DIRECT_CHAT";
   }
 }
-function resolveLegacyControllerJwtSecret() {
-  const strict = validateJwtSecretValue(process.env.JWT_SECRET);
-  if (strict.ok) {
-    return strict.secret;
-  }
-  if (process.env.NODE_ENV === "production") {
-    return crypto3.randomBytes(32);
-  }
-  const envVal = typeof process.env.JWT_SECRET === "string" && process.env.JWT_SECRET.trim() ? process.env.JWT_SECRET.trim() : "fallback-secret-for-dev-123456";
-  return new TextEncoder().encode(envVal);
+function getControllerJwtSecret() {
+  return resolveStrictJwtSecret();
 }
-var JWT_SECRET, getBaseUrl;
+function requireControllerJwtSecret() {
+  const strict = resolveStrictJwtSecret();
+  if (!strict.ok || !strict.secret) {
+    throw new AuthConfigUnavailableError(strict.reason);
+  }
+  return strict.secret;
+}
+async function signControllerJwt(payload, expiresIn = "7d") {
+  const secret = requireControllerJwtSecret();
+  return await new jose2.SignJWT(payload).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime(expiresIn).sign(secret);
+}
+async function verifyControllerJwt(token) {
+  const secret = requireControllerJwtSecret();
+  return await jose2.jwtVerify(token, secret, { algorithms: ["HS256"] });
+}
+var getBaseUrl;
 var init_utils = __esm({
   "src/server/controllers/utils.ts"() {
     init_db();
     init_encryption();
     init_di();
     init_agent_config2();
+    init_llmService();
     init_jwtConfig();
-    JWT_SECRET = resolveLegacyControllerJwtSecret();
     getBaseUrl = (req) => {
       if (process.env.APP_URL) {
         return process.env.APP_URL.replace(/\/+$/, "");
@@ -6520,30 +6679,55 @@ function formatAgentError(err) {
       parsedObj = null;
     }
   }
+  const errObj = err && typeof err === "object" ? err : void 0;
+  const errCodeStr = typeof errObj?.code === "string" ? errObj.code : void 0;
   const innerError = parsedObj?.error || parsedObj;
   const rawCode = innerError?.code || err?.status;
   const rawStatus = innerError?.status;
   const rawMessage = innerError?.message || rawStr;
   const lowerMsg = (rawMessage || "").toLowerCase();
   const lowerStr = rawStr.toLowerCase();
+  if (errCodeStr === "UNSUPPORTED_PROVIDER" || lowerStr.includes("unsupported_provider") || lowerMsg.includes("does not have a supported server-side execution adapter")) {
+    return {
+      code: "UNSUPPORTED_PROVIDER",
+      statusCode: 400,
+      title: "Unsupported Server Provider",
+      message: rawMessage && rawMessage.length < 240 && !rawMessage.includes("{") ? rawMessage : "The selected provider does not have a supported server-side execution adapter.",
+      suggestion: "Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.",
+      isRetryable: false,
+      raw: rawStr
+    };
+  }
+  if (errCodeStr === "CREDENTIAL_DECRYPT_FAILED" || lowerStr.includes("credential_decrypt_failed") || lowerMsg.includes("could not be decrypted")) {
+    return {
+      code: "CREDENTIAL_DECRYPT_FAILED",
+      statusCode: 422,
+      title: "Stored Credential Unreadable",
+      message: "The stored API credential could not be decrypted with the current server encryption key.",
+      suggestion: "Re-enter your API key in Settings -> API Keys or restore the server encryption key.",
+      isRetryable: false,
+      raw: rawStr
+    };
+  }
   if (rawCode === 503 || rawStatus === "UNAVAILABLE" || lowerMsg.includes("high demand") || lowerMsg.includes("spikes in demand") || lowerMsg.includes("unavailable") || lowerStr.includes("503") || lowerStr.includes("temporarily unavailable")) {
     return {
       code: "MODEL_HIGH_DEMAND_503",
       statusCode: 503,
       title: "AI Model High Demand (503)",
-      message: "The AI model cluster is currently experiencing temporary high demand spikes. devgenie retried with fallback options, but services remain congested.",
-      suggestion: "Please wait a moment and click Retry, or select a lighter model like Flash in Settings.",
+      message: "The AI provider is currently experiencing temporary high demand spikes. devgenie retried with fallback options, but services remain congested.",
+      suggestion: "Please wait a moment and click Retry, or select a lighter model in Settings.",
       isRetryable: true,
       raw: rawStr
     };
   }
   if (lowerMsg.includes("quota") || lowerStr.includes("quota") || lowerMsg.includes("insufficient_quota") || lowerMsg.includes("billing")) {
+    const isGoogleMentioned = lowerStr.includes("google") || lowerStr.includes("gemini");
     return {
       code: "QUOTA_EXCEEDED_429",
       statusCode: 429,
       title: "Quota Exceeded",
       message: rawMessage && rawMessage.length < 200 && !rawMessage.includes("{") ? rawMessage : "The API request quota for this project or key has been exceeded.",
-      suggestion: "Check your Google AI Studio quota and billing details, or configure a new API key in Key Settings.",
+      suggestion: isGoogleMentioned ? "Check your Google AI Studio quota and billing details, or configure a new API key in Key Settings." : "Check your active provider billing and quota details, or configure a new API key in Key Settings.",
       isRetryable: false,
       raw: rawStr
     };
@@ -6559,13 +6743,26 @@ function formatAgentError(err) {
       raw: rawStr
     };
   }
-  if (rawCode === 400 || rawCode === 401 || rawStatus === "INVALID_ARGUMENT" || lowerMsg.includes("api key not valid") || lowerMsg.includes("api_key_invalid") || lowerMsg.includes("invalid api key") || lowerMsg.includes("api key invalid") || lowerMsg.includes("api key is not valid") || lowerMsg.includes("key not valid") || lowerMsg.includes("gemini_api_key is not configured") || lowerMsg.includes("missing authentication") || lowerMsg.includes("unauthenticated") || lowerStr.includes("api_key_invalid") || lowerStr.includes("invalid api key") || lowerStr.includes("api key invalid") || (lowerStr.includes("400") || lowerStr.includes("401")) && (lowerStr.includes("key") || lowerStr.includes("auth"))) {
+  const hasExplicitKeyFailure = lowerMsg.includes("api key not valid") || lowerMsg.includes("api_key_invalid") || lowerMsg.includes("invalid api key") || lowerMsg.includes("api key invalid") || lowerMsg.includes("api key is not valid") || lowerMsg.includes("key not valid") || lowerMsg.includes("incorrect api key") || lowerMsg.includes("invalid_api_key") || lowerMsg.includes("gemini_api_key is not configured") || lowerMsg.includes("missing authentication") || lowerMsg.includes("unauthenticated") || lowerStr.includes("api_key_invalid") || lowerStr.includes("invalid api key") || lowerStr.includes("api key invalid") || rawCode === 401;
+  if (hasExplicitKeyFailure) {
+    const isGoogleMentioned = lowerStr.includes("google") || lowerStr.includes("gemini") || lowerStr.includes("generativelanguage");
     return {
       code: "INVALID_API_KEY_400",
       statusCode: typeof rawCode === "number" ? rawCode : 400,
       title: "API Key Invalid",
       message: rawMessage && rawMessage.length < 200 && !rawMessage.includes("{") ? rawMessage : "The AI service rejected the request due to an invalid or missing API key configuration.",
-      suggestion: "Please inspect and update your Gemini API key in Key Settings.",
+      suggestion: isGoogleMentioned ? "Please inspect and update your Gemini API key in Key Settings." : "Please inspect and update the API key for your active provider in Key Settings.",
+      isRetryable: false,
+      raw: rawStr
+    };
+  }
+  if (rawCode === 400 || rawStatus === "INVALID_ARGUMENT") {
+    return {
+      code: "BAD_REQUEST",
+      statusCode: 400,
+      title: "Invalid Request Parameters (400)",
+      message: rawMessage && rawMessage.length < 240 && !rawMessage.includes("{") ? rawMessage : "The AI provider rejected the request parameters (HTTP 400).",
+      suggestion: "Verify your selected provider, model identifier, and request inputs in Settings.",
       isRetryable: false,
       raw: rawStr
     };
@@ -6576,7 +6773,7 @@ function formatAgentError(err) {
       statusCode: 403,
       title: "Permission Denied (403)",
       message: "Access to the requested model or feature is restricted for this credential or region.",
-      suggestion: "Check your Google Cloud project permissions or API restrictions.",
+      suggestion: "Check your active provider account permissions or API key restrictions.",
       isRetryable: false,
       raw: rawStr
     };
@@ -7855,6 +8052,8 @@ var init_PlanExecutionService = __esm({
     init_di();
     init_agent_config2();
     init_logInterceptor();
+    init_encryption();
+    init_llmService();
     init_utils();
     init_agentErrorFormatter();
     BaseToolAdapter2 = class {
@@ -7896,7 +8095,10 @@ var init_PlanExecutionService = __esm({
                 if (apiKey) {
                   isCustomUserKey = true;
                 }
-              } catch {
+              } catch (credErr) {
+                if (credErr instanceof CredentialDecryptionError) {
+                  throw credErr;
+                }
                 apiKey = void 0;
               }
             }
@@ -7908,7 +8110,7 @@ var init_PlanExecutionService = __esm({
             }
             const uniqueModels = resolveExecutionCandidateModels(this.currentRequestedModel);
             const callLlm = async (keyToUse, modelToUse) => {
-              const ai = di.llmService.getClient(keyToUse);
+              const ai = di.llmService.getClient(keyToUse, void 0, "google");
               const response = await ai.models.generateContent({
                 model: modelToUse,
                 contents: [{ role: "user", parts: [{ text: prompt }] }],
@@ -7927,6 +8129,9 @@ var init_PlanExecutionService = __esm({
                 try {
                   return await callLlm(activeKey, currentModel);
                 } catch (err) {
+                  if (err instanceof UnsupportedProviderError) {
+                    throw err;
+                  }
                   lastDiag = formatAgentError(err);
                   const isCongested = lastDiag.code === "MODEL_HIGH_DEMAND_503" || lastDiag.code === "RATE_LIMIT_EXCEEDED_429";
                   if (lastDiag.code === "INVALID_API_KEY_400") {
@@ -13625,12 +13830,14 @@ import express10 from "express";
 
 // src/server/controllers/ChatController.ts
 init_schema();
+init_encryption();
 init_agent_config2();
 init_di();
+init_llmService();
+init_agentErrorFormatter();
 init_utils();
 init_AgentFeatureFlags();
 import express from "express";
-import * as jose2 from "jose";
 import { eq as eq6, sql as sql5 } from "drizzle-orm";
 
 // src/server/services/agentIntegration/AgentAdapter.ts
@@ -14293,9 +14500,15 @@ init_di();
 init_logInterceptor();
 init_AgentRuntime();
 init_activeCommandRegistry();
+init_llmService();
+init_agentErrorFormatter();
 function sanitizeModel(model, provider) {
-  if (provider === "openrouter") {
+  const normalizedProvider = typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  if (normalizedProvider === "openrouter") {
     return model || "google/gemini-2.5-flash";
+  }
+  if (normalizedProvider && normalizedProvider !== "google") {
+    return model || "";
   }
   if (!model) return DEFAULT_CHAT_MODEL;
   let clean = model.replace(/^(google\/|models\/)/i, "").trim();
@@ -14467,9 +14680,14 @@ var AgentIntegrationService = class _AgentIntegrationService {
         AgentAdapter.handleAgentResponse(res, { type, data });
       }
     };
-    let activeModel = sanitizeModel(request.model || request.rawModel, request.provider);
+    const requestedProvider = typeof request.provider === "string" && request.provider.trim() ? request.provider.trim().toLowerCase() : void 0;
+    let activeModel = sanitizeModel(request.model || request.rawModel, requestedProvider);
     let accumulatedFinalText = "";
     try {
+      if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
+        throw new UnsupportedProviderError(requestedProvider);
+      }
+      const aiInstance = di.llmService.getClient(request.apiKey, request.customBaseUrl, requestedProvider);
       await runtime.startExecution(executionId);
       const baseSystemPrompt = `You are GeminiDevChatbot, an elite AI Software Engineering Assistant explicitly customized for the development, maintenance, and optimization of this repository.
 
@@ -14580,9 +14798,8 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         );
       }
       const Type2 = di.llmService.getTypeEnum();
-      const aiInstance = di.llmService.getClient(request.apiKey, request.customBaseUrl, request.provider);
       const originalRequestedModel = request.rawModel || request.model || DEFAULT_CHAT_MODEL;
-      activeModel = sanitizeModel(request.model || request.rawModel, request.provider);
+      activeModel = sanitizeModel(request.model || request.rawModel, requestedProvider);
       let hasEmittedInitialNormalization = false;
       if (activeModel !== originalRequestedModel) {
         console.log(`[MODEL ROUTING] Normalized requested model '${originalRequestedModel}' to Studio format '${activeModel}'`);
@@ -14813,14 +15030,15 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             parts: [{ text: promptText || "Hello" }]
           });
         }
-        const modelsToTry = [
+        const isGoogleProvider = !requestedProvider || requestedProvider === "google";
+        const modelsToTry = isGoogleProvider ? [
           activeModel,
           FLASH_3_8_CHAT_MODEL,
           DEFAULT_CHAT_MODEL,
           FALLBACK_CHAT_MODEL,
           PRO_CHAT_MODEL
-        ];
-        const uniqueModels = Array.from(new Set(modelsToTry));
+        ] : [activeModel];
+        const uniqueModels = Array.from(new Set(modelsToTry.filter(Boolean)));
         let responseStream = null;
         let lastStreamError = null;
         const candidate503Retries = /* @__PURE__ */ new Set();
@@ -14858,12 +15076,15 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             }
             break;
           } catch (streamErr) {
+            if (streamErr instanceof UnsupportedProviderError || streamErr?.code === "UNSUPPORTED_PROVIDER") {
+              throw streamErr;
+            }
             lastStreamError = streamErr;
             const errText = streamErr?.message || String(streamErr);
             const causeText = streamErr?.cause?.message || String(streamErr?.cause || "");
             const combinedErrText = `${errText} ${causeText}`;
             const errLower = combinedErrText.toLowerCase();
-            const isThoughtSigError = errLower.includes("thought_signature") || errLower.includes("thoughtsignature") || errLower.includes("thought signature") || errLower.includes("missing thought") || errLower.includes("invalid thought") || errLower.includes("thought_context");
+            const isThoughtSigError = isGoogleProvider && (errLower.includes("thought_signature") || errLower.includes("thoughtsignature") || errLower.includes("thought signature") || errLower.includes("missing thought") || errLower.includes("invalid thought") || errLower.includes("thought_context"));
             if (isThoughtSigError) {
               console.warn(`[AgentRuntime] Detected thought_signature mismatch on model '${candidateModel}'. Converting history tool turns into context transcripts and retrying '${candidateModel}'...`);
               formattedContents = sanitizeAllToolTurnsToText(formattedContents);
@@ -15199,22 +15420,8 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           console.warn("[AgentIntegrationService] Failed to set ERROR status:", statusErr);
         }
       }
-      const is503 = (errStr.includes("503") || errStr.includes("UNAVAILABLE") || errStr.includes("RESOURCE_EXHAUSTED")) && !errStr.includes("No such file") && !errStr.includes("ENOENT");
-      const isTimeoutOrFetch = errStr.includes("fetch failed") || errStr.includes("HeadersTimeoutError") || errStr.includes("headers timeout") || errStr.includes("connecttimeout") || errStr.includes("timeout") || errStr.includes("ETIMEDOUT") || errStr.includes("ECONNRESET");
-      let friendlyError = e.message || "An unexpected error occurred in backend chat pipeline.";
-      if (is503) {
-        friendlyError = "AI Model cluster is currently experiencing extremely high demand. We cascaded through all fallback models but they are currently unavailable. Please try again shortly.";
-      } else if (isTimeoutOrFetch) {
-        friendlyError = "The upstream AI model connection timed out while processing your request. Please try your request again or select another model in settings.";
-      } else if (isIncompleteJson) {
-        friendlyError = "The model streaming connection closed prematurely or encountered a network drop. Please retry your request.";
-      } else if (typeof friendlyError === "string" && friendlyError.includes("Missing Authentication header")) {
-        friendlyError = "API Error (401): Missing Authentication header. If you are using Google Gemini natively, please ensure your Custom Base URL in Key Settings is empty. If you are using OpenRouter, ensure your key is valid and Provider is set to OpenRouter.";
-      } else if (typeof friendlyError === "string" && friendlyError.includes("User not found")) {
-        friendlyError = "API Error (401): User not found. Your OpenRouter API key is invalid.";
-      } else if (typeof friendlyError === "string" && friendlyError.includes("API key not valid")) {
-        friendlyError = "API Error (400): Google Gemini API key not valid. Please ensure your API key is correct in Settings.";
-      }
+      const diag = formatAgentError(e);
+      const friendlyError = e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER" ? e.message || diag.message : isIncompleteJson ? "The model streaming connection closed prematurely or encountered a network drop. Please retry your request." : diag.message || e?.message || "An unexpected error occurred in backend chat pipeline.";
       if (request.sessionId && !activeExecution.cancelled) {
         try {
           const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
@@ -15366,14 +15573,25 @@ router.post("/summarize-memory", async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) return res.status(401).json({ error: "No token" });
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose2.jwtVerify(token, JWT_SECRET).catch(() => ({ payload: null }));
+    const { payload } = await verifyControllerJwt(token).catch((err) => {
+      if (isAuthConfigError(err)) throw err;
+      return { payload: null };
+    });
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
     const { logs, existingSummary } = req.body;
-    const apiKey = await resolveGoogleApiKey(payload.id) || process.env.GEMINI_API_KEY;
+    let apiKey;
+    try {
+      apiKey = await resolveGoogleApiKey(payload.id, void 0, "google");
+    } catch (err) {
+      if (err instanceof CredentialDecryptionError) {
+        return res.status(422).json({ code: err.code, error: "Stored credential could not be decrypted. Please re-enter it in Settings." });
+      }
+      throw err;
+    }
     if (!apiKey || apiKey.trim() === "") {
       return res.status(400).json({ error: "No API key configured for compaction agent. Please add an API key in settings." });
     }
-    const ai = di.llmService.getClient(apiKey);
+    const ai = di.llmService.getClient(apiKey, void 0, "google");
     const instruction = "Act as a memory compaction agent. Summarize the technical decisions, codebase changes, architecture paths, and fixed bugs from these logs into a single high-density paragraph. Preserve absolute pathnames and system configurations." + (existingSummary ? "\n\nPreviously summarized context:\n" + existingSummary : "");
     const response = await ai.models.generateContent({
       model: DEFAULT_CHAT_MODEL,
@@ -15384,6 +15602,9 @@ router.post("/summarize-memory", async (req, res) => {
     });
     res.json({ summary: response.text });
   } catch (err) {
+    if (isAuthConfigError(err)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: "Authentication configuration is missing or insecure." });
+    }
     const is503 = err?.message?.includes("503") || err?.message?.includes("UNAVAILABLE");
     if (is503) {
       console.info("Compaction failed due to high demand (503). Retrying later.");
@@ -15400,7 +15621,10 @@ router.post("/execute", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose2.jwtVerify(token, JWT_SECRET).catch(() => ({ payload: null }));
+    const { payload } = await verifyControllerJwt(token).catch((err) => {
+      if (isAuthConfigError(err)) throw err;
+      return { payload: null };
+    });
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -15514,6 +15738,9 @@ ${execution.error.traceback}
       if (sandbox) await sandbox.kill();
     }
   } catch (e) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: "Authentication configuration is missing or insecure." });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -15524,19 +15751,50 @@ router.post("/chat", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose2.jwtVerify(token, JWT_SECRET);
+    let payload;
+    try {
+      ({ payload } = await verifyControllerJwt(token));
+    } catch (authErr) {
+      if (isAuthConfigError(authErr)) {
+        return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: "Authentication configuration is missing or insecure." });
+      }
+      return res.status(401).json({ error: "Invalid token" });
+    }
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    console.log("[CHAT_REQ] provider:", req.body.provider, "model:", req.body.model, "customKey:", !!req.body.customKey);
     const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider } = req.body;
+    const requestedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
+    console.log("[CHAT_REQ] provider:", requestedProvider || "default", "model:", model, "customKey:", !!customKey);
     if (!prompt) {
       return res.status(400).json({ error: "Prompt is required" });
     }
+    if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
+      const err = new UnsupportedProviderError(requestedProvider);
+      return res.status(400).json({
+        code: err.code,
+        provider: requestedProvider,
+        error: err.message
+      });
+    }
     const userId = payload.id;
-    const apiKey = await resolveGoogleApiKey(userId, customKey, provider);
+    let apiKey;
+    try {
+      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider);
+    } catch (credErr) {
+      if (credErr instanceof CredentialDecryptionError) {
+        return res.status(422).json({
+          code: credErr.code,
+          error: "Stored credential could not be decrypted. Please re-enter it in Settings."
+        });
+      }
+      throw credErr;
+    }
     if (!apiKey) {
-      return res.status(400).json({ error: "API key not configured. Please add an API key in active settings." });
+      return res.status(400).json({
+        code: "NO_API_KEY",
+        error: `API key not configured for provider '${requestedProvider || "google"}'. Please add a matching API key in Settings.`
+      });
     }
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -15790,8 +16048,11 @@ ${customInstructions}`;
             }
           }
           let loopApiKey = apiKey;
-          if (loopProvider !== provider) {
-            loopApiKey = await resolveGoogleApiKey(userId, customKey, loopProvider) || apiKey;
+          if (loopProvider !== requestedProvider) {
+            loopApiKey = await resolveGoogleApiKey(userId, customKey, loopProvider);
+            if (!loopApiKey) {
+              throw new Error(`API key not configured for provider '${loopProvider}'.`);
+            }
           }
           loopAiInstance = di.llmService.getClient(loopApiKey, customBaseUrl, loopProvider);
           actualModel = finalModelUsed;
@@ -15842,6 +16103,9 @@ ${customInstructions}`;
           responseStream = wrappedStream();
           streamSuccess = true;
         } catch (streamError) {
+          if (streamError instanceof UnsupportedProviderError || streamError?.code === "UNSUPPORTED_PROVIDER") {
+            throw streamError;
+          }
           lastStreamError = streamError;
           console.error("[CHAT_STREAM_ERROR]", streamError);
           const errorMsg = streamError.message || streamError.toString() || "";
@@ -15849,22 +16113,18 @@ ${customInstructions}`;
           if ((errorMsg.includes("401") || errorMsg.includes("Authentication")) && loopProvider === "openrouter") {
             throw new Error("OpenRouter API Key is missing or invalid. Please add your OpenRouter key in Settings -> API Keys.");
           }
+          const isGoogleProvider = !loopProvider || loopProvider === "google";
+          const isOpenRouterProvider = loopProvider === "openrouter";
           const isQuotaExceeded = errorMsg.includes("429") || errorMsg.includes("RESOURCE_EXHAUSTED") || errorMsg.toLowerCase().includes("resource_exhausted") || errorMsg.includes("Quota exceeded") || errorMsg.includes("exceeded your current quota") || errorMsg.includes("limit: 0");
           const isModelNotFound = errorMsg.includes("404") || errorMsg.includes("not found") || errorMsg.includes("not supported") || errorMsg.includes("not be found");
           const isUnavailable = errorMsg.includes("503") || errorMsg.includes("UNAVAILABLE") || errorMsg.includes("experiencing high demand");
           const isTimeoutOrNetwork = errLower.includes("fetch failed") || errLower.includes("headers timeout") || errLower.includes("headerstimeouterror") || errLower.includes("connecttimeout") || errLower.includes("timeout") || errLower.includes("socket") || errLower.includes("econnreset") || errLower.includes("etimedout") || errLower.includes("und_err") || errLower.includes("network");
-          const isThoughtSignatureError = errLower.includes("thought_signature") || errLower.includes("thoughtsignature") || errLower.includes("thought signature") || errLower.includes("missing thought") || errLower.includes("invalid thought") || errLower.includes("thought_context");
+          const isThoughtSignatureError = isGoogleProvider && (errLower.includes("thought_signature") || errLower.includes("thoughtsignature") || errLower.includes("thought signature") || errLower.includes("missing thought") || errLower.includes("invalid thought") || errLower.includes("thought_context"));
           if (isThoughtSignatureError) {
             console.warn(`[CHAT] Detected thought_signature mismatch on model '${finalModelUsed}'. Converting history into context transcripts and retrying '${finalModelUsed}'...`);
             formattedContents = sanitizeAllToolTurnsToText(formattedContents);
             try {
               let retryContents = [...formattedContents];
-              if (finalSystemPrompt && loopProvider === "openrouter") {
-                retryContents = [
-                  { role: "user", parts: [{ text: "System Instructions:\n" + finalSystemPrompt + "\n\n--- END SYSTEM INSTRUCTIONS ---\n\n" }] },
-                  ...retryContents
-                ];
-              }
               const retryConfig = { ...finalConfig };
               const retryThinkingConfig = getThinkingConfigForModel(actualModel, typeof thinkingLevel === "string" ? thinkingLevel : void 0);
               if (retryThinkingConfig) {
@@ -15894,15 +16154,18 @@ ${customInstructions}`;
               console.warn(`[CHAT] Direct retry on '${finalModelUsed}' after sanitizing history tool turns failed:`, retryErr?.message || retryErr);
             }
           }
+          if (!isGoogleProvider && !isOpenRouterProvider) {
+            throw streamError;
+          }
           const isIncompleteJson = errorMsg.includes("Incomplete JSON segment at the end");
           const needsFallback = isQuotaExceeded || isModelNotFound || isUnavailable || isThoughtSignatureError || isIncompleteJson || isTimeoutOrNetwork;
           const normalizedModel = finalModelUsed.replace("models/", "");
-          const isOpenRouterUpstreamError = loopProvider === "openrouter" && (errorMsg.includes("API key not valid") || errorMsg.includes("400") && errorMsg.includes("type.googleapis.com"));
+          const isOpenRouterUpstreamError = isOpenRouterProvider && (errorMsg.includes("API key not valid") || errorMsg.includes("400") && errorMsg.includes("type.googleapis.com"));
           const reallyNeedsFallback = needsFallback || isOpenRouterUpstreamError;
-          let fb1 = loopProvider === "openrouter" ? "google/gemini-2.5-flash" : "gemini-3.8-flash";
-          let fb2 = loopProvider === "openrouter" ? "meta-llama/llama-3.3-70b-instruct" : "gemini-3.1-flash-lite";
-          let fb3 = loopProvider === "openrouter" ? "google/gemini-2.0-flash-exp:free" : "gemini-2.5-flash";
-          let fb4 = loopProvider === "openrouter" ? "google/gemini-2.0-pro-exp-02-05:free" : "gemini-3.1-pro-preview";
+          let fb1 = isOpenRouterProvider ? "google/gemini-2.5-flash" : "gemini-3.8-flash";
+          let fb2 = isOpenRouterProvider ? "meta-llama/llama-3.3-70b-instruct" : "gemini-3.1-flash-lite";
+          let fb3 = isOpenRouterProvider ? "google/gemini-2.0-flash-exp:free" : "gemini-2.5-flash";
+          let fb4 = isOpenRouterProvider ? "google/gemini-2.0-pro-exp-02-05:free" : "gemini-3.1-pro-preview";
           const failureReason = isTimeoutOrNetwork ? "Network / Headers Timeout" : isModelNotFound ? "404 Not Found" : isQuotaExceeded ? "429 Quota Exceeded" : isUnavailable ? "503 High Demand" : isThoughtSignatureError ? "Thought Signature Mismatch" : "Endpoint Error";
           if (reallyNeedsFallback && normalizedModel !== fb1 && normalizedModel !== fb2 && normalizedModel !== fb3 && normalizedModel !== fb4) {
             console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb1}'...`);
@@ -16369,27 +16632,26 @@ ${autoSave_aiOutputText.substring(0, 4e3)}${autoSave_aiOutputText.length > 4e3 ?
     res.write("event: end\ndata: {}\n\n");
     res.end();
   } catch (e) {
-    const errStr = e?.message || String(e) || "";
-    const is503 = (errStr.includes("503") || errStr.includes("UNAVAILABLE") || errStr.includes("RESOURCE_EXHAUSTED")) && !errStr.includes("No such file") && !errStr.includes("ENOENT");
-    if (is503) {
-      console.error("[AI Query Router ERROR]: AI Model cluster is currently experiencing high demand. Please try again shortly.");
-      res.write(`data: ${JSON.stringify({ type: "error", data: "AI Model cluster is currently experiencing extremely high demand. We cascaded through all fallback models but they are currently unavailable. Please try again shortly." })}
-
-`);
-    } else {
-      let friendlyError = e.message || "An unexpected error occurred in backend chat pipeline.";
-      if (typeof friendlyError === "string" && friendlyError.includes("Missing Authentication header")) {
-        friendlyError = "API Error (401): Missing Authentication header. If you are using Google Gemini natively, please ensure your Custom Base URL in Key Settings is empty. If you are using OpenRouter, ensure your key is valid and Provider is set to OpenRouter.";
-      } else if (typeof friendlyError === "string" && friendlyError.includes("User not found")) {
-        friendlyError = "API Error (401): User not found. Your OpenRouter API key is invalid.";
-      } else if (typeof friendlyError === "string" && friendlyError.includes("API key not valid")) {
-        friendlyError = "API Error (400): Google Gemini API key not valid. Please ensure your API key is correct in Settings.";
+    if (e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER") {
+      const msg = e.message || "Selected provider is not supported for server chat execution.";
+      if (!res.headersSent) {
+        return res.status(400).json({ code: "UNSUPPORTED_PROVIDER", error: msg });
       }
-      console.error("[AI Query Router ERROR]:", e.message || e);
-      res.write(`data: ${JSON.stringify({ type: "error", data: friendlyError })}
+      res.write(`data: ${JSON.stringify({ type: "error", data: msg })}
 
 `);
+      res.write("event: end\ndata: {}\n\n");
+      return res.end();
     }
+    const diag = formatAgentError(e);
+    console.error("[AI Query Router ERROR]:", e?.message || e);
+    const errMsg = diag.message || e?.message || "An unexpected error occurred in backend chat pipeline.";
+    if (!res.headersSent) {
+      return res.status(diag.statusCode || 500).json({ code: diag.code, error: errMsg });
+    }
+    res.write(`data: ${JSON.stringify({ type: "error", data: errMsg })}
+
+`);
     res.write("event: end\ndata: {}\n\n");
     res.end();
   }
@@ -16401,7 +16663,15 @@ router.post("/messages/query", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose2.jwtVerify(token, JWT_SECRET);
+    let payload;
+    try {
+      ({ payload } = await verifyControllerJwt(token));
+    } catch (authErr) {
+      if (isAuthConfigError(authErr)) {
+        return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: "Authentication configuration is missing or insecure." });
+      }
+      return res.status(401).json({ error: "Invalid token" });
+    }
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -16484,7 +16754,15 @@ router.put("/messages/:id/rating", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose2.jwtVerify(token, JWT_SECRET);
+    let payload;
+    try {
+      ({ payload } = await verifyControllerJwt(token));
+    } catch (authErr) {
+      if (isAuthConfigError(authErr)) {
+        return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: "Authentication configuration is missing or insecure." });
+      }
+      return res.status(401).json({ error: "Invalid token" });
+    }
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -16506,8 +16784,7 @@ init_schema();
 init_utils();
 import express2 from "express";
 import bcrypt from "bcryptjs";
-import * as jose3 from "jose";
-import crypto4 from "crypto";
+import crypto3 from "crypto";
 import { eq as eq7 } from "drizzle-orm";
 var router2 = express2.Router();
 router2.post("/auth/register", async (req, res) => {
@@ -16523,9 +16800,12 @@ router2.post("/auth/register", async (req, res) => {
       passwordHash: hash,
       role: isSpecialAdmin ? "ADMIN" : "USER"
     }).returning();
-    const token = await new jose3.SignJWT({ id: user.id, email: user.email }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("7d").sign(JWT_SECRET);
-    res.json({ user: { id: user.id, email: user.email }, token });
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: user.role || "USER" }, "7d");
+    res.json({ user: { id: user.id, email: user.email, role: user.role || "USER" }, token });
   } catch (e) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -16541,9 +16821,12 @@ router2.post("/auth/login", async (req, res) => {
       await db.update(users).set({ role: "ADMIN" }).where(eq7(users.id, user.id));
       user.role = "ADMIN";
     }
-    const token = await new jose3.SignJWT({ id: user.id, email: user.email }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("7d").sign(JWT_SECRET);
-    res.json({ user: { id: user.id, email: user.email }, token });
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: user.role || "USER" }, "7d");
+    res.json({ user: { id: user.id, email: user.email, role: user.role || "USER" }, token });
   } catch (e) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -16554,7 +16837,7 @@ router2.put("/auth/me", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose3.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -16567,19 +16850,25 @@ router2.put("/auth/me", async (req, res) => {
     const githubToken = currentUser?.accounts?.find((a) => a.provider === "github")?.accessToken;
     res.json({ id: user.id, email: user.email, name: user.name, avatarUrl: user.avatarUrl, customInstructions: user.customInstructions, githubToken });
   } catch (e) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
 router2.post("/auth/guest", async (req, res) => {
   try {
-    const guestEmail = `guest_${crypto4.randomUUID()}@guest.local`;
+    const guestEmail = `guest_${crypto3.randomUUID()}@guest.local`;
     const [user] = await db.insert(users).values({
       email: guestEmail,
       name: "Guest User"
     }).returning();
-    const token = await new jose3.SignJWT({ id: user.id, email: user.email, isGuest: true }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("1d").sign(JWT_SECRET);
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: "GUEST", isGuest: true }, "1d");
     res.json({ user: { id: user.id, email: user.email, name: user.name, isGuest: true }, token });
   } catch (e) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -16590,7 +16879,7 @@ router2.get("/auth/me", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose3.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -16617,6 +16906,9 @@ router2.get("/auth/me", async (req, res) => {
       githubToken
     });
   } catch (e) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+    }
     res.status(401).json({ error: "Unauthorized" });
   }
 });
@@ -16732,7 +17024,7 @@ router2.get(["/auth/github/callback", "/auth/github/callback/"], async (req, res
     } else {
       await db.update(accounts).set({ accessToken: tokenData.access_token }).where(eq7(accounts.id, existingAccount.id));
     }
-    const token = await new jose3.SignJWT({ id: user.id, email: user.email }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("7d").sign(JWT_SECRET);
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: user.role || "USER" }, "7d");
     res.send(`
       <html>
         <body>
@@ -16856,7 +17148,7 @@ router2.get(["/auth/google/callback", "/auth/google/callback/"], async (req, res
         accessToken: tokenData.access_token
       });
     }
-    const token = await new jose3.SignJWT({ id: user.id, email: user.email }).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime("7d").sign(JWT_SECRET);
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: user.role || "USER" }, "7d");
     res.send(`
       <html>
         <body>
@@ -16899,7 +17191,6 @@ init_logInterceptor();
 init_db();
 init_utils();
 import express3 from "express";
-import * as jose4 from "jose";
 import { eq as eq8 } from "drizzle-orm";
 var router3 = express3.Router();
 router3.get("/admin/logs", async (req, res) => {
@@ -16910,7 +17201,7 @@ router3.get("/admin/logs", async (req, res) => {
     if (authHeader.startsWith("Bearer ")) {
       tokenStr = authHeader.split(" ")[1];
     }
-    const { payload } = await jose4.jwtVerify(tokenStr, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(tokenStr);
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
     const { users: users4 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const [userRecord] = await db.select().from(users4).where(eq8(users4.id, payload.id));
@@ -16934,7 +17225,9 @@ router3.get("/admin/logs", async (req, res) => {
     });
   } catch (err) {
     console.error("SSE /admin/logs init error", err);
-    if (!res.headersSent) res.status(500).end();
+    if (!res.headersSent) {
+      res.status(isAuthConfigError(err) ? 503 : 500).end();
+    }
   }
 });
 router3.get("/health", (req, res) => {
@@ -16947,7 +17240,10 @@ router3.post("/proxy", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose4.jwtVerify(token, JWT_SECRET).catch(() => ({ payload: null }));
+    const { payload } = await verifyControllerJwt(token).catch((err) => {
+      if (isAuthConfigError(err)) throw err;
+      return { payload: null };
+    });
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17006,7 +17302,6 @@ init_schema();
 init_di();
 init_utils();
 import express4 from "express";
-import * as jose5 from "jose";
 import { eq as eq9 } from "drizzle-orm";
 var router4 = express4.Router();
 router4.post("/knowledge/proposals", async (req, res) => {
@@ -17016,7 +17311,7 @@ router4.post("/knowledge/proposals", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17105,7 +17400,7 @@ router4.post("/knowledge/search", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17152,7 +17447,7 @@ router4.get("/knowledge", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17173,7 +17468,7 @@ router4.put("/knowledge/:id", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17230,7 +17525,7 @@ router4.delete("/knowledge/:id", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17262,7 +17557,7 @@ router4.get("/knowledge/proposals", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17289,7 +17584,7 @@ router4.put("/knowledge/proposals/:id", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17328,7 +17623,7 @@ router4.post("/knowledge/proposals/:id/approve", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17424,7 +17719,7 @@ router4.post("/knowledge/proposals/:id/reject", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17459,7 +17754,7 @@ router4.delete("/knowledge/proposals/:id", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -17486,7 +17781,7 @@ router4.post("/knowledge/proposals/:id/reset", async (req, res) => {
       return res.status(401).json({ error: "No token" });
     }
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose5.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
@@ -18333,7 +18628,6 @@ init_schema();
 init_encryption();
 init_utils();
 import express6 from "express";
-import * as jose6 from "jose";
 import { eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
 var router6 = express6.Router();
 router6.get("/user/state", async (req, res) => {
@@ -18341,7 +18635,7 @@ router6.get("/user/state", async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) return res.status(401).json({ error: "No token" });
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose6.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
     const userId = payload.id;
     const { userPrefs, userKeys, userSkills, formattedSessions } = await txWithUser(userId, async (tx) => {
@@ -18385,6 +18679,9 @@ router6.get("/user/state", async (req, res) => {
       sessions: formattedSessions
     });
   } catch (e) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -18393,7 +18690,7 @@ router6.put("/user/state", async (req, res) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) return res.status(401).json({ error: "No token" });
     const token = authHeader.split(" ")[1];
-    const { payload } = await jose6.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
     const userId = payload.id;
     const { preferences, apiKeys: newKeys, customSkills: newSkills, sessions: newSessions } = req.body;
@@ -18543,7 +18840,6 @@ init_utils();
 init_WorkspaceService();
 init_agentErrorFormatter();
 import express7 from "express";
-import * as jose7 from "jose";
 init_di();
 var router7 = express7.Router();
 async function resolveUserId(req) {
@@ -18551,11 +18847,12 @@ async function resolveUserId(req) {
   if (authHeader && authHeader.startsWith("Bearer ")) {
     const token = authHeader.split(" ")[1];
     try {
-      const { payload } = await jose7.jwtVerify(token, JWT_SECRET);
+      const { payload } = await verifyControllerJwt(token);
       if (payload && payload.id) {
         return payload.id;
       }
-    } catch {
+    } catch (err) {
+      if (isAuthConfigError(err)) throw err;
     }
   }
   const customHeader = req.headers["x-workspace-user-id"];
@@ -19042,27 +19339,28 @@ init_utils();
 init_di();
 init_ConversationMessageService();
 import express8 from "express";
-import * as jose8 from "jose";
 var router8 = express8.Router();
 async function resolveUserId2(req) {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith("Bearer ")) {
     const token = authHeader.split(" ")[1];
     try {
-      const { payload } = await jose8.jwtVerify(token, JWT_SECRET);
+      const { payload } = await verifyControllerJwt(token);
       if (payload && payload.id) {
         return payload.id;
       }
-    } catch {
+    } catch (err) {
+      if (isAuthConfigError(err)) throw err;
     }
   }
   if (req.query && typeof req.query.token === "string") {
     try {
-      const { payload } = await jose8.jwtVerify(req.query.token, JWT_SECRET);
+      const { payload } = await verifyControllerJwt(req.query.token);
       if (payload && payload.id) {
         return payload.id;
       }
-    } catch {
+    } catch (err) {
+      if (isAuthConfigError(err)) throw err;
     }
   }
   const customHeader = req.headers["x-workspace-user-id"] || req.headers["x-session-user-id"];
@@ -19356,6 +19654,7 @@ router8.post("/agent/session/:id/handoff", async (req, res) => {
 
 // src/server/controllers/KeyAndAiHelperController.ts
 init_jwtConfig();
+init_encryption();
 init_googleEndpointGuard();
 init_llmService();
 import express9 from "express";
@@ -19393,19 +19692,34 @@ function redactSecretFromText(message, secret) {
   sanitized = sanitized.replace(/AIza[A-Za-z0-9_-]{10,}/g, "[REDACTED_KEY]");
   sanitized = sanitized.replace(/AQ\.[A-Za-z0-9._-]{10,}/g, "[REDACTED_KEY]");
   sanitized = sanitized.replace(/sk-(?:ant-)?[A-Za-z0-9_-]{12,}/g, "[REDACTED_KEY]");
+  sanitized = sanitized.replace(/enc::[A-Za-z0-9:]+/g, "[REDACTED_CIPHERTEXT]");
   if (sanitized.length > MAX_ERROR_MESSAGE_CHARS) {
     sanitized = `${sanitized.slice(0, MAX_ERROR_MESSAGE_CHARS)}...`;
   }
   return sanitized;
 }
+async function defaultResolveCallerRole(userId) {
+  if (!process.env.DATABASE_URL) {
+    return null;
+  }
+  try {
+    const [{ db: db2 }, { users: users4 }] = await Promise.all([
+      Promise.resolve().then(() => (init_db(), db_exports)),
+      Promise.resolve().then(() => (init_schema(), schema_exports))
+    ]);
+    const [row] = await db2.select({ role: users4.role }).from(users4).where(eq12(users4.id, userId));
+    return typeof row?.role === "string" ? row.role.trim().toUpperCase() : null;
+  } catch {
+    return null;
+  }
+}
 async function defaultResolveOwnedKeyRecord(userId, keyId) {
   try {
-    const [{ txWithUser: txWithUser4 }, { apiKeys: apiKeys6 }, { decryptKey: decryptKey2 }] = await Promise.all([
+    const [{ txWithUser: txWithUser2 }, { apiKeys: apiKeys6 }] = await Promise.all([
       Promise.resolve().then(() => (init_utils(), utils_exports)),
-      Promise.resolve().then(() => (init_schema(), schema_exports)),
-      Promise.resolve().then(() => (init_encryption(), encryption_exports))
+      Promise.resolve().then(() => (init_schema(), schema_exports))
     ]);
-    const row = await txWithUser4(userId, async (tx) => {
+    const row = await txWithUser2(userId, async (tx) => {
       const [found] = await tx.select().from(apiKeys6).where(and3(eq12(apiKeys6.id, keyId), eq12(apiKeys6.userId, userId)));
       return found ?? null;
     });
@@ -19413,7 +19727,7 @@ async function defaultResolveOwnedKeyRecord(userId, keyId) {
       return { status: "not_found" };
     }
     try {
-      const decrypted = decryptKey2(row.key);
+      const decrypted = decryptKeyStrict(row.key);
       if (!decrypted || decrypted.trim() === "") {
         return { status: "decrypt_error", error: "Stored credential decrypted to empty value" };
       }
@@ -19423,7 +19737,10 @@ async function defaultResolveOwnedKeyRecord(userId, keyId) {
         provider: row.provider || "google",
         baseUrl: row.baseUrl ?? void 0
       };
-    } catch {
+    } catch (err) {
+      if (err instanceof CredentialDecryptionError) {
+        return { status: "decrypt_error", error: "Stored credential could not be decrypted" };
+      }
       return { status: "decrypt_error", error: "Stored credential could not be decrypted" };
     }
   } catch {
@@ -19432,12 +19749,11 @@ async function defaultResolveOwnedKeyRecord(userId, keyId) {
 }
 async function defaultResolveCallerGoogleKeyRecord(userId) {
   try {
-    const [{ txWithUser: txWithUser4 }, { apiKeys: apiKeys6, userPreferences: userPreferences6 }, { decryptKey: decryptKey2 }] = await Promise.all([
+    const [{ txWithUser: txWithUser2 }, { apiKeys: apiKeys6, userPreferences: userPreferences6 }] = await Promise.all([
       Promise.resolve().then(() => (init_utils(), utils_exports)),
-      Promise.resolve().then(() => (init_schema(), schema_exports)),
-      Promise.resolve().then(() => (init_encryption(), encryption_exports))
+      Promise.resolve().then(() => (init_schema(), schema_exports))
     ]);
-    const selectedEncrypted = await txWithUser4(userId, async (tx) => {
+    const selectedEncrypted = await txWithUser2(userId, async (tx) => {
       const [prefs] = await tx.select().from(userPreferences6).where(eq12(userPreferences6.userId, userId));
       if (prefs?.activeKeyId) {
         const [activeRow] = await tx.select().from(apiKeys6).where(and3(eq12(apiKeys6.id, prefs.activeKeyId), eq12(apiKeys6.userId, userId)));
@@ -19455,7 +19771,7 @@ async function defaultResolveCallerGoogleKeyRecord(userId) {
       return { status: "not_found" };
     }
     try {
-      const decrypted = decryptKey2(selectedEncrypted);
+      const decrypted = decryptKeyStrict(selectedEncrypted);
       if (!decrypted || decrypted.trim() === "") {
         return { status: "decrypt_error", error: "Stored credential decrypted to empty value" };
       }
@@ -19476,12 +19792,24 @@ function extractStatusCode(err) {
   }
   return void 0;
 }
+var RequestCancelledError = class extends Error {
+  constructor(message = "Request cancelled by client disconnect") {
+    super(message);
+    this.code = "REQUEST_CANCELLED";
+    this.status = 499;
+    this.name = "RequestCancelledError";
+  }
+};
+function isCancelledError(err) {
+  return err instanceof RequestCancelledError || err?.code === "REQUEST_CANCELLED" || err?.status === 499;
+}
 function isTimeoutError(err) {
+  if (isCancelledError(err)) return false;
   const status = extractStatusCode(err);
   const name = String(err?.name || "");
   const code = String(err?.code || "");
   const msg = String(err?.message || "").toLowerCase();
-  return status === 408 || status === 504 || name === "AbortError" || name === "TimeoutError" || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT" || code === "UND_ERR_HEADERS_TIMEOUT" || msg.includes("timed out") || msg.includes("timeout");
+  return status === 408 || status === 504 || code === "UPSTREAM_TIMEOUT" || name === "TimeoutError" || name === "AbortError" || code === "ETIMEDOUT" || code === "UND_ERR_CONNECT_TIMEOUT" || code === "UND_ERR_HEADERS_TIMEOUT" || msg.includes("timed out") || msg.includes("timeout");
 }
 function isNetworkError(err) {
   const code = String(err?.code || err?.cause?.code || "");
@@ -19556,37 +19884,97 @@ function classifyValidationError(err) {
     message: "Google API verification probe could not complete. Please retry."
   };
 }
-async function withUpstreamTimeout(operation, timeoutMs) {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return await operation();
-  }
+function startUpstreamOperation(operation, timeoutMs, clientSignal) {
+  const abortController = new AbortController();
   let timer;
-  try {
-    return await Promise.race([
-      operation(),
+  let onClientAbort;
+  let opPromise;
+  if (clientSignal?.aborted) {
+    const cancelErr = new RequestCancelledError();
+    abortController.abort(cancelErr);
+    opPromise = Promise.reject(cancelErr);
+  } else {
+    opPromise = Promise.resolve().then(() => operation(abortController.signal));
+  }
+  const settledPromise = opPromise.then(
+    () => void 0,
+    () => void 0
+  );
+  const racePromises = [opPromise];
+  if (clientSignal && !clientSignal.aborted) {
+    racePromises.push(
+      new Promise((_, reject) => {
+        onClientAbort = () => {
+          const cancelErr = new RequestCancelledError();
+          abortController.abort(cancelErr);
+          reject(cancelErr);
+        };
+        clientSignal.addEventListener("abort", onClientAbort, { once: true });
+      })
+    );
+  }
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    racePromises.push(
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           const timeoutErr = new Error("Upstream provider request timed out");
           timeoutErr.status = 504;
+          timeoutErr.code = "UPSTREAM_TIMEOUT";
           timeoutErr.name = "TimeoutError";
+          abortController.abort(timeoutErr);
           reject(timeoutErr);
         }, timeoutMs);
       })
-    ]);
-  } finally {
+    );
+  }
+  const promise = Promise.race(racePromises).finally(() => {
     if (timer !== void 0) {
       clearTimeout(timer);
     }
-  }
+    if (clientSignal && onClientAbort) {
+      clientSignal.removeEventListener("abort", onClientAbort);
+    }
+  });
+  return { promise, settledPromise };
+}
+function attachClientDisconnectSignal(req, res) {
+  const controller = new AbortController();
+  const handleDisconnect = () => {
+    if (!res.writableEnded) {
+      controller.abort(new RequestCancelledError());
+    }
+  };
+  const handleAborted = () => {
+    controller.abort(new RequestCancelledError());
+  };
+  res.on("close", handleDisconnect);
+  req.on("aborted", handleAborted);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      res.off("close", handleDisconnect);
+      req.off("aborted", handleAborted);
+    }
+  };
 }
 function createKeyAndAiHelperRouter(partialDeps = {}) {
   const defaultLlmService = partialDeps.llmService ? void 0 : new LLMService();
+  const resolveCallerRole = partialDeps.resolveCallerRole ?? defaultResolveCallerRole;
+  const hasCustomRoleResolver = typeof partialDeps.resolveCallerRole === "function";
   const deps = {
     getJwtSecret: partialDeps.getJwtSecret ?? (partialDeps.jwtSecret ? () => ({ ok: true, secret: partialDeps.jwtSecret }) : () => resolveStrictJwtSecret()),
     llmService: partialDeps.llmService ?? defaultLlmService,
     getEnvGeminiKey: partialDeps.getEnvGeminiKey ?? (() => process.env.GEMINI_API_KEY),
     isSharedKeyEnabled: partialDeps.isSharedKeyEnabled ?? (() => process.env.ALLOW_SHARED_SERVER_GEMINI_KEY === "true"),
-    isSharedKeyAuthorized: partialDeps.isSharedKeyAuthorized ?? ((caller) => !caller.isGuest && caller.role === "ADMIN"),
+    resolveCallerRole,
+    isSharedKeyAuthorized: partialDeps.isSharedKeyAuthorized ?? (async (caller) => {
+      if (caller.isGuest) return false;
+      if (!caller.hasRoleClaim || hasCustomRoleResolver) {
+        const authoritativeRole = await resolveCallerRole(caller.id);
+        return authoritativeRole?.trim().toUpperCase() === "ADMIN";
+      }
+      return caller.role === "ADMIN";
+    }),
     resolveOwnedKeyRecord: partialDeps.resolveOwnedKeyRecord ?? defaultResolveOwnedKeyRecord,
     resolveCallerGoogleKeyRecord: partialDeps.resolveCallerGoogleKeyRecord ?? defaultResolveCallerGoogleKeyRecord,
     upstreamTimeoutMs: partialDeps.upstreamTimeoutMs ?? 3e4,
@@ -19807,14 +20195,27 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
         error: "Too many concurrent validation requests. Please try again shortly."
       });
     }
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement = Promise.resolve();
+    const runUpstream = (op) => {
+      const tracked = startUpstreamOperation(op, deps.upstreamTimeoutMs, disconnect.signal);
+      pendingUpstreamSettlement = pendingUpstreamSettlement.then(
+        () => tracked.settledPromise,
+        () => tracked.settledPromise
+      );
+      return tracked.promise;
+    };
     try {
       const ai = deps.llmService.getClient(candidateKey, trustedBaseUrl, "google");
       try {
-        const models = await withUpstreamTimeout(async () => {
-          const pager = await ai.models.list();
+        const models = await runUpstream(async (signal) => {
+          const pager = await ai.models.list({ config: { abortSignal: signal } });
           const collected = [];
           if (pager && typeof pager[Symbol.asyncIterator] === "function") {
             for await (const m of pager) {
+              if (signal.aborted) {
+                throw signal.reason instanceof Error ? signal.reason : new RequestCancelledError();
+              }
               collected.push({
                 id: m.name?.replace(/^models\//, "") || m.name,
                 displayName: m.displayName || m.name,
@@ -19833,7 +20234,7 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
             }
           }
           return collected;
-        }, deps.upstreamTimeoutMs);
+        });
         if (models.length > 0) {
           return res.json({
             valid: true,
@@ -19852,6 +20253,18 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
           error: "Google API returned an empty model list without verifiable model availability."
         });
       } catch (listError) {
+        if (isCancelledError(listError)) {
+          if (!res.writableEnded) {
+            return res.status(499).json({
+              valid: false,
+              status: "UNVERIFIED",
+              reasonCode: "UNKNOWN_ERROR",
+              code: "REQUEST_CANCELLED",
+              error: "Validation request was cancelled."
+            });
+          }
+          return;
+        }
         if (!isUnsupportedListProbeError(listError)) {
           const classified = classifyValidationError(listError);
           console.warn(
@@ -19867,12 +20280,12 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
           });
         }
         try {
-          await withUpstreamTimeout(
-            () => ai.models.countTokens({
+          await runUpstream(
+            (signal) => ai.models.countTokens({
               model: "gemini-2.5-flash",
-              contents: "test"
-            }),
-            deps.upstreamTimeoutMs
+              contents: "test",
+              config: { abortSignal: signal }
+            })
           );
           return res.json({
             valid: true,
@@ -19883,6 +20296,18 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
             warning: "Credential verified via token-count probe; live model discovery is unavailable. Suggested models are not discovered capabilities."
           });
         } catch (probeError) {
+          if (isCancelledError(probeError)) {
+            if (!res.writableEnded) {
+              return res.status(499).json({
+                valid: false,
+                status: "UNVERIFIED",
+                reasonCode: "UNKNOWN_ERROR",
+                code: "REQUEST_CANCELLED",
+                error: "Validation request was cancelled."
+              });
+            }
+            return;
+          }
           const classified = classifyValidationError(probeError);
           console.warn(
             "[KeyValidation] Fallback probe failed:",
@@ -19898,6 +20323,17 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
         }
       }
     } catch (err) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({
+            valid: false,
+            status: "UNVERIFIED",
+            code: "REQUEST_CANCELLED",
+            error: "Validation request was cancelled."
+          });
+        }
+        return;
+      }
       const classified = classifyValidationError(err);
       console.error(
         "[KeyValidation] Unexpected error:",
@@ -19911,7 +20347,10 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
         error: classified.message
       });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller.id);
+      });
     }
   });
   router10.post("/ai/enhance-prompt", async (req, res) => {
@@ -19936,24 +20375,39 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
         error: "Too many concurrent AI requests. Please wait for an active request to finish."
       });
     }
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement = Promise.resolve();
     try {
       const ai = deps.llmService.getClient(cred.apiKey, void 0, "google");
-      const response = await withUpstreamTimeout(
-        () => ai.models.generateContent({
+      const tracked = startUpstreamOperation(
+        (signal) => ai.models.generateContent({
           model: "gemini-3.1-flash-lite",
-          contents: `You are a prompt engineering expert. Rewrite the user's prompt to be more descriptive, detailed, and structured for an LLM to follow perfectly. Do not change the intent, just improve clarity and depth. Output ONLY the improved prompt text. User prompt: "${prompt}"`
+          contents: `You are a prompt engineering expert. Rewrite the user's prompt to be more descriptive, detailed, and structured for an LLM to follow perfectly. Do not change the intent, just improve clarity and depth. Output ONLY the improved prompt text. User prompt: "${prompt}"`,
+          config: { abortSignal: signal }
         }),
-        deps.upstreamTimeoutMs
+        deps.upstreamTimeoutMs,
+        disconnect.signal
       );
+      pendingUpstreamSettlement = tracked.settledPromise;
+      const response = await tracked.promise;
       return res.json({ enhancedPrompt: (response?.text || "").trim() });
     } catch (err) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({ code: "REQUEST_CANCELLED", error: "Request cancelled." });
+        }
+        return;
+      }
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR",
         error: redactSecretFromText(err?.message || "Failed to enhance prompt", cred.apiKey)
       });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller.id);
+      });
     }
   });
   router10.post("/ai/autocomplete", async (req, res) => {
@@ -19981,10 +20435,12 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
         error: "Too many concurrent AI requests."
       });
     }
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement = Promise.resolve();
     try {
       const ai = deps.llmService.getClient(cred.apiKey, void 0, "google");
-      const response = await withUpstreamTimeout(
-        () => ai.models.generateContent({
+      const tracked = startUpstreamOperation(
+        (signal) => ai.models.generateContent({
           model: "gemini-3.8-flash",
           contents: `You are an AI autocomplete engine for an AI coding assistant.
 The user is currently typing a message: "${prompt}"
@@ -19992,19 +20448,35 @@ Complete their current thought/sentence contextually.
 Output ONLY the remaining words to complete their thought, without repeating what they already typed.
 If you think the sentence is already complete or no completion makes sense, output exactly nothing (an empty string).
 Do not include quotes or intro phrases.
-`
+`,
+          config: { abortSignal: signal }
         }),
-        deps.upstreamTimeoutMs
+        deps.upstreamTimeoutMs,
+        disconnect.signal
       );
+      pendingUpstreamSettlement = tracked.settledPromise;
+      const response = await tracked.promise;
       let text2 = response?.text?.trim() || "";
       if (text2.startsWith('"') && text2.endsWith('"') && text2.length >= 2) {
         text2 = text2.slice(1, -1);
       }
       return res.json({ suggestion: text2 });
-    } catch {
+    } catch (err) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({ code: "REQUEST_CANCELLED", error: "Request cancelled." });
+        }
+        return;
+      }
+      if (isTimeoutError(err)) {
+        return res.status(504).json({ code: "UPSTREAM_TIMEOUT", error: "Upstream autocomplete request timed out." });
+      }
       return res.json({ suggestion: "" });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller.id);
+      });
     }
   });
   router10.post("/ai/create-skill", async (req, res) => {
@@ -20029,13 +20501,16 @@ Do not include quotes or intro phrases.
         error: "Too many concurrent AI requests."
       });
     }
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement = Promise.resolve();
     try {
       const ai = deps.llmService.getClient(cred.apiKey, void 0, "google");
       const Type2 = deps.llmService.getTypeEnum();
-      const response = await withUpstreamTimeout(
-        () => ai.models.generateContent({
+      const tracked = startUpstreamOperation(
+        (signal) => ai.models.generateContent({
           model: "gemini-3.8-flash",
           config: {
+            abortSignal: signal,
             responseMimeType: "application/json",
             responseSchema: {
               type: Type2.OBJECT,
@@ -20053,8 +20528,11 @@ Do not include quotes or intro phrases.
           },
           contents: `Generate a new AI developer skill profile based on this request: "${description}".`
         }),
-        deps.upstreamTimeoutMs
+        deps.upstreamTimeoutMs,
+        disconnect.signal
       );
+      pendingUpstreamSettlement = tracked.settledPromise;
+      const response = await tracked.promise;
       const data = JSON.parse(response?.text || "{}");
       return res.json({
         skill: {
@@ -20067,13 +20545,22 @@ Do not include quotes or intro phrases.
         }
       });
     } catch (err) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({ code: "REQUEST_CANCELLED", error: "Request cancelled." });
+        }
+        return;
+      }
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR",
         error: redactSecretFromText(err?.message || "Failed to create skill", cred.apiKey)
       });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller.id);
+      });
     }
   });
   router10.post("/ai/generate-image", async (req, res) => {
@@ -20098,18 +20585,24 @@ Do not include quotes or intro phrases.
         error: "Too many concurrent AI requests."
       });
     }
+    const disconnect = attachClientDisconnectSignal(req, res);
+    let pendingUpstreamSettlement = Promise.resolve();
     try {
       const ai = deps.llmService.getClient(cred.apiKey, void 0, "google");
-      const response = await withUpstreamTimeout(
-        () => ai.models.generateContent({
+      const tracked = startUpstreamOperation(
+        (signal) => ai.models.generateContent({
           model: "gemini-3.1-flash-image",
           contents: { parts: [{ text: prompt }] },
           config: {
+            abortSignal: signal,
             imageConfig: { aspectRatio: "1:1" }
           }
         }),
-        deps.upstreamTimeoutMs
+        deps.upstreamTimeoutMs,
+        disconnect.signal
       );
+      pendingUpstreamSettlement = tracked.settledPromise;
+      const response = await tracked.promise;
       for (const part of response?.candidates?.[0]?.content?.parts || []) {
         const inlineData = part?.inlineData;
         if (!inlineData || typeof inlineData.data !== "string") {
@@ -20139,13 +20632,22 @@ Do not include quotes or intro phrases.
         error: "No valid image data returned from model."
       });
     } catch (err) {
+      if (isCancelledError(err)) {
+        if (!res.writableEnded) {
+          return res.status(499).json({ code: "REQUEST_CANCELLED", error: "Request cancelled." });
+        }
+        return;
+      }
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR",
         error: redactSecretFromText(err?.message || "Image generation failed", cred.apiKey)
       });
     } finally {
-      releaseUserSlot(auth.caller.id);
+      disconnect.cleanup();
+      void pendingUpstreamSettlement.finally(() => {
+        releaseUserSlot(auth.caller.id);
+      });
     }
   });
   router10.post("/ai/generate-video", async (req, res) => {

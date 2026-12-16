@@ -11,18 +11,30 @@ export interface RequestOptions extends RequestInit {
   requireAuth?: boolean;
   retry?: boolean;
   idempotencyKey?: string;
+  verifiedIdempotent?: boolean;
   retryDelayMs?: number;
 }
 
 const SAFE_IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+// Server-side durable Idempotency-Key deduplication is scheduled in P01-B / P06.
+// Keep this allowlist empty until endpoints implement server-verified idempotent replay.
+export const VERIFIED_IDEMPOTENT_POST_ENDPOINTS = new Set<string>();
 const inFlightGetRequests = new Map<string, Promise<any>>();
 
-function isRetryableRequest(method: string, options: RequestOptions): boolean {
+export function isRetryableRequest(method: string, options: RequestOptions = {}, endpoint = ''): boolean {
   const normalizedMethod = method.toUpperCase();
   if (SAFE_IDEMPOTENT_METHODS.has(normalizedMethod)) {
     return options.retry !== false;
   }
-  return options.retry === true && typeof options.idempotencyKey === 'string' && options.idempotencyKey.trim().length > 0;
+  const normalizedEndpoint = endpoint.split('?')[0];
+  return (
+    normalizedMethod === 'POST' &&
+    options.retry === true &&
+    options.verifiedIdempotent === true &&
+    VERIFIED_IDEMPOTENT_POST_ENDPOINTS.has(normalizedEndpoint) &&
+    typeof options.idempotencyKey === 'string' &&
+    options.idempotencyKey.trim().length > 0
+  );
 }
 
 function isTransientFetchError(err: unknown): boolean {
@@ -37,6 +49,7 @@ export const apiClient = {
       requireAuth = true,
       retry: _retry,
       idempotencyKey,
+      verifiedIdempotent: _verifiedIdempotent,
       retryDelayMs = 600,
       ...customConfig
     } = options;
@@ -68,8 +81,8 @@ export const apiClient = {
     try {
       response = await fetch(endpoint, config);
     } catch (networkErr: unknown) {
-      // Only auto-retry safe idempotent methods or explicitly idempotency-keyed calls
-      if (isRetryableRequest(method, options) && isTransientFetchError(networkErr)) {
+      // Only auto-retry safe HTTP methods or server-verified idempotent endpoints
+      if (isRetryableRequest(method, options, endpoint) && isTransientFetchError(networkErr)) {
         if (retryDelayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
         }

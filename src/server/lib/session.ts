@@ -1,13 +1,17 @@
-import { SignJWT, jwtVerify } from 'jose'
+import { SignJWT, jwtVerify } from 'jose';
+import { AuthConfigUnavailableError, resolveStrictJwtSecret } from './jwtConfig.js';
 
-function getSecret() {
-  const raw = process.env.JWT_SECRET || 'fallback-secret-for-development-do-not-use-in-prod'
-  return new TextEncoder().encode(raw)
+function getSecret(): Uint8Array {
+  const res = resolveStrictJwtSecret();
+  if (!res.ok || !res.secret) {
+    throw new AuthConfigUnavailableError(res.reason || 'JWT_SECRET is missing or insecure');
+  }
+  return res.secret;
 }
 
 /**
  * Sign a JWT that expires in 7 days.
- * @param payload 
+ * @param payload
  * @returns signed JWT string
  */
 export async function createSession(payload: any) {
@@ -15,19 +19,20 @@ export async function createSession(payload: any) {
     .setProtectedHeader({ alg: 'HS256' })
     .setIssuedAt()
     .setExpirationTime('7d')
-    .sign(getSecret())
+    .sign(getSecret());
 }
 
 /**
  * Verify a JWT and return its payload, or null if invalid/expired.
- * @param token 
- * @returns 
+ * Fails closed if JWT configuration is unavailable.
  */
 export async function verifySession(token: string) {
+  const secret = getSecret();
   try {
-    const { payload } = await jwtVerify(token, getSecret())
-    return payload
+    const { payload } = await jwtVerify(token, secret, { algorithms: ['HS256'] });
+    return payload;
   } catch {
-    return null
+    return null;
   }
 }
+

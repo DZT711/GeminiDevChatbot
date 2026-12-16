@@ -9,7 +9,12 @@ import { users, accounts, userPreferences, apiKeys, customSkills, sessions, mess
 import { encryptKey, decryptKey } from '../lib/encryption.js';
 import { CLASSIFICATION_MODEL, EMBEDDING_MODEL } from '../agent/agent.config.js';
 import { di } from "../di.js";
-import { JWT_SECRET, getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy } from './utils.js';
+import {
+  getBaseUrl,
+  isAuthConfigError,
+  signControllerJwt,
+  verifyControllerJwt,
+} from './utils.js';
 
 export const router = express.Router();
 
@@ -29,14 +34,13 @@ router.post('/auth/register', async (req, res) => {
       role: isSpecialAdmin ? 'ADMIN' : 'USER'
     }).returning();
 
-    const token = await new jose.SignJWT({ id: user.id, email: user.email })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuedAt()
-      .setExpirationTime('7d')
-      .sign(JWT_SECRET);
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: user.role || 'USER' }, '7d');
 
-    res.json({ user: { id: user.id, email: user.email }, token });
+    res.json({ user: { id: user.id, email: user.email, role: user.role || 'USER' }, token });
   } catch (e: any) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -58,14 +62,13 @@ router.post('/auth/login', async (req, res) => {
       user.role = 'ADMIN';
     }
 
-    const token = await new jose.SignJWT({ id: user.id, email: user.email })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuedAt()
-      .setExpirationTime('7d')
-      .sign(JWT_SECRET);
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: user.role || 'USER' }, '7d');
 
-    res.json({ user: { id: user.id, email: user.email }, token });
+    res.json({ user: { id: user.id, email: user.email, role: user.role || 'USER' }, token });
   } catch (e: any) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -79,7 +82,7 @@ router.put('/auth/me', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
@@ -99,6 +102,9 @@ router.put('/auth/me', async (req, res) => {
 
     res.json({ id: user.id, email: user.email, name: user.name, avatarUrl: user.avatarUrl, customInstructions: user.customInstructions, githubToken });
   } catch (e: any) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -112,14 +118,13 @@ router.post('/auth/guest', async (req, res) => {
       name: 'Guest User',
     }).returning();
 
-    const token = await new jose.SignJWT({ id: user.id, email: user.email, isGuest: true })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuedAt()
-      .setExpirationTime('1d')
-      .sign(JWT_SECRET);
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: 'GUEST', isGuest: true }, '1d');
 
     res.json({ user: { id: user.id, email: user.email, name: user.name, isGuest: true }, token });
   } catch (e: any) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -134,7 +139,7 @@ router.get('/auth/me', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
@@ -166,6 +171,9 @@ router.get('/auth/me', async (req, res) => {
       githubToken
     });
   } catch (e: any) {
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: e.message });
+    }
     res.status(401).json({ error: 'Unauthorized' });
   }
 });
@@ -305,12 +313,7 @@ router.get(['/auth/github/callback', '/auth/github/callback/'], async (req, res)
         .where(eq(accounts.id, existingAccount.id));
     }
 
-    // Generate JWT
-    const token = await new jose.SignJWT({ id: user.id, email: user.email })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuedAt()
-      .setExpirationTime('7d')
-      .sign(JWT_SECRET);
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: user.role || 'USER' }, '7d');
 
     // Send success message to parent window and close popup
     res.send(`
@@ -455,12 +458,7 @@ router.get(['/auth/google/callback', '/auth/google/callback/'], async (req, res)
       });
     }
 
-    // Generate JWT
-    const token = await new jose.SignJWT({ id: user.id, email: user.email })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuedAt()
-      .setExpirationTime('7d')
-      .sign(JWT_SECRET);
+    const token = await signControllerJwt({ id: user.id, email: user.email, role: user.role || 'USER' }, '7d');
 
     // Send success message to parent window and close popup
     res.send(`

@@ -35,6 +35,9 @@ export function formatAgentError(err: unknown): FormattedAgentError {
     }
   }
 
+  const errObj = err && typeof err === 'object' ? (err as { code?: unknown; status?: unknown; provider?: unknown }) : undefined;
+  const errCodeStr = typeof errObj?.code === 'string' ? errObj.code : undefined;
+
   const innerError = (parsedObj?.error as Record<string, unknown>) || parsedObj;
   const rawCode = innerError?.code || (err as { status?: number })?.status;
   const rawStatus = innerError?.status as string | undefined;
@@ -42,6 +45,42 @@ export function formatAgentError(err: unknown): FormattedAgentError {
 
   const lowerMsg = (rawMessage || '').toLowerCase();
   const lowerStr = rawStr.toLowerCase();
+
+  // 0. Explicit Unsupported Provider (must never masquerade as a Google API key error)
+  if (
+    errCodeStr === 'UNSUPPORTED_PROVIDER' ||
+    lowerStr.includes('unsupported_provider') ||
+    lowerMsg.includes('does not have a supported server-side execution adapter')
+  ) {
+    return {
+      code: 'UNSUPPORTED_PROVIDER',
+      statusCode: 400,
+      title: 'Unsupported Server Provider',
+      message: (rawMessage && rawMessage.length < 240 && !rawMessage.includes('{'))
+        ? rawMessage
+        : 'The selected provider does not have a supported server-side execution adapter.',
+      suggestion: 'Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.',
+      isRetryable: false,
+      raw: rawStr
+    };
+  }
+
+  // 0b. Explicit Credential Decryption Failure
+  if (
+    errCodeStr === 'CREDENTIAL_DECRYPT_FAILED' ||
+    lowerStr.includes('credential_decrypt_failed') ||
+    lowerMsg.includes('could not be decrypted')
+  ) {
+    return {
+      code: 'CREDENTIAL_DECRYPT_FAILED',
+      statusCode: 422,
+      title: 'Stored Credential Unreadable',
+      message: 'The stored API credential could not be decrypted with the current server encryption key.',
+      suggestion: 'Re-enter your API key in Settings -> API Keys or restore the server encryption key.',
+      isRetryable: false,
+      raw: rawStr
+    };
+  }
 
   // 1. Situation: 503 / High Demand / Service Unavailable
   if (
@@ -57,8 +96,8 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       code: 'MODEL_HIGH_DEMAND_503',
       statusCode: 503,
       title: 'AI Model High Demand (503)',
-      message: 'The AI model cluster is currently experiencing temporary high demand spikes. devgenie retried with fallback options, but services remain congested.',
-      suggestion: 'Please wait a moment and click Retry, or select a lighter model like Flash in Settings.',
+      message: 'The AI provider is currently experiencing temporary high demand spikes. devgenie retried with fallback options, but services remain congested.',
+      suggestion: 'Please wait a moment and click Retry, or select a lighter model in Settings.',
       isRetryable: true,
       raw: rawStr
     };
@@ -71,6 +110,7 @@ export function formatAgentError(err: unknown): FormattedAgentError {
     lowerMsg.includes('insufficient_quota') ||
     lowerMsg.includes('billing')
   ) {
+    const isGoogleMentioned = lowerStr.includes('google') || lowerStr.includes('gemini');
     return {
       code: 'QUOTA_EXCEEDED_429',
       statusCode: 429,
@@ -78,7 +118,9 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       message: (rawMessage && rawMessage.length < 200 && !rawMessage.includes('{'))
         ? rawMessage
         : 'The API request quota for this project or key has been exceeded.',
-      suggestion: 'Check your Google AI Studio quota and billing details, or configure a new API key in Key Settings.',
+      suggestion: isGoogleMentioned
+        ? 'Check your Google AI Studio quota and billing details, or configure a new API key in Key Settings.'
+        : 'Check your active provider billing and quota details, or configure a new API key in Key Settings.',
       isRetryable: false,
       raw: rawStr
     };
@@ -107,25 +149,26 @@ export function formatAgentError(err: unknown): FormattedAgentError {
     };
   }
 
-  // 4. Situation: 400 / 401 / Invalid API Key
-  if (
-    rawCode === 400 ||
-    rawCode === 401 ||
-    rawStatus === 'INVALID_ARGUMENT' ||
+  // 4. Situation: Explicit Invalid API Key / Authentication Failure
+  const hasExplicitKeyFailure =
     lowerMsg.includes('api key not valid') ||
     lowerMsg.includes('api_key_invalid') ||
     lowerMsg.includes('invalid api key') ||
     lowerMsg.includes('api key invalid') ||
     lowerMsg.includes('api key is not valid') ||
     lowerMsg.includes('key not valid') ||
+    lowerMsg.includes('incorrect api key') ||
+    lowerMsg.includes('invalid_api_key') ||
     lowerMsg.includes('gemini_api_key is not configured') ||
     lowerMsg.includes('missing authentication') ||
     lowerMsg.includes('unauthenticated') ||
     lowerStr.includes('api_key_invalid') ||
     lowerStr.includes('invalid api key') ||
     lowerStr.includes('api key invalid') ||
-    ((lowerStr.includes('400') || lowerStr.includes('401')) && (lowerStr.includes('key') || lowerStr.includes('auth')))
-  ) {
+    rawCode === 401;
+
+  if (hasExplicitKeyFailure) {
+    const isGoogleMentioned = lowerStr.includes('google') || lowerStr.includes('gemini') || lowerStr.includes('generativelanguage');
     return {
       code: 'INVALID_API_KEY_400',
       statusCode: typeof rawCode === 'number' ? rawCode : 400,
@@ -133,7 +176,24 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       message: (rawMessage && rawMessage.length < 200 && !rawMessage.includes('{'))
         ? rawMessage
         : 'The AI service rejected the request due to an invalid or missing API key configuration.',
-      suggestion: 'Please inspect and update your Gemini API key in Key Settings.',
+      suggestion: isGoogleMentioned
+        ? 'Please inspect and update your Gemini API key in Key Settings.'
+        : 'Please inspect and update the API key for your active provider in Key Settings.',
+      isRetryable: false,
+      raw: rawStr
+    };
+  }
+
+  // 4b. Situation: Generic HTTP 400 / INVALID_ARGUMENT (non-credential request error)
+  if (rawCode === 400 || rawStatus === 'INVALID_ARGUMENT') {
+    return {
+      code: 'BAD_REQUEST',
+      statusCode: 400,
+      title: 'Invalid Request Parameters (400)',
+      message: (rawMessage && rawMessage.length < 240 && !rawMessage.includes('{'))
+        ? rawMessage
+        : 'The AI provider rejected the request parameters (HTTP 400).',
+      suggestion: 'Verify your selected provider, model identifier, and request inputs in Settings.',
       isRetryable: false,
       raw: rawStr
     };
@@ -152,7 +212,7 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       statusCode: 403,
       title: 'Permission Denied (403)',
       message: 'Access to the requested model or feature is restricted for this credential or region.',
-      suggestion: 'Check your Google Cloud project permissions or API restrictions.',
+      suggestion: 'Check your active provider account permissions or API key restrictions.',
       isRetryable: false,
       raw: rawStr
     };

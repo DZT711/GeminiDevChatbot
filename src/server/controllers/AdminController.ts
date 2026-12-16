@@ -10,7 +10,7 @@ import { users, accounts, userPreferences, apiKeys, customSkills, sessions, mess
 import { encryptKey, decryptKey } from '../lib/encryption.js';
 import { CLASSIFICATION_MODEL, EMBEDDING_MODEL } from '../agent/agent.config.js';
 import { di } from "../di.js";
-import { JWT_SECRET, getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy } from './utils.js';
+import { isAuthConfigError, verifyControllerJwt } from './utils.js';
 
 export const router = express.Router();
 
@@ -24,7 +24,7 @@ router.get('/admin/logs', async (req, res) => {
       tokenStr = authHeader.split(' ')[1];
     }
     
-    const { payload } = await jose.jwtVerify(tokenStr, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(tokenStr);
     if (!payload || !payload.id) return res.status(401).json({ error: 'Invalid token' });
     
     // Check if user is admin
@@ -51,7 +51,9 @@ router.get('/admin/logs', async (req, res) => {
     });
   } catch (err) {
     console.error('SSE /admin/logs init error', err);
-    if (!res.headersSent) res.status(500).end();
+    if (!res.headersSent) {
+      res.status(isAuthConfigError(err) ? 503 : 500).end();
+    }
   }
 });
 
@@ -75,7 +77,10 @@ router.post('/proxy', async (req, res) => {
     
     // Quick verification
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET).catch(() => ({ payload: null }));
+    const { payload } = await verifyControllerJwt(token).catch((err) => {
+      if (isAuthConfigError(err)) throw err;
+      return { payload: null };
+    });
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }

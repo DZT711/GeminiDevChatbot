@@ -1,6 +1,5 @@
 import express from 'express';
-import * as jose from 'jose';
-import { JWT_SECRET } from './utils.js';
+import { isAuthConfigError, verifyControllerJwt } from './utils.js';
 import { globalWorkspaceService, FileProvenanceRecord } from '../services/workspace/WorkspaceService.js';
 import { GoalPlanningResult } from '../services/agentIntegration/planning/GoalPlanningTypes.js';
 import { PlanExecutionApproval } from '../services/agentIntegration/planning/PlanExecutionService.js';
@@ -16,11 +15,12 @@ async function resolveUserId(req: express.Request): Promise<string> {
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1];
     try {
-      const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+      const { payload } = await verifyControllerJwt(token);
       if (payload && payload.id) {
         return payload.id as string;
       }
-    } catch {
+    } catch (err) {
+      if (isAuthConfigError(err)) throw err;
       // Invalid/expired token - fallback to guest/header
     }
   }

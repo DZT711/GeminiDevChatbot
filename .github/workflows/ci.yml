@@ -34,9 +34,13 @@ jobs:
         run: npm ci
 
       - name: Print runtime and commit context
+        env:
+          CI_COMMIT_SHA: ${{ github.sha }}
+          CI_REF: ${{ github.ref }}
+          CI_EVENT_NAME: ${{ github.event_name }}
         run: |
-          echo "Commit SHA: ${{ github.sha }}"
-          echo "Ref: ${{ github.ref }} | Event: ${{ github.event_name }}"
+          echo "Commit SHA: $CI_COMMIT_SHA"
+          echo "Ref: $CI_REF | Event: $CI_EVENT_NAME"
           echo "Node.js: $(node -v) | npm: $(npm -v)"
 
       - name: TypeScript typecheck
@@ -46,6 +50,7 @@ jobs:
         env:
           NODE_ENV: test
           JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
+          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
         run: npm run test:unit
 
@@ -53,6 +58,7 @@ jobs:
         env:
           NODE_ENV: test
           JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
+          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
         run: npm run test:security
 
@@ -61,45 +67,36 @@ jobs:
           NODE_ENV: production
           GEMINI_API_KEY: CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c
           JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
+          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
         run: npm run clean && npm run build
 
       - name: Verify public/server artifact separation and secret isolation
         env:
+          CI_REQUIRE_SENTINELS: 'true'
           CI_SENTINEL_SECRET: CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c
-        run: npm run test:build-security
+          GEMINI_API_KEY: CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c
+          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
+          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
+        run: npm run test:build-security -- --require-sentinels
 
       - name: Measure browser and server artifact bundle sizes
         run: npm run verify:bundle
 
       - name: Lightweight dependency vulnerability baseline (non-blocking historical debt)
-        run: |
-          node -e '
-            const fs = require("fs");
-            const cp = require("child_process");
-            const res = cp.spawnSync("npm", ["audit", "--json"], { encoding: "utf8" });
-            const raw = res.stdout || "{}";
-            let data = {};
-            try { data = JSON.parse(raw); } catch {}
-            const meta = data.metadata?.vulnerabilities || {};
-            const lines = [
-              "### Dependency Vulnerability Baseline (Informational Historical Lockfile Debt)",
-              `- Critical: ${meta.critical ?? 0} | High: ${meta.high ?? 0} | Moderate: ${meta.moderate ?? 0} | Low: ${meta.low ?? 0} | Total: ${meta.total ?? 0}`,
-              "- Note: Historical lockfile advisories are tracked under TD-07 dependency governance; `npm audit fix --force` is never run automatically.",
-              ""
-            ];
-            console.log(lines.join("\n"));
-            if (process.env.GITHUB_STEP_SUMMARY) {
-              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"), "utf8");
-            }
-          '
+        run: node scripts/report-npm-audit.mjs
 
       - name: Write CI verification summary
+        env:
+          CI_COMMIT_SHA: ${{ github.sha }}
+          CI_REF: ${{ github.ref }}
+          CI_EVENT_NAME: ${{ github.event_name }}
         run: |
           {
             echo "### DevGenie CI Verification Summary"
-            echo "- Commit: \`${{ github.sha }}\`"
-            echo "- Ref / Event: \`${{ github.ref }}\` / \`${{ github.event_name }}\`"
+            echo "- Commit: \`$CI_COMMIT_SHA\`"
+            echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
             echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
-            echo "- Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, sentinel \`build\`, \`test:build-security\`, \`verify:bundle\`"
-            echo "- Database Tests: \`BLOCKED / NOT EXECUTED\` (no dedicated test PostgreSQL service in P01-A-01 bootstrap; scheduled for P01-B)"
+            echo "- Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`"
+            echo "- Database / RLS & Sandbox E2B Tests: \`BLOCKED / NOT EXECUTED\` (no live PostgreSQL/E2B service in P01-A-01 CI; scheduled for P01-B)"
           } >> "$GITHUB_STEP_SUMMARY"
+

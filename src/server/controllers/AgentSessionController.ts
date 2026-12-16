@@ -1,6 +1,5 @@
 import express from 'express';
-import * as jose from 'jose';
-import { JWT_SECRET } from './utils.js';
+import { isAuthConfigError, verifyControllerJwt } from './utils.js';
 import { di } from '../di.js';
 import { AgentSessionEvent } from '../../agent/session/index.js';
 import { toCanonicalEnvelope } from '../services/message/ConversationMessageService.js';
@@ -12,21 +11,23 @@ async function resolveUserId(req: express.Request): Promise<string> {
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.split(' ')[1];
     try {
-      const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+      const { payload } = await verifyControllerJwt(token);
       if (payload && payload.id) {
         return payload.id as string;
       }
-    } catch {
+    } catch (err) {
+      if (isAuthConfigError(err)) throw err;
       // Fallback
     }
   }
   if (req.query && typeof req.query.token === 'string') {
     try {
-      const { payload } = await jose.jwtVerify(req.query.token, JWT_SECRET);
+      const { payload } = await verifyControllerJwt(req.query.token);
       if (payload && payload.id) {
         return payload.id as string;
       }
-    } catch {
+    } catch (err) {
+      if (isAuthConfigError(err)) throw err;
       // Fallback
     }
   }

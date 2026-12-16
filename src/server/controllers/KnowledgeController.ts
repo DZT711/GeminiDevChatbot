@@ -9,7 +9,7 @@ import { users, accounts, userPreferences, apiKeys, customSkills, sessions, mess
 import { encryptKey, decryptKey } from '../lib/encryption.js';
 import { CLASSIFICATION_MODEL, EMBEDDING_MODEL } from '../agent/agent.config.js';
 import { di } from "../di.js";
-import { JWT_SECRET, getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy } from './utils.js';
+import { txWithUser, resolveGoogleApiKey, verifyControllerJwt } from './utils.js';
 
 export const router = express.Router();
 
@@ -21,7 +21,7 @@ router.post('/knowledge/proposals', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
@@ -130,7 +130,7 @@ router.post('/knowledge/search', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -195,7 +195,7 @@ router.get('/knowledge', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -223,7 +223,7 @@ router.put('/knowledge/:id', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -295,7 +295,7 @@ router.delete('/knowledge/:id', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -336,7 +336,7 @@ router.get('/knowledge/proposals', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -370,7 +370,7 @@ router.put('/knowledge/proposals/:id', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -419,7 +419,7 @@ router.post('/knowledge/proposals/:id/approve', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -540,7 +540,7 @@ router.post('/knowledge/proposals/:id/reject', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -583,7 +583,7 @@ router.delete('/knowledge/proposals/:id', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -616,7 +616,7 @@ router.post('/knowledge/proposals/:id/reset', async (req, res) => {
     }
     
     const token = authHeader.split(' ')[1];
-    const { payload } = await jose.jwtVerify(token, JWT_SECRET);
+    const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }

@@ -36,6 +36,8 @@ import {
   resolveExecutionCandidateModels
 } from '../../../agent/agent.config.js';
 import { appendSystemLog } from '../../../logInterceptor.js';
+import { CredentialDecryptionError } from '../../../lib/encryption.js';
+import { UnsupportedProviderError } from '../../llmService.js';
 import { resolveGoogleApiKey, resolveFallbackGoogleApiKey } from '../../../controllers/utils.js';
 import { formatAgentError } from '../../../utils/agentErrorFormatter.js';
 
@@ -162,7 +164,10 @@ export class PlanExecutionService {
             if (apiKey) {
               isCustomUserKey = true;
             }
-          } catch {
+          } catch (credErr) {
+            if (credErr instanceof CredentialDecryptionError) {
+              throw credErr;
+            }
             apiKey = undefined;
           }
         }
@@ -181,7 +186,7 @@ export class PlanExecutionService {
         const uniqueModels = resolveExecutionCandidateModels(this.currentRequestedModel);
 
         const callLlm = async (keyToUse: string, modelToUse: string): Promise<string> => {
-          const ai = di.llmService.getClient(keyToUse);
+          const ai = di.llmService.getClient(keyToUse, undefined, 'google');
           const response = await ai.models.generateContent({
             model: modelToUse,
             contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -203,6 +208,9 @@ export class PlanExecutionService {
             try {
               return await callLlm(activeKey, currentModel);
             } catch (err: unknown) {
+              if (err instanceof UnsupportedProviderError) {
+                throw err;
+              }
               lastDiag = formatAgentError(err);
               const isCongested = lastDiag.code === 'MODEL_HIGH_DEMAND_503' || lastDiag.code === 'RATE_LIMIT_EXCEEDED_429';
 
