@@ -1,15 +1,17 @@
 title:: Project State
 type:: [[type/project]]
-last-updated:: 2026-12-14
+last-updated:: 2026-12-16
 
 - # Project State: DevGenie
 
-- ## Audit Provenance & Environment (`[VERIFIED / BLOCKED: 2026-12-14]`)
-  - **Snapshot Classification**: Workspace has no `.git` directory (`git` exits `128`), no `AGENTS.md` / `GEMINI.md`, and `tests/m06-*` files referenced in `docs/releases/v6.0.md` are absent on disk (`tests/` is gitignored). Provenance is **snapshot-based**.
+- ## Audit Provenance & Environment (`[VERIFIED / BLOCKED: 2026-12-16]`)
+  - **Independently Reviewed Canonical Baseline**: `https://github.com/DZT711/GeminiDevChatbot` (`main` @ `a91c225918c3c0e2d694398a0f098caa4d0f0a6c`; `46` changed files incl. `25` under `src/` mixing M06 work + post-audit edits; not auto-reverted).
+  - **Snapshot Classification**: Workspace lacks `.git/` (`HAS_DOT_GIT=false`; `/usr/bin/git` exists without repo metadata or `GITHUB_TOKEN`/`GH_TOKEN`), `AGENTS.md` / `GEMINI.md`, and `tests/m06-*`. `.gitignore` has been narrowed to allow official suites (`src/server/tests/agentActivityPersistence.test.ts`, `tests/**`) while ignoring root temp scripts (`/test_*.{ts,cjs,mjs,json,js}`).
   - **Post-Audit Local Edits (`[Verified]`)**:
     - `import 'dotenv/config'` was added to `src/server/server.ts:1`, `src/server/serverless.ts:1`, and `src/server/services/brain/NotionBrainProvider.ts:1`.
-    - `vercel-labs/skills@find-skills` was installed (`.agents/skills/find-skills/`, `.claude/skills/find-skills/`, `agent/skills/find-skills/`, `skills-lock.json`), with `/.claude/` and `/agent/` added to `.gitignore:12-13`.
-  - **Environment Flags (`Boolean Only`)**: `GEMINI_API_KEY`: `true`, `NOTION_PAT` (`.env`): `true`, `DATABASE_URL`: `false`, `E2B_API_KEY`: `false`, `APP_URL`: `false`, `JWT_SECRET`: `false`, `ENCRYPTION_MASTER_KEY`: `false`.
+    - `vercel-labs/skills@find-skills` was installed (`.agents/skills/find-skills/`, `.claude/skills/find-skills/`, `agent/skills/find-skills/`, `skills-lock.json`).
+    - Two unreviewed AI Studio prompt files (`public/assets/aistudio/Paste_December_15__2026_-_10_58AM_c7e21b44` & `Paste_December_15__2026_-_11_32AM_e2c60b48`) exist in `public/` (`0` hardcoded secrets found, but Vite copies `public/` verbatim into `dist/`).
+  - **Environment Flags (`Boolean Only` in Current Snapshot)**: `GEMINI_API_KEY`: `true`, `NOTION_PAT`: `false`, `DATABASE_URL`: `false`, `POSTGRES_URL`: `false`, `E2B_API_KEY`: `false`, `GITHUB_TOKEN`: `false`, `GH_TOKEN`: `false`, `APP_URL`: `false`, `JWT_SECRET`: `false`, `ENCRYPTION_MASTER_KEY`: `false`.
 
 - ## Milestone Trajectory
   - **Historical / Implemented Foundation (`[Verified / Historical Codebase Inspection]`)**:
@@ -48,14 +50,17 @@ last-updated:: 2026-12-14
     - Missing ownership checks on `PUT /messages/:id/rating` (`ChatController.ts:1254-1280`), `findSessionByWorkspace` (`AgentSessionService.ts:361-370`), and permissive `using: true` RLS on `knowledgeNodes`/`knowledgeProposals` (`schema.ts:129-165`).
   - **Credential Isolation & Wrong-Tenant Assignment**:
     - `utils.ts:54-107` & `PlanExecutionService.ts:161,211` fall back to `'default'`, Admin keys, and any user's `apiKeys` row; `encryption.ts:3-54` uses CBC with `JWT_SECRET` fallback & plaintext fallback.
-    - `AgentSessionService.ts:1025-1051` & `ConversationMessageService.ts:438-458` attach fallback sessions/messages to `select().from(users).limit(1)`.
+    - `AgentSessionService.ts:1005-1051` & `ConversationMessageService.ts:298,388-475` hardcode shared system guest UUID `'00000000-0000-0000-0000-000000000000'` (`system_guest@devgenie.local`) and fall back to `select().from(users).limit(1)`.
+  - **Destructive Startup DB DDL & Weak TLS (`[VERIFIED: 2026-12-16]`)**:
+    - `src/server/db/index.ts:55-59` auto-runs `runDatabaseMigrations(pool)` on boot, executing `ALTER TABLE knowledge_nodes DROP COLUMN IF EXISTS user_id CASCADE` & weakening RLS (`run-sql-migration.ts:13-18`).
+    - `ssl: { rejectUnauthorized: false }` appears in **8** `src/server/db/*.ts` files (`index.ts:44`, `run-sql-migration.ts:82`, `run-add-*-column.ts`, `run-upgrade-admin.ts`, `debug-proposals.ts`, `add-missing-columns.ts`).
   - **Developer Brain Contamination**: `USE_NOTION_BRAIN_LEARNING = true` (`AgentFeatureFlags.ts:10`) actively injects Notion Brain into prompts (`AgentIntegrationService.ts:314-321`) and routes user execution learning/rejections to `NotionBrainDestination` (`ExecutionIntegrationService.ts:43-49, 196-207, 276-295`).
 
-- ## Verification Status (`[VERIFIED: 2026-12-14]`)
+- ## Verification Status (`[VERIFIED: 2026-12-16]`)
   - **`npm run lint` (`tsc --noEmit`)**: **PASS** (0 errors).
-  - **`npm run build` (`vite build && esbuild`)**: **PASS** (`dist/index.html`, prior build `index-Dh5C2ptq.js` `4.32 MB`; current `dist/assets/` on disk: initial JS `index-BxksEMan.js` **`3,571.5 KB` raw / `1,062.7 KB` gz**, initial CSS `238.8 KB` raw / `34.4 KB` gz, 60 lazy JS chunks `3,280.5 KB` raw / `901.2 KB` gz, lazy KaTeX fonts `1,047.6 KB`, total JS `6,852.0 KB` raw / `1,963.9 KB` gz; `dist/server.cjs`, `api/index.js`).
-  - **Redacted `dist/` scan**: **FAIL** (1 `GEMINI_API_KEY` literal + `GoogleGenAI` found in client bundle).
+  - **`npm run build` (`vite build && esbuild`)**: **PASS** (`dist/index.html`, prior measured Vite JS `index-BxksEMan.js` **`3,571.5 KB` raw / `1,062.7 KB` gz**, initial CSS `238.8 KB` raw / `34.4 KB` gz, 60 lazy JS chunks `3,280.5 KB` raw / `901.2 KB` gz, lazy KaTeX fonts `1,047.6 KB`, total JS `6,852.0 KB` raw / `1,963.9 KB` gz; `dist/server.cjs`, `api/index.js`).
+  - **Redacted `dist/` / `api/` / `public/` scan**: Earlier `dist/` confirmed `1` `GEMINI_API_KEY` literal + `GoogleGenAI` (**rotation still recommended if previously deployed publicly**); current `api/index.js` & `public/` have `0` secret hits, though `public/assets/aistudio/Paste_*` prompt files must be removed from `public/` in `P01-A-01`/`A-06`.
   - **`src/agent/` vendor purity**: **PASS** (0 vendor SDK imports).
-  - **`npx tsx src/server/tests/agentActivityPersistence.test.ts`**: **PARTIAL FAIL (exit 1)** — Tests 1–6 pass via in-memory fallback; **Test 7 FAILS at `:188`** due to `DATABASE_URL` unset (ECONNREFUSED), `loadFromDb` silently returning `null`, and mixed unit/DB test structure.
-  - **`node test_validate_brain.cjs`**: **PASS** (all 8 Notion DB checks verified read-only via `.env` `NOTION_PAT`).
+  - **`npx tsx src/server/tests/agentActivityPersistence.test.ts`**: **PARTIAL FAIL (exit 1)** — Baseline 18-case suite preserved verbatim; Tests 1–6 pass via in-memory fallback; **Test 7 FAILS at `:188`** because `DATABASE_URL` is unset. Planned strengthening tracked in `IMPLEMENTATION_PLAN.md Sec 17`.
+  - **Git Push Status**: **BLOCKED in snapshot** (no `.git/` or remote credentials); manual commit/push commands provided at P00 Finalization gate.
   - **Blocked**: Live PostgreSQL verification (`DATABASE_URL` unset) and live E2B sandbox smoke test (`E2B_API_KEY` unset — does not block P00 review).

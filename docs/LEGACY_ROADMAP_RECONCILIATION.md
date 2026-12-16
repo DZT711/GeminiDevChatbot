@@ -20,8 +20,8 @@
 ### 1.2 Historical Sources Unavailable (Explicitly Disclosed — Zero Fabrication)
 1. **Granular `M07–M20` Historical Subtask Specifications**: Detailed task-level docs for `M07`–`M20` are **not present** on disk or in live Notion Brain databases. Milestone-level scopes and required capability families (Prompt Sections 3 & 4) are fully reconciled; missing granular subtasks are transparently marked **`UNVERIFIED`** (`LEG-M07M20-SUBTASKS`) rather than fabricated.
 2. **`/docs/architecture/`**: Directory does **not exist** on disk.
-3. **`tests/m06-*` (`tests/m06-01` .. `tests/m06-08`)**: Referenced in `docs/releases/v6.0.md` and `docs/m06-02-architecture.md`, but absent on disk (`tests/` is ignored in `.gitignore:32`).
-4. **`.git/` Metadata, `AGENTS.md`, and `GEMINI.md`**: Absent on disk (`git` exits `128`; `.gitignore:17-18`). Provenance is **snapshot-based**.
+3. **`tests/m06-*` (`tests/m06-01` .. `tests/m06-08`)**: Referenced in `docs/releases/v6.0.md` and `docs/m06-02-architecture.md`, absent in this workspace snapshot. `.gitignore` has now been narrowed (removing broad `tests/` and unanchored `test*.*` ignores in favor of root-anchored `/test_*.*`) so official regression suites (`src/server/tests/agentActivityPersistence.test.ts` and future/restored `tests/**`) are tracked cleanly.
+4. **Repository Provenance & Workspace Snapshot Context**: Independently reviewed GitHub baseline is `https://github.com/DZT711/GeminiDevChatbot` (`main` @ `a91c225918c3c0e2d694398a0f098caa4d0f0a6c`, `46` changed files incl. `25` under `src/` with accumulated M06 + post-audit changes). This execution environment is an exported snapshot lacking `.git/`, `AGENTS.md`, and `GEMINI.md` (`HAS_DOT_GIT=false`).
 
 ---
 

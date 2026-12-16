@@ -25,14 +25,20 @@ DevGenie is transitioning from an IDE-centric AI Coding Workspace into a **Unive
 
 ## 2. Current Verified Implementation Baseline (`[VERIFIED / BLOCKED]`)
 
-- **Repository Provenance**: **Snapshot-based** (`.git/` does not exist; `git` exits `128`; `AGENTS.md` & `GEMINI.md` absent; `tests/m06-*` referenced in `docs/releases/v6.0.md` are missing on disk).
-- **Build & Typecheck (`2026-12-14`)**: `npm run lint` (`tsc --noEmit`) **PASS** (`0` errors); `npm run build` **PASS** (`dist/index.html`, `dist/assets/*`, `dist/server.cjs`, `api/index.js`). Earlier external deployment error `"Build artifacts are empty"` remains an external CI/upload `[HYPOTHESIS]`.
-- **Bundle Baseline (`dist/assets/` on disk)**: Initial entry JS `index-BxksEMan.js` **`3,571.5 KB` raw / `1,062.7 KB` gz** (prior build `index-Dh5C2ptq.js` `4.32 MB`); initial CSS `238.8 KB` raw / `34.4 KB` gz; 60 lazy Mermaid/KaTeX JS chunks `3,280.5 KB` raw / `901.2 KB` gz; lazy fonts `1,047.6 KB`; total JS `6,852.0 KB` raw / `1,963.9 KB` gz. **Security FAIL**: redacted scan confirmed `GEMINI_API_KEY` literal (`keyLiteralCount: 1`) + `GoogleGenAI` in the client bundle.
+- **Repository & Snapshot Provenance (`[VERIFIED]`)**:
+  - **Independently Reviewed Canonical Baseline**: `https://github.com/DZT711/GeminiDevChatbot`, branch `main`, commit `a91c225918c3c0e2d694398a0f098caa4d0f0a6c` (`46` modified files incl. `25` under `src/` containing accumulated M06 work + post-audit edits; changes are NOT all attributable to P00 and must NOT be auto-reverted).
+  - **Current Workspace Execution Context**: Exported **snapshot** without `.git/` (`HAS_DOT_GIT=false`; `git` binary present at `/usr/bin/git` but no repo metadata or `GITHUB_TOKEN`/`GH_TOKEN`; `AGENTS.md` & `GEMINI.md` absent; `tests/m06-*` from `docs/releases/v6.0.md` absent on disk).
+  - **Official Test Tracking**: `.gitignore` narrowed so official suites (`src/server/tests/**`, `tests/**`, `*.test.*`) are tracked while root temporary scripts (`/test_*.{ts,cjs,mjs,json,js}`) remain ignored. `src/server/tests/agentActivityPersistence.test.ts` (18 cases) is preserved verbatim as the regression baseline.
+- **Build & Typecheck (`2026-12-14`..`2026-12-16`)**: `npm run lint` (`tsc --noEmit`) **PASS** (`0` errors); `npm run build` **PASS** (`dist/index.html`, `dist/assets/*`, `dist/server.cjs`, `api/index.js`). Earlier external deployment error `"Build artifacts are empty"` remains an external CI/upload `[HYPOTHESIS]`.
+- **Bundle & Asset Findings (`dist/` & `public/`)**: Previous measured Vite build `index-BxksEMan.js` **`3,571.5 KB` raw / `1,062.7 KB` gz** (prior build `index-Dh5C2ptq.js` `4.32 MB`; initial CSS `238.8 KB` raw / `34.4 KB` gz; 60 lazy JS chunks `3,280.5 KB` raw / `901.2 KB` gz; lazy fonts `1,047.6 KB`; total JS `6,852.0 KB` raw / `1,963.9 KB` gz). **Security FAIL**: redacted scan confirmed `GEMINI_API_KEY` literal (`keyLiteralCount: 1`) + `GoogleGenAI` in earlier `dist/` client bundle. Additionally, two unreviewed AI Studio prompt files (`public/assets/aistudio/Paste_December_15__2026_-_10_58AM_c7e21b44` and `Paste_December_15__2026_-_11_32AM_e2c60b48`) exist in `public/` (`0` hardcoded secrets detected, but Vite copies `public/` verbatim into `dist/`).
+- **Database Startup, Guest Fallback & TLS Findings (`[VERIFIED 2026-12-16]`)**:
+  - `src/server/db/index.ts:55-59` invokes `runDatabaseMigrations(pool)` automatically on server boot whenever `DATABASE_URL` is set; `src/server/db/run-sql-migration.ts:13,16-18,61-65` destructively runs `ALTER TABLE knowledge_nodes DROP COLUMN IF EXISTS user_id CASCADE;`, weakens RLS, and seeds shared guest `'00000000-0000-0000-0000-000000000000'`.
+  - `'00000000-0000-0000-0000-000000000000'` (`system_guest@devgenie.local`) + `users.limit(1)` fallbacks are active in `AgentSessionService.ts:1005-1051` and `ConversationMessageService.ts:298,388-475`.
+  - `ssl: { rejectUnauthorized: false }` appears in **8** `src/server/db/*.ts` files (`index.ts`, `run-sql-migration.ts`, `run-add-model-column.ts`, `run-add-pinned-column.ts`, `run-upgrade-admin.ts`, `run-add-rating-column.ts`, `debug-proposals.ts`, `add-missing-columns.ts`).
 - **Core Purity (`[VERIFIED]`)**: `0` vendor SDK imports across `src/agent/` (`29` subdirectories).
 - **Test & Env Status (`[PARTIAL / BLOCKED]`)**:
-  - `npx tsx src/server/tests/agentActivityPersistence.test.ts`: Tests 1–6 pass via in-memory `Map`; **Test 7 FAILS at `:188`** (`DATABASE_URL` unset → `ECONNREFUSED`, `loadFromDb` returns `null`, unit/DB test assertions mixed).
-  - `node test_validate_brain.cjs`: **PASS** (all 8 Notion DB checks verified read-only via `.env` `NOTION_PAT`).
-  - **Environment flags (`Boolean only`)**: `GEMINI_API_KEY=true`, `NOTION_PAT(.env)=true`, `DATABASE_URL=false`, `E2B_API_KEY=false`, `APP_URL=false`, `JWT_SECRET=false`, `ENCRYPTION_MASTER_KEY=false`.
+  - `npx tsx src/server/tests/agentActivityPersistence.test.ts`: Tests 1–6 pass via in-memory `Map`; **Test 7 FAILS at `:188`** (`DATABASE_URL` unset → DB query fails, `loadSession` falls back / returns `null`, unit/DB test assertions mixed).
+  - `node test_validate_brain.cjs`: **PASS** (earlier `.env` read-only check; current workspace snapshot env flags `Boolean only`: `GEMINI_API_KEY=true`, `NOTION_PAT=false`, `DATABASE_URL=false`, `POSTGRES_URL=false`, `E2B_API_KEY=false`, `GITHUB_TOKEN=false`, `GH_TOKEN=false`, `APP_URL=false`, `JWT_SECRET=false`, `ENCRYPTION_MASTER_KEY=false`).
 
 ---
 
@@ -257,13 +263,20 @@ P00 (Audit & Approval Gate)
 
 ## 11. Implementation Sequence (`P01` Strict Order)
 
-1. **Immediate Containment *(Deployment Hygiene — Owner Action Before Code Changes)***: Rotate exposed `GEMINI_API_KEY` if ever built publicly; lock `/api/proxy`, `/api/execute`, `/api/workspace/*`; disable `USE_NOTION_BRAIN_LEARNING` in web deploy env.
-2. **Critical `P01-A` Source Remediation**: `P01-A-01` (bundle secrets) → `P01-A-02` (fail-closed sandbox & host RCE removal) → `P01-A-05` (Developer Brain runtime isolation) → `P01-A-06` (config/dotenv/skill/`tests/` provenance review) & **`P01-C-01`** (immediate FE SVG/Mermaid/KaTeX/iframe XSS fix).
-3. **Authentication, Ownership & Security Contracts**: `P01-A-03` (JWT/RBAC/OAuth/SSRF) → `P01-A-04` (BYOK isolation, AES-256-GCM, tenant RLS migration `drizzle/0004`).
-4. **Coordinated `P01-B` / `P01-C` Foundation**: `P01-B-01` + `P01-B-02` (DB sessions/events/cancel/checkpoints) coordinated cleanly with `P01-C-02` (`apiClient` + unified SSE), `P01-C-03` (modular boundaries + tokens), `P01-C-04` (`<= 400 KB` gz lazy splits + perf instrumentation).
-5. **Integration Verification**: Run full security + DB + frontend suites against real test `DATABASE_URL` (`SEC-01..08`, `REL-01..02`, `FE-SEC-01..02`, `FE-STR-01`, `FE-PERF-01`).
+1. **Immediate Containment *(Deployment Hygiene — Owner Action Before Code Changes)***: Rotate exposed `GEMINI_API_KEY` if ever deployed publicly; lock `/api/proxy`, `/api/execute`, `/api/workspace/*`; disable `USE_NOTION_BRAIN_LEARNING` in web deploy env; configure dedicated test `DATABASE_URL` + `JWT_SECRET`/`ENCRYPTION_MASTER_KEY`/`APP_URL`.
+2. **Highest-Priority `P01-A` & `P01-C` Containment *(Sequential Priority Order)***:
+   1. `P01-A-01` (client-side secret exposure removal, bundle sanitization & public asset hygiene)
+   2. `P01-A-02` (fail-closed sandbox isolation & host RCE/FS/Judge0 removal)
+   3. `P01-C-01` (immediate frontend SVG/Mermaid/KaTeX/iframe XSS remediation)
+   4. `P01-A-05` (Developer Brain runtime isolation — Invariant 17)
+   5. `P01-A-06` (config, TLS `rejectUnauthorized`, non-destructive migration lifecycle, `public/assets/aistudio/` cleanup & provenance)
+3. **Authentication, Ownership & Tenant Isolation**:
+   6. `P01-A-03` (JWT/RBAC/OAuth state/PKCE & SSRF protection)
+   7. `P01-A-04` (BYOK isolation, AES-256-GCM, shared guest UUID `'00000000-...'` & `users.limit(1)` removal, `knowledge_nodes.user_id` + tenant RLS migration `drizzle/0004`)
+4. **Coordinated `P01-B` / `P01-C` Foundation**: `P01-B-01` + `P01-B-02` (read-only startup schema readiness check, durable DB sessions/events/cancel/checkpoints with dual `textSnapshotSeq`/`lastDurableSeq` cursors) coordinated with `P01-C-02` (`apiClient` + unified SSE), `P01-C-03` (modular boundaries + tokens), `P01-C-04` (`<= 400 KB` gz lazy splits + perf instrumentation).
+5. **Integration & Strengthened Test Verification**: Run separated `unit`, `db-integration`, `auth-security`, and `sse-reconnect` suites against real test `DATABASE_URL` (`SEC-01..08`, `REL-01..02`, `FE-SEC-01..02`, `FE-STR-01`, `FE-PERF-01`, strengthened `agentActivityPersistence` Tests 1–18).
 6. **`P01` Completion Gate**: Zero critical vulns open; test DB integration suite green; bundle `<= 400 KB` gz.
-7. **`P02` Implementation Planning Confirmation**: Confirm `P02-A/B/C/D` adapter & streaming contracts before coding `P02`.
+7. **`P02` Implementation Planning Confirmation**: Confirm `P02-A/B/C/D` adapter & dual-cursor streaming contracts before coding `P02`.
 
 ---
 
@@ -284,23 +297,23 @@ P00 (Audit & Approval Gate)
 
 #### Task `P01-A-01`: Client-Side Secret Removal & Build Sanitization
 1. **Stable Task ID**: `P01-A-01`
-2. **Objective**: Eliminate `GEMINI_API_KEY` and `@google/genai` SDK exposure from the browser Vite bundle.
-3. **Problem Statement**: Browser bundle literally embeds `GEMINI_API_KEY` (`len=46`) and client retains `GoogleGenAI` instantiation + dead SDK code.
-4. **Source Evidence**: `vite.config.ts:10-12`, `src/client/services/geminiService.ts:6, 290-398, 496, 641-1623`, `src/client/pages/DevEngine.tsx:99`, redacted `dist/` scan (`keyLiteralCount: 1`).
+2. **Objective**: Eliminate `GEMINI_API_KEY`, `@google/genai` SDK exposure, and unreviewed internal prompt artifacts from the browser Vite bundle (`dist/`), `api/index.js`, and `public/`.
+3. **Problem Statement**: `vite.config.ts` embeds `GEMINI_API_KEY` into the browser bundle (verified `keyLiteralCount: 1` in earlier build), client retains `GoogleGenAI` + dead SDK code, and `public/assets/aistudio/Paste_*` contains unreviewed internal prompt files copied verbatim into `dist/assets/`.
+4. **Source Evidence**: `vite.config.ts:10-12`, `src/client/services/geminiService.ts:6, 290-398, 496, 641-1623`, `src/client/pages/DevEngine.tsx:99`, `public/assets/aistudio/Paste_*`, redacted `dist/` scan (`keyLiteralCount: 1`).
 5. **Existing Reusable Modules**: Server `/api/chat` proxy (`ChatController.ts`), server `LLMService.getClient()`.
-6. **Proposed Changes**: Delete `define: { 'process.env.GEMINI_API_KEY': ... }` in `vite.config.ts`; add authenticated `POST /api/keys/validate` server endpoint; update Settings key validation to call `/api/keys/validate`; delete `@google/genai` imports and unreachable lines `641-1623` in `geminiService.ts` and `ThinkingLevel` SDK import in `DevEngine.tsx` (move pure types to shared types).
-7. **Affected Files**: `vite.config.ts`, `src/client/services/geminiService.ts`, `src/client/pages/DevEngine.tsx`, `src/server/controllers/UserController.ts` (or `ModelController.ts`), shared type definitions.
+6. **Proposed Changes**: Delete `define: { 'process.env.GEMINI_API_KEY': ... }` in `vite.config.ts`; add authenticated `POST /api/keys/validate` server endpoint; update Settings key validation to call `/api/keys/validate`; delete `@google/genai` imports and unreachable lines `641-1623` in `geminiService.ts` and `ThinkingLevel` SDK import in `DevEngine.tsx` (move pure types to shared types); remove/relocate `public/assets/aistudio/Paste_*` out of `public/` so Vite `dist/` never serves internal prompt artifacts; run redacted secret scanning on `dist/`, `api/index.js`, source maps, and `public/`.
+7. **Affected Files**: `vite.config.ts`, `src/client/services/geminiService.ts`, `src/client/pages/DevEngine.tsx`, `src/server/controllers/UserController.ts` (or `ModelController.ts`), `public/assets/aistudio/*`, shared type definitions.
 8. **Dependencies**: None (`P00` approval gate).
-9. **Security Implications**: Closes critical API key leakage; requires owner key rotation if ever deployed publicly.
+9. **Security Implications**: Closes critical API key leakage and internal asset exposure. **Note**: Clean current build artifacts do NOT retroactively mitigate keys exposed in earlier public deployments—owner must still rotate `GEMINI_API_KEY` if ever publicly deployed.
 10. **Database Impact**: None.
 11. **Migration Considerations**: Zero breaking change to BYOK Settings UI (preserves validation UX cleanly via server endpoint).
 12. **Feature Flags**: None (mandatory unconditional security remediation).
-13. **Rollback Strategy**: Temporarily disable `/api/keys/validate` if buggy; never restore Vite `define` secret injection.
+13. **Rollback Strategy**: Temporarily disable `/api/keys/validate` if buggy; never restore Vite `define` secret injection or public prompt dumps.
 14. **Required Test Environments**: Local Vite + Node build.
 15. **Unit Tests**: Mock key validation route test (`POST /api/keys/validate` invalid/valid key handling).
 16. **Integration Tests**: Express auth + key validation endpoint check.
-17. **Regression Tests**: **`SEC-01`** — build with sentinel `GEMINI_API_KEY=SENTINEL_TEST_KEY`; fail build/CI if sentinel or `GoogleGenAI` appears in `dist/assets/*.js` or `.map`.
-18. **Acceptance Criteria**: `0` matches of `GEMINI_API_KEY` sentinel or `@google/genai` in `dist/assets/*.js`; Settings key check succeeds via `/api/keys/validate`.
+17. **Regression Tests**: **`SEC-01`** — build with sentinel `GEMINI_API_KEY=SENTINEL_TEST_KEY`; run redacted scan failing CI if sentinel, raw keys, `GoogleGenAI`, or internal `Paste_*` artifacts appear in `dist/`, `api/index.js`, `.map`, or `public/`.
+18. **Acceptance Criteria**: `0` matches of `GEMINI_API_KEY` sentinel, secrets, or `@google/genai` in `dist/assets/*.js`/`.map`/`api/index.js`; `0` internal prompt dumps in `public/`/`dist/`; Settings key check succeeds via `/api/keys/validate`.
 19. **Definition of Done**: `npm run lint`, `npm run build`, and `SEC-01` pass; rotation advisory acknowledged.
 20. **Relative Complexity**: Low.
 21. **Blockers**: `P00` Approval Gate.
@@ -358,29 +371,29 @@ P00 (Audit & Approval Gate)
 21. **Blockers**: Production deploy requires `JWT_SECRET` & `APP_URL` set.
 22. **Explicit Non-Goals**: Replacing JWT/OAuth with Supabase Auth (`DEF-05` deferred evaluation).
 
-#### Task `P01-A-04`: Credential Isolation, AES-256-GCM Encryption & Tenant RLS Ownership
+#### Task `P01-A-04`: Credential Isolation, AES-256-GCM Encryption, Guest Identity Removal & Tenant RLS Ownership
 1. **Stable Task ID**: `P01-A-04`
-2. **Objective**: Eliminate cross-tenant API key substitution, weak CBC crypto, `users.limit(1)` session hijacks, and missing RLS ownership policies.
-3. **Problem Statement**: `utils.ts` and `PlanExecutionService.ts` fall back across Admin and other users' DB keys (`resolveFallbackGoogleApiKey` + `'default'`); `encryption.ts` uses CBC with `JWT_SECRET`/dev literal and returns plaintext on decrypt failure; `AgentSessionService` & `ConversationMessageService` assign fallback records to `users.limit(1)`; `ChatController` rating lacks ownership; `schema.ts` omits `userId`/RLS on `experience_records` and uses `using: true` on `knowledge_*`.
-4. **Source Evidence**: `utils.ts:54-107, 181`, `PlanExecutionService.ts:161, 211`, `encryption.ts:3-54`, `AgentSessionService.ts:133, 361-370, 1025-1051`, `ConversationMessageService.ts:438-458`, `ChatController.ts:1254-1280`, `schema.ts:129-227`.
+2. **Objective**: Eliminate cross-tenant API key substitution, weak CBC crypto, shared system guest identity (`00000000-...`) & `users.limit(1)` session hijacks, and missing/dropped RLS ownership policies.
+3. **Problem Statement**: `utils.ts` and `PlanExecutionService.ts` fall back across Admin and other users' DB keys (`resolveFallbackGoogleApiKey` + `'default'`); `encryption.ts` uses CBC with `JWT_SECRET`/dev literal and returns plaintext on decrypt failure; `AgentSessionService`, `ConversationMessageService`, and `run-sql-migration.ts` hardcode shared guest UUID `'00000000-0000-0000-0000-000000000000'` (`system_guest@devgenie.local`) and fall back to `users.limit(1)`; `run-sql-migration.ts:13` drops `knowledge_nodes.user_id` & weakens RLS; `ChatController` rating lacks ownership; `schema.ts` omits `userId`/RLS on `experience_records` and uses `using: true` on `knowledge_*`.
+4. **Source Evidence**: `utils.ts:54-107, 181`, `PlanExecutionService.ts:161, 211`, `encryption.ts:3-54`, `AgentSessionService.ts:133, 361-370, 1005-1051`, `ConversationMessageService.ts:298, 388-475`, `run-sql-migration.ts:13-18, 61-65`, `ChatController.ts:1254-1280`, `schema.ts:129-227`.
 5. **Existing Reusable Modules**: `txWithUser` (`utils.ts`), Drizzle `pgPolicy`, `drizzle/` SQL migration pipeline.
 6. **Proposed Changes**:
    - Remove cross-user & Admin key lookups (`resolveFallbackGoogleApiKey`, `'default'`) from `utils.ts` and `PlanExecutionService.ts`; strictly isolate User BYOK (`WHERE userId = caller`) vs explicit governed App Shared Key fallback.
    - Upgrade `encryption.ts` to authenticated **AES-256-GCM** (`gcm1::` prefix) backed by required `ENCRYPTION_MASTER_KEY`; fail closed by throwing on decrypt errors; support bounded legacy `enc::` re-encryption migration helper.
-   - Remove all `select().from(users).limit(1)` fallbacks in `AgentSessionService` & `ConversationMessageService`; scope `findSessionByWorkspace` and `PUT /messages/:id/rating` to authenticated `userId`.
-   - Author SQL migration `drizzle/0004_tenant_rls_isolation.sql` adding `experience_records.user_id` + RLS (`api_keys`, `custom_skills`, `user_preferences`, `experience_records`, `messages` `UPDATE`), and tightening `knowledge_nodes`/`knowledge_proposals` (`userId` ownership or explicit `is_public` flag).
-7. **Affected Files**: `utils.ts`, `PlanExecutionService.ts`, `encryption.ts`, `AgentSessionService.ts`, `ConversationMessageService.ts`, `ChatController.ts`, `DurableExperienceStore.ts`, `schema.ts`, new `drizzle/0004_tenant_rls_isolation.sql`.
-8. **Dependencies**: `P01-A-03` (verified caller `userId`), `DATABASE_URL` test DB for live RLS verification.
-9. **Security Implications**: Prevents cross-user credential theft, silent wrong-tenant DB attachment, and ciphertext tampering.
-10. **Database Impact**: Schema change (`experience_records.user_id`, optional `knowledge_nodes.user_id`/`is_public`) + Postgres RLS policies.
-11. **Migration Considerations**: Backfill existing dev rows safely or require `user_id` owner mapping; legacy `enc::` rows prompt re-entry or auto-upgrade on read when legacy secret explicitly provided.
+   - Eliminate hardcoded shared guest identity `'00000000-0000-0000-0000-000000000000'` and ALL `select().from(users).limit(1)` fallbacks in `AgentSessionService`, `ConversationMessageService`, and `run-sql-migration.ts`. Enforce authenticated caller ownership on session, message, execution, activity, workspace, artifact, `findSessionByWorkspace`, and `PUT /messages/:id/rating`; disable anonymous guest execution/persistence by default (fail closed `401`) unless an explicitly scoped, time-bounded ephemeral guest policy is approved later.
+   - Remove destructive `ALTER TABLE knowledge_nodes DROP COLUMN IF EXISTS user_id CASCADE` & permissive RLS override; author controlled SQL migration `drizzle/0004_tenant_rls_isolation.sql` preserving `knowledge_nodes.user_id`, adding `experience_records.user_id` + RLS (`api_keys`, `custom_skills`, `user_preferences`, `experience_records`, `messages` `UPDATE`), and tightening `knowledge_nodes`/`knowledge_proposals` (`userId` ownership or explicit `is_public` flag) across restarts.
+7. **Affected Files**: `utils.ts`, `PlanExecutionService.ts`, `encryption.ts`, `AgentSessionService.ts`, `ConversationMessageService.ts`, `run-sql-migration.ts`, `ChatController.ts`, `DurableExperienceStore.ts`, `schema.ts`, new `drizzle/0004_tenant_rls_isolation.sql`.
+8. **Dependencies**: `P01-A-03` (verified caller `userId`), `P01-A-06` (non-destructive migration lifecycle), `DATABASE_URL` test DB for live RLS verification.
+9. **Security Implications**: Prevents cross-user credential theft, silent wrong-tenant DB attachment, shared guest collision, RLS erosion on boot, and ciphertext tampering.
+10. **Database Impact**: Schema change (`experience_records.user_id`, preserved `knowledge_nodes.user_id`/`is_public`) + Postgres RLS policies + retirement of shared guest row `'00000000-...'`.
+11. **Migration Considerations**: Audit/quarantine or explicitly reassign any legacy rows owned by `'00000000-...'`; preserve `knowledge_nodes.user_id` across restarts; legacy `enc::` rows prompt re-entry or auto-upgrade on read when legacy secret explicitly provided.
 12. **Feature Flags**: None.
 13. **Rollback Strategy**: Forward-fix migration + pre-migration SQL snapshot backup.
 14. **Required Test Environments**: Local Node crypto unit harness + dedicated Test PostgreSQL (`DATABASE_URL`).
-15. **Unit Tests**: AES-256-GCM round-trip, tamper/corrupt ciphertext throws, User A never gets User B/Admin keys.
-16. **Integration Tests**: Live `txWithUser` RLS verification across 2 test users (`User A` queries `0` rows of `User B`).
-17. **Regression Tests**: **`SEC-07`** (cross-user key isolation, invalid ciphertext failure, multi-tenant RLS checks).
-18. **Acceptance Criteria**: `0` cross-tenant key/session/memory/knowledge queries; authenticated GCM encryption active.
+15. **Unit Tests**: AES-256-GCM round-trip, tamper/corrupt ciphertext throws, User A never gets User B/Admin keys, unauthenticated/guest session ownership rejects `401`/`403` without `00000000-...` or `limit(1)` fallback.
+16. **Integration Tests**: Live `txWithUser` RLS verification across 2 test users (`User A` queries `0` rows of `User B`), negative cross-user session/activity/execution/SSE/cancel/workspace/artifact checks, plus app restart verifying `knowledge_nodes.user_id` & RLS remain intact.
+17. **Regression Tests**: **`SEC-07`** (cross-user key/session/execution/workspace isolation, no guest `00000000-...` fallback, invalid ciphertext failure, multi-tenant RLS & restart survival checks).
+18. **Acceptance Criteria**: `0` cross-tenant key/session/memory/knowledge queries, `0` hardcoded `00000000-...` / `users.limit(1)` fallbacks, `knowledge_nodes.user_id` + RLS preserved across restarts, authenticated GCM encryption active.
 19. **Definition of Done**: Migration `0004` applies cleanly on test Postgres; `SEC-07`, `npm run lint`, and `npm run build` pass.
 20. **Relative Complexity**: High.
 21. **Blockers**: Live SQL/RLS test execution blocked locally until `DATABASE_URL` test instance is configured.
@@ -410,32 +423,32 @@ P00 (Audit & Approval Gate)
 21. **Blockers**: `P00` Approval Gate.
 22. **Explicit Non-Goals**: User Runtime Memory UI (`P03-C` / `P05`) or Notion MCP user connector (`P06`).
 
-#### Task `P01-A-06`: Configuration, Env Boundaries, Skill Scope & Repo Provenance Review *(Section 7.2 Mandatory Task)*
+#### Task `P01-A-06`: Configuration, DB Lifecycle & TLS, Public Assets, Skill Scope & Repo Provenance Review *(Section 7.2 Mandatory Task)*
 1. **Stable Task ID**: `P01-A-06`
-2. **Objective**: Audit and formalize environment loading (`dotenv/config`), Vite/Vercel build provenance, skill installation boundaries, `.gitignore` rules, and missing historical test provenance before `P01` merges.
-3. **Problem Statement**: Post-audit edits added `import 'dotenv/config'` to `server.ts:1`, `serverless.ts:1`, and `NotionBrainProvider.ts:1` and installed `vercel-labs/skills@find-skills` (adding `/.claude/` & `/agent/` to `.gitignore`); meanwhile `.git/` and `tests/m06-*` are absent, and an earlier deploy failed with `"Build artifacts are empty"`.
-4. **Source Evidence**: `src/server/server.ts:1`, `src/server/serverless.ts:1`, `src/server/services/brain/NotionBrainProvider.ts:1`, `.gitignore:11-32`, `skills-lock.json`, `vercel.json`, `package.json`, `docs/P00_PRODUCT_TRANSITION_AUDIT.md Sec 1-2`.
-5. **Existing Reusable Modules**: `.env.example`, `vercel.json`, `NotionBrainProvider.ts`.
+2. **Objective**: Eliminate destructive startup DB DDL and unverified DB TLS, clean unreviewed `public/assets/aistudio/` artifacts, formalize `dotenv/config` & env validation, verify Vite/Vercel build provenance, and secure test tracking via `.gitignore`.
+3. **Problem Statement**: `src/server/db/index.ts:55-59` auto-runs `runDatabaseMigrations(pool)` on startup, which executes `ALTER TABLE knowledge_nodes DROP COLUMN IF EXISTS user_id CASCADE` & weakens RLS (`run-sql-migration.ts:13-18`); **8** files under `src/server/db/*.ts` set `ssl: { rejectUnauthorized: false }`; `public/assets/aistudio/Paste_*` leaks internal prompts into `dist/`; `dotenv/config` & `find-skills` sit in `.gitignore`/repo; and `.git/` + `tests/m06-*` are absent in this snapshot (`P00` `.gitignore` narrowed to unblock official test tracking).
+4. **Source Evidence**: `src/server/db/index.ts:44,55-59`, `src/server/db/run-sql-migration.ts:13-82`, `run-add-{model,pinned,rating}-column.ts:14`, `run-upgrade-admin.ts:14`, `debug-proposals.ts:14`, `add-missing-columns.ts:13`, `public/assets/aistudio/Paste_*`, `src/server/{server,serverless}.ts:1`, `NotionBrainProvider.ts:1`, `.gitignore`, `skills-lock.json`, `vercel.json`, `package.json`.
+5. **Existing Reusable Modules**: `.env.example`, `vercel.json`, `NotionBrainProvider.ts`, `drizzle/` SQL migration pipeline.
 6. **Proposed Changes**:
-   - **Evaluate `dotenv/config` additions (retain/correct vs remove)**: Retain in local Node entrypoint (`server.ts`) and dev CLI (`NotionBrainProvider.ts`), verify/make safe no-op in `serverless.ts` (Vercel injects env vars directly without `.env` file), and add startup server env schema validator failing fast in `production` on missing required secrets (`JWT_SECRET`, `ENCRYPTION_MASTER_KEY`, `DATABASE_URL`).
-   - Verify Vite `envPrefix` strictness (`VITE_*` public-only; zero server secrets accessible to client).
-   - Audit `.agents/skills/find-skills`, `.claude/skills/`, `agent/skills/`, `skills-lock.json`, and `.gitignore` to ensure developer-only skill artifacts never deploy inside Vercel serverless bundles (`vercel.json` `includeFiles`) and `.env.example` documents all required server vars cleanly.
-   - Verify `npm run build` (`dist/` + `api/index.js`) & `vercel.json` `outputDirectory: "dist"` behavior against Vercel CLI/local build check to prevent recurring `"Build artifacts are empty"` failures, and establish canonical Git repo / CI provenance baseline (recording `tests/m06-*` absence cleanly).
-7. **Affected Files**: `src/server/server.ts`, `src/server/serverless.ts`, `src/server/services/brain/NotionBrainProvider.ts`, `.env.example`, `.gitignore`, `vercel.json`, new `src/server/config/env.ts` validator.
-8. **Dependencies**: Coordinates with `P01-A-01` & `P01-A-03`.
-9. **Security Implications**: Prevents missing-secret insecure defaults in production and guards Vercel function bundles against leaking dev tooling or `.env` files.
-10. **Database Impact**: None.
-11. **Migration Considerations**: Ensure `.env.example` lists every new required var (`ENCRYPTION_MASTER_KEY`, `DATABASE_URL`, `E2B_API_KEY`, `APP_URL`, `JWT_SECRET`).
+   - **Remove destructive startup migrations**: Remove `runDatabaseMigrations(pool)` invocation from `src/server/db/index.ts` server boot and remove destructive `DROP COLUMN IF EXISTS user_id CASCADE` + guest seed SQL from `run-sql-migration.ts`. Move schema management strictly into controlled, versioned transactional Drizzle migrations (`drizzle/0004_*.sql`) run via explicit pre-deploy CLI step with DB backup, rollback SQL, and before/after integrity checks. Enforce separation of **migration DB role** (DDL privileges only during controlled migrations) from **runtime DB role** (least-privilege app role that cannot alter schema or bypass RLS).
+   - **Verify DB TLS**: Audit and replace `ssl: { rejectUnauthorized: false }` across all **8** `src/server/db/*.ts` files with verified TLS (`rejectUnauthorized: true` + `DATABASE_SSL_CA` / `PGSSLROOTCERT` for production Supabase/Postgres; explicit localhost-only dev exemption).
+   - **Remove unreviewed public assets**: Audit and remove/relocate `public/assets/aistudio/Paste_*` out of `public/` so Vite `dist/` never copies internal AI Studio prompts into served assets.
+   - **Evaluate `dotenv/config` & startup env**: Retain `dotenv/config` in local `server.ts` & dev CLI `NotionBrainProvider.ts`, make safe/no-op in `serverless.ts`, add `src/server/config/env.ts` failing fast in `production` on missing secrets (`JWT_SECRET`, `ENCRYPTION_MASTER_KEY`, `DATABASE_URL`), verify strict `VITE_*` prefixing, audit `.agents/`/`.claude/`/`agent/` exclusions from Vercel bundles, verify non-empty `dist/` + `api/index.js`, and retain narrowed `.gitignore` tracking official tests (`src/server/tests/**`, `tests/**`) while ignoring root `/test_*.{ts,cjs,mjs,json,js}` scripts.
+7. **Affected Files**: `src/server/db/index.ts`, `src/server/db/run-sql-migration.ts`, all `src/server/db/{run-*,debug-proposals,add-missing-columns}.ts`, `src/server/server.ts`, `src/server/serverless.ts`, `src/server/services/brain/NotionBrainProvider.ts`, `public/assets/aistudio/*`, `.env.example`, `.gitignore`, `vercel.json`, new `src/server/config/env.ts`.
+8. **Dependencies**: Coordinates with `P01-A-01`, `P01-A-03`, `P01-A-04`, and `P01-B-01`.
+9. **Security Implications**: Eliminates automatic startup data/RLS destruction, MITM risk on Postgres TLS, public prompt artifact leaks, missing-secret insecure defaults, and accidental bundling of `.env`/dev skills.
+10. **Database Impact**: Separates migration-time DDL from runtime DML/RLS pool and preserves `knowledge_nodes.user_id`.
+11. **Migration Considerations**: Document explicit `npm run db:migrate` CLI runbook and `DATABASE_SSL_CA` / least-privilege runtime DB role setup in `.env.example` & deploy docs.
 12. **Feature Flags**: None.
-13. **Rollback Strategy**: Keep startup env warnings in explicit `NODE_ENV=development` mode; enforce hard errors in `production`.
-14. **Required Test Environments**: Local Node + Vite build + mocked `NODE_ENV=production` boot test.
-15. **Unit Tests**: Env validator tests (`NODE_ENV=production` missing `JWT_SECRET`/`ENCRYPTION_MASTER_KEY` throws immediately).
-16. **Integration Tests**: Verify `serverless.ts` imports cleanly without `.env` file present on disk; verify `dist/` non-empty build outputs.
-17. **Regression Tests**: Assert `dist/` and `api/index.js` contain `0` `.env`, `.claude/`, or `NOTION_PAT` artifacts; verify `npm run build` produces non-empty `dist/index.html` & `dist/assets/`.
-18. **Acceptance Criteria**: Every post-audit change cleanly reviewed/decided (retained/corrected/removed); production env validation fails closed; `.env.example` and `vercel.json` verified.
-19. **Definition of Done**: Env validation unit tests + build artifact verification pass; provenance checklist updated.
-20. **Relative Complexity**: Low–Medium.
-21. **Blockers**: Vercel production CI logs needed only if external platform upload step still fails outside local build.
+13. **Rollback Strategy**: Keep startup env/TLS warnings only in explicit `NODE_ENV=development` localhost mode; never re-enable automatic startup DDL or `rejectUnauthorized: false` in production.
+14. **Required Test Environments**: Local Node + Vite build + mocked `NODE_ENV=production` boot test + test Postgres TLS check.
+15. **Unit Tests**: Env validator tests (`NODE_ENV=production` missing `JWT_SECRET`/`ENCRYPTION_MASTER_KEY` throws), DB TLS config unit test (`rejectUnauthorized !== false` for non-local hosts), startup boot test confirming `0` DDL statements executed on import/boot.
+16. **Integration Tests**: Verify `serverless.ts` imports cleanly without `.env` on disk; verify `dist/` & `api/index.js` non-empty and free of dev tooling/prompts.
+17. **Regression Tests**: Assert `dist/`, `api/index.js`, and `public/` contain `0` `.env`, `.claude/`, `NOTION_PAT`, or `Paste_*` artifacts; verify runtime DB user cannot alter tables or bypass RLS.
+18. **Acceptance Criteria**: `0` startup DDL runs in `db/index.ts`, `0` `rejectUnauthorized: false` in production DB paths, `0` `Paste_*` files in `public/`/`dist/`, `npm run build` outputs verified, `.gitignore` tracks official suites cleanly.
+19. **Definition of Done**: Env/TLS/no-DDL unit tests + build artifact & redacted scans pass; provenance checklist updated.
+20. **Relative Complexity**: Medium.
+21. **Blockers**: Vercel production CI logs needed only if external platform upload step fails outside local build.
 22. **Explicit Non-Goals**: Rebuilding git history from non-existent `.git` metadata.
 
 ---
@@ -444,27 +457,28 @@ P00 (Audit & Approval Gate)
 
 #### Task `P01-B-01`: Durable Canonical Sessions, Messages, Activities, Executions & ChangeSets
 1. **Stable Task ID**: `P01-B-01`
-2. **Objective**: Replace serverless-unsafe in-memory authoritative `Map`s and destructive `PUT /user/state` wipes with durable PostgreSQL persistence.
-3. **Problem Statement**: `AgentSessionService` falls back to heap `Map` / silent `null`; `UserController.ts:136` deletes & reinserts all user sessions wiping messages & `AgentSession` metadata; `ChangeSetService` & `activeExecutions` lack DB tables; `DurableExperienceStore` silently returns fake success IDs on DB failure; `agentActivityPersistence.test.ts` Test 7 fails without DB.
-4. **Source Evidence**: `AgentSessionService.ts:36, 941-1097`, `ConversationMessageService.ts:123, 284-382`, `UserController.ts:134-164`, `ChangeSetService.ts:36-41`, `AgentIntegrationService.ts:145`, `DurableExperienceStore.ts:31-39`, `agentActivityPersistence.test.ts:183-193`.
+2. **Objective**: Replace serverless-unsafe in-memory authoritative `Map`s and destructive `PUT /user/state` wipes with durable PostgreSQL persistence and non-destructive startup readiness verification.
+3. **Problem Statement**: `AgentSessionService` falls back to heap `Map` / silent `null`; `UserController.ts:136` deletes & reinserts all user sessions wiping messages & `AgentSession` metadata; `ChangeSetService` & `activeExecutions` lack DB tables; `DurableExperienceStore` silently returns fake success IDs on DB failure; `db/index.ts` silently alters schema on boot (`run-sql-migration.ts:13`); `agentActivityPersistence.test.ts` Test 7 fails without DB.
+4. **Source Evidence**: `AgentSessionService.ts:36, 941-1097`, `ConversationMessageService.ts:123, 284-382`, `UserController.ts:134-164`, `ChangeSetService.ts:36-41`, `AgentIntegrationService.ts:145`, `DurableExperienceStore.ts:31-39`, `src/server/db/index.ts:55-59`, `agentActivityPersistence.test.ts:183-193`.
 5. **Existing Reusable Modules**: `AgentSession`, `sessions` & `messages` tables, `ConversationMessageService.saveMessage` upsert logic.
 6. **Proposed Changes**:
    - Remove silent in-memory production fallback in `AgentSessionService`/`ConversationMessageService` (`fail explicitly` when DB unreachable; unit tests use explicit injected mock repo).
+   - Add read-only **startup readiness verification** checking required tables, migration version, and active RLS policies on boot WITHOUT modifying production schema (`P01-A-06`).
    - Replace destructive `delete(sessions)` in `UserController.ts:136` with scoped idempotent upserts preserving `workspaceId`, `executionId`, `goalId`, `planId`, `activeModel`, `status`, `metadata`.
    - Add Postgres tables (`execution_runs`, `change_sets`) with `userId` + RLS so executions and diffs survive cold starts/restarts.
-   - Fix `DurableExperienceStore` silent error return and separate `agentActivityPersistence.test.ts` into clean unit tests (mock repo) vs DB integration tests (Tests 7–18).
-7. **Affected Files**: `AgentSessionService.ts`, `ConversationMessageService.ts`, `UserController.ts`, `ChangeSetService.ts`, `AgentIntegrationService.ts`, `DurableExperienceStore.ts`, `schema.ts`, `drizzle/0004_*.sql`, `agentActivityPersistence.test.ts`.
-8. **Dependencies**: `P01-A-04` (ownership & RLS), `DATABASE_URL` test PostgreSQL.
-9. **Security Implications**: Eliminates cross-tenant leakage during session persistence & preserves message/execution audit integrity.
-10. **Database Impact**: New `execution_runs` & `change_sets` tables + RLS policies.
-11. **Migration Considerations**: Additive migration; existing `sessions`/`messages` rows preserved intact.
+   - Fix `DurableExperienceStore` silent error return and split/strengthen `agentActivityPersistence.test.ts` into clean unit tests (mock repo) vs real-Postgres DB integration tests (Tests 7–18 without cache masking).
+7. **Affected Files**: `AgentSessionService.ts`, `ConversationMessageService.ts`, `UserController.ts`, `ChangeSetService.ts`, `AgentIntegrationService.ts`, `DurableExperienceStore.ts`, `src/server/db/index.ts`, `schema.ts`, `drizzle/0004_*.sql`, `src/server/tests/*`.
+8. **Dependencies**: `P01-A-04` (ownership & RLS), `P01-A-06` (non-destructive migration pipeline), `DATABASE_URL` test PostgreSQL.
+9. **Security Implications**: Eliminates cross-tenant leakage during session persistence, preserves `knowledge_nodes.user_id` & RLS across restarts, & maintains message/execution audit integrity.
+10. **Database Impact**: New `execution_runs` & `change_sets` tables + RLS policies + read-only boot verification.
+11. **Migration Considerations**: Additive transactional migration with backup/rollback & integrity verification; existing `sessions`/`messages`/`knowledge_nodes` rows preserved intact across restarts.
 12. **Feature Flags**: `REQUIRE_DURABLE_PERSISTENCE` (`true` in production; injected repository for isolated unit tests).
-13. **Rollback Strategy**: Additive tables remain backward compatible; preserve `UserController` upsert fix permanently.
+13. **Rollback Strategy**: Additive tables remain backward compatible; preserve `UserController` upsert fix and non-destructive boot permanently.
 14. **Required Test Environments**: Dedicated Test PostgreSQL (`DATABASE_URL`) + Node unit mocks.
-15. **Unit Tests**: Injected-repo unit tests (`AgentSession`, `UserController` upsert logic).
-16. **Integration Tests**: `agentActivityPersistence.test.ts` Tests 7–18 against real PostgreSQL.
-17. **Regression Tests**: **`REL-01`** — multi-instance reload of session/activities/executions/changesets + concurrent `PUT /user/state` verifying 0 dropped messages or metadata.
-18. **Acceptance Criteria**: Cross-instance `loadSession()` restores full session, messages, execution status, and changesets from DB; Tests 7–18 pass.
+15. **Unit Tests**: Injected-repo unit tests (`AgentSession`, `UserController` upsert logic, readiness probe check).
+16. **Integration Tests**: Cold-start/new-process `agentActivityPersistence` Tests 7–18 against real PostgreSQL (no global service cache masking) + migration data-preservation & RLS-survival test across simulated restart.
+17. **Regression Tests**: **`REL-01`** — multi-instance reload of session/activities/executions/changesets + concurrent `PUT /user/state` verifying 0 dropped messages/metadata + `knowledge_nodes.user_id` & RLS intact post-restart.
+18. **Acceptance Criteria**: Cross-instance `loadSession()` restores full session, messages, execution status, and changesets from DB; startup runs `0` destructive DDL; Tests 7–18 pass against Postgres.
 19. **Definition of Done**: `REL-01`, `npm run lint`, & `npm run build` pass against real Postgres.
 20. **Relative Complexity**: High.
 21. **Blockers**: `DATABASE_URL` unset in local workspace (blocks integration test execution until configured).
@@ -472,26 +486,27 @@ P00 (Audit & Approval Gate)
 
 #### Task `P01-B-02`: Safe SSE Reconnect, Cross-Instance Cancellation, Minimal Checkpoints & Resource Bounds
 1. **Stable Task ID**: `P01-B-02`
-2. **Objective**: Guarantee safe SSE reconnect recovery, cross-instance server cancellation, minimal crash checkpoints, and bounded execution/memory limits.
-3. **Problem Statement**: SSE events live only in process-local `EventEmitter` with no sequence cursor; `stopExecution` checks heap `activeExecutions` only; `reflectionLogs`/`learningLogs` grow unbounded; loops/payloads/timeouts lack hard limits; unhandled errors hang streams.
+2. **Objective**: Guarantee lossless SSE reconnect recovery without dropping durable tool/execution events, cross-instance server cancellation, minimal crash checkpoints, and bounded execution/memory limits.
+3. **Problem Statement**: SSE events live only in process-local `EventEmitter` with no sequence cursor; `stopExecution` checks heap `activeExecutions` only; `reflectionLogs`/`learningLogs` grow unbounded; loops/payloads/timeouts lack hard limits; unhandled errors hang streams; naive single-watermark replay risks dropping durable tool/execution events whose `seq <= snapshotSeq`.
 4. **Source Evidence**: `AgentSessionService.ts:37, 420-460, 529-549`, `AgentIntegrationService.ts:150-202, 571`, `ExecutionIntegrationService.ts:36-37`, `AgentSessionController.ts:344-378`.
 5. **Existing Reusable Modules**: `CheckpointStore`, `Restore`, `AgentSession` stable IDs, `AgentSessionService.cancelSession()`.
 6. **Proposed Changes**:
-   - Add append-only `agent_events (id, session_id, execution_id, seq, type, durability, payload, created_at)` with RLS for **durable lifecycle/tool/terminal events** (`after_seq` / `Last-Event-ID` replay), plus **canonical message snapshot + sequence watermark** contract (`Sec 7.3` — do *not* claim unpersisted token deltas reconstruct via `after_seq` alone; checkpoint accumulated assistant text snapshot with watermark `snapshotSeq` so reconnect hydrates snapshot + replays durable `seq > snapshotSeq`).
+   - Add append-only `agent_events (id, event_id, session_id, execution_id, seq, type, durability, payload, created_at)` with RLS & unique `(session_id, event_id)` / `(execution_id, seq)` for **durable lifecycle/tool/execution/activity/approval/artifact events**.
+   - Define **Separate Dual Recovery Cursors** (*Critical Recovery Invariant*): **`textSnapshotSeq`** (monotonic watermark for transient assistant `messages.content` checkpoints) MUST be kept distinct from **`lastDurableSeq`** (authoritative durable cursor against `agent_events`). A canonical text snapshot MUST NEVER cause durable tool, execution, activity, approval, or artifact events with `seq <= textSnapshotSeq` to be dropped during recovery! Hydrate committed/durable records up to `lastDurableSeq`, hydrate assistant text snapshot at `textSnapshotSeq`, replay durable events from `lastDurableSeq` forward (and transient text deltas from `textSnapshotSeq` forward if in active buffer), and deduplicate deterministically by `eventId`/`seq` in strict per-execution `seq` order.
    - Implement durable cross-instance cancellation (`execution_runs.cancel_requested` checked inside `AgentIntegrationService` loop & `PlanExecutionService` step boundaries), explicitly separating browser SSE close/tab-switch from explicit `POST .../cancel` (`Sec 7.4`).
    - Persist minimal `execution_checkpoints` using `CheckpointStore`/`Restore` before multi-step/destructive actions; enforce `maxToolLoops <= 10`, request timeout ceiling matching Vercel Fluid Compute, stdout byte caps, bounded/removed `static reflectionLogs/learningLogs` (`TECHNICAL_DEBT #1, #2`), and structured SSE error/terminal frames.
 7. **Affected Files**: `AgentSessionService.ts`, `AgentSessionController.ts`, `AgentIntegrationService.ts`, `ExecutionIntegrationService.ts`, `PlanExecutionService.ts`, `schema.ts`, `drizzle/0004_*.sql`, new DB checkpoint/event store adapters.
 8. **Dependencies**: `P01-B-01`, `P01-A-03`, `DATABASE_URL`.
 9. **Security Implications**: Prevents infinite cost/token loops, memory DoS leaks, and cross-session event leaks during reconnect.
 10. **Database Impact**: `agent_events` & `execution_checkpoints` tables (with retention/TTL cleanup index).
-11. **Migration Considerations**: Additive tables; initial `P01-C` SSE transport consumes canonical `session.status`, `text.delta`, `error`, `cancelled`, `done`, & snapshot watermark cleanly.
+11. **Migration Considerations**: Additive tables; initial `P01-C` SSE transport consumes canonical `session.status`, `text.delta`, `error`, `cancelled`, `done`, & dual-cursor (`textSnapshotSeq` + `lastDurableSeq`) recovery cleanly.
 12. **Feature Flags**: `ENABLE_DB_SSE_REPLAY` rollout toggle.
-13. **Rollback Strategy**: Toggle replay off to use pure snapshot hydration while keeping DB `cancel_requested` guard active.
+13. **Rollback Strategy**: Toggle replay off to use full DB durable hydration + text snapshot while keeping DB `cancel_requested` guard active.
 14. **Required Test Environments**: Test PostgreSQL (`DATABASE_URL`) + Express SSE integration harness.
-15. **Unit Tests**: Watermark/snapshot reconciliation unit tests, tool-loop cap tests, bounded ring-buffer tests.
+15. **Unit Tests**: Dual-cursor (`textSnapshotSeq` vs `lastDurableSeq`) reconciliation unit tests (proving async tool/activity events with `seq <= textSnapshotSeq` are NEVER dropped), dedup/ordering tests, tool-loop cap tests, bounded ring-buffer tests.
 16. **Integration Tests**: Cross-instance cancel (Instance B flags `cancel_requested` while Instance A executes → aborts within 1 step).
-17. **Regression Tests**: **`REL-02`** — disconnect SSE mid-stream, reconnect with `after_seq` → snapshot + missed durable events delivered once with `0` duplicates; closing SSE without `/cancel` leaves server status uncancelled until terminal state.
-18. **Acceptance Criteria**: `100%` reconnect deduplication, cross-instance cancel works, static unbounded arrays removed, structured SSE error closure on failure.
+17. **Regression Tests**: **`REL-02`** — disconnect SSE mid-stream while concurrent tool/activity & text events emit → reconnect with `textSnapshotSeq` + `lastDurableSeq` → zero dropped durable tool/activity/approval/artifact events, zero duplicates, and closing SSE without `/cancel` leaves server execution running until terminal state.
+18. **Acceptance Criteria**: `100%` reconnect deduplication & zero lost durable events across interleaved text/tool runs, cross-instance cancel works, static unbounded arrays removed, structured SSE error closure on failure.
 19. **Definition of Done**: `REL-02`, `npm run lint`, & `npm run build` pass against test DB.
 20. **Relative Complexity**: High.
 21. **Blockers**: `DATABASE_URL` test instance required for DB replay/cancel verification.
@@ -620,11 +635,13 @@ P00 (Audit & Approval Gate)
 - **`P02-B` — Universal Tools, Official MCP & Minimal Skills (`ADR-P00-006`)**:
   - Install `@modelcontextprotocol/sdk` and replace `MockMCPConnection` with real `StreamableHTTPClientTransport` + OAuth PKCE (`ADR-P00-006`), mounted strictly inside `ExecutionPipeline` (Invariant 13).
   - Implement real `web_search` & `web_fetch` (with `P01-A-03` SSRF IP/CIDR guard!) replacing mocked search in `PlanExecutionService`; deliver >= 1 verified remote MCP server E2E; establish minimal Skills Registry with progressive metadata loading.
-- **`P02-C` — Advanced Unified Streaming Engine (`ADR-P00-008`, Review Corrections `7.3` & `7.4`)**:
+- **`P02-C` — Advanced Unified Streaming Engine (`ADR-P00-008`, Review Corrections `7.3`, `7.4` & `3.5`)**:
   - **Single Authoritative Path**: Provider Stream Adapters → `AgentRuntime` → Event Persistence (`agent_events`) → SSE Transport → Frontend Stream Multiplexer → `rAF`/32–50ms Batched Reducer → Content Renderers. Zero second event bus!
   - **Protocol (`BaseStreamEvent v1`)**: `schemaVersion: '1.0'`, `eventId`, `seq`, `sessionId`, `executionId`, `turnId`, `messageId`, `correlationId`, `timestamp`, `durability: 'transient' | 'durable'`, `type`, `payload`.
-  - **Transient vs. Durable Replay Semantics (`Sec 7.3` Fix)**:
-    - *Transient events (`message.text.delta`, `reasoning.summary.delta`, `tool_call.args_delta`, `structured_output.delta`)* are **NOT** written row-by-row to Postgres. Instead, the server periodically checkpoints canonical `messages.content` + `snapshotSeq` watermark. On reconnect, server hydrates canonical `messages` at `snapshotSeq` and replays only durable `agent_events` (`message.started/completed`, `tool_call.ready`, `tool_result`, `activity.summary`, `plan.updated`, `terminal.output` bounded chunks, `artifact.*`, `approval.*`, `usage.reported`, `error`, `cancelled`, `done`) with `seq > snapshotSeq`, reconciling displayed text without claiming `after_seq` alone reconstructs unpersisted token rows.
+  - **Dual-Cursor Recovery & Snapshot Semantics (`Sec 7.3` + `3.5` Fix)**:
+    - *Transient events (`message.text.delta`, `reasoning.summary.delta`, `tool_call.args_delta`, `structured_output.delta`)* are **NOT** written row-by-row to Postgres; the server checkpoints accumulated assistant text in `messages.content` with a consistent boundary watermark **`textSnapshotSeq`**.
+    - *Durable events (`message.started/completed`, `tool_call.ready`, `tool_result`, `activity.summary`, `execution_run.*`, `plan.updated`, `terminal.output` bounded chunks, `artifact.*`, `approval.*`, `usage.reported`, `error`, `cancelled`, `done`)* persist atomically in `agent_events` tracked via a **separate durable cursor `lastDurableSeq`**.
+    - **Mandatory Invariant**: A canonical text snapshot (`textSnapshotSeq`) MUST NEVER cause durable tool, execution, activity, approval, or artifact events with `seq <= textSnapshotSeq` to be dropped! On reconnect, the client/server reconcile committed durable state + `agent_events` from `lastDurableSeq` separately from transient text state at `textSnapshotSeq`, deduplicating strictly by `(eventId, seq)` and enforcing monotonic `(sessionId, executionId, seq)` ordering so execution activities recover completely even when interleaved with text checkpoints.
   - **8-State Cancellation & Lifecycle Matrix (`Sec 7.4` Fix)**:
     1. *Close browser stream / tab / disconnect network*: Aborts client `ReadableStream`; **does NOT cancel** server execution.
     2. *Switch conversation*: Aborts old SSE viewer, freezes/isolates UI buffer by `sessionId`, drops late stale frames.
@@ -680,7 +697,16 @@ P00 (Audit & Approval Gate)
 
 ## 17. Verification & Evaluation Strategy (`M13` Early-to-Late Progression)
 
-- **Regression Suites**: `SEC-01..08`, `REL-01..02`, `FE-SEC-01..02`, `FE-STR-01..03`, `FE-PERF-01..02`, `FE-E2E-01` + live `agentActivityPersistence.test.ts` (Tests 7–18).
+- **Regression Suites**: `SEC-01..08`, `REL-01..02`, `FE-SEC-01..02`, `FE-STR-01..03`, `FE-PERF-01..02`, `FE-E2E-01` + live `agentActivityPersistence.test.ts` (preserved verbatim in `P00`; expanded cleanly in `P01`).
+- **Test Architecture (`node:assert/strict` + `tsx` Separation)**: Retain lightweight `node:assert/strict` + `tsx` execution without unnecessary framework bloat, cleanly separated into isolated suites (`unit` with injected mocks, `db-integration` with `REQUIRE_DURABLE_PERSISTENCE=true`, `auth-security`, `sse-reconnect`, and `e2e-playwright` starting in `P03`).
+- **`P01` Mandatory Test Strengthening Plan *(Upgrading `agentActivityPersistence.test.ts` Baseline Upon P01 Approval)***:
+  1. *Test 3 (No Raw CoT)*: Scan serialized `details` payloads and raw DB row representations for forbidden internal reasoning/CoT tokens—not only checking `undefined` keys (`thinkingContent`, `rawReasoning`, `privateReasoningTokens`).
+  2. *Tests 6 & 13 (Cross-User Authorization)*: Add negative cross-tenant tests across session reads, activity reads, execution reads, SSE streams, execution cancellation, workspace access, and artifacts (`401`/`403`/`0` rows).
+  3. *Tests 7 & 11 (True Cold-Start DB Persistence)*: Enforce fresh-process / cleared-cache DB queries with in-memory fallback disabled (`REQUIRE_DURABLE_PERSISTENCE=true`) so tests never pass via silent `Map` fallbacks.
+  4. *Test 9 (Runtime Notion Independence)*: Upgrade from `AgentSession.toString()` substring check to full runtime integration tests across `AgentIntegrationService` + `ExecutionIntegrationService` with `NOTION_PAT` set (`SEC-08`).
+  5. *Test 15 (4-Layer Persistence Across Restarts)*: Verify all 4 persistence layers across isolated service/process instances **without** shared `globalConversationMessageService` in-memory cache masking.
+  6. *Tests 16 & 17 (Real Transport & UI Dedup)*: Add real HTTP SSE reconnect replay + Playwright browser reload/activity-drawer/session-switch deduplication tests.
+  7. *Test 18 (Projection Boundary & Deterministic Await)*: Separate authoritative execution record assertions, canonical conversation tool-attachment projection, and derived UI projection; replace `setTimeout(..., 200)` (`line 523`) with deterministic await/completion synchronization.
 - **Early Observability (`P01–P03`)**: Structured request/execution traces, `usageMetadata` token/cost logging, tool pass/fail telemetry, TTFT & render-commit counters — **strictly forbidding storage of raw hidden chain-of-thought**.
 - **Full Evaluation Platform (`P08`)**: Golden task benchmarks, RAG precision/recall evals, planning & verification accuracy, and free/small-model harness scorecards.
 
@@ -757,5 +783,5 @@ Implementation of `P01` is **paused** pending explicit user confirmation on:
 
 ## 26. Implementation Checkpoint & Next Actionable Task
 
-- **Current Checkpoint**: `P00` Final Master Implementation Plan & Legacy Roadmap Reconciliation complete; zero `src/` edits made for `P01`.
-- **Recommended First Implementation Task (Immediately Upon User Approval)**: **`P01-A-01` (Client-Side Secret Removal & Build Sanitization)** followed immediately by **`P01-A-02` (Fail-Closed Cloud Sandbox Isolation)** and **`P01-C-01` (Frontend XSS Containment)** in strict Section 11 security-first order.
+- **Current Checkpoint**: `P00` Finalized (P00 Finalization amendments 3.1–3.6, test-strengthening plan, narrowed `.gitignore`, and preserved 18-case `agentActivityPersistence.test.ts` baseline complete); zero `P01` production `src/` edits made; **paused at Section 25 Approval Gate**. *(Snapshot note: remote push to `DZT711/GeminiDevChatbot` `main` requires user git clone/push since snapshot lacks `.git`.)*
+- **Recommended First Implementation Task (Immediately Upon User Approval)**: **`P01-A-01` (Client-Side Secret Removal & Build Sanitization)** followed sequentially by **`P01-A-02` (Fail-Closed Cloud Sandbox Isolation)** and **`P01-C-01` (Immediate Frontend XSS Containment)** per Section 11 priority order.
