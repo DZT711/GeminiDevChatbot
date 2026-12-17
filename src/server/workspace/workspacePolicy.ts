@@ -119,20 +119,110 @@ export function toRelativeSandboxPath(
 }
 
 /**
+ * Returns the ordered chain of directory paths from workspaceRoot down to the
+ * immediate parent of resolvedTarget (inclusive of workspaceRoot, exclusive of resolvedTarget).
+ */
+export function getSandboxAncestorPaths(
+  resolvedTarget: string,
+  workspaceRoot: string = DEFAULT_SANDBOX_ROOT
+): string[] {
+  const root = path.posix.normalize(workspaceRoot).replace(/\/+$/, '') || '/home/user/workspace';
+  const target = path.posix.normalize(resolvedTarget).replace(/\/+$/, '') || root;
+
+  if (target !== root && !target.startsWith(`${root}/`)) {
+    throw new WorkspacePathError(
+      `Path escapes sandbox workspace root: ${resolvedTarget}`,
+      resolvedTarget
+    );
+  }
+
+  const ancestors: string[] = [root];
+  if (target === root) {
+    return ancestors;
+  }
+
+  const rel = target.slice(root.length + 1);
+  const parts = rel.split('/').filter(Boolean);
+  let current = root;
+  // Walk all intermediate parent directories up to length - 1 (excluding target leaf)
+  for (let i = 0; i < parts.length - 1; i++) {
+    current = `${current}/${parts[i]}`;
+    ancestors.push(current);
+  }
+  return ancestors;
+}
+
+/**
+ * Classifies whether a sandbox entry type represents a regular directory.
+ */
+export function isSandboxDirectoryEntry(entry: { type?: unknown } | null | undefined): boolean {
+  if (!entry || typeof entry.type !== 'string') return false;
+  const normalized = entry.type.trim().toLowerCase();
+  return normalized === 'dir' || normalized === 'directory';
+}
+
+/**
+ * Recognizes genuine missing-path / ENOENT errors without swallowing timeouts, permission errors, or RPC failures.
+ */
+export function isSandboxNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as {
+    name?: unknown;
+    code?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+    message?: unknown;
+  };
+  if (anyErr.name === 'NotFoundError' || anyErr.name === 'FileNotFoundError') return true;
+  if (anyErr.status === 404 || anyErr.statusCode === 404) return true;
+  if (anyErr.code === 5 || anyErr.code === 'ENOENT' || anyErr.code === 'not_found' || anyErr.code === 'NOT_FOUND') {
+    return true;
+  }
+  const msg = typeof anyErr.message === 'string' ? anyErr.message.toLowerCase() : '';
+  return /\b(not found|no such file|does not exist|enoent)\b/i.test(msg);
+}
+
+/**
  * Verifies an E2B EntryInfo (or metadata record) is not a symlink escaping or pointing outside workspace.
- * Fail-closed: any symlink entry in user-requested path operations is rejected cleanly.
+ * Fail-closed: symlinks and indeterminate filesystem metadata are rejected unless explicitly allowed.
  */
 export function assertNoSymlinkEntry(
-  entry: { type?: unknown; symlinkTarget?: unknown } | null | undefined,
-  requestedPath: string
+  entry: { type?: unknown; symlinkTarget?: unknown; isSymlink?: unknown } | null | undefined,
+  requestedPath: string,
+  options?: { requireKnownType?: boolean }
 ): void {
-  if (!entry) return;
+  if (!entry || typeof entry !== 'object') {
+    if (options?.requireKnownType) {
+      throw new SandboxExecutionError(
+        'SANDBOX_UNAVAILABLE',
+        `Sandbox filesystem metadata is missing for path: ${requestedPath}`,
+        { statusCode: 503 }
+      );
+    }
+    return;
+  }
+
   const symlinkTarget = typeof entry.symlinkTarget === 'string' ? entry.symlinkTarget.trim() : '';
-  const typeStr = typeof entry.type === 'string' ? entry.type.toLowerCase() : '';
-  if (symlinkTarget.length > 0 || typeStr === 'symlink') {
+  const typeStr = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+  if (entry.isSymlink === true || symlinkTarget.length > 0 || typeStr === 'symlink' || typeStr === 'link') {
     throw new WorkspacePathError(
       `Symbolic links are blocked inside sandbox workspace operations: ${requestedPath}`,
       requestedPath
+    );
+  }
+
+  if (typeStr && typeStr !== 'file' && typeStr !== 'dir' && typeStr !== 'directory') {
+    throw new WorkspacePathError(
+      `Unsupported sandbox filesystem entry type '${typeStr}' for path: ${requestedPath}`,
+      requestedPath
+    );
+  }
+
+  if (options?.requireKnownType && !typeStr) {
+    throw new SandboxExecutionError(
+      'SANDBOX_UNAVAILABLE',
+      `Sandbox filesystem metadata could not verify non-symlink entry type for path: ${requestedPath}`,
+      { statusCode: 503 }
     );
   }
 }

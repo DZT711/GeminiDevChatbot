@@ -15,6 +15,7 @@ import { AgentRuntime } from '../../../agent/runtime/AgentRuntime.js';
 import { activeCommandRegistry } from '../../workspace/activeCommandRegistry.js';
 import { UnsupportedProviderError, isSupportedServerProvider } from '../llmService.js';
 import { formatAgentError } from '../../utils/agentErrorFormatter.js';
+import { SandboxExecutionError } from '../../../agent/workspace/SandboxContract.js';
 
 export interface ActiveAgentExecution {
     executionId: string;
@@ -151,58 +152,91 @@ export class AgentIntegrationService {
     public static activeExecutions: Map<string, ActiveAgentExecution> = new Map();
 
     /**
-     * Authoritatively stops/cancels an active agent execution by executionId, sessionId, or workspaceId.
+     * Authoritatively stops/cancels an active agent execution by executionId, sessionId, or workspaceId,
+     * failing closed when the execution belongs to another user or caller identity is missing.
      */
-    public static stopExecution(identifier: { executionId?: string; sessionId?: string; workspaceId?: string }): boolean {
-        let stopped = false;
+    public static async stopExecution(identifier: {
+        userId: string;
+        executionId?: string;
+        sessionId?: string;
+        workspaceId?: string;
+    }): Promise<boolean> {
+        const authedUser = identifier.userId;
+        if (!authedUser || typeof authedUser !== 'string' || authedUser === 'default_user') {
+            throw new SandboxExecutionError(
+                'WORKSPACE_ACCESS_DENIED',
+                'Authenticated user identity is required to stop execution.',
+                { statusCode: 403 }
+            );
+        }
+
+        const matchedKeys: Array<[string, ActiveAgentExecution]> = [];
         for (const [key, active] of AgentIntegrationService.activeExecutions.entries()) {
-            if (
+            const matches =
                 (identifier.executionId && active.executionId === identifier.executionId) ||
                 (identifier.sessionId && active.sessionId === identifier.sessionId) ||
-                (identifier.workspaceId && active.workspaceId === identifier.workspaceId)
-            ) {
-                active.cancelled = true;
-                active.abortController.abort();
-                active.runtime.cancelExecution(active.executionId, 'Execution stopped by user').catch(() => {});
-
-                // Authoritatively abort any terminal command bound to this execution or session
-                activeCommandRegistry.abort(active.executionId);
-                if (active.sessionId) {
-                    activeCommandRegistry.abort(active.sessionId);
-                }
-
-                if (active.sessionId) {
-                    di.agentSessionService.setStatus(active.sessionId, 'PAUSED', active.userId).catch(() => {});
-                    di.agentSessionService.emitSessionEvent({
-                        type: 'session_status_changed',
-                        sessionId: active.sessionId,
-                        workspaceId: active.workspaceId,
-                        timestamp: Date.now(),
-                        data: {
-                            previousStatus: 'BUSY',
-                            newStatus: 'PAUSED',
-                            reason: 'User stopped execution'
-                        }
-                    });
-                    di.agentSessionService.emitSessionEvent({
-                        type: 'terminal_event',
-                        sessionId: active.sessionId,
-                        executionId: active.executionId,
-                        workspaceId: active.workspaceId,
-                        timestamp: Date.now(),
-                        data: {
-                            type: 'terminal_exit',
-                            action: 'stop',
-                            executionId: active.executionId,
-                            exitCode: 130,
-                            isAborted: true,
-                            reason: 'User stopped execution'
-                        }
-                    });
-                }
-                AgentIntegrationService.activeExecutions.delete(key);
-                stopped = true;
+                (identifier.workspaceId && active.workspaceId === identifier.workspaceId);
+            if (!matches) continue;
+            if (active.userId !== authedUser) {
+                throw new SandboxExecutionError(
+                    'WORKSPACE_ACCESS_DENIED',
+                    'Access denied: execution belongs to another user.',
+                    { statusCode: 403 }
+                );
             }
+            matchedKeys.push([key, active]);
+        }
+
+        let stopped = false;
+        for (const [key, active] of matchedKeys) {
+            active.cancelled = true;
+            active.abortController.abort();
+            active.runtime.cancelExecution(active.executionId, 'Execution stopped by user').catch(() => {});
+
+            // Authoritatively abort any terminal command bound to this owner + execution/workspace/session
+            await activeCommandRegistry
+                .abortByExecutionOrWorkspace(active.userId, {
+                    executionId: active.executionId,
+                    workspaceId: active.workspaceId,
+                })
+                .catch(() => {});
+            if (active.sessionId) {
+                await activeCommandRegistry
+                    .abort(active.sessionId, active.userId, active.workspaceId)
+                    .catch(() => {});
+            }
+
+            if (active.sessionId) {
+                di.agentSessionService.setStatus(active.sessionId, 'PAUSED', active.userId).catch(() => {});
+                di.agentSessionService.emitSessionEvent({
+                    type: 'session_status_changed',
+                    sessionId: active.sessionId,
+                    workspaceId: active.workspaceId,
+                    timestamp: Date.now(),
+                    data: {
+                        previousStatus: 'BUSY',
+                        newStatus: 'PAUSED',
+                        reason: 'User stopped execution'
+                    }
+                });
+                di.agentSessionService.emitSessionEvent({
+                    type: 'terminal_event',
+                    sessionId: active.sessionId,
+                    executionId: active.executionId,
+                    workspaceId: active.workspaceId,
+                    timestamp: Date.now(),
+                    data: {
+                        type: 'terminal_exit',
+                        action: 'stop',
+                        executionId: active.executionId,
+                        exitCode: 130,
+                        isAborted: true,
+                        reason: 'User stopped execution'
+                    }
+                });
+            }
+            AgentIntegrationService.activeExecutions.delete(key);
+            stopped = true;
         }
         return stopped;
     }

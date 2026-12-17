@@ -1406,6 +1406,8 @@ function defaultStatusForSandboxCode(code) {
       return 504;
     case "EXECUTION_CANCELLED":
       return 499;
+    case "CONFLICT":
+      return 409;
     case "EXECUTION_FAILED":
     default:
       return 500;
@@ -1421,6 +1423,7 @@ function defaultCategoryForSandboxCode(code) {
     case "EXECUTION_TIMEOUT":
     case "EXECUTION_CANCELLED":
     case "EXECUTION_FAILED":
+    case "CONFLICT":
     case "RESOURCE_LIMIT_EXCEEDED":
       return "EXECUTION";
     default:
@@ -1598,31 +1601,186 @@ var init_sandboxConfig = __esm({
 });
 
 // src/server/workspace/activeCommandRegistry.ts
+import crypto3 from "crypto";
 var ActiveCommandRegistry, activeCommandRegistry;
 var init_activeCommandRegistry = __esm({
   "src/server/workspace/activeCommandRegistry.ts"() {
     init_SandboxContract();
     ActiveCommandRegistry = class {
       constructor() {
-        this.activeCommands = /* @__PURE__ */ new Map();
+        this.entriesByCommandId = /* @__PURE__ */ new Map();
+        this.commandIdByScope = /* @__PURE__ */ new Map();
       }
+      assertAuthenticatedUserId(userId) {
+        if (!userId || typeof userId !== "string" || !userId.trim() || userId === "default_user") {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Authenticated user identity is required for active command operations.",
+            { statusCode: 403 }
+          );
+        }
+        return userId.trim();
+      }
+      buildScopeKey(userId, workspaceId, sessionId) {
+        return `${userId}\0${workspaceId}\0${sessionId}`;
+      }
+      /**
+       * Reserves an execution slot BEFORE spawning a cloud process, preventing duplicate active
+       * commands on the same (userId, workspaceId, sessionId) and preventing unmanaged cloud processes.
+       */
+      reserve(params) {
+        const authedUser = this.assertAuthenticatedUserId(params.userId);
+        if (!params.workspaceId || !params.sessionId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_INVALID",
+            "Both workspaceId and sessionId are required to register an active command.",
+            { statusCode: 400 }
+          );
+        }
+        const scopeKey = this.buildScopeKey(authedUser, params.workspaceId, params.sessionId);
+        if (this.commandIdByScope.has(scopeKey)) {
+          throw new SandboxExecutionError(
+            "CONFLICT",
+            "An active command is already running for this workspace session.",
+            { statusCode: 409 }
+          );
+        }
+        const commandId = `cmd_${crypto3.randomUUID()}`;
+        const stored = {
+          commandId,
+          sessionId: params.sessionId,
+          userId: authedUser,
+          workspaceId: params.workspaceId,
+          executionId: params.executionId,
+          command: params.command,
+          startedAt: params.startedAt ?? Date.now(),
+          supportsStdin: false,
+          abortRequested: false,
+          abort: async () => false
+        };
+        this.entriesByCommandId.set(commandId, stored);
+        this.commandIdByScope.set(scopeKey, commandId);
+        return commandId;
+      }
+      /**
+       * Attaches the live remote command handle to an existing reserved slot.
+       * Reports whether an abort was already requested during startup so the caller can kill immediately.
+       */
+      attachHandle(commandId, handle) {
+        const entry = this.entriesByCommandId.get(commandId);
+        if (!entry) {
+          return { attached: false, abortRequested: true };
+        }
+        entry.sandboxId = handle.sandboxId;
+        entry.pid = handle.pid;
+        entry.supportsStdin = handle.supportsStdin;
+        entry.sendStdin = handle.sendStdin;
+        entry.abort = handle.abort;
+        return { attached: true, abortRequested: entry.abortRequested };
+      }
+      /**
+       * Registers a command entry atomically, rejecting duplicates on the exact (userId, workspaceId, sessionId).
+       */
       register(entry) {
-        this.activeCommands.set(entry.sessionId, entry);
+        const authedUser = this.assertAuthenticatedUserId(entry.userId);
+        if (!entry.workspaceId || !entry.sessionId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_INVALID",
+            "Both workspaceId and sessionId are required to register an active command.",
+            { statusCode: 400 }
+          );
+        }
+        const scopeKey = this.buildScopeKey(authedUser, entry.workspaceId, entry.sessionId);
+        if (this.commandIdByScope.has(scopeKey)) {
+          throw new SandboxExecutionError(
+            "CONFLICT",
+            "An active command is already registered for this workspace session.",
+            { statusCode: 409 }
+          );
+        }
+        const commandId = entry.commandId || `cmd_${crypto3.randomUUID()}`;
+        if (this.entriesByCommandId.has(commandId)) {
+          throw new SandboxExecutionError(
+            "CONFLICT",
+            "Duplicate command registration identifier rejected.",
+            { statusCode: 409 }
+          );
+        }
+        const stored = {
+          ...entry,
+          commandId,
+          userId: authedUser,
+          abortRequested: false
+        };
+        this.entriesByCommandId.set(commandId, stored);
+        this.commandIdByScope.set(scopeKey, commandId);
+        return commandId;
       }
-      get(sessionId, userId) {
-        const entry = this.activeCommands.get(sessionId);
-        if (!entry) return void 0;
-        if (userId && entry.userId !== userId) {
+      resolveScopedEntry(query) {
+        const authedUser = this.assertAuthenticatedUserId(query.userId);
+        if (query.commandId) {
+          const byId = this.entriesByCommandId.get(query.commandId);
+          if (!byId) return void 0;
+          if (byId.userId !== authedUser || query.workspaceId && byId.workspaceId !== query.workspaceId) {
+            throw new SandboxExecutionError(
+              "WORKSPACE_ACCESS_DENIED",
+              "Cannot access an active command belonging to another user or workspace.",
+              { statusCode: 403 }
+            );
+          }
+          return byId;
+        }
+        if (query.workspaceId) {
+          const scopeKey = this.buildScopeKey(authedUser, query.workspaceId, query.sessionId);
+          const cid = this.commandIdByScope.get(scopeKey);
+          if (cid) {
+            return this.entriesByCommandId.get(cid);
+          }
+          for (const candidate of this.entriesByCommandId.values()) {
+            if (candidate.sessionId === query.sessionId && candidate.workspaceId === query.workspaceId && candidate.userId !== authedUser) {
+              throw new SandboxExecutionError(
+                "WORKSPACE_ACCESS_DENIED",
+                "Cannot access an active command belonging to another user.",
+                { statusCode: 403 }
+              );
+            }
+          }
+          return void 0;
+        }
+        const ownedMatches = [];
+        let foreignMatchFound = false;
+        for (const candidate of this.entriesByCommandId.values()) {
+          if (candidate.sessionId !== query.sessionId) continue;
+          if (candidate.userId === authedUser) {
+            ownedMatches.push(candidate);
+          } else {
+            foreignMatchFound = true;
+          }
+        }
+        if (ownedMatches.length === 1) {
+          return ownedMatches[0];
+        }
+        if (ownedMatches.length > 1) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_INVALID",
+            "Ambiguous active command session across multiple workspaces; workspaceId is required.",
+            { statusCode: 400 }
+          );
+        }
+        if (foreignMatchFound) {
           throw new SandboxExecutionError(
             "WORKSPACE_ACCESS_DENIED",
             "Cannot access an active command belonging to another user.",
             { statusCode: 403 }
           );
         }
-        return entry;
+        return void 0;
       }
-      async sendInput(sessionId, input, userId) {
-        const entry = this.get(sessionId, userId);
+      get(sessionId, userId, workspaceId, commandId) {
+        return this.resolveScopedEntry({ sessionId, userId, workspaceId, commandId });
+      }
+      async sendInput(sessionId, input, userId, workspaceId, commandId) {
+        const entry = this.resolveScopedEntry({ sessionId, userId, workspaceId, commandId });
         if (!entry) return false;
         if (!entry.supportsStdin || !entry.sendStdin) {
           throw new SandboxExecutionError(
@@ -1634,38 +1792,74 @@ var init_activeCommandRegistry = __esm({
         await entry.sendStdin(input);
         return true;
       }
-      async abort(sessionId, userId) {
-        const entry = this.get(sessionId, userId);
-        if (!entry) return false;
-        try {
-          await entry.abort();
-        } finally {
-          this.activeCommands.delete(sessionId);
-        }
-        return true;
-      }
-      async abortByExecutionOrWorkspace(userId, target) {
-        let aborted = 0;
-        for (const [sessionId, entry] of Array.from(this.activeCommands.entries())) {
-          if (entry.userId !== userId) continue;
-          const matchesExecution = target.executionId && entry.executionId === target.executionId;
-          const matchesWorkspace = target.workspaceId && entry.workspaceId === target.workspaceId;
-          if (matchesExecution || matchesWorkspace) {
+      async executeIdempotentAbort(entry) {
+        entry.abortRequested = true;
+        if (!entry.abortPromise) {
+          entry.abortPromise = (async () => {
             try {
               await entry.abort();
-            } catch {
+              return true;
+            } finally {
+              this.removeByCommandId(entry.commandId);
             }
-            this.activeCommands.delete(sessionId);
+          })();
+        }
+        return entry.abortPromise;
+      }
+      async abort(sessionId, userId, workspaceId, commandId) {
+        const entry = this.resolveScopedEntry({ sessionId, userId, workspaceId, commandId });
+        if (!entry) return false;
+        return this.executeIdempotentAbort(entry);
+      }
+      async abortByExecutionOrWorkspace(userId, target) {
+        const authedUser = this.assertAuthenticatedUserId(userId);
+        if (!target.executionId && !target.workspaceId) {
+          return 0;
+        }
+        let aborted = 0;
+        for (const entry of Array.from(this.entriesByCommandId.values())) {
+          if (entry.userId !== authedUser) continue;
+          const matchesExecution = Boolean(target.executionId && entry.executionId === target.executionId);
+          const matchesWorkspace = Boolean(target.workspaceId && entry.workspaceId === target.workspaceId);
+          if (matchesExecution || matchesWorkspace) {
+            try {
+              await this.executeIdempotentAbort(entry);
+            } catch {
+              this.removeByCommandId(entry.commandId);
+            }
             aborted++;
           }
         }
         return aborted;
       }
-      remove(sessionId) {
-        this.activeCommands.delete(sessionId);
+      /**
+       * Identity-safe removal: removes only the exact commandId and clears the scope index
+       * only if it still points to that same commandId. Prevents an older command's finally
+       * block from removing a newer command.
+       */
+      removeByCommandId(commandId, userId) {
+        const entry = this.entriesByCommandId.get(commandId);
+        if (!entry) return false;
+        if (userId && entry.userId !== userId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Cannot remove an active command belonging to another user.",
+            { statusCode: 403 }
+          );
+        }
+        this.entriesByCommandId.delete(commandId);
+        const scopeKey = this.buildScopeKey(entry.userId, entry.workspaceId, entry.sessionId);
+        if (this.commandIdByScope.get(scopeKey) === commandId) {
+          this.commandIdByScope.delete(scopeKey);
+        }
+        return true;
+      }
+      countActive() {
+        return this.entriesByCommandId.size;
       }
       clear() {
-        this.activeCommands.clear();
+        this.entriesByCommandId.clear();
+        this.commandIdByScope.clear();
       }
     };
     activeCommandRegistry = new ActiveCommandRegistry();
@@ -1745,14 +1939,74 @@ function toRelativeSandboxPath(absoluteSandboxPath, workspaceRoot = DEFAULT_SAND
   }
   return absoluteSandboxPath.replace(/^\/+/, "");
 }
-function assertNoSymlinkEntry(entry, requestedPath) {
-  if (!entry) return;
+function getSandboxAncestorPaths(resolvedTarget, workspaceRoot = DEFAULT_SANDBOX_ROOT) {
+  const root = path.posix.normalize(workspaceRoot).replace(/\/+$/, "") || "/home/user/workspace";
+  const target = path.posix.normalize(resolvedTarget).replace(/\/+$/, "") || root;
+  if (target !== root && !target.startsWith(`${root}/`)) {
+    throw new WorkspacePathError(
+      `Path escapes sandbox workspace root: ${resolvedTarget}`,
+      resolvedTarget
+    );
+  }
+  const ancestors = [root];
+  if (target === root) {
+    return ancestors;
+  }
+  const rel = target.slice(root.length + 1);
+  const parts = rel.split("/").filter(Boolean);
+  let current = root;
+  for (let i = 0; i < parts.length - 1; i++) {
+    current = `${current}/${parts[i]}`;
+    ancestors.push(current);
+  }
+  return ancestors;
+}
+function isSandboxDirectoryEntry(entry) {
+  if (!entry || typeof entry.type !== "string") return false;
+  const normalized = entry.type.trim().toLowerCase();
+  return normalized === "dir" || normalized === "directory";
+}
+function isSandboxNotFoundError(err) {
+  if (!err || typeof err !== "object") return false;
+  const anyErr = err;
+  if (anyErr.name === "NotFoundError" || anyErr.name === "FileNotFoundError") return true;
+  if (anyErr.status === 404 || anyErr.statusCode === 404) return true;
+  if (anyErr.code === 5 || anyErr.code === "ENOENT" || anyErr.code === "not_found" || anyErr.code === "NOT_FOUND") {
+    return true;
+  }
+  const msg = typeof anyErr.message === "string" ? anyErr.message.toLowerCase() : "";
+  return /\b(not found|no such file|does not exist|enoent)\b/i.test(msg);
+}
+function assertNoSymlinkEntry(entry, requestedPath, options) {
+  if (!entry || typeof entry !== "object") {
+    if (options?.requireKnownType) {
+      throw new SandboxExecutionError(
+        "SANDBOX_UNAVAILABLE",
+        `Sandbox filesystem metadata is missing for path: ${requestedPath}`,
+        { statusCode: 503 }
+      );
+    }
+    return;
+  }
   const symlinkTarget = typeof entry.symlinkTarget === "string" ? entry.symlinkTarget.trim() : "";
-  const typeStr = typeof entry.type === "string" ? entry.type.toLowerCase() : "";
-  if (symlinkTarget.length > 0 || typeStr === "symlink") {
+  const typeStr = typeof entry.type === "string" ? entry.type.trim().toLowerCase() : "";
+  if (entry.isSymlink === true || symlinkTarget.length > 0 || typeStr === "symlink" || typeStr === "link") {
     throw new WorkspacePathError(
       `Symbolic links are blocked inside sandbox workspace operations: ${requestedPath}`,
       requestedPath
+    );
+  }
+  if (typeStr && typeStr !== "file" && typeStr !== "dir" && typeStr !== "directory") {
+    throw new WorkspacePathError(
+      `Unsupported sandbox filesystem entry type '${typeStr}' for path: ${requestedPath}`,
+      requestedPath
+    );
+  }
+  if (options?.requireKnownType && !typeStr) {
+    throw new SandboxExecutionError(
+      "SANDBOX_UNAVAILABLE",
+      `Sandbox filesystem metadata could not verify non-symlink entry type for path: ${requestedPath}`,
+      { statusCode: 503 }
     );
   }
 }
@@ -2058,6 +2312,16 @@ var init_E2BWorkspace = __esm({
             this.sandbox = created;
             this.sandboxIdValue = created.sandboxId || `e2b_${this.id}`;
             await created.files.makeDir(this.workingDirectory);
+            const rootSafety = await this.verifyTargetSafety(created, this.workingDirectory, ".", {
+              allowMissing: false
+            });
+            if (!rootSafety.exists || !rootSafety.isDirectory) {
+              throw new SandboxExecutionError(
+                "SANDBOX_CREATION_FAILED",
+                `Sandbox workspace root could not be verified as a safe directory: ${this.workingDirectory}`,
+                { statusCode: 503 }
+              );
+            }
             if (!this.initialFilesApplied && this.initialFiles.length > 0) {
               this.initialFilesApplied = true;
               for (const file of this.initialFiles) {
@@ -2068,6 +2332,15 @@ var init_E2BWorkspace = __esm({
                     "RESOURCE_LIMIT_EXCEEDED",
                     `Initial file exceeds maximum allowed size (${MAX_FILE_BYTES} bytes): ${file.path}`,
                     { statusCode: 400 }
+                  );
+                }
+                const safety = await this.verifyTargetSafety(created, target, file.path, {
+                  allowMissing: true
+                });
+                if (safety.exists && safety.isDirectory) {
+                  throw new WorkspacePathError(
+                    `Initial file path collides with existing directory: ${file.path}`,
+                    file.path
                   );
                 }
                 const parentDir = path2.posix.dirname(target);
@@ -2097,25 +2370,65 @@ var init_E2BWorkspace = __esm({
         })();
         return this.sandboxConnectPromise;
       }
-      async verifyTargetSafety(sandbox, resolvedPath, requestedPath) {
-        if (typeof sandbox.files.getInfo !== "function") {
-          return { exists: true, isDirectory: false };
+      async verifyTargetSafety(sandbox, resolvedPath, requestedPath, options) {
+        if (typeof sandbox.files?.getInfo !== "function") {
+          throw new SandboxExecutionError(
+            "SANDBOX_CAPABILITY_UNSUPPORTED",
+            "Sandbox filesystem metadata inspection (files.getInfo) is unavailable; failing closed.",
+            { statusCode: 503 }
+          );
+        }
+        const allowMissing = options?.allowMissing ?? true;
+        const ancestors = getSandboxAncestorPaths(resolvedPath, this.workingDirectory);
+        for (let i = 0; i < ancestors.length; i++) {
+          const ancestorPath = ancestors[i];
+          try {
+            const ancestorInfo = await sandbox.files.getInfo(ancestorPath);
+            assertNoSymlinkEntry(ancestorInfo, i === 0 ? ancestorPath : requestedPath, {
+              requireKnownType: true
+            });
+            if (!isSandboxDirectoryEntry(ancestorInfo)) {
+              throw new WorkspacePathError(
+                `Parent path component is not a directory: ${ancestorPath}`,
+                requestedPath
+              );
+            }
+          } catch (err) {
+            if (err instanceof WorkspacePathError || err instanceof SandboxExecutionError) {
+              throw err;
+            }
+            if (isSandboxNotFoundError(err)) {
+              if (i === 0) {
+                throw new SandboxExecutionError(
+                  "SANDBOX_UNAVAILABLE",
+                  `Sandbox workspace root metadata not found: ${this.workingDirectory}`,
+                  { statusCode: 503, cause: err }
+                );
+              }
+              return { exists: false, isDirectory: false };
+            }
+            return this.mapSandboxFailure(err, "ancestor path inspection");
+          }
+        }
+        if (resolvedPath === this.workingDirectory) {
+          return { exists: true, isDirectory: true };
         }
         try {
           const info = await sandbox.files.getInfo(resolvedPath);
-          assertNoSymlinkEntry(info, requestedPath);
-          const typeStr = typeof info?.type === "string" ? info.type.toLowerCase() : "";
+          assertNoSymlinkEntry(info, requestedPath, { requireKnownType: true });
           return {
             exists: true,
-            isDirectory: typeStr === "dir" || typeStr === "directory",
+            isDirectory: isSandboxDirectoryEntry(info),
             size: info?.size
           };
         } catch (err) {
           if (err instanceof WorkspacePathError || err instanceof SandboxExecutionError) {
             throw err;
           }
-          const msg = err instanceof Error ? err.message.toLowerCase() : "";
-          if (msg.includes("not found") || msg.includes("no such file") || msg.includes("does not exist")) {
+          if (isSandboxNotFoundError(err)) {
+            if (!allowMissing) {
+              return { exists: false, isDirectory: false };
+            }
             return { exists: false, isDirectory: false };
           }
           return this.mapSandboxFailure(err, "path inspection");
@@ -2125,7 +2438,7 @@ var init_E2BWorkspace = __esm({
         const requested = dirPath || ".";
         const targetDir = this.normalizePath(requested, { allowRoot: true });
         const sandbox = await this.getSandbox();
-        const safety = await this.verifyTargetSafety(sandbox, targetDir, requested);
+        const safety = await this.verifyTargetSafety(sandbox, targetDir, requested, { allowMissing: false });
         if (!safety.exists) {
           throw new SandboxExecutionError(
             "EXECUTION_FAILED",
@@ -2133,15 +2446,25 @@ var init_E2BWorkspace = __esm({
             { statusCode: 404 }
           );
         }
+        if (!safety.isDirectory) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `Path refers to a file, not a directory: ${requested}`,
+            { statusCode: 400 }
+          );
+        }
         try {
           const rawEntries = await sandbox.files.list(targetDir);
           const entries = [];
           for (const e of rawEntries || []) {
-            if (typeof e.symlinkTarget === "string" && e.symlinkTarget.trim() !== "" || e.type === "symlink") {
+            try {
+              assertNoSymlinkEntry(e, e.name, {
+                requireKnownType: true
+              });
+            } catch {
               continue;
             }
-            const typeStr = typeof e.type === "string" ? e.type.toLowerCase() : "";
-            const isDirectory = typeStr === "dir" || typeStr === "directory";
+            const isDirectory = isSandboxDirectoryEntry(e);
             const fullPath = e.path || path2.posix.join(targetDir, e.name);
             entries.push({
               name: e.name,
@@ -2162,7 +2485,7 @@ var init_E2BWorkspace = __esm({
       async makeDir(dirPath) {
         const target = this.normalizePath(dirPath);
         const sandbox = await this.getSandbox();
-        const safety = await this.verifyTargetSafety(sandbox, target, dirPath);
+        const safety = await this.verifyTargetSafety(sandbox, target, dirPath, { allowMissing: true });
         if (safety.exists && !safety.isDirectory) {
           throw new SandboxExecutionError(
             "EXECUTION_FAILED",
@@ -2182,7 +2505,21 @@ var init_E2BWorkspace = __esm({
           throw new WorkspacePathError("Cannot delete workspace root directory.", dirPath);
         }
         const sandbox = await this.getSandbox();
-        await this.verifyTargetSafety(sandbox, target, dirPath);
+        const safety = await this.verifyTargetSafety(sandbox, target, dirPath, { allowMissing: false });
+        if (!safety.exists) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `Directory not found for deletion: ${dirPath}`,
+            { statusCode: 404 }
+          );
+        }
+        if (!safety.isDirectory) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `Path is not a directory: ${dirPath}`,
+            { statusCode: 400 }
+          );
+        }
         try {
           await sandbox.files.remove(target);
         } catch (err) {
@@ -2245,7 +2582,14 @@ var init_E2BWorkspace = __esm({
           );
         }
         const sandbox = await this.getSandbox();
-        await this.verifyTargetSafety(sandbox, target, filePath);
+        const safety = await this.verifyTargetSafety(sandbox, target, filePath, { allowMissing: true });
+        if (safety.exists && safety.isDirectory) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `Cannot overwrite directory with file: ${filePath}`,
+            { statusCode: 400 }
+          );
+        }
         const parentDir = path2.posix.dirname(target);
         try {
           if (parentDir && parentDir !== "/" && parentDir !== this.workingDirectory) {
@@ -2308,7 +2652,7 @@ var init_E2BWorkspace = __esm({
       async deleteFile(filePath) {
         const target = this.normalizePath(filePath);
         const sandbox = await this.getSandbox();
-        const safety = await this.verifyTargetSafety(sandbox, target, filePath);
+        const safety = await this.verifyTargetSafety(sandbox, target, filePath, { allowMissing: false });
         if (!safety.exists) {
           throw new SandboxExecutionError(
             "EXECUTION_FAILED",
@@ -2316,10 +2660,72 @@ var init_E2BWorkspace = __esm({
             { statusCode: 404 }
           );
         }
+        if (safety.isDirectory) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `Path refers to a directory, not a file: ${filePath}`,
+            { statusCode: 400 }
+          );
+        }
         try {
           await sandbox.files.remove(target);
         } catch (err) {
           this.mapSandboxFailure(err, "deleteFile");
+        }
+      }
+      async terminateCommandHandle(handle, sandbox, activePid) {
+        const withBoundedTimeout = async (promise, ms = 2e3) => {
+          let killTimer = null;
+          try {
+            return await Promise.race([
+              promise,
+              new Promise((_, reject) => {
+                killTimer = setTimeout(() => reject(new Error(`kill() exceeded ${ms}ms`)), ms);
+                if (typeof killTimer.unref === "function") killTimer.unref();
+              })
+            ]);
+          } finally {
+            if (killTimer) clearTimeout(killTimer);
+          }
+        };
+        try {
+          if (handle && typeof handle.kill === "function") {
+            const res = await withBoundedTimeout(Promise.resolve(handle.kill()));
+            if (res === false) {
+              return {
+                confirmed: false,
+                state: "unconfirmed",
+                detail: "Provider handle.kill() returned false (process not found or already exited)."
+              };
+            }
+            return { confirmed: true, state: "confirmed", detail: "Provider handle.kill() succeeded." };
+          }
+          if (activePid !== void 0 && typeof sandbox.commands.kill === "function") {
+            const res = await withBoundedTimeout(Promise.resolve(sandbox.commands.kill(activePid)));
+            if (res === false) {
+              return {
+                confirmed: false,
+                state: "unconfirmed",
+                detail: "Provider commands.kill() returned false."
+              };
+            }
+            return { confirmed: true, state: "confirmed", detail: "Provider commands.kill(pid) succeeded." };
+          }
+          return {
+            confirmed: false,
+            state: "unknown",
+            detail: "Provider command handle does not expose kill() termination."
+          };
+        } catch (killErr) {
+          const safeDetail = redactSandboxSecrets(
+            killErr instanceof Error ? killErr.message : String(killErr || "kill error"),
+            [this.explicitApiKey]
+          );
+          return {
+            confirmed: false,
+            state: "unconfirmed",
+            detail: `Provider kill() failed: ${safeDetail}`
+          };
         }
       }
       async runCommand(command, options) {
@@ -2330,11 +2736,49 @@ var init_E2BWorkspace = __esm({
             statusCode: 400
           });
         }
+        if (options?.signal?.aborted) {
+          throw new SandboxExecutionError(
+            "EXECUTION_CANCELLED",
+            "Command execution was cancelled before starting; termination confirmed.",
+            {
+              statusCode: 499,
+              details: { terminationState: "confirmed", terminationConfirmed: true }
+            }
+          );
+        }
         const startTime = Date.now();
         const targetCwd = options?.cwd ? this.normalizePath(options.cwd, { allowRoot: true }) : this.workingDirectory;
         const timeoutMs = clampCommandTimeoutMs(options?.timeoutMs);
         const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
-        const sandbox = await this.getSandbox();
+        const sessionId = options?.sessionId;
+        const effectiveUserId = options?.userId || this.ownerUserId;
+        let reservedCommandId;
+        if (sessionId) {
+          if (!effectiveUserId || effectiveUserId === "default_user") {
+            throw new SandboxExecutionError(
+              "WORKSPACE_ACCESS_DENIED",
+              "Authenticated user identity is required for session-scoped command execution.",
+              { statusCode: 403 }
+            );
+          }
+          reservedCommandId = activeCommandRegistry.reserve({
+            sessionId,
+            userId: effectiveUserId,
+            workspaceId: this.id,
+            executionId: options?.executionId,
+            command,
+            startedAt: startTime
+          });
+        }
+        let sandbox;
+        try {
+          sandbox = await this.getSandbox();
+        } catch (err) {
+          if (reservedCommandId) {
+            activeCommandRegistry.removeByCommandId(reservedCommandId, effectiveUserId);
+          }
+          throw err;
+        }
         let stdoutAcc = "";
         let stderrAcc = "";
         let stdoutBytes = 0;
@@ -2364,31 +2808,92 @@ var init_E2BWorkspace = __esm({
           }
         };
         let cancelled = false;
-        let timer = null;
-        const sessionId = options?.sessionId;
+        let startupTimer = null;
+        let waitTimer = null;
+        let removeSignalListener = null;
         let activePid;
         try {
-          const handle = await sandbox.commands.run(command, {
-            cwd: targetCwd,
-            envs,
-            timeoutMs,
-            background: true,
-            stdin: Boolean(sessionId),
-            onStdout: (data) => appendBounded(false, data),
-            onStderr: (data) => appendBounded(true, data)
+          let startupAbandoned = false;
+          const runPromise = Promise.resolve(
+            sandbox.commands.run(command, {
+              cwd: targetCwd,
+              envs,
+              timeoutMs,
+              background: true,
+              stdin: Boolean(sessionId),
+              onStdout: (data) => appendBounded(false, data),
+              onStderr: (data) => appendBounded(true, data)
+            })
+          );
+          runPromise.then(async (lateHandle) => {
+            if (startupAbandoned && lateHandle) {
+              const latePid = typeof lateHandle.pid === "number" ? lateHandle.pid : void 0;
+              await this.terminateCommandHandle(lateHandle, sandbox, latePid);
+            }
+          }).catch(() => {
+          });
+          const handle = await new Promise((resolve, reject) => {
+            const onStartAbort = () => {
+              startupAbandoned = true;
+              cancelled = true;
+              reject(
+                new SandboxExecutionError(
+                  "EXECUTION_CANCELLED",
+                  "Command execution was cancelled during startup; remote termination attempted.",
+                  {
+                    statusCode: 499,
+                    details: { terminationState: "unknown", terminationConfirmed: false }
+                  }
+                )
+              );
+            };
+            if (options?.signal) {
+              if (options.signal.aborted) {
+                onStartAbort();
+                return;
+              }
+              options.signal.addEventListener("abort", onStartAbort, { once: true });
+            }
+            startupTimer = setTimeout(() => {
+              startupAbandoned = true;
+              reject(
+                new SandboxExecutionError(
+                  "EXECUTION_TIMEOUT",
+                  `Command startup exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process state is unknown.`,
+                  {
+                    statusCode: 504,
+                    details: { timeoutMs, terminationState: "unknown", terminationConfirmed: false }
+                  }
+                )
+              );
+            }, timeoutMs);
+            runPromise.then((h) => {
+              if (startupTimer) {
+                clearTimeout(startupTimer);
+                startupTimer = null;
+              }
+              if (options?.signal) {
+                options.signal.removeEventListener("abort", onStartAbort);
+              }
+              resolve(h);
+            }).catch((err) => {
+              if (startupTimer) {
+                clearTimeout(startupTimer);
+                startupTimer = null;
+              }
+              if (options?.signal) {
+                options.signal.removeEventListener("abort", onStartAbort);
+              }
+              reject(err);
+            });
           });
           if (handle && typeof handle.wait === "function") {
             activePid = typeof handle.pid === "number" ? handle.pid : void 0;
-            if (sessionId) {
-              activeCommandRegistry.register({
-                sessionId,
-                userId: options?.userId || this.ownerUserId || "anonymous_blocked",
-                workspaceId: this.id,
-                executionId: options?.executionId,
+            let lastTermState;
+            if (reservedCommandId && sessionId && effectiveUserId) {
+              const { abortRequested } = activeCommandRegistry.attachHandle(reservedCommandId, {
                 sandboxId: this.sandboxId,
                 pid: activePid,
-                command,
-                startedAt: startTime,
                 supportsStdin: typeof handle.sendStdin === "function" || typeof sandbox.commands.sendStdin === "function",
                 sendStdin: async (data) => {
                   if (typeof handle.sendStdin === "function") {
@@ -2405,41 +2910,138 @@ var init_E2BWorkspace = __esm({
                 },
                 abort: async () => {
                   cancelled = true;
-                  if (typeof handle.kill === "function") {
-                    await handle.kill();
-                  } else if (activePid !== void 0 && typeof sandbox.commands.kill === "function") {
-                    await sandbox.commands.kill(activePid);
-                  }
+                  const term = await this.terminateCommandHandle(handle, sandbox, activePid);
+                  lastTermState = term;
+                  return term.confirmed;
                 }
               });
+              if (abortRequested) {
+                cancelled = true;
+                const term = await this.terminateCommandHandle(handle, sandbox, activePid);
+                throw new SandboxExecutionError(
+                  "EXECUTION_CANCELLED",
+                  term.confirmed ? "Command execution was cancelled; remote process termination confirmed." : `Command execution was cancelled; remote process termination is ${term.state} (${term.detail}).`,
+                  {
+                    statusCode: 499,
+                    details: {
+                      terminationState: term.state,
+                      terminationConfirmed: term.confirmed,
+                      terminationDetail: term.detail
+                    }
+                  }
+                );
+              }
               if (options?.input) {
-                await activeCommandRegistry.sendInput(sessionId, options.input, options?.userId || this.ownerUserId);
+                await activeCommandRegistry.sendInput(
+                  sessionId,
+                  options.input,
+                  effectiveUserId,
+                  this.id,
+                  reservedCommandId
+                );
               }
             }
             const waitResult = await new Promise((resolve, reject) => {
-              timer = setTimeout(async () => {
-                try {
-                  if (typeof handle.kill === "function") {
-                    await handle.kill();
-                  } else if (activePid !== void 0 && typeof sandbox.commands.kill === "function") {
-                    await sandbox.commands.kill(activePid);
-                  }
-                } catch {
-                }
-                reject(
+              let settled = false;
+              let terminationStarted = false;
+              const finishReject = (err) => {
+                if (settled) return;
+                settled = true;
+                reject(err);
+              };
+              const finishResolve = (val) => {
+                if (settled || terminationStarted) return;
+                settled = true;
+                resolve(val);
+              };
+              const onSignalAbort = async () => {
+                if (settled || terminationStarted) return;
+                terminationStarted = true;
+                cancelled = true;
+                const term = await this.terminateCommandHandle(handle, sandbox, activePid);
+                lastTermState = term;
+                finishReject(
                   new SandboxExecutionError(
-                    "EXECUTION_TIMEOUT",
-                    `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox.`,
-                    { statusCode: 504 }
+                    "EXECUTION_CANCELLED",
+                    term.confirmed ? "Command execution was cancelled; remote process termination confirmed." : `Command execution was cancelled; remote process termination is ${term.state} (${term.detail}).`,
+                    {
+                      statusCode: 499,
+                      details: {
+                        terminationState: term.state,
+                        terminationConfirmed: term.confirmed,
+                        terminationDetail: term.detail
+                      }
+                    }
                   )
                 );
+              };
+              if (options?.signal) {
+                if (options.signal.aborted) {
+                  void onSignalAbort();
+                  return;
+                }
+                options.signal.addEventListener("abort", onSignalAbort, { once: true });
+                removeSignalListener = () => options.signal?.removeEventListener("abort", onSignalAbort);
+              }
+              waitTimer = setTimeout(async () => {
+                if (settled || terminationStarted) return;
+                terminationStarted = true;
+                const term = await this.terminateCommandHandle(handle, sandbox, activePid);
+                lastTermState = term;
+                const message = term.confirmed ? `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination confirmed.` : `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination is ${term.state} (${term.detail}).`;
+                finishReject(
+                  new SandboxExecutionError("EXECUTION_TIMEOUT", message, {
+                    statusCode: 504,
+                    details: {
+                      timeoutMs,
+                      terminationState: term.state,
+                      terminationConfirmed: term.confirmed,
+                      terminationDetail: term.detail
+                    }
+                  })
+                );
               }, timeoutMs);
-              Promise.resolve(handle.wait()).then(resolve).catch(reject);
+              Promise.resolve(handle.wait()).then(finishResolve).catch(async (waitErr) => {
+                if (settled || terminationStarted) return;
+                const msg = String(waitErr instanceof Error ? waitErr.message : waitErr || "").toLowerCase();
+                if (msg.includes("timeout") || msg.includes("timed out") || msg.includes("deadline")) {
+                  terminationStarted = true;
+                  const term = await this.terminateCommandHandle(handle, sandbox, activePid);
+                  lastTermState = term;
+                  finishReject(
+                    new SandboxExecutionError(
+                      "EXECUTION_TIMEOUT",
+                      term.confirmed ? `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination confirmed.` : `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination is ${term.state} (${term.detail}).`,
+                      {
+                        statusCode: 504,
+                        cause: waitErr,
+                        details: {
+                          timeoutMs,
+                          terminationState: term.state,
+                          terminationConfirmed: term.confirmed,
+                          terminationDetail: term.detail
+                        }
+                      }
+                    )
+                  );
+                  return;
+                }
+                finishReject(waitErr);
+              });
             });
             if (cancelled) {
-              throw new SandboxExecutionError("EXECUTION_CANCELLED", "Command execution was cancelled.", {
-                statusCode: 499
-              });
+              throw new SandboxExecutionError(
+                "EXECUTION_CANCELLED",
+                lastTermState?.confirmed ? "Command execution was cancelled; remote process termination confirmed." : `Command execution was cancelled; remote process termination is ${lastTermState?.state ?? "unknown"}.`,
+                {
+                  statusCode: 499,
+                  details: {
+                    terminationState: lastTermState?.state ?? "unknown",
+                    terminationConfirmed: lastTermState?.confirmed ?? false,
+                    terminationDetail: lastTermState?.detail
+                  }
+                }
+              );
             }
             const finalStdout2 = stdoutAcc || redactSandboxSecrets(waitResult?.stdout || "", [this.explicitApiKey]);
             const finalStderr2 = stderrAcc || redactSandboxSecrets(waitResult?.stderr || "", [this.explicitApiKey]);
@@ -2467,15 +3069,27 @@ var init_E2BWorkspace = __esm({
         } catch (err) {
           this.mapSandboxFailure(err, "runCommand");
         } finally {
-          if (timer) clearTimeout(timer);
-          if (sessionId) {
-            activeCommandRegistry.remove(sessionId);
+          if (startupTimer) clearTimeout(startupTimer);
+          if (waitTimer) clearTimeout(waitTimer);
+          if (removeSignalListener) removeSignalListener();
+          if (reservedCommandId) {
+            activeCommandRegistry.removeByCommandId(reservedCommandId, effectiveUserId);
           }
         }
       }
       async executeCode(code, language, options) {
         this.ensureNotDestroyed();
         this.assertConfigEnabled();
+        if (options?.signal?.aborted) {
+          throw new SandboxExecutionError(
+            "EXECUTION_CANCELLED",
+            "Code execution was cancelled before starting; termination confirmed.",
+            {
+              statusCode: 499,
+              details: { terminationState: "confirmed", terminationConfirmed: true }
+            }
+          );
+        }
         const rawLang = (language || "").trim().toLowerCase();
         const mappedLang = SUPPORTED_CODE_LANGUAGES[rawLang];
         if (!mappedLang) {
@@ -2488,8 +3102,40 @@ var init_E2BWorkspace = __esm({
         const startTime = Date.now();
         const timeoutMs = clampCommandTimeoutMs(options?.timeoutMs);
         const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
-        const sandbox = await this.getSandbox();
+        const sessionId = options?.sessionId;
+        const effectiveUserId = options?.userId || this.ownerUserId;
+        let reservedCommandId;
+        let triggerRegistryAbort = null;
+        if (sessionId) {
+          if (!effectiveUserId || effectiveUserId === "default_user") {
+            throw new SandboxExecutionError(
+              "WORKSPACE_ACCESS_DENIED",
+              "Authenticated user identity is required for session-scoped code execution.",
+              { statusCode: 403 }
+            );
+          }
+          reservedCommandId = activeCommandRegistry.reserve({
+            sessionId,
+            userId: effectiveUserId,
+            workspaceId: this.id,
+            executionId: options?.executionId,
+            command: `[code:${mappedLang}]`,
+            startedAt: startTime
+          });
+        }
+        let sandbox;
+        try {
+          sandbox = await this.getSandbox();
+        } catch (err) {
+          if (reservedCommandId) {
+            activeCommandRegistry.removeByCommandId(reservedCommandId, effectiveUserId);
+          }
+          throw err;
+        }
         if (typeof sandbox.runCode !== "function") {
+          if (reservedCommandId) {
+            activeCommandRegistry.removeByCommandId(reservedCommandId, effectiveUserId);
+          }
           throw new SandboxExecutionError(
             "SANDBOX_CAPABILITY_UNSUPPORTED",
             "Active sandbox handle does not support structured code execution.",
@@ -2499,40 +3145,104 @@ var init_E2BWorkspace = __esm({
         let stdoutLines = "";
         let stderrLines = "";
         let timer = null;
+        let removeSignalListener = null;
         try {
-          const executionPromise = sandbox.runCode(code, {
-            language: mappedLang,
-            timeoutMs,
-            envs,
-            onStdout: (msg) => {
-              const line = typeof msg === "string" ? msg : msg?.line ?? "";
-              const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
-              stdoutLines += safe.endsWith("\n") ? safe : `${safe}
+          const executionPromise = Promise.resolve(
+            sandbox.runCode(code, {
+              language: mappedLang,
+              timeoutMs,
+              envs,
+              onStdout: (msg) => {
+                const line = typeof msg === "string" ? msg : msg?.line ?? "";
+                const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
+                stdoutLines += safe.endsWith("\n") ? safe : `${safe}
 `;
-              options?.onStdout?.(safe);
-            },
-            onStderr: (msg) => {
-              const line = typeof msg === "string" ? msg : msg?.line ?? "";
-              const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
-              stderrLines += safe.endsWith("\n") ? safe : `${safe}
+                options?.onStdout?.(safe);
+              },
+              onStderr: (msg) => {
+                const line = typeof msg === "string" ? msg : msg?.line ?? "";
+                const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
+                stderrLines += safe.endsWith("\n") ? safe : `${safe}
 `;
-              options?.onStderr?.(safe);
-            }
+                options?.onStderr?.(safe);
+              }
+            })
+          );
+          executionPromise.catch(() => {
           });
           const execution = await new Promise(
             (resolve, reject) => {
+              let settled = false;
+              const finishReject = (err) => {
+                if (settled) return;
+                settled = true;
+                reject(err);
+              };
+              const finishResolve = (val) => {
+                if (settled) return;
+                settled = true;
+                resolve(val);
+              };
+              const cancelUnknownState = () => {
+                finishReject(
+                  new SandboxExecutionError(
+                    "EXECUTION_CANCELLED",
+                    "Code execution was cancelled; remote execution termination state is unknown because provider runCode() does not support confirmed per-execution cancellation.",
+                    {
+                      statusCode: 499,
+                      details: {
+                        terminationState: "unknown",
+                        terminationConfirmed: false,
+                        providerCancellationSupported: false
+                      }
+                    }
+                  )
+                );
+              };
+              triggerRegistryAbort = cancelUnknownState;
+              if (reservedCommandId) {
+                const { abortRequested } = activeCommandRegistry.attachHandle(reservedCommandId, {
+                  sandboxId: this.sandboxId,
+                  supportsStdin: false,
+                  abort: async () => {
+                    cancelUnknownState();
+                    return false;
+                  }
+                });
+                if (abortRequested) {
+                  cancelUnknownState();
+                  return;
+                }
+              }
+              if (options?.signal) {
+                if (options.signal.aborted) {
+                  cancelUnknownState();
+                  return;
+                }
+                options.signal.addEventListener("abort", cancelUnknownState, { once: true });
+                removeSignalListener = () => options.signal?.removeEventListener("abort", cancelUnknownState);
+              }
               timer = setTimeout(() => {
-                reject(
+                finishReject(
                   new SandboxExecutionError(
                     "EXECUTION_TIMEOUT",
-                    `Code execution timed out after ${timeoutMs}ms in cloud sandbox.`,
-                    { statusCode: 504 }
+                    `Code execution timed out after ${timeoutMs}ms in cloud sandbox; remote execution termination state is unknown because provider runCode() does not confirm kernel cancellation.`,
+                    {
+                      statusCode: 504,
+                      details: {
+                        timeoutMs,
+                        terminationState: "unknown",
+                        terminationConfirmed: false,
+                        providerCancellationSupported: false
+                      }
+                    }
                   )
                 );
               }, timeoutMs);
-              executionPromise.then(resolve).catch(reject);
+              executionPromise.then(finishResolve).catch(finishReject);
             }
           );
+          void triggerRegistryAbort;
           const logsStdout = Array.isArray(execution?.logs?.stdout) ? execution.logs.stdout.join("\n") : "";
           const logsStderr = Array.isArray(execution?.logs?.stderr) ? execution.logs.stderr.join("\n") : "";
           const mainText = execution?.text || (Array.isArray(execution?.results) ? execution.results.map((r) => r.text).filter(Boolean).join("\n") : "");
@@ -2559,6 +3269,10 @@ ${execution.error.traceback || ""}`.trim() : "";
           this.mapSandboxFailure(err, "executeCode");
         } finally {
           if (timer) clearTimeout(timer);
+          if (removeSignalListener) removeSignalListener();
+          if (reservedCommandId) {
+            activeCommandRegistry.removeByCommandId(reservedCommandId, effectiveUserId);
+          }
         }
       }
       async listFiles() {
@@ -3784,6 +4498,7 @@ ${code}
             const res = await this.workspaceService.executeCode(userId, wsId, String(code ?? ""), targetLang, {
               userId,
               sessionId,
+              executionId,
               onStdout: (chunk) => {
                 emitTerminal({
                   type: "terminal_output",
@@ -4306,6 +5021,7 @@ Execution error [${failure.code}]: ${failure.error}
               cwd,
               timeoutMs,
               sessionId: executionId || sessionId,
+              executionId,
               onStdout: (chunk) => {
                 emitTerminal({
                   type: "terminal_output",
@@ -10836,7 +11552,9 @@ var init_PlanExecutionService = __esm({
         if (planWsId && options.workspaceId && planWsId !== options.workspaceId) {
           throw new Error(`Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${options.workspaceId}`);
         }
-        const executionContext = this.runtime.createExecution();
+        const rawGoalWs = options.workspaceId || `ws_${goal.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`.slice(0, 64);
+        const workspaceId = assertValidWorkspaceId(rawGoalWs);
+        const executionContext = this.runtime.createExecution(void 0, options.executionId);
         const executionId = executionContext.executionId;
         const abortController = new AbortController();
         this.activeExecutions.set(executionId, { abortController, cancelled: false });
@@ -10844,8 +11562,9 @@ var init_PlanExecutionService = __esm({
         if (options.sessionId) {
           this.activeSessionExecutions.set(options.sessionId, executionId);
         }
-        const rawGoalWs = options.workspaceId || `ws_${goal.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`.slice(0, 64);
-        const workspaceId = assertValidWorkspaceId(rawGoalWs);
+        if (options.onExecutionCreated) {
+          options.onExecutionCreated(executionId, workspaceId);
+        }
         let workspace;
         try {
           const provider = this.workspaceProvider;
@@ -10862,6 +11581,17 @@ var init_PlanExecutionService = __esm({
             this.activeSessionExecutions.delete(options.sessionId);
           }
           throw wsErr;
+        }
+        const activeState = this.activeExecutions.get(executionId);
+        if (activeState?.cancelled || abortController.signal.aborted) {
+          this.activeExecutions.delete(executionId);
+          this.activePlanExecutions.delete(plan.id);
+          if (options.sessionId) {
+            this.activeSessionExecutions.delete(options.sessionId);
+          }
+          throw new SandboxExecutionError("EXECUTION_CANCELLED", "Plan execution was cancelled before starting.", {
+            statusCode: 499
+          });
         }
         const workspaceRef = workspace.getRef();
         executionContext.workspaceId = workspaceRef.id;
@@ -11662,14 +12392,22 @@ var init_WorkspaceService = __esm({
       }
       assertExecutionOwnership(userId, executionId) {
         const authedUser = this.assertAuthenticatedUser(userId);
-        const owner = this.executionOwners.get(executionId);
-        if (owner && owner !== authedUser) {
+        if (!executionId || typeof executionId !== "string" || !executionId.trim()) {
           throw new SandboxExecutionError(
             "WORKSPACE_ACCESS_DENIED",
-            "Access denied: execution belongs to another user.",
+            "Access denied: execution not found or not owned by caller.",
             { statusCode: 403 }
           );
         }
+        const owner = this.executionOwners.get(executionId);
+        if (!owner || owner !== authedUser) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Access denied: execution not found or not owned by caller.",
+            { statusCode: 403 }
+          );
+        }
+        return authedUser;
       }
       detectLanguage(filePath) {
         const ext = filePath.split(".").pop()?.toLowerCase() || "";
@@ -11995,16 +12733,32 @@ var init_WorkspaceService = __esm({
           userId
         });
       }
-      async sendInputToCommand(userId, sessionId, input) {
+      async sendInputToCommand(userId, sessionId, input, workspaceId, commandId) {
         const authedUser = this.assertAuthenticatedUser(userId);
-        return activeCommandRegistry.sendInput(sessionId, input, authedUser);
+        if (workspaceId) {
+          this.assertWorkspaceOwnership(authedUser, workspaceId);
+        }
+        return activeCommandRegistry.sendInput(sessionId, input, authedUser, workspaceId, commandId);
       }
-      async abortCommand(userId, sessionId) {
+      async abortCommand(userId, sessionId, workspaceId, commandId) {
         const authedUser = this.assertAuthenticatedUser(userId);
-        return activeCommandRegistry.abort(sessionId, authedUser);
+        if (workspaceId) {
+          this.assertWorkspaceOwnership(authedUser, workspaceId);
+        }
+        return activeCommandRegistry.abort(sessionId, authedUser, workspaceId, commandId);
       }
       async executePlan(userId, options) {
         const authedUser = this.assertAuthenticatedUser(userId);
+        if (options.executionId) {
+          const existingOwner = this.executionOwners.get(options.executionId);
+          if (existingOwner && existingOwner !== authedUser) {
+            throw new SandboxExecutionError(
+              "WORKSPACE_ACCESS_DENIED",
+              "Access denied: execution identifier is owned by another user.",
+              { statusCode: 403 }
+            );
+          }
+        }
         const planWsId = options.planningResult?.workspaceId || options.planningResult?.goal?.workspaceId;
         if (planWsId && options.workspaceId && planWsId !== options.workspaceId) {
           throw new SandboxExecutionError(
@@ -12073,12 +12827,24 @@ var init_WorkspaceService = __esm({
             options.onFileChanged(change);
           }
         };
+        const handleExecutionCreated = (executionId, createdWorkspaceId) => {
+          this.executionOwners.set(executionId, authedUser);
+          this.executionWorkspaces.set(executionId, createdWorkspaceId || wsId);
+          this.workspaceActiveExecution.set(wsId, executionId);
+          if (!this.executionEvents.has(executionId)) {
+            this.executionEvents.set(executionId, []);
+          }
+          if (options.onExecutionCreated) {
+            options.onExecutionCreated(executionId, createdWorkspaceId || wsId);
+          }
+        };
         try {
           const summary = await this.getPlanExecutionService().executePlan({
             ...options,
             userId: authedUser,
             workspaceId: wsId,
             workspaceProvider: this.workspaceProvider,
+            onExecutionCreated: handleExecutionCreated,
             onProgress: handleProgress,
             onFileChanged: handleFileChanged
           });
@@ -14796,6 +15562,7 @@ init_AgentRuntime();
 init_activeCommandRegistry();
 init_llmService();
 init_agentErrorFormatter();
+init_SandboxContract();
 function sanitizeModel(model, provider) {
   const normalizedProvider = typeof provider === "string" ? provider.trim().toLowerCase() : "";
   if (normalizedProvider === "openrouter") {
@@ -14898,53 +15665,78 @@ var AgentIntegrationService = class _AgentIntegrationService {
     this.activeExecutions = /* @__PURE__ */ new Map();
   }
   /**
-   * Authoritatively stops/cancels an active agent execution by executionId, sessionId, or workspaceId.
+   * Authoritatively stops/cancels an active agent execution by executionId, sessionId, or workspaceId,
+   * failing closed when the execution belongs to another user or caller identity is missing.
    */
-  static stopExecution(identifier) {
-    let stopped = false;
+  static async stopExecution(identifier) {
+    const authedUser = identifier.userId;
+    if (!authedUser || typeof authedUser !== "string" || authedUser === "default_user") {
+      throw new SandboxExecutionError(
+        "WORKSPACE_ACCESS_DENIED",
+        "Authenticated user identity is required to stop execution.",
+        { statusCode: 403 }
+      );
+    }
+    const matchedKeys = [];
     for (const [key, active] of _AgentIntegrationService.activeExecutions.entries()) {
-      if (identifier.executionId && active.executionId === identifier.executionId || identifier.sessionId && active.sessionId === identifier.sessionId || identifier.workspaceId && active.workspaceId === identifier.workspaceId) {
-        active.cancelled = true;
-        active.abortController.abort();
-        active.runtime.cancelExecution(active.executionId, "Execution stopped by user").catch(() => {
-        });
-        activeCommandRegistry.abort(active.executionId);
-        if (active.sessionId) {
-          activeCommandRegistry.abort(active.sessionId);
-        }
-        if (active.sessionId) {
-          di.agentSessionService.setStatus(active.sessionId, "PAUSED", active.userId).catch(() => {
-          });
-          di.agentSessionService.emitSessionEvent({
-            type: "session_status_changed",
-            sessionId: active.sessionId,
-            workspaceId: active.workspaceId,
-            timestamp: Date.now(),
-            data: {
-              previousStatus: "BUSY",
-              newStatus: "PAUSED",
-              reason: "User stopped execution"
-            }
-          });
-          di.agentSessionService.emitSessionEvent({
-            type: "terminal_event",
-            sessionId: active.sessionId,
-            executionId: active.executionId,
-            workspaceId: active.workspaceId,
-            timestamp: Date.now(),
-            data: {
-              type: "terminal_exit",
-              action: "stop",
-              executionId: active.executionId,
-              exitCode: 130,
-              isAborted: true,
-              reason: "User stopped execution"
-            }
-          });
-        }
-        _AgentIntegrationService.activeExecutions.delete(key);
-        stopped = true;
+      const matches = identifier.executionId && active.executionId === identifier.executionId || identifier.sessionId && active.sessionId === identifier.sessionId || identifier.workspaceId && active.workspaceId === identifier.workspaceId;
+      if (!matches) continue;
+      if (active.userId !== authedUser) {
+        throw new SandboxExecutionError(
+          "WORKSPACE_ACCESS_DENIED",
+          "Access denied: execution belongs to another user.",
+          { statusCode: 403 }
+        );
       }
+      matchedKeys.push([key, active]);
+    }
+    let stopped = false;
+    for (const [key, active] of matchedKeys) {
+      active.cancelled = true;
+      active.abortController.abort();
+      active.runtime.cancelExecution(active.executionId, "Execution stopped by user").catch(() => {
+      });
+      await activeCommandRegistry.abortByExecutionOrWorkspace(active.userId, {
+        executionId: active.executionId,
+        workspaceId: active.workspaceId
+      }).catch(() => {
+      });
+      if (active.sessionId) {
+        await activeCommandRegistry.abort(active.sessionId, active.userId, active.workspaceId).catch(() => {
+        });
+      }
+      if (active.sessionId) {
+        di.agentSessionService.setStatus(active.sessionId, "PAUSED", active.userId).catch(() => {
+        });
+        di.agentSessionService.emitSessionEvent({
+          type: "session_status_changed",
+          sessionId: active.sessionId,
+          workspaceId: active.workspaceId,
+          timestamp: Date.now(),
+          data: {
+            previousStatus: "BUSY",
+            newStatus: "PAUSED",
+            reason: "User stopped execution"
+          }
+        });
+        di.agentSessionService.emitSessionEvent({
+          type: "terminal_event",
+          sessionId: active.sessionId,
+          executionId: active.executionId,
+          workspaceId: active.workspaceId,
+          timestamp: Date.now(),
+          data: {
+            type: "terminal_exit",
+            action: "stop",
+            executionId: active.executionId,
+            exitCode: 130,
+            isAborted: true,
+            reason: "User stopped execution"
+          }
+        });
+      }
+      _AgentIntegrationService.activeExecutions.delete(key);
+      stopped = true;
     }
     return stopped;
   }
@@ -16907,7 +17699,7 @@ init_schema();
 init_utils();
 import express2 from "express";
 import bcrypt from "bcryptjs";
-import crypto3 from "crypto";
+import crypto4 from "crypto";
 import { eq as eq7 } from "drizzle-orm";
 var router2 = express2.Router();
 router2.post("/auth/register", async (req, res) => {
@@ -16981,7 +17773,7 @@ router2.put("/auth/me", async (req, res) => {
 });
 router2.post("/auth/guest", async (req, res) => {
   try {
-    const guestEmail = `guest_${crypto3.randomUUID()}@guest.local`;
+    const guestEmail = `guest_${crypto4.randomUUID()}@guest.local`;
     const [user] = await db.insert(users).values({
       email: guestEmail,
       name: "Guest User"
@@ -19212,7 +20004,7 @@ router7.post("/workspace/command", async (req, res) => {
     const effectiveSessionId = sessionId || `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     req.on("close", () => {
       if (!res.writableEnded) {
-        globalWorkspaceService.abortCommand(userId, effectiveSessionId).catch(() => {
+        globalWorkspaceService.abortCommand(userId, effectiveSessionId, workspaceId).catch(() => {
         });
       }
     });
@@ -19243,6 +20035,14 @@ router7.post("/workspace/command/stream", async (req, res) => {
   if (!command || typeof command !== "string") {
     return res.status(400).json({ code: "BAD_REQUEST", error: "Command string is required" });
   }
+  try {
+    if (workspaceId) {
+      globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
+    }
+  } catch (err) {
+    sendWorkspaceError(res, err, "Workspace access denied");
+    return;
+  }
   const cfg = resolveSandboxConfig();
   if (!cfg.enabled) {
     return res.status(cfg.errorCode === "SANDBOX_PROVIDER_UNSUPPORTED" ? 400 : 503).json({
@@ -19258,7 +20058,7 @@ router7.post("/workspace/command/stream", async (req, res) => {
   let isCompleted = false;
   req.on("close", () => {
     if (!isCompleted) {
-      globalWorkspaceService.abortCommand(userId, effectiveSessionId).catch(() => {
+      globalWorkspaceService.abortCommand(userId, effectiveSessionId, workspaceId).catch(() => {
       });
     }
   });
@@ -19318,11 +20118,17 @@ data: ${JSON.stringify({
 router7.post("/workspace/command/input", async (req, res) => {
   try {
     const userId = await requireAuthenticatedUserId(req);
-    const { sessionId, input } = req.body || {};
+    const { sessionId, input, workspaceId, commandId } = req.body || {};
     if (!sessionId || typeof sessionId !== "string") {
       return res.status(400).json({ code: "BAD_REQUEST", error: "sessionId is required" });
     }
-    const success = await globalWorkspaceService.sendInputToCommand(userId, sessionId, String(input ?? ""));
+    const success = await globalWorkspaceService.sendInputToCommand(
+      userId,
+      sessionId,
+      String(input ?? ""),
+      workspaceId,
+      commandId
+    );
     res.json({ success });
   } catch (err) {
     sendWorkspaceError(res, err, "Failed to forward stdin to command");
@@ -19331,11 +20137,11 @@ router7.post("/workspace/command/input", async (req, res) => {
 router7.post("/workspace/command/abort", async (req, res) => {
   try {
     const userId = await requireAuthenticatedUserId(req);
-    const { sessionId } = req.body || {};
+    const { sessionId, workspaceId, commandId } = req.body || {};
     if (!sessionId || typeof sessionId !== "string") {
       return res.status(400).json({ code: "BAD_REQUEST", error: "sessionId is required" });
     }
-    const success = await globalWorkspaceService.abortCommand(userId, sessionId);
+    const success = await globalWorkspaceService.abortCommand(userId, sessionId, workspaceId, commandId);
     res.json({ success });
   } catch (err) {
     sendWorkspaceError(res, err, "Failed to abort command");
@@ -19392,10 +20198,25 @@ router7.post("/workspace/stop", async (req, res) => {
     if (workspaceId) {
       globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
     }
-    const runtimeStopped = AgentIntegrationService.stopExecution({ executionId, sessionId, workspaceId });
+    const runtimeStopped = await AgentIntegrationService.stopExecution({
+      userId,
+      executionId,
+      sessionId,
+      workspaceId
+    });
     let wsStopped = false;
     if (executionId) {
-      wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
+      if (!runtimeStopped) {
+        wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
+      } else {
+        try {
+          wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
+        } catch (err) {
+          if (!isSandboxExecutionError(err) || err.code !== "WORKSPACE_ACCESS_DENIED") {
+            throw err;
+          }
+        }
+      }
     }
     if (sessionId) {
       await di.agentSessionService.cancelSession(sessionId, userId, "Execution stopped by user");
@@ -19442,15 +20263,37 @@ router7.get("/workspace/events/:id", async (req, res) => {
     return;
   }
   const executionId = req.params.id;
+  let unsubscribe;
+  let closeTimer;
+  let closed = false;
+  const cleanupStream = () => {
+    if (closed) return;
+    closed = true;
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = void 0;
+    }
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = void 0;
+    }
+  };
   try {
     const pastEvents = globalWorkspaceService.getExecutionEvents(userId, executionId);
-    const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(userId, executionId, (event) => {
+    unsubscribe = globalWorkspaceService.subscribeExecutionEvents(userId, executionId, (event) => {
+      if (closed || res.writableEnded) {
+        cleanupStream();
+        return;
+      }
       res.write(`data: ${JSON.stringify(event)}
 
 `);
       if (event.type === "execution_completed" || event.type === "execution_failed" || event.type === "execution_aborted") {
-        setTimeout(() => {
-          res.end();
+        closeTimer = setTimeout(() => {
+          cleanupStream();
+          if (!res.writableEnded) {
+            res.end();
+          }
         }, 500);
       }
     });
@@ -19459,14 +20302,15 @@ router7.get("/workspace/events/:id", async (req, res) => {
     res.setHeader("Connection", "keep-alive");
     res.flushHeaders?.();
     for (const event of pastEvents) {
+      if (closed || res.writableEnded) break;
       res.write(`data: ${JSON.stringify(event)}
 
 `);
     }
-    req.on("close", () => {
-      unsubscribe();
-    });
+    req.on("close", cleanupStream);
+    res.on("close", cleanupStream);
   } catch (err) {
+    cleanupStream();
     sendWorkspaceError(res, err, "Failed to subscribe to execution events");
   }
 });

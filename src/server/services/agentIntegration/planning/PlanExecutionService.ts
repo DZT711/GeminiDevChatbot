@@ -117,6 +117,8 @@ export interface PlanExecutionOptions {
   workspaceId?: string;
   workspaceProvider?: WorkspaceProvider;
   implementationStrategy?: ImplementationStrategy;
+  executionId?: string;
+  onExecutionCreated?: (executionId: string, workspaceId: string) => void;
   onProgress?: (event: PlanExecutionProgressEvent) => void;
   onFileChanged?: (fileChange: { path: string; action: 'create' | 'edit' | 'delete'; actor: 'AGENT'; taskId?: string; executionId?: string; timestamp: number }) => void;
   sendEvent?: (type: string, data: unknown) => void;
@@ -851,8 +853,11 @@ export class PlanExecutionService {
       throw new Error(`Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${options.workspaceId}`);
     }
 
-    // Synchronously reserve execution slot before any async work
-    const executionContext = this.runtime.createExecution();
+    const rawGoalWs = options.workspaceId || `ws_${goal.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 64);
+    const workspaceId = assertValidWorkspaceId(rawGoalWs);
+
+    // Synchronously reserve execution slot & establish ownership BEFORE any async work or event emission
+    const executionContext = this.runtime.createExecution(undefined, options.executionId);
     const executionId = executionContext.executionId;
     const abortController = new AbortController();
     this.activeExecutions.set(executionId, { abortController, cancelled: false });
@@ -860,10 +865,11 @@ export class PlanExecutionService {
     if (options.sessionId) {
       this.activeSessionExecutions.set(options.sessionId, executionId);
     }
+    if (options.onExecutionCreated) {
+      options.onExecutionCreated(executionId, workspaceId);
+    }
 
     // 2. Resolve / Create Shared Execution Workspace
-    const rawGoalWs = options.workspaceId || `ws_${goal.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 64);
-    const workspaceId = assertValidWorkspaceId(rawGoalWs);
     let workspace;
     try {
       const provider = this.workspaceProvider as Partial<SandboxProvider>;
@@ -880,6 +886,18 @@ export class PlanExecutionService {
         this.activeSessionExecutions.delete(options.sessionId);
       }
       throw wsErr;
+    }
+
+    const activeState = this.activeExecutions.get(executionId);
+    if (activeState?.cancelled || abortController.signal.aborted) {
+      this.activeExecutions.delete(executionId);
+      this.activePlanExecutions.delete(plan.id);
+      if (options.sessionId) {
+        this.activeSessionExecutions.delete(options.sessionId);
+      }
+      throw new SandboxExecutionError('EXECUTION_CANCELLED', 'Plan execution was cancelled before starting.', {
+        statusCode: 499,
+      });
     }
     const workspaceRef = workspace.getRef();
 

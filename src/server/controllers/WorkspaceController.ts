@@ -352,7 +352,7 @@ router.post('/workspace/command', async (req, res) => {
 
     req.on('close', () => {
       if (!res.writableEnded) {
-        globalWorkspaceService.abortCommand(userId, effectiveSessionId).catch(() => {});
+        globalWorkspaceService.abortCommand(userId, effectiveSessionId, workspaceId).catch(() => {});
       }
     });
 
@@ -391,6 +391,15 @@ router.post('/workspace/command/stream', async (req, res) => {
     return res.status(400).json({ code: 'BAD_REQUEST', error: 'Command string is required' });
   }
 
+  try {
+    if (workspaceId) {
+      globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
+    }
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Workspace access denied');
+    return;
+  }
+
   const cfg = resolveSandboxConfig();
   if (!cfg.enabled) {
     return res.status(cfg.errorCode === 'SANDBOX_PROVIDER_UNSUPPORTED' ? 400 : 503).json({
@@ -410,7 +419,7 @@ router.post('/workspace/command/stream', async (req, res) => {
 
   req.on('close', () => {
     if (!isCompleted) {
-      globalWorkspaceService.abortCommand(userId, effectiveSessionId).catch(() => {});
+      globalWorkspaceService.abortCommand(userId, effectiveSessionId, workspaceId).catch(() => {});
     }
   });
 
@@ -463,12 +472,18 @@ router.post('/workspace/command/stream', async (req, res) => {
 router.post('/workspace/command/input', async (req, res) => {
   try {
     const userId = await requireAuthenticatedUserId(req);
-    const { sessionId, input } = req.body || {};
+    const { sessionId, input, workspaceId, commandId } = req.body || {};
     if (!sessionId || typeof sessionId !== 'string') {
       return res.status(400).json({ code: 'BAD_REQUEST', error: 'sessionId is required' });
     }
 
-    const success = await globalWorkspaceService.sendInputToCommand(userId, sessionId, String(input ?? ''));
+    const success = await globalWorkspaceService.sendInputToCommand(
+      userId,
+      sessionId,
+      String(input ?? ''),
+      workspaceId,
+      commandId
+    );
     res.json({ success });
   } catch (err) {
     sendWorkspaceError(res, err, 'Failed to forward stdin to command');
@@ -481,12 +496,12 @@ router.post('/workspace/command/input', async (req, res) => {
 router.post('/workspace/command/abort', async (req, res) => {
   try {
     const userId = await requireAuthenticatedUserId(req);
-    const { sessionId } = req.body || {};
+    const { sessionId, workspaceId, commandId } = req.body || {};
     if (!sessionId || typeof sessionId !== 'string') {
       return res.status(400).json({ code: 'BAD_REQUEST', error: 'sessionId is required' });
     }
 
-    const success = await globalWorkspaceService.abortCommand(userId, sessionId);
+    const success = await globalWorkspaceService.abortCommand(userId, sessionId, workspaceId, commandId);
     res.json({ success });
   } catch (err) {
     sendWorkspaceError(res, err, 'Failed to abort command');
@@ -565,11 +580,27 @@ router.post('/workspace/stop', async (req, res) => {
       globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
     }
 
-    const runtimeStopped = AgentIntegrationService.stopExecution({ executionId, sessionId, workspaceId });
+    const runtimeStopped = await AgentIntegrationService.stopExecution({
+      userId,
+      executionId,
+      sessionId,
+      workspaceId,
+    });
 
     let wsStopped = false;
     if (executionId) {
-      wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
+      if (!runtimeStopped) {
+        wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
+      } else {
+        // Runtime execution already verified & stopped; also abort any workspace execution if present
+        try {
+          wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
+        } catch (err) {
+          if (!isSandboxExecutionError(err) || err.code !== 'WORKSPACE_ACCESS_DENIED') {
+            throw err;
+          }
+        }
+      }
     }
 
     if (sessionId) {
@@ -628,17 +659,41 @@ router.get('/workspace/events/:id', async (req, res) => {
   }
 
   const executionId = req.params.id;
+  let unsubscribe: (() => void) | undefined;
+  let closeTimer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+
+  const cleanupStream = () => {
+    if (closed) return;
+    closed = true;
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = undefined;
+    }
+    if (unsubscribe) {
+      unsubscribe();
+      unsubscribe = undefined;
+    }
+  };
+
   try {
     const pastEvents = globalWorkspaceService.getExecutionEvents(userId, executionId);
-    const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(userId, executionId, (event) => {
+    unsubscribe = globalWorkspaceService.subscribeExecutionEvents(userId, executionId, (event) => {
+      if (closed || res.writableEnded) {
+        cleanupStream();
+        return;
+      }
       res.write(`data: ${JSON.stringify(event)}\n\n`);
       if (
         event.type === 'execution_completed' ||
         event.type === 'execution_failed' ||
         event.type === 'execution_aborted'
       ) {
-        setTimeout(() => {
-          res.end();
+        closeTimer = setTimeout(() => {
+          cleanupStream();
+          if (!res.writableEnded) {
+            res.end();
+          }
         }, 500);
       }
     });
@@ -649,13 +704,14 @@ router.get('/workspace/events/:id', async (req, res) => {
     res.flushHeaders?.();
 
     for (const event of pastEvents) {
+      if (closed || res.writableEnded) break;
       res.write(`data: ${JSON.stringify(event)}\n\n`);
     }
 
-    req.on('close', () => {
-      unsubscribe();
-    });
+    req.on('close', cleanupStream);
+    res.on('close', cleanupStream);
   } catch (err) {
+    cleanupStream();
     sendWorkspaceError(res, err, 'Failed to subscribe to execution events');
   }
 });

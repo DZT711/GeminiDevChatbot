@@ -127,16 +127,24 @@ export class WorkspaceService {
     }
   }
 
-  private assertExecutionOwnership(userId: string, executionId: string): void {
+  public assertExecutionOwnership(userId: string, executionId: string): string {
     const authedUser = this.assertAuthenticatedUser(userId);
-    const owner = this.executionOwners.get(executionId);
-    if (owner && owner !== authedUser) {
+    if (!executionId || typeof executionId !== 'string' || !executionId.trim()) {
       throw new SandboxExecutionError(
         'WORKSPACE_ACCESS_DENIED',
-        'Access denied: execution belongs to another user.',
+        'Access denied: execution not found or not owned by caller.',
         { statusCode: 403 }
       );
     }
+    const owner = this.executionOwners.get(executionId);
+    if (!owner || owner !== authedUser) {
+      throw new SandboxExecutionError(
+        'WORKSPACE_ACCESS_DENIED',
+        'Access denied: execution not found or not owned by caller.',
+        { statusCode: 403 }
+      );
+    }
+    return authedUser;
   }
 
   private detectLanguage(filePath: string): string {
@@ -568,15 +576,28 @@ export class WorkspaceService {
   public async sendInputToCommand(
     userId: string,
     sessionId: string,
-    input: string
+    input: string,
+    workspaceId?: string,
+    commandId?: string
   ): Promise<boolean> {
     const authedUser = this.assertAuthenticatedUser(userId);
-    return activeCommandRegistry.sendInput(sessionId, input, authedUser);
+    if (workspaceId) {
+      this.assertWorkspaceOwnership(authedUser, workspaceId);
+    }
+    return activeCommandRegistry.sendInput(sessionId, input, authedUser, workspaceId, commandId);
   }
 
-  public async abortCommand(userId: string, sessionId: string): Promise<boolean> {
+  public async abortCommand(
+    userId: string,
+    sessionId: string,
+    workspaceId?: string,
+    commandId?: string
+  ): Promise<boolean> {
     const authedUser = this.assertAuthenticatedUser(userId);
-    return activeCommandRegistry.abort(sessionId, authedUser);
+    if (workspaceId) {
+      this.assertWorkspaceOwnership(authedUser, workspaceId);
+    }
+    return activeCommandRegistry.abort(sessionId, authedUser, workspaceId, commandId);
   }
 
   public async executePlan(
@@ -584,6 +605,16 @@ export class WorkspaceService {
     options: PlanExecutionOptions
   ): Promise<PlanExecutionSummary> {
     const authedUser = this.assertAuthenticatedUser(userId);
+    if (options.executionId) {
+      const existingOwner = this.executionOwners.get(options.executionId);
+      if (existingOwner && existingOwner !== authedUser) {
+        throw new SandboxExecutionError(
+          'WORKSPACE_ACCESS_DENIED',
+          'Access denied: execution identifier is owned by another user.',
+          { statusCode: 403 }
+        );
+      }
+    }
     const planWsId = (options.planningResult as any)?.workspaceId || (options.planningResult as any)?.goal?.workspaceId;
     if (planWsId && options.workspaceId && planWsId !== options.workspaceId) {
       throw new SandboxExecutionError(
@@ -672,12 +703,25 @@ export class WorkspaceService {
       }
     };
 
+    const handleExecutionCreated = (executionId: string, createdWorkspaceId: string) => {
+      this.executionOwners.set(executionId, authedUser);
+      this.executionWorkspaces.set(executionId, createdWorkspaceId || wsId);
+      this.workspaceActiveExecution.set(wsId, executionId);
+      if (!this.executionEvents.has(executionId)) {
+        this.executionEvents.set(executionId, []);
+      }
+      if (options.onExecutionCreated) {
+        options.onExecutionCreated(executionId, createdWorkspaceId || wsId);
+      }
+    };
+
     try {
       const summary = await this.getPlanExecutionService().executePlan({
         ...options,
         userId: authedUser,
         workspaceId: wsId,
         workspaceProvider: this.workspaceProvider,
+        onExecutionCreated: handleExecutionCreated,
         onProgress: handleProgress,
         onFileChanged: handleFileChanged,
       });

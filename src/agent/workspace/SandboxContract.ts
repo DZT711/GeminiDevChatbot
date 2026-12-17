@@ -22,6 +22,7 @@ export type SandboxErrorCode =
   | 'EXECUTION_TIMEOUT'
   | 'EXECUTION_CANCELLED'
   | 'EXECUTION_FAILED'
+  | 'CONFLICT'
   | 'RESOURCE_LIMIT_EXCEEDED';
 
 export type SandboxErrorCategory = 'SANDBOX' | 'EXECUTION' | 'WORKSPACE' | 'AUTHORIZATION';
@@ -53,7 +54,9 @@ export interface SandboxCodeExecutionOptions {
   timeoutMs?: number;
   env?: Record<string, string>;
   sessionId?: string;
+  executionId?: string;
   userId?: string;
+  signal?: AbortSignal;
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
 }
@@ -142,6 +145,8 @@ export function defaultStatusForSandboxCode(code: SandboxErrorCode): number {
       return 504;
     case 'EXECUTION_CANCELLED':
       return 499;
+    case 'CONFLICT':
+      return 409;
     case 'EXECUTION_FAILED':
     default:
       return 500;
@@ -158,6 +163,7 @@ export function defaultCategoryForSandboxCode(code: SandboxErrorCode): SandboxEr
     case 'EXECUTION_TIMEOUT':
     case 'EXECUTION_CANCELLED':
     case 'EXECUTION_FAILED':
+    case 'CONFLICT':
     case 'RESOURCE_LIMIT_EXCEEDED':
       return 'EXECUTION';
     default:

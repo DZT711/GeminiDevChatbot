@@ -202,6 +202,7 @@ export class ToolExecutionAdapter {
         const res = await this.workspaceService.executeCode(userId, wsId, String(code ?? ''), targetLang, {
           userId,
           sessionId,
+          executionId,
           onStdout: (chunk: string) => {
             emitTerminal({
               type: 'terminal_output',
@@ -749,6 +750,7 @@ export class ToolExecutionAdapter {
           cwd,
           timeoutMs,
           sessionId: executionId || sessionId,
+          executionId,
           onStdout: (chunk: string) => {
             emitTerminal({
               type: 'terminal_output',

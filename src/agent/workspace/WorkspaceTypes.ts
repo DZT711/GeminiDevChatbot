@@ -49,6 +49,8 @@ export interface RunCommandOptions {
   env?: Record<string, string>;
   input?: string;
   sessionId?: string;
+  executionId?: string;
+  signal?: AbortSignal;
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
 }

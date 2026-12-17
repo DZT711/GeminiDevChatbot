@@ -26,10 +26,13 @@ import {
 } from '../workspace/workspacePolicy.js';
 import { E2BWorkspace, type E2BSandboxFactory, type E2BSandboxLike } from '../workspace/E2BWorkspace.js';
 import { E2BWorkspaceProvider } from '../workspace/E2BWorkspaceProvider.js';
-import { WorkspaceService } from '../services/workspace/WorkspaceService.js';
+import { ActiveCommandRegistry, activeCommandRegistry } from '../workspace/activeCommandRegistry.js';
+import { WorkspaceService, globalWorkspaceService } from '../services/workspace/WorkspaceService.js';
 import { ChangeSetService } from '../services/changes/ChangeSetService.js';
 import { ToolExecutionAdapter } from '../services/agentIntegration/execution/ToolExecutionAdapter.js';
+import { AgentIntegrationService } from '../services/agentIntegration/AgentIntegrationService.js';
 import { PlanExecutionService } from '../services/agentIntegration/planning/PlanExecutionService.js';
+import { AgentRuntime } from '../../agent/runtime/AgentRuntime.js';
 import { createInitialContext } from '../../agent/runtime/ExecutionContext.js';
 import { SandboxExecutionError, isSandboxExecutionError } from '../../agent/workspace/SandboxContract.js';
 import { WorkspacePathError } from '../../agent/workspace/WorkspaceTypes.js';
@@ -113,7 +116,13 @@ function createMockE2BSandbox(initial?: {
       },
       files: {
         makeDir: async (dirPath: string) => {
-          dirs.add(dirPath);
+          const normalized = path.posix.normalize(dirPath).replace(/\/+$/, '');
+          const parts = normalized.split('/').filter(Boolean);
+          let cur = '';
+          for (const part of parts) {
+            cur += `/${part}`;
+            dirs.add(cur);
+          }
         },
         exists: async (targetPath: string) => {
           return files.has(targetPath) || dirs.has(targetPath) || symlinks.has(targetPath);
@@ -971,6 +980,502 @@ async function runTests() {
       } finally {
         globalThis.fetch = origFetch;
       }
+    });
+
+    // =========================================================================
+    // Category J: R01-R04 Independent Review Corrections Regressions
+    // =========================================================================
+    await runCase('Category J1 (R01): Fail-closed getInfo/metadata, ancestor symlink traversal across all FS ops, initialFiles, & valid nested writes', async () => {
+      // 1. Missing files.getInfo() must fail closed (never claim safe)
+      const missingGetInfoMock = createMockE2BSandbox();
+      const missingGetInfoWs = new E2BWorkspace('ws_r01_no_getinfo', {
+        apiKey: 'e2b_valid_synthetic_credential_12345',
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: async (opts) => {
+          const sbx = await missingGetInfoMock.factory(opts);
+          delete (sbx.files as any).getInfo;
+          return sbx;
+        },
+      });
+      await assert.rejects(
+        () => missingGetInfoWs.readFile('any.txt'),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'SANDBOX_CAPABILITY_UNSUPPORTED' && err.statusCode === 503
+      );
+
+      // 2. Indeterminate metadata (undefined type without symlinkTarget) & non-NotFound RPC errors fail closed
+      const indeterminateWs = new E2BWorkspace('ws_r01_indeterminate', {
+        apiKey: 'e2b_valid_synthetic_credential_12345',
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: async (opts) => {
+          const sbx = await createMockE2BSandbox().factory(opts);
+          const origGetInfo = sbx.files.getInfo!.bind(sbx.files);
+          sbx.files.getInfo = async (p: string) => {
+            if (p.endsWith('/opaque')) return { name: 'opaque', path: p };
+            if (p.endsWith('/rpc_err')) throw new Error('EACCES: permission denied');
+            return origGetInfo(p);
+          };
+          return sbx;
+        },
+      });
+      await assert.rejects(
+        () => indeterminateWs.writeFile('opaque', 'data'),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'SANDBOX_UNAVAILABLE'
+      );
+      await assert.rejects(
+        () => indeterminateWs.writeFile('rpc_err/child.txt', 'data'),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'SANDBOX_UNAVAILABLE'
+      );
+
+      // 3. Ancestor symlink traversal rejected across readFile, writeFile (even new files), makeDir, deleteFile, deleteDir, listDir
+      const symMock = createMockE2BSandbox({
+        files: {
+          [`${DEFAULT_SANDBOX_ROOT}/regular.txt`]: 'not-a-dir',
+        },
+        symlinks: {
+          [`${DEFAULT_SANDBOX_ROOT}/symdir`]: '/etc',
+        },
+      });
+      const symWs = new E2BWorkspace('ws_r01_ancestor_sym', {
+        apiKey: 'e2b_valid_synthetic_credential_12345',
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: symMock.factory,
+      });
+
+      await assert.rejects(() => symWs.writeFile('symdir/newfile.txt', 'pwn'), (e) => e instanceof WorkspacePathError);
+      assert.equal(symMock.files.has(`${DEFAULT_SANDBOX_ROOT}/symdir/newfile.txt`), false);
+      await assert.rejects(() => symWs.makeDir('symdir/sub'), (e) => e instanceof WorkspacePathError);
+      await assert.rejects(() => symWs.readFile('symdir/passwd'), (e) => e instanceof WorkspacePathError);
+      await assert.rejects(() => symWs.listDir('symdir'), (e) => e instanceof WorkspacePathError);
+      await assert.rejects(() => symWs.deleteFile('symdir/passwd'), (e) => e instanceof WorkspacePathError);
+      await assert.rejects(() => symWs.deleteDir('symdir/sub'), (e) => e instanceof WorkspacePathError);
+      // Regular file as ancestor component rejected cleanly
+      await assert.rejects(() => symWs.writeFile('regular.txt/child.txt', 'bad'), (e) => e instanceof WorkspacePathError);
+      await assert.rejects(() => symWs.makeDir('regular.txt/sub'), (e) => e instanceof WorkspacePathError);
+      // deleteDir cannot delete regular file; deleteFile cannot delete dir
+      await symWs.makeDir('realdir');
+      await assert.rejects(
+        () => symWs.deleteDir('regular.txt'),
+        (err: unknown) => isSandboxExecutionError(err) && err.statusCode === 400
+      );
+      await assert.rejects(
+        () => symWs.deleteFile('realdir'),
+        (err: unknown) => isSandboxExecutionError(err) && err.statusCode === 400
+      );
+
+      // 4. Valid nested new file creation & readback succeed
+      await symWs.writeFile('fresh/nested/app.ts', 'export const ok = true;\n');
+      const nestedRead = await symWs.readFile('fresh/nested/app.ts');
+      assert.equal(nestedRead.content, 'export const ok = true;\n');
+
+      // 5. initialFiles targeting symlink or ancestor symlink fails closed on sandbox provisioning
+      const initSymMock = createMockE2BSandbox({
+        symlinks: { [`${DEFAULT_SANDBOX_ROOT}/linked_dir`]: '/etc' },
+      });
+      const initSymWs = new E2BWorkspace('ws_r01_init_sym', {
+        apiKey: 'e2b_valid_synthetic_credential_12345',
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        initialFiles: [{ path: 'linked_dir/evil.txt', content: 'boom' }],
+        sandboxFactory: initSymMock.factory,
+      });
+      await assert.rejects(() => initSymWs.listDir('.'), (e) => e instanceof WorkspacePathError);
+      assert.equal(initSymMock.files.has(`${DEFAULT_SANDBOX_ROOT}/linked_dir/evil.txt`), false);
+    });
+
+    await runCase('Category J2 (R02): Execution ownership fails closed on unknown IDs, pre-registers before events, isolates SSE & /stop across users', async () => {
+      process.env.JWT_SECRET = testSecretRaw;
+      process.env.USE_EXECUTION_TOOLS = 'true';
+      process.env.SANDBOX_PROVIDER = 'e2b';
+      process.env.E2B_API_KEY = 'e2b_valid_synthetic_credential_12345';
+
+      const mock = createMockE2BSandbox();
+      const provider = new E2BWorkspaceProvider({
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: mock.factory,
+      });
+      const wsService = new WorkspaceService(provider);
+
+      // 1. Unknown execution ID fails closed 403 WORKSPACE_ACCESS_DENIED (no cross-tenant leakage)
+      const unknownId = 'exec_does_not_exist_12345';
+      let unknownErrMsg = '';
+      try {
+        wsService.getExecutionSummary('user-b', unknownId);
+        assert.fail('Expected getExecutionSummary to fail closed for unknown ID');
+      } catch (err) {
+        assert.ok(isSandboxExecutionError(err) && err.code === 'WORKSPACE_ACCESS_DENIED' && err.statusCode === 403);
+        unknownErrMsg = err.message;
+      }
+      assert.throws(
+        () => wsService.getExecutionEvents('user-b', unknownId),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'WORKSPACE_ACCESS_DENIED' && err.statusCode === 403
+      );
+      assert.throws(
+        () => wsService.subscribeExecutionEvents('user-b', unknownId, () => {}),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'WORKSPACE_ACCESS_DENIED' && err.statusCode === 403
+      );
+      await assert.rejects(
+        () => wsService.stopExecution('user-b', unknownId),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'WORKSPACE_ACCESS_DENIED' && err.statusCode === 403
+      );
+
+      // 2. Ownership established synchronously via onExecutionCreated BEFORE events become observable
+      let reservedExecId = '';
+      let ownerVerifiedBeforeFirstProgress = false;
+      const execPromise = wsService.executePlan('user-a', {
+        workspaceId: 'ws_r02_owner_a',
+        planningResult: {
+          goal: { id: 'goal_r02', title: 'R02', description: 'R02', rawPrompt: 'R02', createdAt: Date.now() },
+          plan: {
+            id: 'plan_r02',
+            goalId: 'goal_r02',
+            steps: [],
+            strategy: 'sequential',
+            createdAt: Date.now(),
+          },
+          validation: { valid: true, errors: [], warnings: [] },
+        } as any,
+        approval: { confirmed: true, approvedAt: Date.now(), approvedBy: 'user-a' },
+        onExecutionCreated: (execId) => {
+          reservedExecId = execId;
+          // Owner already has access synchronously while foreign user receives identical 403 error
+          wsService.assertExecutionOwnership('user-a', execId);
+          try {
+            wsService.getExecutionEvents('user-b', execId);
+            assert.fail('Expected foreign user-b to fail closed during pre-event window');
+          } catch (foreignErr) {
+            assert.ok(isSandboxExecutionError(foreignErr) && foreignErr.code === 'WORKSPACE_ACCESS_DENIED');
+            assert.equal(foreignErr.message, unknownErrMsg); // Identical message prevents executionId enumeration
+          }
+          ownerVerifiedBeforeFirstProgress = true;
+        },
+      });
+      const summary = await execPromise;
+      assert.equal(ownerVerifiedBeforeFirstProgress, true);
+      assert.equal(summary.executionId, reservedExecId);
+
+      // Authorized owner can inspect & subscribe; foreign user still denied 403
+      const ownerEvents = wsService.getExecutionEvents('user-a', reservedExecId);
+      assert.ok(Array.isArray(ownerEvents));
+      const receivedEvents: any[] = [];
+      const unsub = wsService.subscribeExecutionEvents('user-a', reservedExecId, (ev) => receivedEvents.push(ev));
+      unsub();
+
+      // 3. HTTP routes: unknown & foreign execution/events/stop fail closed 403; AgentIntegrationService stop enforces userId
+      await withHttpServer(async (baseUrl) => {
+        const resExecUnknown = await fetch(`${baseUrl}/api/workspace/execution/exec_nonexistent`, {
+          headers: { Authorization: `Bearer ${tokenUserB}` },
+        });
+        assert.equal(resExecUnknown.status, 403);
+        const bodyUnknown: any = await resExecUnknown.json();
+        assert.equal(bodyUnknown.code, 'WORKSPACE_ACCESS_DENIED');
+
+        const resSseUnknown = await fetch(`${baseUrl}/api/workspace/events/exec_nonexistent`, {
+          headers: { Authorization: `Bearer ${tokenUserB}` },
+        });
+        assert.equal(resSseUnknown.status, 403);
+
+        const resStopUnknown = await fetch(`${baseUrl}/api/workspace/stop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserB}` },
+          body: JSON.stringify({ executionId: 'exec_nonexistent' }),
+        });
+        assert.equal(resStopUnknown.status, 403);
+
+        // Authorized SSE stream on globalWorkspaceService
+        const gWsAny = globalWorkspaceService as any;
+        gWsAny.executionOwners.set('exec_r02_http_a', 'user-a');
+        gWsAny.executionEvents.set('exec_r02_http_a', [{ type: 'execution_started', executionId: 'exec_r02_http_a', planId: 'p', timestamp: Date.now() }]);
+        try {
+          // Foreign user-b denied on HTTP GET /execution/:id and GET /events/:id
+          const crossExec = await fetch(`${baseUrl}/api/workspace/execution/exec_r02_http_a`, {
+            headers: { Authorization: `Bearer ${tokenUserB}` },
+          });
+          assert.equal(crossExec.status, 403);
+          const crossSse = await fetch(`${baseUrl}/api/workspace/events/exec_r02_http_a`, {
+            headers: { Authorization: `Bearer ${tokenUserB}` },
+          });
+          assert.equal(crossSse.status, 403);
+
+          // Owner user-a succeeds on HTTP /events/:id and terminal event closes + cleans listener cleanly
+          const ssePromise = fetch(`${baseUrl}/api/workspace/events/exec_r02_http_a`, {
+            headers: { Authorization: `Bearer ${tokenUserA}` },
+          });
+          setTimeout(() => {
+            const ev = { type: 'execution_completed', executionId: 'exec_r02_http_a', planId: 'p', timestamp: Date.now() };
+            gWsAny.executionEvents.get('exec_r02_http_a').push(ev);
+            gWsAny.eventEmitter.emit('exec_event:exec_r02_http_a', ev);
+          }, 30);
+          const sseRes = await ssePromise;
+          assert.equal(sseRes.status, 200);
+          const sseText = await sseRes.text();
+          assert.ok(sseText.includes('execution_started'));
+          assert.ok(sseText.includes('execution_completed'));
+          assert.equal(gWsAny.eventEmitter.listenerCount('exec_event:exec_r02_http_a'), 0);
+        } finally {
+          gWsAny.executionOwners.delete('exec_r02_http_a');
+          gWsAny.executionEvents.delete('exec_r02_http_a');
+        }
+
+        // Foreign stop against active AgentIntegrationService execution fails closed 403 without stopping owner execution
+        const activeRuntime = new AgentRuntime();
+        activeRuntime.createExecution('sess_r02_a', 'exec_agent_r02_a');
+        const ownerExec: any = {
+          executionId: 'exec_agent_r02_a',
+          sessionId: 'sess_r02_a',
+          workspaceId: 'ws_agent_r02_a',
+          userId: 'user-a',
+          abortController: new AbortController(),
+          cancelled: false,
+          runtime: activeRuntime,
+        };
+        AgentIntegrationService.activeExecutions.set('exec_agent_r02_a', ownerExec);
+        try {
+          const crossStopRes = await fetch(`${baseUrl}/api/workspace/stop`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserB}` },
+            body: JSON.stringify({ executionId: 'exec_agent_r02_a' }),
+          });
+          assert.equal(crossStopRes.status, 403);
+          assert.equal(ownerExec.cancelled, false);
+          assert.equal(AgentIntegrationService.activeExecutions.has('exec_agent_r02_a'), true);
+
+          // Owner can stop cleanly
+          const ownerStopRes = await fetch(`${baseUrl}/api/workspace/stop`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+            body: JSON.stringify({ executionId: 'exec_agent_r02_a' }),
+          });
+          assert.equal(ownerStopRes.status, 200);
+          assert.equal(ownerExec.cancelled, true);
+        } finally {
+          AgentIntegrationService.activeExecutions.delete('exec_agent_r02_a');
+        }
+      });
+    });
+
+    await runCase('Category J3 (R03): Scoped ActiveCommandRegistry prevents collisions, duplicate unmanaged spawns, stale finally clobbering, and enforces idempotent abort & ownership', async () => {
+      const reg = new ActiveCommandRegistry();
+      let abortACount = 0;
+      let abortBCount = 0;
+
+      // 1. Two users sharing identical sessionId run concurrently without collision
+      const cmdA = reg.register({
+        sessionId: 'shared_sess',
+        userId: 'user-a',
+        workspaceId: 'ws_a',
+        command: 'tail -f a',
+        startedAt: Date.now(),
+        supportsStdin: true,
+        sendStdin: async () => {},
+        abort: async () => {
+          abortACount++;
+        },
+      });
+      const cmdB = reg.register({
+        sessionId: 'shared_sess',
+        userId: 'user-b',
+        workspaceId: 'ws_b',
+        command: 'tail -f b',
+        startedAt: Date.now(),
+        supportsStdin: true,
+        sendStdin: async () => {},
+        abort: async () => {
+          abortBCount++;
+        },
+      });
+      assert.notEqual(cmdA, cmdB);
+      assert.equal(reg.countActive(), 2);
+
+      // Cross-user access by workspaceId or commandId rejected 403
+      await assert.rejects(
+        () => reg.sendInput('shared_sess', 'x', 'user-b', 'ws_a'),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'WORKSPACE_ACCESS_DENIED'
+      );
+      await assert.rejects(
+        () => reg.abort('shared_sess', 'user-b', 'ws_a', cmdA),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'WORKSPACE_ACCESS_DENIED'
+      );
+
+      // 2. Duplicate registration on exact same (userId, workspaceId, sessionId) fails with 409 CONFLICT without overwriting
+      assert.throws(
+        () =>
+          reg.register({
+            sessionId: 'shared_sess',
+            userId: 'user-a',
+            workspaceId: 'ws_a',
+            command: 'overwrite attempt',
+            startedAt: Date.now(),
+            supportsStdin: false,
+            abort: async () => {},
+          }),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'CONFLICT' && err.statusCode === 409
+      );
+
+      // 3. Stale finally block cannot remove newer command after replacement
+      assert.equal(await reg.abort('shared_sess', 'user-a', 'ws_a'), true);
+      assert.equal(abortACount, 1);
+      // Repeated abort is idempotent (returns false after already removed)
+      assert.equal(await reg.abort('shared_sess', 'user-a', 'ws_a'), false);
+      assert.equal(abortACount, 1);
+
+      const cmdA2 = reg.register({
+        sessionId: 'shared_sess',
+        userId: 'user-a',
+        workspaceId: 'ws_a',
+        command: 'newer-cmd',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => {},
+      });
+      assert.equal(reg.removeByCommandId(cmdA, 'user-a'), false);
+      assert.ok(reg.get('shared_sess', 'user-a', 'ws_a', cmdA2));
+
+      // Cleanup user-a and user-b safely
+      assert.equal(reg.removeByCommandId(cmdA2, 'user-a'), true);
+      assert.equal(await reg.abort('shared_sess', 'user-b', 'ws_b'), true);
+      assert.equal(abortBCount, 1);
+      assert.equal(reg.countActive(), 0);
+
+      // 4. End-to-end E2BWorkspace.runCommand duplicate rejection does NOT spawn unmanaged cloud command
+      const dupMock = createMockE2BSandbox();
+      const dupProvider = new E2BWorkspaceProvider({
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: dupMock.factory,
+      });
+      const dupWsSvc = new WorkspaceService(dupProvider);
+      dupMock.setNextCommandHang(1000);
+      const firstCmd = dupWsSvc.runCommand('user-a', 'ws_r03_dup', 'sleep 10', {
+        sessionId: 'dup-sess',
+        timeoutMs: 300,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const commandsCountBeforeDup = dupMock.executedCommands.length;
+      await assert.rejects(
+        () =>
+          dupWsSvc.runCommand('user-a', 'ws_r03_dup', 'echo second', {
+            sessionId: 'dup-sess',
+            timeoutMs: 300,
+          }),
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'CONFLICT' && err.statusCode === 409
+      );
+      // Duplicate rejected BEFORE spawning sandbox.commands.run
+      assert.equal(dupMock.executedCommands.length, commandsCountBeforeDup);
+      await firstCmd.catch(() => {});
+      assert.equal(activeCommandRegistry.countActive(), 0);
+    });
+
+    await runCase('Category J4 (R04): Timeouts and cancellations distinguish confirmed vs unconfirmed vs unknown termination state honestly', async () => {
+      // 1. runCommand timeout with handle.kill() returning true -> confirmed
+      const confirmedMock = createMockE2BSandbox();
+      const confirmedWs = new E2BWorkspace('ws_r04_confirmed', {
+        ownerUserId: 'user-a',
+        apiKey: 'e2b_valid_synthetic_credential_12345',
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: confirmedMock.factory,
+      });
+      confirmedMock.setNextCommandHang(500);
+      await assert.rejects(
+        () => confirmedWs.runCommand('sleep 5', { timeoutMs: 100 }),
+        (err: unknown) =>
+          isSandboxExecutionError(err) &&
+          err.code === 'EXECUTION_TIMEOUT' &&
+          err.details?.terminationState === 'confirmed' &&
+          err.details?.terminationConfirmed === true
+      );
+
+      // 2. runCommand timeout with failing/false handle.kill() -> unconfirmed (never falsely claims killed)
+      const unconfirmedWs = new E2BWorkspace('ws_r04_unconfirmed', {
+        ownerUserId: 'user-a',
+        apiKey: 'e2b_valid_synthetic_credential_12345',
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: async (opts) => {
+          const base = await createMockE2BSandbox().factory(opts);
+          base.commands.run = async () => ({
+            pid: 999,
+            kill: async () => false,
+            wait: () => new Promise(() => {}),
+          });
+          return base;
+        },
+      });
+      await assert.rejects(
+        () => unconfirmedWs.runCommand('sleep 5', { timeoutMs: 100 }),
+        (err: unknown) =>
+          isSandboxExecutionError(err) &&
+          err.code === 'EXECUTION_TIMEOUT' &&
+          err.details?.terminationState === 'unconfirmed' &&
+          err.details?.terminationConfirmed === false
+      );
+
+      // 3. runCommand startup hang + late handle resolution triggers kill() on late handle
+      let lateHandleKilled = false;
+      const startupHangWs = new E2BWorkspace('ws_r04_startup_hang', {
+        ownerUserId: 'user-a',
+        apiKey: 'e2b_valid_synthetic_credential_12345',
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: async (opts) => {
+          const base = await createMockE2BSandbox().factory(opts);
+          base.commands.run = async () => {
+            await new Promise((r) => setTimeout(r, 180));
+            return {
+              pid: 888,
+              kill: async () => {
+                lateHandleKilled = true;
+                return true;
+              },
+              wait: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+            };
+          };
+          return base;
+        },
+      });
+      await assert.rejects(
+        () => startupHangWs.runCommand('slow-start', { timeoutMs: 100 }),
+        (err: unknown) =>
+          isSandboxExecutionError(err) &&
+          err.code === 'EXECUTION_TIMEOUT' &&
+          err.details?.terminationState === 'unknown'
+      );
+      await new Promise((r) => setTimeout(r, 140));
+      assert.equal(lateHandleKilled, true);
+
+      // 4. executeCode timeout & AbortSignal report unknown terminationState honestly (no false claim of kill)
+      const hangCodeWs = new E2BWorkspace('ws_r04_runcode', {
+        ownerUserId: 'user-a',
+        apiKey: 'e2b_valid_synthetic_credential_12345',
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        sandboxFactory: async (opts) => {
+          const base = await createMockE2BSandbox().factory(opts);
+          base.runCode = async () => await new Promise(() => {});
+          return base;
+        },
+      });
+
+      await assert.rejects(
+        () => hangCodeWs.executeCode('while True: pass', 'python', { timeoutMs: 100 }),
+        (err: unknown) =>
+          isSandboxExecutionError(err) &&
+          err.code === 'EXECUTION_TIMEOUT' &&
+          err.statusCode === 504 &&
+          err.details?.terminationState === 'unknown' &&
+          err.details?.terminationConfirmed === false &&
+          err.details?.providerCancellationSupported === false
+      );
+
+      const codeAbort = new AbortController();
+      setTimeout(() => codeAbort.abort(), 20);
+      await assert.rejects(
+        () =>
+          hangCodeWs.executeCode('while True: pass', 'python', {
+            timeoutMs: 2000,
+            signal: codeAbort.signal,
+          }),
+        (err: unknown) =>
+          isSandboxExecutionError(err) &&
+          err.code === 'EXECUTION_CANCELLED' &&
+          err.statusCode === 499 &&
+          err.details?.terminationState === 'unknown' &&
+          err.details?.terminationConfirmed === false
+      );
     });
   } finally {
     restoreEnv();
