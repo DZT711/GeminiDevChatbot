@@ -82,6 +82,57 @@ export function formatAgentError(err: unknown): FormattedAgentError {
     };
   }
 
+  // 0c. Cloud Sandbox & Workspace Security / Availability Failures
+  if (
+    errCodeStr === 'EXECUTION_DISABLED' ||
+    errCodeStr === 'SANDBOX_UNAVAILABLE' ||
+    errCodeStr === 'SANDBOX_CONFIGURATION_INVALID' ||
+    errCodeStr === 'SANDBOX_PROVIDER_UNSUPPORTED' ||
+    errCodeStr === 'SANDBOX_CREATION_FAILED' ||
+    errCodeStr === 'SANDBOX_EXPIRED' ||
+    errCodeStr === 'SANDBOX_CAPABILITY_UNSUPPORTED' ||
+    errCodeStr === 'WORKSPACE_INVALID' ||
+    errCodeStr === 'WORKSPACE_ACCESS_DENIED' ||
+    errCodeStr === 'WORKSPACE_PATH_INVALID' ||
+    errCodeStr === 'EXECUTION_TIMEOUT' ||
+    errCodeStr === 'EXECUTION_CANCELLED' ||
+    errCodeStr === 'RESOURCE_LIMIT_EXCEEDED' ||
+    (err instanceof Error && err.name === 'WorkspacePathError')
+  ) {
+    const code = errCodeStr || 'WORKSPACE_PATH_INVALID';
+    const statusCode =
+      typeof (errObj as { statusCode?: unknown })?.statusCode === 'number'
+        ? ((errObj as { statusCode: number }).statusCode)
+        : code === 'WORKSPACE_ACCESS_DENIED'
+          ? 403
+          : code === 'EXECUTION_TIMEOUT'
+            ? 504
+            : code === 'EXECUTION_DISABLED' || code.startsWith('SANDBOX_') && code !== 'SANDBOX_PROVIDER_UNSUPPORTED' && code !== 'SANDBOX_CAPABILITY_UNSUPPORTED'
+              ? 503
+              : 400;
+    const isDenied = code === 'WORKSPACE_ACCESS_DENIED';
+    const isDisabled = code === 'EXECUTION_DISABLED' || code === 'SANDBOX_CONFIGURATION_INVALID';
+    return {
+      code,
+      statusCode,
+      title: isDisabled
+        ? 'Cloud Sandbox Disabled or Unconfigured'
+        : isDenied
+          ? 'Workspace Access Denied'
+          : code === 'WORKSPACE_PATH_INVALID' || code === 'WORKSPACE_INVALID'
+            ? 'Invalid Workspace Path or Identifier'
+            : 'Cloud Sandbox Execution Unavailable',
+      message: rawMessage || 'Cloud sandbox execution could not proceed.',
+      suggestion: isDisabled
+        ? 'Enable cloud sandbox execution with USE_EXECUTION_TOOLS=true and configure a valid server-side E2B_API_KEY.'
+        : isDenied
+          ? 'Verify your authenticated session and workspace ownership.'
+          : 'Check sandbox availability, workspace identifier, and path constraints.',
+      isRetryable: code === 'SANDBOX_UNAVAILABLE' || code === 'SANDBOX_EXPIRED' || code === 'EXECUTION_TIMEOUT',
+      raw: rawStr
+    };
+  }
+
   // 1. Situation: 503 / High Demand / Service Unavailable
   if (
     rawCode === 503 ||

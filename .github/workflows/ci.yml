@@ -62,6 +62,15 @@ jobs:
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
         run: npm run test:security
 
+      - name: Run sandbox execution isolation suite (SEC-02)
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
+          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:sandbox-security
+
       - name: Clean and run production build with synthetic sentinel
         env:
           NODE_ENV: production
@@ -96,7 +105,7 @@ jobs:
             echo "- Commit: \`$CI_COMMIT_SHA\`"
             echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
             echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
-            echo "- Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`"
-            echo "- Database / RLS & Sandbox E2B Tests: \`BLOCKED / NOT EXECUTED\` (no live PostgreSQL/E2B service in P01-A-01 CI; scheduled for P01-B)"
+            echo "- Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`"
+            echo "- Database / RLS & Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live PostgreSQL/E2B service in CI; mocked E2B isolation covered by SEC-02)"
           } >> "$GITHUB_STEP_SUMMARY"
 

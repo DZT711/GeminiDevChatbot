@@ -103,44 +103,30 @@ export interface CommandExecutionResult {
 }
 
 export const workspaceService = {
+  async getCapabilities(): Promise<{
+    provider: string;
+    enabled: boolean;
+    healthy: boolean;
+    status: string;
+    capabilities?: Record<string, unknown>;
+    errorCode?: string;
+    errorMessage?: string;
+  }> {
+    return apiClient.get('/api/workspace/capabilities');
+  },
+
   async getActiveWorkspace(workspaceId?: string): Promise<{ workspace: WorkspaceSummary; workspaces: WorkspaceSummary[] }> {
     const url = workspaceId ? `/api/workspace?workspaceId=${encodeURIComponent(workspaceId)}` : '/api/workspace';
-    try {
-      const res = await apiClient.get<any>(url);
-      const active = res?.workspace || (res?.id ? res : null);
-      const fallback: WorkspaceSummary = {
-        id: workspaceId || 'ws_user_default',
-        name: 'Default Workspace',
-        provider: 'sandbox',
-        status: 'READY',
-        workingDirectory: '/workspace',
-        createdAt: Date.now(),
-        lastActivityAt: Date.now(),
-        filesCount: 0
-      };
-      const finalWorkspace = active || fallback;
-      const workspaces = Array.isArray(res?.workspaces) ? res.workspaces : [finalWorkspace];
-      return {
-        workspace: finalWorkspace,
-        workspaces
-      };
-    } catch (err) {
-      console.warn('[workspaceService] getActiveWorkspace fallback used:', err);
-      const fallback: WorkspaceSummary = {
-        id: workspaceId || 'ws_user_default',
-        name: 'Default Workspace',
-        provider: 'sandbox',
-        status: 'READY',
-        workingDirectory: '/workspace',
-        createdAt: Date.now(),
-        lastActivityAt: Date.now(),
-        filesCount: 0
-      };
-      return {
-        workspace: fallback,
-        workspaces: [fallback]
-      };
+    const res = await apiClient.get<any>(url);
+    const active = res?.workspace || (res?.id ? res : null);
+    if (!active || !active.id) {
+      throw new Error('Server did not return an active cloud workspace.');
     }
+    const workspaces = Array.isArray(res?.workspaces) ? res.workspaces : [active];
+    return {
+      workspace: active,
+      workspaces
+    };
   },
 
   async createOrSelectWorkspace(workspaceId?: string, name?: string): Promise<{ success: boolean; workspace: WorkspaceSummary }> {
@@ -375,30 +361,59 @@ export const workspaceService = {
     onEvent: (event: PlanExecutionProgressEvent) => void,
     onError?: (error: Error) => void
   ): () => void {
-    const token = storageService.getSessionToken();
+    const controller = new AbortController();
     const url = `/api/workspace/events/${encodeURIComponent(executionId)}`;
-    
-    const eventSource = new EventSource(url);
+    let isDisposed = false;
 
-    eventSource.onmessage = (e) => {
+    (async () => {
       try {
-        const data = JSON.parse(e.data) as PlanExecutionProgressEvent;
-        onEvent(data);
-      } catch (err: any) {
-        console.error('Failed to parse SSE event', err);
-      }
-    };
+        const response = await apiClient.stream(url, undefined, {
+          method: 'GET',
+          signal: controller.signal
+        });
+        if (!response.body) {
+          throw new Error('Readable stream not supported or empty body');
+        }
 
-    eventSource.onerror = (e) => {
-      console.warn('SSE stream error or closed', e);
-      if (onError) {
-        onError(new Error('SSE stream disconnected'));
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!isDisposed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const blocks = buffer.split('\n\n');
+          buffer = blocks.pop() || '';
+
+          for (const block of blocks) {
+            if (!block.trim()) continue;
+            const lines = block.split('\n');
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                const rawData = line.substring(6).trim();
+                if (!rawData) continue;
+                try {
+                  const parsed = JSON.parse(rawData) as PlanExecutionProgressEvent;
+                  onEvent(parsed);
+                } catch {
+                  // ignore malformed frame
+                }
+              }
+            }
+          }
+        }
+      } catch (err: any) {
+        if (isDisposed || err?.name === 'AbortError') return;
+        console.warn('Execution SSE stream error or closed', err);
+        onError?.(err instanceof Error ? err : new Error('SSE stream disconnected'));
       }
-      eventSource.close();
-    };
+    })();
 
     return () => {
-      eventSource.close();
+      isDisposed = true;
+      controller.abort();
     };
   },
 

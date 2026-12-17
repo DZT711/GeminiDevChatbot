@@ -1,24 +1,27 @@
 import { EventEmitter } from 'events';
 import {
-  Workspace,
-  WorkspaceProvider,
-  WorkspaceFile,
-  WorkspaceDirectoryListing,
-  WorkspaceRef,
-  CommandResult,
-  RunCommandOptions,
-  WorkspacePathError
+  type CommandResult,
+  type RunCommandOptions,
+  SandboxExecutionError,
+  type SandboxCodeExecutionOptions,
+  type SandboxProvider,
+  type Workspace,
+  type WorkspaceDirectoryListing,
+  WorkspacePathError,
+  type WorkspaceProvider,
 } from '../../../agent/workspace/index.js';
+import { DEFAULT_SANDBOX_ROOT, resolveSandboxConfig } from '../../config/sandboxConfig.js';
+import { di } from '../../di.js';
 import { activeCommandRegistry } from '../../workspace/activeCommandRegistry.js';
 import { E2BWorkspaceProvider } from '../../workspace/E2BWorkspaceProvider.js';
-import {
-  PlanExecutionService,
-  PlanExecutionOptions,
-  PlanExecutionSummary,
-  PlanExecutionProgressEvent
-} from '../agentIntegration/planning/PlanExecutionService.js';
+import { assertValidWorkspaceId } from '../../workspace/workspacePolicy.js';
 import { ExecutionIntegrationService } from '../agentIntegration/execution/ExecutionIntegrationService.js';
-import { di } from '../../di.js';
+import {
+  PlanExecutionOptions,
+  PlanExecutionProgressEvent,
+  PlanExecutionService,
+  PlanExecutionSummary,
+} from '../agentIntegration/planning/PlanExecutionService.js';
 
 export type WorkspaceStatus = 'CREATING' | 'READY' | 'RUNNING' | 'STOPPED' | 'ERROR';
 export type MutationActor = 'USER' | 'AGENT';
@@ -69,8 +72,11 @@ export class WorkspaceService {
   private workspaceProvider: WorkspaceProvider;
   private planExecutionService?: PlanExecutionService;
   private userActiveWorkspaces: Map<string, string> = new Map(); // userId -> workspaceId
+  private workspaceOwners: Map<string, string> = new Map(); // workspaceId -> owner userId
   private workspaceStatuses: Map<string, WorkspaceStatus> = new Map(); // workspaceId -> status
   private workspaceActiveExecution: Map<string, string> = new Map(); // workspaceId -> executionId
+  private executionOwners: Map<string, string> = new Map(); // executionId -> userId
+  private executionWorkspaces: Map<string, string> = new Map(); // executionId -> workspaceId
   private provenanceLogs: Map<string, FileProvenanceRecord[]> = new Map(); // workspaceId -> records
   private executionSummaries: Map<string, PlanExecutionSummary> = new Map(); // executionId -> summary
   private executionEvents: Map<string, PlanExecutionProgressEvent[]> = new Map(); // executionId -> events
@@ -89,6 +95,48 @@ export class WorkspaceService {
       this.planExecutionService = new PlanExecutionService(this.workspaceProvider);
     }
     return this.planExecutionService;
+  }
+
+  private assertAuthenticatedUser(userId: string): string {
+    if (!userId || typeof userId !== 'string' || userId === 'default_user') {
+      throw new SandboxExecutionError(
+        'WORKSPACE_ACCESS_DENIED',
+        'Authenticated user identity is required to access workspace resources.',
+        { statusCode: 403 }
+      );
+    }
+    return userId;
+  }
+
+  private buildDefaultWorkspaceId(userId: string): string {
+    const sanitized = userId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const candidate = `ws_user_${sanitized}`.slice(0, 64);
+    return assertValidWorkspaceId(candidate);
+  }
+
+  public assertWorkspaceOwnership(userId: string, workspaceId: string): void {
+    const authedUser = this.assertAuthenticatedUser(userId);
+    const validWsId = assertValidWorkspaceId(workspaceId);
+    const owner = this.workspaceOwners.get(validWsId);
+    if (owner && owner !== authedUser) {
+      throw new SandboxExecutionError(
+        'WORKSPACE_ACCESS_DENIED',
+        'Access denied: workspace belongs to another user.',
+        { statusCode: 403 }
+      );
+    }
+  }
+
+  private assertExecutionOwnership(userId: string, executionId: string): void {
+    const authedUser = this.assertAuthenticatedUser(userId);
+    const owner = this.executionOwners.get(executionId);
+    if (owner && owner !== authedUser) {
+      throw new SandboxExecutionError(
+        'WORKSPACE_ACCESS_DENIED',
+        'Access denied: execution belongs to another user.',
+        { statusCode: 403 }
+      );
+    }
   }
 
   private detectLanguage(filePath: string): string {
@@ -131,22 +179,31 @@ export class WorkspaceService {
   }
 
   /**
-   * Resolves or initializes default workspace for user
+   * Resolves or initializes default workspace for authenticated user (fail-closed if sandbox unavailable).
    */
   public async resolveUserWorkspace(userId: string, workspaceId?: string): Promise<Workspace> {
-    const targetId = workspaceId || this.userActiveWorkspaces.get(userId) || `ws_user_${userId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-    
+    const authedUser = this.assertAuthenticatedUser(userId);
+    const targetId = workspaceId
+      ? assertValidWorkspaceId(workspaceId)
+      : this.userActiveWorkspaces.get(authedUser) || this.buildDefaultWorkspaceId(authedUser);
+
+    this.assertWorkspaceOwnership(authedUser, targetId);
+
+    const provider = this.workspaceProvider as SandboxProvider;
+    const workspace = await provider.getOrCreateWorkspace(targetId, {
+      id: targetId,
+      name: `Workspace ${targetId}`,
+      workingDirectory: DEFAULT_SANDBOX_ROOT,
+      ownerUserId: authedUser,
+    });
+
+    if (!this.workspaceOwners.has(targetId)) {
+      this.workspaceOwners.set(targetId, authedUser);
+    }
     if (!this.workspaceStatuses.has(targetId)) {
       this.workspaceStatuses.set(targetId, 'READY');
     }
-
-    const workspace = await this.workspaceProvider.getOrCreateWorkspace(targetId, {
-      id: targetId,
-      name: `Workspace ${targetId}`,
-      workingDirectory: '/workspace'
-    });
-
-    this.userActiveWorkspaces.set(userId, targetId);
+    this.userActiveWorkspaces.set(authedUser, targetId);
     return workspace;
   }
 
@@ -156,24 +213,19 @@ export class WorkspaceService {
     const status = this.workspaceStatuses.get(workspace.getId()) || 'READY';
     const activeExecutionId = this.workspaceActiveExecution.get(workspace.getId());
 
-    let filesCount = 0;
-    try {
-      const listing = await workspace.listDir('');
-      filesCount = listing.total || listing.entries.length;
-    } catch {
-      filesCount = 0;
-    }
+    const listing = await workspace.listDir('.');
+    const filesCount = listing.total || listing.entries.length;
 
     return {
       id: ref.id,
       name: ref.name || `Workspace-${ref.id}`,
-      provider: (ref.metadata?.provider as string) || 'sandbox',
+      provider: (ref.metadata?.provider as string) || 'e2b',
       status,
       workingDirectory: workspace.getWorkingDirectory(),
       activeExecutionId,
       createdAt: ref.createdAt || Date.now(),
       lastActivityAt: Date.now(),
-      filesCount
+      filesCount,
     };
   }
 
@@ -182,23 +234,48 @@ export class WorkspaceService {
     return [activeWs];
   }
 
-  public async listFiles(userId: string, workspaceId?: string, dirPath?: string): Promise<WorkspaceDirectoryListing> {
+  public async getSandboxCapabilities(): Promise<Record<string, unknown>> {
+    const provider = this.workspaceProvider as Partial<SandboxProvider>;
+    const health = typeof provider.healthCheck === 'function'
+      ? await provider.healthCheck()
+      : {
+          healthy: resolveSandboxConfig().enabled,
+          enabled: resolveSandboxConfig().enabled,
+          provider: resolveSandboxConfig().provider,
+          code: resolveSandboxConfig().errorCode,
+          message: resolveSandboxConfig().reason || 'Sandbox capability state resolved.',
+          checkedAt: Date.now(),
+        };
+    const capabilities = typeof provider.getCapabilities === 'function' ? provider.getCapabilities() : null;
+    return { health, capabilities };
+  }
+
+  public async listFiles(
+    userId: string,
+    workspaceId?: string,
+    dirPath?: string
+  ): Promise<WorkspaceDirectoryListing> {
     const workspace = await this.resolveUserWorkspace(userId, workspaceId);
     return workspace.listDir(dirPath);
   }
 
-  public async readFile(userId: string, workspaceId?: string, filePath?: string): Promise<FileWithMeta> {
+  public async readFile(
+    userId: string,
+    workspaceId?: string,
+    filePath?: string
+  ): Promise<FileWithMeta> {
     if (!filePath) {
       throw new WorkspacePathError('File path is required to read file', '');
     }
     const workspace = await this.resolveUserWorkspace(userId, workspaceId);
     const file = await workspace.readFile(filePath);
     const wsId = workspace.getId();
-    
-    const logs = this.provenanceLogs.get(wsId) || [];
-    const fileLogs = logs.filter(l => l.path === file.path || l.path.endsWith(file.path) || file.path.endsWith(l.path));
-    const lastRecord = fileLogs[fileLogs.length - 1];
 
+    const logs = this.provenanceLogs.get(wsId) || [];
+    const fileLogs = logs.filter(
+      (l) => l.path === file.path || l.path.endsWith(file.path) || file.path.endsWith(l.path)
+    );
+    const lastRecord = fileLogs[fileLogs.length - 1];
     const fileName = file.path.split('/').pop() || file.path;
 
     return {
@@ -211,7 +288,7 @@ export class WorkspaceService {
       lastActor: lastRecord ? lastRecord.actor : 'USER',
       lastTaskId: lastRecord?.taskId,
       lastExecutionId: lastRecord?.executionId,
-      history: fileLogs
+      history: fileLogs,
     };
   }
 
@@ -235,14 +312,19 @@ export class WorkspaceService {
       const existing = await workspace.readFile(filePath);
       previousContent = existing.content;
       isCreate = false;
-    } catch {
+    } catch (err) {
+      if (err instanceof WorkspacePathError) {
+        throw err;
+      }
+      if (err instanceof SandboxExecutionError && err.statusCode !== 404) {
+        throw err;
+      }
       isCreate = true;
     }
 
     await workspace.writeFile(filePath, content);
     const savedFile = await workspace.readFile(filePath);
 
-    // Record Provenance
     const record: FileProvenanceRecord = {
       id: `prov_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       workspaceId: wsId,
@@ -253,7 +335,7 @@ export class WorkspaceService {
       executionId: meta.executionId,
       timestamp: Date.now(),
       previousContent,
-      newContent: content
+      newContent: content,
     };
 
     if (!this.provenanceLogs.has(wsId)) {
@@ -273,7 +355,7 @@ export class WorkspaceService {
       lastActor: actor,
       lastTaskId: meta.taskId,
       lastExecutionId: meta.executionId,
-      history: (this.provenanceLogs.get(wsId) || []).filter(l => l.path === savedFile.path)
+      history: (this.provenanceLogs.get(wsId) || []).filter((l) => l.path === savedFile.path),
     };
   }
 
@@ -293,8 +375,9 @@ export class WorkspaceService {
     try {
       const existing = await workspace.readFile(filePath);
       previousContent = existing.content;
-    } catch {
-      // ignore
+    } catch (err) {
+      if (err instanceof WorkspacePathError) throw err;
+      if (err instanceof SandboxExecutionError && err.statusCode !== 404) throw err;
     }
 
     await workspace.deleteFile(filePath);
@@ -306,7 +389,7 @@ export class WorkspaceService {
       action: 'delete',
       actor,
       timestamp: Date.now(),
-      previousContent
+      previousContent,
     };
 
     if (!this.provenanceLogs.has(wsId)) {
@@ -333,9 +416,7 @@ export class WorkspaceService {
     const existing = await workspace.readFile(oldPath);
     const content = existing.content;
 
-    // Write new file
     await workspace.writeFile(newPath, content);
-    // Delete old file
     await workspace.deleteFile(oldPath);
 
     const savedFile = await workspace.readFile(newPath);
@@ -348,7 +429,7 @@ export class WorkspaceService {
       actor,
       timestamp: Date.now(),
       previousContent: `[Renamed from ${oldPath}]`,
-      newContent: content
+      newContent: content,
     };
 
     if (!this.provenanceLogs.has(wsId)) {
@@ -366,7 +447,7 @@ export class WorkspaceService {
       language: this.detectLanguage(savedFile.path),
       modifiedAt: savedFile.modifiedAt || Date.now(),
       lastActor: actor,
-      history: (this.provenanceLogs.get(wsId) || []).filter((l) => l.path === savedFile.path)
+      history: (this.provenanceLogs.get(wsId) || []).filter((l) => l.path === savedFile.path),
     };
   }
 
@@ -393,7 +474,7 @@ export class WorkspaceService {
       action: 'create',
       actor,
       timestamp: Date.now(),
-      newContent: '[Directory Created]'
+      newContent: '[Directory Created]',
     };
 
     if (!this.provenanceLogs.has(wsId)) {
@@ -427,7 +508,7 @@ export class WorkspaceService {
       action: 'delete',
       actor,
       timestamp: Date.now(),
-      previousContent: '[Directory Deleted]'
+      previousContent: '[Directory Deleted]',
     };
 
     if (!this.provenanceLogs.has(wsId)) {
@@ -445,41 +526,89 @@ export class WorkspaceService {
     options: RunCommandOptions = {}
   ): Promise<CommandResult> {
     if (!command || command.trim() === '') {
-      throw new Error('Command cannot be empty');
+      throw new SandboxExecutionError('EXECUTION_FAILED', 'Command cannot be empty.', { statusCode: 400 });
     }
     const workspace = await this.resolveUserWorkspace(userId, workspaceId);
-    return workspace.runCommand(command, options);
+    return workspace.runCommand(command, {
+      ...options,
+      userId,
+    } as RunCommandOptions & { userId: string });
   }
 
-  public sendInputToCommand(sessionId: string, input: string): boolean {
-    return activeCommandRegistry.sendInput(sessionId, input);
+  public async executeCode(
+    userId: string,
+    workspaceId: string | undefined,
+    code: string,
+    language: string,
+    options?: SandboxCodeExecutionOptions
+  ): Promise<CommandResult> {
+    if (!code || typeof code !== 'string') {
+      throw new SandboxExecutionError('EXECUTION_FAILED', 'Code payload must be non-empty.', {
+        statusCode: 400,
+      });
+    }
+    const workspace = await this.resolveUserWorkspace(userId, workspaceId);
+    if (typeof workspace.executeCode !== 'function') {
+      throw new SandboxExecutionError(
+        'SANDBOX_CAPABILITY_UNSUPPORTED',
+        'Active workspace does not support structured code execution.',
+        { statusCode: 400 }
+      );
+    }
+    return (
+      workspace as Workspace & {
+        executeCode: (c: string, l: string, o?: SandboxCodeExecutionOptions) => Promise<CommandResult>;
+      }
+    ).executeCode(code, language, {
+      ...options,
+      userId,
+    });
   }
 
-  public abortCommand(sessionId: string): boolean {
-    return activeCommandRegistry.abort(sessionId);
+  public async sendInputToCommand(
+    userId: string,
+    sessionId: string,
+    input: string
+  ): Promise<boolean> {
+    const authedUser = this.assertAuthenticatedUser(userId);
+    return activeCommandRegistry.sendInput(sessionId, input, authedUser);
+  }
+
+  public async abortCommand(userId: string, sessionId: string): Promise<boolean> {
+    const authedUser = this.assertAuthenticatedUser(userId);
+    return activeCommandRegistry.abort(sessionId, authedUser);
   }
 
   public async executePlan(
     userId: string,
     options: PlanExecutionOptions
   ): Promise<PlanExecutionSummary> {
+    const authedUser = this.assertAuthenticatedUser(userId);
     const planWsId = (options.planningResult as any)?.workspaceId || (options.planningResult as any)?.goal?.workspaceId;
     if (planWsId && options.workspaceId && planWsId !== options.workspaceId) {
-      throw new Error(`Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${options.workspaceId}`);
+      throw new SandboxExecutionError(
+        'WORKSPACE_INVALID',
+        `Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${options.workspaceId}`,
+        { statusCode: 400 }
+      );
     }
 
-    const workspace = await this.resolveUserWorkspace(userId, options.workspaceId);
+    const workspace = await this.resolveUserWorkspace(authedUser, options.workspaceId);
     const wsId = workspace.getId();
 
     if (planWsId && planWsId !== wsId) {
-      throw new Error(`Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${wsId}`);
+      throw new SandboxExecutionError(
+        'WORKSPACE_INVALID',
+        `Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${wsId}`,
+        { statusCode: 400 }
+      );
     }
 
     const goalId = options.planningResult?.goal?.id;
     const planId = (options.planningResult?.repairedPlan || options.planningResult?.plan)?.id;
     if (options.sessionId && planId) {
       try {
-        await di.agentSessionService.associateGoalAndPlan(options.sessionId, goalId, planId, userId);
+        await di.agentSessionService.associateGoalAndPlan(options.sessionId, goalId, planId, authedUser);
       } catch {
         // Non-blocking
       }
@@ -488,7 +617,9 @@ export class WorkspaceService {
     if (this.workspaceActiveExecution.has(wsId)) {
       const activeExecId = this.workspaceActiveExecution.get(wsId);
       if (activeExecId && this.getPlanExecutionService().isExecutionActive(activeExecId)) {
-        throw new Error(`Workspace ${wsId} is already running active execution ${activeExecId}. Concurrent executions on the same workspace are rejected.`);
+        throw new Error(
+          `Workspace ${wsId} is already running active execution ${activeExecId}. Concurrent executions on the same workspace are rejected.`
+        );
       }
     }
 
@@ -496,7 +627,9 @@ export class WorkspaceService {
 
     const handleProgress = (event: PlanExecutionProgressEvent) => {
       this.workspaceActiveExecution.set(wsId, event.executionId);
-      
+      this.executionOwners.set(event.executionId, authedUser);
+      this.executionWorkspaces.set(event.executionId, wsId);
+
       if (!this.executionEvents.has(event.executionId)) {
         this.executionEvents.set(event.executionId, []);
       }
@@ -525,7 +658,7 @@ export class WorkspaceService {
         actor: 'AGENT',
         taskId: change.taskId,
         executionId: change.executionId,
-        timestamp: change.timestamp
+        timestamp: change.timestamp,
       };
 
       if (!this.provenanceLogs.has(wsId)) {
@@ -542,18 +675,19 @@ export class WorkspaceService {
     try {
       const summary = await this.getPlanExecutionService().executePlan({
         ...options,
-        userId,
+        userId: authedUser,
         workspaceId: wsId,
         workspaceProvider: this.workspaceProvider,
         onProgress: handleProgress,
-        onFileChanged: handleFileChanged
+        onFileChanged: handleFileChanged,
       });
 
+      this.executionOwners.set(summary.executionId, authedUser);
+      this.executionWorkspaces.set(summary.executionId, wsId);
       this.executionSummaries.set(summary.executionId, summary);
       this.workspaceStatuses.set(wsId, summary.success ? 'READY' : 'STOPPED');
       this.workspaceActiveExecution.delete(wsId);
 
-      // Passive observation boundary: dispatch plan lifecycle observation to canonical learning integration
       if (summary.observation) {
         try {
           const execIntegration = new ExecutionIntegrationService();
@@ -571,8 +705,10 @@ export class WorkspaceService {
     }
   }
 
-  public stopExecution(userId: string, executionId: string): boolean {
+  public async stopExecution(userId: string, executionId: string): Promise<boolean> {
+    this.assertExecutionOwnership(userId, executionId);
     const stopped = this.getPlanExecutionService().stopExecution(executionId);
+    await activeCommandRegistry.abortByExecutionOrWorkspace(userId, { executionId });
     if (stopped) {
       for (const [wsId, activeExecId] of this.workspaceActiveExecution.entries()) {
         if (activeExecId === executionId) {
@@ -584,18 +720,22 @@ export class WorkspaceService {
     return stopped;
   }
 
-  public getExecutionSummary(executionId: string): PlanExecutionSummary | undefined {
+  public getExecutionSummary(userId: string, executionId: string): PlanExecutionSummary | undefined {
+    this.assertExecutionOwnership(userId, executionId);
     return this.executionSummaries.get(executionId);
   }
 
-  public getExecutionEvents(executionId: string): PlanExecutionProgressEvent[] {
+  public getExecutionEvents(userId: string, executionId: string): PlanExecutionProgressEvent[] {
+    this.assertExecutionOwnership(userId, executionId);
     return this.executionEvents.get(executionId) || [];
   }
 
   public subscribeExecutionEvents(
+    userId: string,
     executionId: string,
     handler: (event: PlanExecutionProgressEvent) => void
   ): () => void {
+    this.assertExecutionOwnership(userId, executionId);
     const eventName = `exec_event:${executionId}`;
     this.eventEmitter.on(eventName, handler);
     return () => {
@@ -614,7 +754,7 @@ export class WorkspaceService {
     path?: string;
     details?: string;
   }): void {
-    const wsId = entry.workspaceId;
+    const wsId = assertValidWorkspaceId(entry.workspaceId);
     const record: FileProvenanceRecord = {
       id: `cs_audit_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       workspaceId: wsId,
@@ -626,7 +766,7 @@ export class WorkspaceService {
       changeSetId: entry.changeSetId,
       sessionId: entry.sessionId,
       changeSetAction: entry.action,
-      result: entry.result
+      result: entry.result,
     };
 
     if (!this.provenanceLogs.has(wsId)) {
@@ -636,14 +776,21 @@ export class WorkspaceService {
     this.eventEmitter.emit(`file_changed:${wsId}`, record);
   }
 
-  public getFileAuditLog(workspaceId: string, filePath?: string): FileProvenanceRecord[] {
-    const logs = this.provenanceLogs.get(workspaceId) || [];
+  public getFileAuditLog(
+    userId: string,
+    workspaceId: string,
+    filePath?: string
+  ): FileProvenanceRecord[] {
+    this.assertWorkspaceOwnership(userId, workspaceId);
+    const validWsId = assertValidWorkspaceId(workspaceId);
+    const logs = this.provenanceLogs.get(validWsId) || [];
     if (!filePath) {
       return logs;
     }
-    return logs.filter(l => l.path === filePath || l.path.endsWith(filePath) || filePath.endsWith(l.path));
+    return logs.filter(
+      (l) => l.path === filePath || l.path.endsWith(filePath) || filePath.endsWith(l.path)
+    );
   }
 }
 
-// Global Singleton Instance
 export const globalWorkspaceService = new WorkspaceService();

@@ -1,35 +1,139 @@
 import express from 'express';
-import { isAuthConfigError, verifyControllerJwt } from './utils.js';
-import { globalWorkspaceService, FileProvenanceRecord } from '../services/workspace/WorkspaceService.js';
-import { GoalPlanningResult } from '../services/agentIntegration/planning/GoalPlanningTypes.js';
-import { PlanExecutionApproval } from '../services/agentIntegration/planning/PlanExecutionService.js';
-import { formatAgentError } from '../utils/agentErrorFormatter.js';
-import { AgentIntegrationService } from '../services/agentIntegration/AgentIntegrationService.js';
+import { isSandboxExecutionError } from '../../agent/workspace/SandboxContract.js';
+import { WorkspacePathError } from '../../agent/workspace/WorkspaceTypes.js';
+import { resolveSandboxConfig } from '../config/sandboxConfig.js';
 import { di } from '../di.js';
+import { AgentIntegrationService } from '../services/agentIntegration/AgentIntegrationService.js';
+import { PlanExecutionApproval } from '../services/agentIntegration/planning/PlanExecutionService.js';
+import { GoalPlanningResult } from '../services/agentIntegration/planning/GoalPlanningTypes.js';
+import { globalWorkspaceService } from '../services/workspace/WorkspaceService.js';
+import { formatAgentError } from '../utils/agentErrorFormatter.js';
+import { assertValidWorkspaceId, redactSandboxSecrets } from '../workspace/workspacePolicy.js';
+import { isAuthConfigError, verifyControllerJwt } from './utils.js';
 
 export const router = express.Router();
 
-// Helper to extract or fallback user ID
-async function resolveUserId(req: express.Request): Promise<string> {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.split(' ')[1];
-    try {
-      const { payload } = await verifyControllerJwt(token);
-      if (payload && payload.id) {
-        return payload.id as string;
-      }
-    } catch (err) {
-      if (isAuthConfigError(err)) throw err;
-      // Invalid/expired token - fallback to guest/header
-    }
+class WorkspaceHttpAuthError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    public readonly code: string,
+    message: string
+  ) {
+    super(message);
+    this.name = 'WorkspaceHttpAuthError';
   }
-  const customHeader = req.headers['x-workspace-user-id'];
-  if (typeof customHeader === 'string' && customHeader.trim()) {
-    return customHeader.trim();
-  }
-  return 'default_user';
 }
+
+/**
+ * Strictly requires a valid Bearer JWT.
+ * Rejects spoofable x-workspace-user-id headers, query-string tokens, and default_user fallbacks.
+ */
+async function requireAuthenticatedUserId(req: express.Request): Promise<string> {
+  if (typeof req.query?.token === 'string' && req.query.token.trim() !== '') {
+    throw new WorkspaceHttpAuthError(
+      401,
+      'UNAUTHENTICATED',
+      'Query string authentication tokens are not accepted; use an Authorization Bearer token.'
+    );
+  }
+
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    throw new WorkspaceHttpAuthError(401, 'UNAUTHENTICATED', 'Authentication Bearer token is required.');
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    throw new WorkspaceHttpAuthError(401, 'UNAUTHENTICATED', 'Authentication Bearer token is empty.');
+  }
+
+  try {
+    const { payload } = await verifyControllerJwt(token);
+    if (!payload || typeof payload.id !== 'string' || !payload.id.trim() || payload.id === 'default_user') {
+      throw new WorkspaceHttpAuthError(401, 'UNAUTHENTICATED', 'Invalid authentication token payload.');
+    }
+    return payload.id;
+  } catch (err) {
+    if (err instanceof WorkspaceHttpAuthError) {
+      throw err;
+    }
+    if (isAuthConfigError(err)) {
+      throw err;
+    }
+    throw new WorkspaceHttpAuthError(401, 'UNAUTHENTICATED', 'Invalid or expired authentication token.');
+  }
+}
+
+function sendWorkspaceError(
+  res: express.Response,
+  err: unknown,
+  fallbackMessage = 'Workspace operation failed'
+): void {
+  if (isAuthConfigError(err)) {
+    res.status(503).json({
+      code: 'AUTH_CONFIG_UNAVAILABLE',
+      error: 'Authentication configuration is missing or insecure.',
+    });
+    return;
+  }
+
+  if (err instanceof WorkspaceHttpAuthError) {
+    res.status(err.statusCode).json({
+      code: err.code,
+      error: err.message,
+    });
+    return;
+  }
+
+  if (isSandboxExecutionError(err)) {
+    res.status(err.statusCode).json({
+      code: err.code,
+      category: err.category,
+      error: redactSandboxSecrets(err.message),
+      retryable: err.retryable,
+    });
+    return;
+  }
+
+  if (err instanceof WorkspacePathError || (err as { name?: string })?.name === 'WorkspacePathError') {
+    res.status(400).json({
+      code: 'WORKSPACE_PATH_INVALID',
+      category: 'WORKSPACE',
+      error: redactSandboxSecrets(err instanceof Error ? err.message : fallbackMessage),
+    });
+    return;
+  }
+
+  const msg = redactSandboxSecrets(err instanceof Error ? err.message : fallbackMessage);
+  if (msg.toLowerCase().includes('conflict')) {
+    res.status(409).json({ code: 'CONFLICT', error: msg });
+    return;
+  }
+  if (msg.toLowerCase().includes('mismatch') || msg.toLowerCase().includes('access denied')) {
+    res.status(403).json({ code: 'WORKSPACE_ACCESS_DENIED', error: msg });
+    return;
+  }
+  if (msg.toLowerCase().includes('not found')) {
+    res.status(404).json({ code: 'NOT_FOUND', error: msg });
+    return;
+  }
+
+  res.status(500).json({ code: 'INTERNAL_ERROR', error: msg || fallbackMessage });
+}
+
+/**
+ * GET /api/workspace/capabilities
+ * Returns truthful sandbox capability & health status for the authenticated user
+ */
+router.get('/workspace/capabilities', async (req, res) => {
+  try {
+    await requireAuthenticatedUserId(req);
+    const info = await globalWorkspaceService.getSandboxCapabilities();
+    res.json(info);
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to inspect sandbox capabilities');
+  }
+});
 
 /**
  * GET /api/workspace
@@ -37,18 +141,17 @@ async function resolveUserId(req: express.Request): Promise<string> {
  */
 router.get('/workspace', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const workspaceId = req.query.workspaceId as string | undefined;
     const summary = await globalWorkspaceService.getActiveWorkspaceSummary(userId, workspaceId);
     const userWorkspaces = await globalWorkspaceService.listUserWorkspaces(userId);
 
     res.json({
       workspace: summary,
-      workspaces: userWorkspaces
+      workspaces: userWorkspaces,
     });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error fetching workspace:', err);
-    res.status(500).json({ error: err.message || 'Failed to fetch workspace' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to fetch workspace');
   }
 });
 
@@ -58,19 +161,20 @@ router.get('/workspace', async (req, res) => {
  */
 router.post('/workspace', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { workspaceId, name } = req.body;
-    const targetWsId = workspaceId || `ws_${Date.now()}`;
+    const userId = await requireAuthenticatedUserId(req);
+    const { workspaceId } = req.body || {};
+    const targetWsId = workspaceId
+      ? assertValidWorkspaceId(workspaceId)
+      : `ws_${Date.now()}`;
     const workspace = await globalWorkspaceService.resolveUserWorkspace(userId, targetWsId);
     const summary = await globalWorkspaceService.getActiveWorkspaceSummary(userId, workspace.getId());
 
     res.json({
       success: true,
-      workspace: summary
+      workspace: summary,
     });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error setting workspace:', err);
-    res.status(500).json({ error: err.message || 'Failed to set workspace' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to set workspace');
   }
 });
 
@@ -80,20 +184,18 @@ router.post('/workspace', async (req, res) => {
  */
 router.get('/workspace/files', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const workspaceId = req.query.workspaceId as string | undefined;
-    const dirPath = (req.query.path as string) || '';
+    const dirPath = (req.query.path as string) || '.';
 
     const listing = await globalWorkspaceService.listFiles(userId, workspaceId, dirPath);
     res.json({
       path: listing.path,
       total: listing.total,
-      entries: listing.entries
+      entries: listing.entries,
     });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error listing files:', err);
-    const status = err.name === 'WorkspacePathError' ? 400 : 500;
-    res.status(status).json({ error: err.message || 'Failed to list files' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to list files');
   }
 });
 
@@ -103,39 +205,18 @@ router.get('/workspace/files', async (req, res) => {
  */
 router.get('/workspace/file', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const workspaceId = req.query.workspaceId as string | undefined;
     const filePath = req.query.path as string;
 
     if (!filePath) {
-      return res.status(400).json({ error: 'File path is required' });
-    }
-
-    if (filePath.includes('__pycache__') || filePath.endsWith('.pyc')) {
-      return res.json({
-        file: {
-          path: filePath,
-          name: filePath.split('/').pop() || filePath,
-          content: '',
-          size: 0,
-          language: 'plaintext',
-          modifiedAt: Date.now(),
-          lastActor: 'USER',
-          history: []
-        }
-      });
+      return res.status(400).json({ code: 'WORKSPACE_PATH_INVALID', error: 'File path is required' });
     }
 
     const file = await globalWorkspaceService.readFile(userId, workspaceId, filePath);
     res.json({ file });
-  } catch (err: any) {
-    if (err.message?.includes('not found') || err.message?.includes('Directory')) {
-      console.info(`[WorkspaceController] File not found or is directory: ${req.query.path}`);
-      return res.status(404).json({ error: err.message || 'File not found' });
-    }
-    console.error('[WorkspaceController] Error reading file:', err);
-    const status = err.name === 'WorkspacePathError' ? 400 : 500;
-    res.status(status).json({ error: err.message || 'Failed to read file' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to read file');
   }
 });
 
@@ -145,14 +226,14 @@ router.get('/workspace/file', async (req, res) => {
  */
 router.put('/workspace/file', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { path: filePath, content, workspaceId, actor = 'USER' } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { path: filePath, content, workspaceId, actor = 'USER' } = req.body || {};
 
     if (!filePath) {
-      return res.status(400).json({ error: 'Path is required' });
+      return res.status(400).json({ code: 'WORKSPACE_PATH_INVALID', error: 'Path is required' });
     }
     if (content === undefined || content === null) {
-      return res.status(400).json({ error: 'Content is required' });
+      return res.status(400).json({ code: 'BAD_REQUEST', error: 'Content is required' });
     }
 
     const savedFile = await globalWorkspaceService.writeFile(
@@ -160,17 +241,15 @@ router.put('/workspace/file', async (req, res) => {
       workspaceId,
       filePath,
       String(content),
-      actor as 'USER' | 'AGENT'
+      actor === 'AGENT' ? 'AGENT' : 'USER'
     );
 
     res.json({
       success: true,
-      file: savedFile
+      file: savedFile,
     });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error writing file:', err);
-    const status = err.name === 'WorkspacePathError' ? 400 : 500;
-    res.status(status).json({ error: err.message || 'Failed to write file' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to write file');
   }
 });
 
@@ -180,20 +259,18 @@ router.put('/workspace/file', async (req, res) => {
  */
 router.delete('/workspace/file', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const filePath = (req.query.path as string) || req.body?.path;
     const workspaceId = (req.query.workspaceId as string) || req.body?.workspaceId;
 
     if (!filePath) {
-      return res.status(400).json({ error: 'Path is required' });
+      return res.status(400).json({ code: 'WORKSPACE_PATH_INVALID', error: 'Path is required' });
     }
 
     const result = await globalWorkspaceService.deleteFile(userId, workspaceId, filePath, 'USER');
     res.json(result);
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error deleting file:', err);
-    const status = err.name === 'WorkspacePathError' ? 400 : 500;
-    res.status(status).json({ error: err.message || 'Failed to delete file' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to delete file');
   }
 });
 
@@ -203,19 +280,17 @@ router.delete('/workspace/file', async (req, res) => {
  */
 router.post('/workspace/file/rename', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { oldPath, newPath, workspaceId } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { oldPath, newPath, workspaceId } = req.body || {};
 
     if (!oldPath || !newPath) {
-      return res.status(400).json({ error: 'oldPath and newPath are required' });
+      return res.status(400).json({ code: 'WORKSPACE_PATH_INVALID', error: 'oldPath and newPath are required' });
     }
 
     const renamed = await globalWorkspaceService.renameFile(userId, workspaceId, oldPath, newPath, 'USER');
     res.json({ success: true, file: renamed });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error renaming file:', err);
-    const status = err.name === 'WorkspacePathError' ? 400 : 500;
-    res.status(status).json({ error: err.message || 'Failed to rename file' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to rename file');
   }
 });
 
@@ -225,19 +300,17 @@ router.post('/workspace/file/rename', async (req, res) => {
  */
 router.post('/workspace/directory', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { path: dirPath, workspaceId } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { path: dirPath, workspaceId } = req.body || {};
 
     if (!dirPath) {
-      return res.status(400).json({ error: 'Directory path is required' });
+      return res.status(400).json({ code: 'WORKSPACE_PATH_INVALID', error: 'Directory path is required' });
     }
 
     const result = await globalWorkspaceService.createDirectory(userId, workspaceId, dirPath, 'USER');
     res.json(result);
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error creating directory:', err);
-    const status = err.name === 'WorkspacePathError' ? 400 : 500;
-    res.status(status).json({ error: err.message || 'Failed to create directory' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to create directory');
   }
 });
 
@@ -247,42 +320,39 @@ router.post('/workspace/directory', async (req, res) => {
  */
 router.delete('/workspace/directory', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const dirPath = (req.query.path as string) || req.body?.path;
     const workspaceId = (req.query.workspaceId as string) || req.body?.workspaceId;
 
     if (!dirPath) {
-      return res.status(400).json({ error: 'Directory path is required' });
+      return res.status(400).json({ code: 'WORKSPACE_PATH_INVALID', error: 'Directory path is required' });
     }
 
     const result = await globalWorkspaceService.deleteDirectory(userId, workspaceId, dirPath, 'USER');
     res.json(result);
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error deleting directory:', err);
-    const status = err.name === 'WorkspacePathError' ? 400 : 500;
-    res.status(status).json({ error: err.message || 'Failed to delete directory' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to delete directory');
   }
 });
 
 /**
  * POST /api/workspace/command
- * Run command inside workspace sandbox
+ * Run command inside cloud sandbox workspace
  */
 router.post('/workspace/command', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { command, cwd, timeoutMs, workspaceId, input, sessionId } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { command, cwd, timeoutMs, workspaceId, input, sessionId } = req.body || {};
 
     if (!command || typeof command !== 'string') {
-      return res.status(400).json({ error: 'Command string is required' });
+      return res.status(400).json({ code: 'BAD_REQUEST', error: 'Command string is required' });
     }
 
     const effectiveSessionId = sessionId || `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
-    // Abort if client aborts the HTTP request
     req.on('close', () => {
       if (!res.writableEnded) {
-        globalWorkspaceService.abortCommand(effectiveSessionId);
+        globalWorkspaceService.abortCommand(userId, effectiveSessionId).catch(() => {});
       }
     });
 
@@ -291,34 +361,42 @@ router.post('/workspace/command', async (req, res) => {
       cwd,
       timeoutMs: timeoutMs || (sessionId ? 180000 : 30000),
       input,
-      sessionId: effectiveSessionId
+      sessionId: effectiveSessionId,
     });
 
     res.json({
       ...result,
-      durationMs: Date.now() - startTime
+      durationMs: Date.now() - startTime,
     });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error executing command:', err);
-    res.status(500).json({
-      exitCode: 1,
-      stdout: '',
-      stderr: err.message || 'Command execution defect',
-      durationMs: 0,
-      error: err.message
-    });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Command execution failed');
   }
 });
 
 /**
  * POST /api/workspace/command/stream
- * Stream command output in real-time using SSE and keep stdin open for interactive inputs
+ * Stream command output in real-time using SSE inside cloud sandbox
  */
 router.post('/workspace/command/stream', async (req, res) => {
-  const { command, cwd, timeoutMs, workspaceId, input, sessionId } = req.body;
+  let userId: string;
+  try {
+    userId = await requireAuthenticatedUserId(req);
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Authentication required');
+    return;
+  }
 
+  const { command, cwd, timeoutMs, workspaceId, input, sessionId } = req.body || {};
   if (!command || typeof command !== 'string') {
-    return res.status(400).json({ error: 'Command string is required' });
+    return res.status(400).json({ code: 'BAD_REQUEST', error: 'Command string is required' });
+  }
+
+  const cfg = resolveSandboxConfig();
+  if (!cfg.enabled) {
+    return res.status(cfg.errorCode === 'SANDBOX_PROVIDER_UNSUPPORTED' ? 400 : 503).json({
+      code: cfg.errorCode || 'EXECUTION_DISABLED',
+      error: cfg.reason || 'Sandbox execution is disabled or misconfigured.',
+    });
   }
 
   const effectiveSessionId = sessionId || `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -332,16 +410,14 @@ router.post('/workspace/command/stream', async (req, res) => {
 
   req.on('close', () => {
     if (!isCompleted) {
-      globalWorkspaceService.abortCommand(effectiveSessionId);
+      globalWorkspaceService.abortCommand(userId, effectiveSessionId).catch(() => {});
     }
   });
 
   try {
-    const userId = await resolveUserId(req);
-
     const result = await globalWorkspaceService.runCommand(userId, workspaceId, command, {
       cwd,
-      timeoutMs: timeoutMs || 180000,
+      timeoutMs: timeoutMs || 120000,
       input,
       sessionId: effectiveSessionId,
       onStdout: (chunk: string) => {
@@ -353,7 +429,7 @@ router.post('/workspace/command/stream', async (req, res) => {
         if (!res.writableEnded) {
           res.write(`event: stderr\ndata: ${JSON.stringify({ chunk })}\n\n`);
         }
-      }
+      },
     });
 
     isCompleted = true;
@@ -363,13 +439,19 @@ router.post('/workspace/command/stream', async (req, res) => {
     }
   } catch (err: any) {
     isCompleted = true;
+    const code = isSandboxExecutionError(err) ? err.code : 'EXECUTION_FAILED';
+    const safeMsg = redactSandboxSecrets(err?.message || 'Command failed');
     if (!res.writableEnded) {
-      res.write(`event: exit\ndata: ${JSON.stringify({
-        exitCode: 1,
-        stdout: '',
-        stderr: err?.message || 'Command failed',
-        durationMs: 0
-      })}\n\n`);
+      res.write(
+        `event: exit\ndata: ${JSON.stringify({
+          exitCode: 1,
+          code,
+          stdout: '',
+          stderr: safeMsg,
+          error: safeMsg,
+          durationMs: 0,
+        })}\n\n`
+      );
       res.end();
     }
   }
@@ -377,39 +459,46 @@ router.post('/workspace/command/stream', async (req, res) => {
 
 /**
  * POST /api/workspace/command/input
- * Feed user standard input into an actively running command in the sandbox
  */
 router.post('/workspace/command/input', async (req, res) => {
-  const { sessionId, input } = req.body;
-  if (!sessionId || typeof sessionId !== 'string') {
-    return res.status(400).json({ error: 'sessionId is required' });
-  }
+  try {
+    const userId = await requireAuthenticatedUserId(req);
+    const { sessionId, input } = req.body || {};
+    if (!sessionId || typeof sessionId !== 'string') {
+      return res.status(400).json({ code: 'BAD_REQUEST', error: 'sessionId is required' });
+    }
 
-  const success = globalWorkspaceService.sendInputToCommand(sessionId, String(input ?? ''));
-  res.json({ success });
+    const success = await globalWorkspaceService.sendInputToCommand(userId, sessionId, String(input ?? ''));
+    res.json({ success });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to forward stdin to command');
+  }
 });
 
 /**
  * POST /api/workspace/command/abort
- * Send SIGINT / abort an actively running command (e.g. user pressed Ctrl+C)
  */
 router.post('/workspace/command/abort', async (req, res) => {
-  const { sessionId } = req.body;
-  if (!sessionId || typeof sessionId !== 'string') {
-    return res.status(400).json({ error: 'sessionId is required' });
-  }
+  try {
+    const userId = await requireAuthenticatedUserId(req);
+    const { sessionId } = req.body || {};
+    if (!sessionId || typeof sessionId !== 'string') {
+      return res.status(400).json({ code: 'BAD_REQUEST', error: 'sessionId is required' });
+    }
 
-  const success = globalWorkspaceService.abortCommand(sessionId);
-  res.json({ success });
+    const success = await globalWorkspaceService.abortCommand(userId, sessionId);
+    res.json({ success });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to abort command');
+  }
 });
 
 /**
  * POST /api/workspace/execute
- * Execute approved Plan through PlanExecutionService
  */
 router.post('/workspace/execute', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const { planningResult, approval, workspaceId, apiKey, model, sessionId } = req.body as {
       planningResult: GoalPlanningResult;
       approval: PlanExecutionApproval;
@@ -420,12 +509,13 @@ router.post('/workspace/execute', async (req, res) => {
     };
 
     if (!planningResult || !planningResult.plan) {
-      return res.status(400).json({ error: 'Valid planningResult with plan is required.' });
+      return res.status(400).json({ code: 'BAD_REQUEST', error: 'Valid planningResult with plan is required.' });
     }
 
     if (!approval || !approval.confirmed) {
       return res.status(400).json({
-        error: 'Execution rejected: Explicit user confirmation and approval is required.'
+        code: 'APPROVAL_REQUIRED',
+        error: 'Execution rejected: Explicit user confirmation and approval is required.',
       });
     }
 
@@ -435,7 +525,7 @@ router.post('/workspace/execute', async (req, res) => {
       workspaceId,
       apiKey,
       model,
-      sessionId
+      sessionId,
     });
 
     const diagnosis = !summary.success && summary.error ? formatAgentError(summary.error) : undefined;
@@ -443,41 +533,45 @@ router.post('/workspace/execute', async (req, res) => {
     res.json({
       success: summary.success,
       summary,
-      diagnosis
+      diagnosis,
     });
   } catch (err: unknown) {
+    if (err instanceof WorkspaceHttpAuthError || isAuthConfigError(err)) {
+      sendWorkspaceError(res, err);
+      return;
+    }
     const diag = formatAgentError(err);
     console.error('[WorkspaceController] Error executing plan:', diag);
     res.status(diag.statusCode || 500).json({
+      code: diag.code,
       error: `${diag.title}: ${diag.message}`,
-      diagnosis: diag
+      diagnosis: diag,
     });
   }
 });
 
 /**
  * POST /api/workspace/stop
- * Stop / abort active execution
  */
 router.post('/workspace/stop', async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { executionId, sessionId, workspaceId } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { executionId, sessionId, workspaceId } = req.body || {};
 
     if (!executionId && !sessionId && !workspaceId) {
-      return res.status(400).json({ error: 'executionId, sessionId, or workspaceId is required' });
+      return res.status(400).json({ code: 'BAD_REQUEST', error: 'executionId, sessionId, or workspaceId is required' });
+    }
+    if (workspaceId) {
+      globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
     }
 
-    // 1. Authoritatively stop on running AgentRuntime / Interactive Coding Loop
     const runtimeStopped = AgentIntegrationService.stopExecution({ executionId, sessionId, workspaceId });
 
-    // 2. Stop plan execution if running in globalWorkspaceService
     let wsStopped = false;
     if (executionId) {
-      wsStopped = globalWorkspaceService.stopExecution(userId, executionId);
+      wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
     }
 
-    // 3. Update session status to PAUSED and emit terminal event if sessionId or workspaceId given
     if (sessionId) {
       await di.agentSessionService.cancelSession(sessionId, userId, 'Execution stopped by user');
     } else if (workspaceId) {
@@ -494,175 +588,176 @@ router.post('/workspace/stop', async (req, res) => {
       executionId,
       sessionId,
       workspaceId,
-      message: stopped ? 'Execution aborted' : 'Stop signal processed'
+      message: stopped ? 'Execution aborted' : 'Stop signal processed',
     });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error stopping execution:', err);
-    res.status(500).json({ error: err.message || 'Failed to stop execution' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to stop execution');
   }
 });
 
 /**
  * GET /api/workspace/execution/:id
- * Get execution summary and event logs
  */
 router.get('/workspace/execution/:id', async (req, res) => {
   try {
+    const userId = await requireAuthenticatedUserId(req);
     const executionId = req.params.id;
-    const summary = globalWorkspaceService.getExecutionSummary(executionId);
-    const events = globalWorkspaceService.getExecutionEvents(executionId);
+    const summary = globalWorkspaceService.getExecutionSummary(userId, executionId);
+    const events = globalWorkspaceService.getExecutionEvents(userId, executionId);
 
     res.json({
       executionId,
       summary: summary || null,
-      events
+      events,
     });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error getting execution:', err);
-    res.status(500).json({ error: err.message || 'Failed to retrieve execution' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to retrieve execution');
   }
 });
 
 /**
  * GET /api/workspace/events/:id
- * Server-Sent Events stream for execution progress
  */
-router.get('/workspace/events/:id', (req, res) => {
-  const executionId = req.params.id;
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  // Send historical events first
-  const pastEvents = globalWorkspaceService.getExecutionEvents(executionId);
-  for (const event of pastEvents) {
-    res.write(`data: ${JSON.stringify(event)}\n\n`);
+router.get('/workspace/events/:id', async (req, res) => {
+  let userId: string;
+  try {
+    userId = await requireAuthenticatedUserId(req);
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Authentication required');
+    return;
   }
 
-  // Subscribe to new real-time events
-  const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(executionId, (event) => {
-    res.write(`data: ${JSON.stringify(event)}\n\n`);
-    if (
-      event.type === 'execution_completed' ||
-      event.type === 'execution_failed' ||
-      event.type === 'execution_aborted'
-    ) {
-      setTimeout(() => {
-        res.end();
-      }, 500);
-    }
-  });
+  const executionId = req.params.id;
+  try {
+    const pastEvents = globalWorkspaceService.getExecutionEvents(userId, executionId);
+    const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(userId, executionId, (event) => {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+      if (
+        event.type === 'execution_completed' ||
+        event.type === 'execution_failed' ||
+        event.type === 'execution_aborted'
+      ) {
+        setTimeout(() => {
+          res.end();
+        }, 500);
+      }
+    });
 
-  req.on('close', () => {
-    unsubscribe();
-  });
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    for (const event of pastEvents) {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    }
+
+    req.on('close', () => {
+      unsubscribe();
+    });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to subscribe to execution events');
+  }
 });
 
 /**
  * GET /api/workspace/audit
- * Get file mutation provenance logs
  */
 router.get('/workspace/audit', async (req, res) => {
   try {
-    const workspaceId = (req.query.workspaceId as string) || 'default';
+    const userId = await requireAuthenticatedUserId(req);
+    const workspaceId = req.query.workspaceId as string | undefined;
+    if (!workspaceId) {
+      return res.status(400).json({ code: 'WORKSPACE_INVALID', error: 'workspaceId query parameter is required' });
+    }
     const filePath = req.query.path as string | undefined;
-    const logs = globalWorkspaceService.getFileAuditLog(workspaceId, filePath);
+    const logs = globalWorkspaceService.getFileAuditLog(userId, workspaceId, filePath);
 
     res.json({ logs });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error getting audit logs:', err);
-    res.status(500).json({ error: err.message || 'Failed to retrieve audit log' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to retrieve audit log');
   }
 });
 
 /**
  * GET /api/workspace/changesets
- * List change sets filtered by sessionId or workspaceId
  */
 router.get('/workspace/changesets', async (req, res) => {
   try {
+    const userId = await requireAuthenticatedUserId(req);
     const sessionId = req.query.sessionId as string | undefined;
     const workspaceId = req.query.workspaceId as string | undefined;
 
     let changeSets: any[] = [];
     if (sessionId) {
-      changeSets = di.changeSetService.getChangeSetsBySession(sessionId);
+      changeSets = di.changeSetService.getChangeSetsBySession(sessionId, userId);
     } else if (workspaceId) {
-      changeSets = di.changeSetService.getChangeSetsByWorkspace(workspaceId);
+      globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
+      changeSets = di.changeSetService.getChangeSetsByWorkspace(workspaceId, userId);
     }
     res.json({ changeSets });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error getting changesets:', err);
-    res.status(500).json({ error: err.message || 'Failed to retrieve changesets' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to retrieve changesets');
   }
 });
 
 /**
  * GET /api/workspace/changeset/:id
- * Retrieve a specific change set
  */
 router.get('/workspace/changeset/:id', async (req, res) => {
   try {
+    const userId = await requireAuthenticatedUserId(req);
     const changeSetId = req.params.id;
-    const changeSet = di.changeSetService.getChangeSet(changeSetId);
+    const changeSet = di.changeSetService.getChangeSet(changeSetId, userId);
     if (!changeSet) {
-      return res.status(404).json({ error: 'ChangeSet not found' });
+      return res.status(404).json({ code: 'NOT_FOUND', error: 'ChangeSet not found' });
     }
     res.json({ changeSet });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error getting changeset:', err);
-    res.status(500).json({ error: err.message || 'Failed to retrieve changeset' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to retrieve changeset');
   }
 });
 
 /**
  * POST /api/workspace/changeset/:id/apply
- * Apply a proposed change set authoritatively
  */
 router.post('/workspace/changeset/:id/apply', async (req, res) => {
   try {
     const changeSetId = req.params.id;
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const { sessionId, workspaceId } = req.body || {};
 
     const applied = await di.changeSetService.applyChangeSet(changeSetId, {
       userId,
       sessionId,
       workspaceId,
-      workspaceService: globalWorkspaceService
+      workspaceService: globalWorkspaceService,
     });
 
     res.json({ success: true, changeSet: applied });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error applying changeset:', err);
-    const statusCode = err.message?.includes('Conflict') ? 409 : err.message?.includes('mismatch') ? 403 : 400;
-    res.status(statusCode).json({ error: err.message || 'Failed to apply changeset' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to apply changeset');
   }
 });
 
 /**
  * POST /api/workspace/changeset/:id/reject
- * Reject a proposed change set and restore baseline state
  */
 router.post('/workspace/changeset/:id/reject', async (req, res) => {
   try {
     const changeSetId = req.params.id;
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const { sessionId, workspaceId } = req.body || {};
 
     const rejected = await di.changeSetService.rejectChangeSet(changeSetId, {
       userId,
       sessionId,
       workspaceId,
-      workspaceService: globalWorkspaceService
+      workspaceService: globalWorkspaceService,
     });
 
     res.json({ success: true, changeSet: rejected });
-  } catch (err: any) {
-    console.error('[WorkspaceController] Error rejecting changeset:', err);
-    const statusCode = err.message?.includes('mismatch') ? 403 : 400;
-    res.status(statusCode).json({ error: err.message || 'Failed to reject changeset' });
+  } catch (err) {
+    sendWorkspaceError(res, err, 'Failed to reject changeset');
   }
 });

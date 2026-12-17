@@ -74,21 +74,30 @@ export const CodePreview: React.FC<CodePreviewProps> = ({ code, language, isLate
 
   const runBackendCode = async () => {
     setIsExecuting(true);
-    setExecutionOutput(">> Booting E2B VM...\n>> Running code securely...");
+    setExecutionOutput(">> Requesting isolated cloud sandbox...\n>> Submitting code execution...");
     try {
       const response = await fetch('/api/execute', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${storageService.getItem('session') || ''}`
+          'Authorization': `Bearer ${storageService.getSessionToken() || ''}`
         },
         body: JSON.stringify({ code, language: normalizedLang })
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Failed to execute');
-      setExecutionOutput(data.output);
+      const text = await response.text();
+      let data: any = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { error: text };
+      }
+      if (!response.ok) {
+        const prefix = typeof data.code === 'string' && data.code ? `[${data.code}] ` : '';
+        throw new Error(`${prefix}${data.error || response.statusText || 'Failed to execute'}`);
+      }
+      setExecutionOutput(data.output ?? '');
     } catch (e: any) {
-      setExecutionOutput(`Execution Error: ${e.message}`);
+      setExecutionOutput(`Sandbox Execution Unavailable / Error: ${e?.message || 'Execution failed'}`);
     } finally {
       setIsExecuting(false);
     }

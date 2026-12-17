@@ -89,8 +89,8 @@ export class ExecutionIntegrationService {
         await this.registry.register(adapter.createRunCommandTool(workspaceId));
     }
 
-    public async registerWorkspaceTools(workspaceDirOrId?: string): Promise<void> {
-        const adapter = new ToolExecutionAdapter({}, () => {});
+    public async registerWorkspaceTools(workspaceDirOrId?: string, userId?: string): Promise<void> {
+        const adapter = new ToolExecutionAdapter(userId ? { id: userId } : {}, () => {});
         await this.registry.register(adapter.createViewFileTool(workspaceDirOrId));
         const readFileTool = adapter.createViewFileTool(workspaceDirOrId);
         (readFileTool.getDescriptor().metadata as any).name = 'read_file';
@@ -119,7 +119,7 @@ export class ExecutionIntegrationService {
     public async executeTool(
         name: string,
         args: any,
-        options?: { executionId?: string; taskId?: string; workspaceId?: string; sessionId?: string }
+        options?: { executionId?: string; taskId?: string; workspaceId?: string; sessionId?: string; userId?: string }
     ): Promise<any> {
         const execId = options?.executionId || `exec_${Date.now()}`;
         const taskId = options?.taskId || `task_${Date.now()}`;
@@ -138,6 +138,9 @@ export class ExecutionIntegrationService {
         }
         if (options?.sessionId) {
             context.sessionId = options.sessionId;
+        }
+        if (options?.userId) {
+            (context as any).userId = options.userId;
         }
         
         const result = await this.pipeline.execute(name, args, context);

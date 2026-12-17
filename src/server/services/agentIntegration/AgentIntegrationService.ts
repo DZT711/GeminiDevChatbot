@@ -896,7 +896,8 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                 const result = await execIntegration.executeTool(fc.name, fc.args, {
                                     executionId,
                                     workspaceId: request.workspaceId,
-                                    sessionId: request.sessionId
+                                    sessionId: request.sessionId,
+                                    userId: request.userId
                                 });
                                 appendSystemLog('AGENT_TOOL_SUCCESS', `Tool '${fc.name}' completed execution`);
                                 sendEvent('system_event', {

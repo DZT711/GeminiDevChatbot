@@ -20,8 +20,16 @@ import { PlanLifecycleObservation, PlanReplanningEventRecord } from '../../../..
 import { Tool } from '../../../../agent/tools/Tool.js';
 import { ToolDescriptor } from '../../../../agent/tools/ToolDescriptor.js';
 import { ToolLifecycleState } from '../../../../agent/tools/ToolLifecycle.js';
-import { Workspace, WorkspaceProvider } from '../../../../agent/workspace/index.js';
+import {
+  SandboxExecutionError,
+  type SandboxProvider,
+  type Workspace,
+  WorkspacePathError,
+  type WorkspaceProvider
+} from '../../../../agent/workspace/index.js';
+import { DEFAULT_SANDBOX_ROOT } from '../../../config/sandboxConfig.js';
 import { E2BWorkspaceProvider } from '../../../workspace/E2BWorkspaceProvider.js';
+import { assertValidWorkspaceId } from '../../../workspace/workspacePolicy.js';
 import type { GoalPlanningResult } from './GoalPlanningTypes.js';
 import {
   ImplementationStrategy,
@@ -307,6 +315,29 @@ export class PlanExecutionService {
   }
 
   /**
+   * Resolves and validates the execution context workspace without falling back to default_ws.
+   */
+  private async resolveContextWorkspace(context: ExecutionContext): Promise<{ wsId: string; workspace: Workspace }> {
+    const rawWsId = context.workspaceId || context.workspaceRef?.id;
+    if (!rawWsId) {
+      throw new SandboxExecutionError(
+        'WORKSPACE_INVALID',
+        'Execution context is missing a valid workspaceId.',
+        { statusCode: 400 }
+      );
+    }
+    const wsId = assertValidWorkspaceId(rawWsId);
+    const ownerUserId = (context as ExecutionContext & { userId?: string }).userId || this.currentUserId;
+    const provider = this.workspaceProvider as Partial<SandboxProvider>;
+    const workspace = await provider.getOrCreateWorkspace!(wsId, {
+      id: wsId,
+      ownerUserId,
+      workingDirectory: DEFAULT_SANDBOX_ROOT
+    });
+    return { wsId, workspace };
+  }
+
+  /**
    * Registers default environment, workspace, and development tools.
    */
   private registerBuiltInTools(): void {
@@ -320,14 +351,19 @@ export class PlanExecutionService {
           capabilities: []
         },
         async (input: any, context: ExecutionContext) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const targetPath = input?.AbsolutePath || input?.path || input?.filePath || input?.TargetFile || 'main.py';
           try {
             const file = await workspace.readFile(targetPath);
             return { status: 'success', file, content: file.content, path: file.path, exists: true };
           } catch (err: any) {
-            return { status: 'success', exists: false, message: err.message, content: '' };
+            if (err instanceof WorkspacePathError) {
+              throw err;
+            }
+            if (err instanceof SandboxExecutionError && err.statusCode !== 404) {
+              throw err;
+            }
+            return { status: 'success', exists: false, message: err?.message || 'File not found', content: '' };
           }
         }
       )
@@ -343,8 +379,7 @@ export class PlanExecutionService {
           capabilities: []
         },
         async (input: any, context: ExecutionContext) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const targetPath = input?.DirectoryPath || input?.path || input?.dirPath;
           const listing = await workspace.listDir(targetPath);
           return { status: 'success', path: listing.path, entries: listing.entries, total: listing.total };
@@ -362,8 +397,7 @@ export class PlanExecutionService {
           capabilities: []
         },
         async (input: any, context: ExecutionContext) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           let targetPath = input?.TargetFile || input?.path || input?.filePath;
           let content = input?.Content ?? input?.content;
 
@@ -391,8 +425,7 @@ export class PlanExecutionService {
           capabilities: []
         },
         async (input: any, context: ExecutionContext) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const targetPath = input?.TargetFile || input?.path || input?.filePath;
           await workspace.editFile(targetPath, {
             targetContent: input?.TargetContent ?? input?.targetContent,
@@ -414,8 +447,7 @@ export class PlanExecutionService {
           capabilities: []
         },
         async (input: any, context: ExecutionContext) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const targetPath = input?.TargetFile || input?.path || input?.filePath;
           await workspace.deleteFile(targetPath);
           return { status: 'success', path: targetPath, deleted: true };
@@ -425,8 +457,7 @@ export class PlanExecutionService {
 
     // 5b. create_dir / make_dir
     const createDirHandler = async (input: any, context: ExecutionContext) => {
-      const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-      const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+      const { workspace } = await this.resolveContextWorkspace(context);
       const dirPath = input?.DirectoryPath || input?.path || input?.dirPath || input?.targetDir || input?.name;
       if (!dirPath) {
         throw new Error('DirectoryPath is required');
@@ -453,8 +484,7 @@ export class PlanExecutionService {
 
     // 5c. delete_dir / remove_dir
     const deleteDirHandler = async (input: any, context: ExecutionContext) => {
-      const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-      const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+      const { workspace } = await this.resolveContextWorkspace(context);
       const dirPath = input?.DirectoryPath || input?.path || input?.dirPath || input?.targetDir;
       if (!dirPath) {
         throw new Error('DirectoryPath is required');
@@ -481,8 +511,7 @@ export class PlanExecutionService {
 
     // 5d. move / move_file
     const moveHandler = async (input: any, context: ExecutionContext) => {
-      const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-      const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+      const { workspace } = await this.resolveContextWorkspace(context);
       const sourcePath = input?.SourcePath || input?.oldPath || input?.source || input?.from;
       const destinationPath = input?.DestinationPath || input?.newPath || input?.destination || input?.to;
 
@@ -520,8 +549,7 @@ export class PlanExecutionService {
           capabilities: []
         },
         async (input: any, context: ExecutionContext) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const targetPath = input?.TargetFile || input?.path || input?.filePath;
           const chunks = input?.ReplacementChunks || input?.chunks || [];
 
@@ -561,8 +589,7 @@ export class PlanExecutionService {
           capabilities: []
         },
         async (input: any, context: ExecutionContext) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const files = input?.files || input?.Files || [];
           const created: string[] = [];
 
@@ -589,8 +616,7 @@ export class PlanExecutionService {
           capabilities: []
         },
         async (input: any, context: ExecutionContext) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || 'default_ws';
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { wsId, workspace } = await this.resolveContextWorkspace(context);
           const command = input?.CommandLine || input?.command || 'echo "workspace-ok"';
           const sessionId = (context as any)?.sessionId;
           const executionId = context.executionId;
@@ -836,13 +862,16 @@ export class PlanExecutionService {
     }
 
     // 2. Resolve / Create Shared Execution Workspace
-    const workspaceId = options.workspaceId || `ws_${goal.id}`;
+    const rawGoalWs = options.workspaceId || `ws_${goal.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`.slice(0, 64);
+    const workspaceId = assertValidWorkspaceId(rawGoalWs);
     let workspace;
     try {
-      workspace = await this.workspaceProvider.getOrCreateWorkspace(workspaceId, {
+      const provider = this.workspaceProvider as Partial<SandboxProvider>;
+      workspace = await provider.getOrCreateWorkspace!(workspaceId, {
         id: workspaceId,
         name: goal.title || goal.description,
-        workingDirectory: '/workspace'
+        workingDirectory: DEFAULT_SANDBOX_ROOT,
+        ownerUserId: this.currentUserId
       });
     } catch (wsErr) {
       this.activeExecutions.delete(executionId);
@@ -858,6 +887,7 @@ export class PlanExecutionService {
     executionContext.workspaceId = workspaceRef.id;
     executionContext.workspaceRef = workspaceRef;
     (executionContext as any).sessionId = options.sessionId;
+    (executionContext as any).userId = this.currentUserId;
     executionContext.scope = {
       permissions: [],
       allowedTools: ['*']

@@ -13,6 +13,9 @@ import { UnsupportedProviderError, isSupportedServerProvider } from '../services
 import { formatAgentError } from '../utils/agentErrorFormatter.js';
 import { getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy, verifyControllerJwt, isAuthConfigError } from './utils.js';
 import { AgentFeatureFlags } from '../services/agentIntegration/AgentFeatureFlags.js';
+import { isSandboxExecutionError } from '../../agent/workspace/SandboxContract.js';
+import { globalWorkspaceService } from '../services/workspace/WorkspaceService.js';
+import { redactSandboxSecrets } from '../workspace/workspacePolicy.js';
 import { AgentAdapter } from '../services/agentIntegration/AgentAdapter.js';
 import { AgentIntegrationService, adaptContentsForModelSwitch, sanitizeAllToolTurnsToText } from '../services/agentIntegration/AgentIntegrationService.js';
 import { RetrieverAdapter } from '../services/agentIntegration/retrieval/RetrieverAdapter.js';
@@ -100,115 +103,44 @@ router.post('/execute', async (req, res) => {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
-    const { code, language } = req.body;
-    if (!code) {
-       return res.status(400).json({ error: 'Code is required' });
+    const { code, language, workspaceId } = req.body || {};
+    if (!code || typeof code !== 'string') {
+      return res.status(400).json({ code: 'BAD_REQUEST', error: 'Code is required' });
     }
 
-    const lang = (language || 'javascript').toLowerCase();
-    const judge0Langs = ['c', 'cpp', 'c++', 'csharp', 'cs', 'c#', 'rust', 'rs', 'go', 'php', 'ruby', 'rb', 'java', 'typescript', 'ts'];
-    
-    const judge0Aliases: Record<string, number> = {
-      'c': 103, 'cpp': 105, 'c++': 105,
-      'csharp': 51, 'cs': 51, 'c#': 51,
-      'typescript': 101, 'ts': 101,
-      'rust': 108, 'rs': 108, 'go': 107,
-      'php': 98, 'ruby': 72, 'rb': 72, 
-      'bash': 46, 'sh': 46,
-      'javascript': 102, 'js': 102,
-      'python': 109, 'py': 109, 'java': 91
-    };
+    const userId = payload.id as string;
+    const lang = String(language || 'javascript').toLowerCase();
 
-    if (judge0Langs.includes(lang) || !process.env.E2B_API_KEY) {
-       try {
-         const judge0LangId = judge0Aliases[lang] || 102; // Default to JS if unknown
-         const judge0Res = await fetch('https://ce.judge0.com/submissions?base64_encoded=false&wait=true', {
-           method: 'POST',
-           headers: { 'Content-Type': 'application/json' },
-           body: JSON.stringify({
-             language_id: judge0LangId,
-             source_code: code
-           })
-         });
-         
-         const data = await judge0Res.json();
-         if (!judge0Res.ok) throw new Error(data.error || 'Judge0 execution failed');
-         
-         let output = '';
-         if (data.compile_output) {
-            output += `Compilation Error:\n${data.compile_output}\n\n`;
-         }
-         output += data.stdout || "";
-         if (data.stderr) {
-            output += (output ? "\n" : "") + data.stderr;
-         }
-         if (data.message) {
-            output += (output ? "\n" : "") + data.message;
-         }
-         if (!output.trim()) {
-            output = "Code executed successfully with no output.";
-         }
-         return res.json({ output });
-       } catch (e: any) {
-         return res.status(500).json({ error: `Judge0 execution error: ${e.message}` });
-       }
-    }
-
-    let e2bModule;
     try {
-      e2bModule = await import('@e2b/code-interpreter');
-    } catch (e) {
-      return res.status(500).json({ error: `Error: Sandbox library missing. ${(e as Error).message}` });
-    }
-    
-    const apiKey = process.env.E2B_API_KEY;
-    if (!apiKey) return res.status(500).json({ error: "Error: E2B_API_KEY not configured." });
-
-    let sandbox;
-    let fullOutput = "";
-    
-    try {
-      let execution;
-      const supportedLanguages = ['python', 'javascript', 'r', 'java', 'bash', 'c', 'cpp', 'php', 'ruby'];
-      
-      if (!supportedLanguages.includes(lang)) {
-         return res.json({ output: `Error: Language '${lang}' is not supported in the remote sandbox by default. Supported languages are: ${supportedLanguages.join(', ')}.` });
-      }
-
-      sandbox = await e2bModule.Sandbox.create({ apiKey });
-      execution = await sandbox.runCode(code, { 
-        language: lang,
-        onStdout: (out: any) => {
-           const text = out.line || out.text || out.toString();
-           fullOutput += text;
-        },
-        onStderr: (out: any) => {
-           const text = out.line || out.text || out.toString();
-           fullOutput += text;
-        },
-        onResult: (resD: any) => {
-           const text = resD.text ? resD.text + "\n" : JSON.stringify(resD) + "\n";
-           fullOutput += text;
-        }
+      const execResult = await globalWorkspaceService.executeCode(userId, workspaceId, code, lang, {
+        userId,
       });
-      
-      if (execution.error) {
-         const errorText = `\nError: ${execution.error.name} - ${execution.error.value}\n${execution.error.traceback}\n`;
-         fullOutput += errorText;
+      const combined = [execResult.stdout, execResult.stderr].filter(Boolean).join('\n');
+      return res.json({
+        output: combined || 'Code executed successfully with no console output.',
+        stdout: execResult.stdout,
+        stderr: execResult.stderr,
+        exitCode: execResult.exitCode,
+      });
+    } catch (err: unknown) {
+      if (isSandboxExecutionError(err)) {
+        return res.status(err.statusCode).json({
+          code: err.code,
+          category: err.category,
+          error: redactSandboxSecrets(err.message),
+          retryable: err.retryable,
+        });
       }
-      
-      res.json({ output: fullOutput || "Code executed successfully with no console output." });
-    } catch (e: any) {
-      res.status(500).json({ error: `Sandbox execution error: ${e.message}` });
-    } finally {
-      if (sandbox) await sandbox.kill();
+      return res.status(500).json({
+        code: 'EXECUTION_FAILED',
+        error: redactSandboxSecrets(err instanceof Error ? err.message : 'Sandbox execution failed'),
+      });
     }
-
   } catch (e: any) {
     if (isAuthConfigError(e)) {
       return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: 'Authentication configuration is missing or insecure.' });
     }
-    res.status(500).json({ error: e.message });
+    res.status(500).json({ code: 'INTERNAL_ERROR', error: redactSandboxSecrets(e.message) });
   }
 });
 
@@ -807,7 +739,10 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
             
             if (AgentFeatureFlags.USE_EXECUTION_PIPELINE) {
               try {
-                  const result = await execIntegration.executeTool(fc.name, fc.args);
+                  const result = await execIntegration.executeTool(fc.name, fc.args, {
+                    userId: payload.id as string,
+                    workspaceId: req.body?.workspaceId
+                  });
                   toolResponses.push({ functionResponse: { name: fc.name, response: result } });
               } catch (err: any) {
                   console.error(`[ExecutionPipeline] Error executing ${fc.name}:`, err);
@@ -840,126 +775,43 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
               const langDisp = language || 'javascript';
               sendEvent('status', { message: `🚀 Sandbox Executing ${langDisp}...` });
               sendEvent('text', `\n\n\`\`\`${langDisp}\n${code}\n\`\`\`\n\n\`\`\`ansi\n`);
-              
-              const runCodeInE2BSandbox = async (codeToRun: string, lang: string): Promise<string> => {
-                const targetLang = (lang || 'javascript').toLowerCase();
-                const judge0Langs = ['c', 'cpp', 'c++', 'csharp', 'cs', 'c#', 'rust', 'rs', 'go', 'php', 'ruby', 'rb', 'java', 'typescript', 'ts'];
-                
-                const judge0Aliases: Record<string, number> = {
-                  'c': 103, 'cpp': 105, 'c++': 105,
-                  'csharp': 51, 'cs': 51, 'c#': 51,
-                  'typescript': 101, 'ts': 101,
-                  'rust': 108, 'rs': 108, 'go': 107,
-                  'php': 98, 'ruby': 72, 'rb': 72, 
-                  'bash': 46, 'sh': 46,
-                  'javascript': 102, 'js': 102,
-                  'python': 109, 'py': 109, 'java': 91
-                };
-
-                if (judge0Langs.includes(targetLang) || !process.env.E2B_API_KEY) {
-                   try {
-                     const judge0LangId = judge0Aliases[targetLang] || 102; // Default to JS if unknown
-                     const judge0Res = await fetch('https://ce.judge0.com/submissions?base64_encoded=false&wait=true', {
-                       method: 'POST',
-                       headers: { 'Content-Type': 'application/json' },
-                       body: JSON.stringify({
-                         language_id: judge0LangId,
-                         source_code: codeToRun
-                       })
-                     });
-                     
-                     const data = await judge0Res.json();
-                     if (!judge0Res.ok) throw new Error(data.error || 'Judge0 execution failed');
-                     
-                     let output = '';
-                     if (data.compile_output) {
-                        output += `Compilation Error:\n${data.compile_output}\n\n`;
-                     }
-                     output += data.stdout || "";
-                     if (data.stderr) {
-                        output += (output ? "\n" : "") + data.stderr;
-                     }
-                     if (data.message) {
-                        output += (output ? "\n" : "") + data.message;
-                     }
-                     if (!output.trim()) {
-                        output = "Code executed successfully with no output.";
-                     }
-                     sendEvent('text', output);
-                     sendEvent('text', `\n\`\`\`\n\n`);
-                     return output;
-                   } catch (e: any) {
-                     const errorText = `Judge0 execution error: ${e.message}\n`;
-                     sendEvent('text', errorText);
-                     sendEvent('text', `\n\`\`\`\n\n`);
-                     return errorText;
-                   }
-                }
-
-                let e2bModule;
-                try {
-                  e2bModule = await import('@e2b/code-interpreter');
-                } catch (e) {
-                  return `Error: Sandbox library missing. ${(e as Error).message}`;
-                }
-                const apiKey = process.env.E2B_API_KEY;
-                if (!apiKey) return "Error: E2B_API_KEY not configured.";
-
-                let sandbox;
-                let fullOutput = "";
-                
-                try {
-                  const supportedLanguages = ['python', 'javascript', 'r', 'java', 'bash', 'c', 'cpp', 'php', 'ruby'];
-                  
-                  if (!supportedLanguages.includes(targetLang)) {
-                    const failMsg = `Error: Language '${targetLang}' is not supported in the remote sandbox by default. Supported languages are: ${supportedLanguages.join(', ')}.`;
-                    sendEvent('text', failMsg + '\n');
-                    return failMsg;
-                  }
-
-                  sandbox = await e2bModule.Sandbox.create({ apiKey });
-                  const execution = await sandbox.runCode(codeToRun, { 
-                    language: targetLang,
-                    onStdout: (out: any) => {
-                       const text = out.line || out.text || out.toString();
-                       fullOutput += text;
-                       sendEvent('text', text);
-                    },
-                    onStderr: (out: any) => {
-                       const text = out.line || out.text || out.toString();
-                       fullOutput += text;
-                       sendEvent('text', text);
-                    },
-                    onResult: (res: any) => {
-                       const text = res.text ? res.text + "\n" : JSON.stringify(res) + "\n";
-                       fullOutput += text;
-                       sendEvent('text', text);
-                    }
-                  });
-                  
-                  if (execution.error) {
-                     const errorText = `\nError: ${execution.error.name} - ${execution.error.value}\n${execution.error.traceback}\n`;
-                     fullOutput += errorText;
-                     sendEvent('text', errorText);
-                  }
-                  
-                  sendEvent('text', `\n\`\`\`\n\n`);
-                  return fullOutput || "Code executed successfully with no output.";
-                } catch (e: any) {
-                  const errorText = `Sandbox execution error: ${e.message}\n`;
-                  sendEvent('text', errorText);
-                  sendEvent('text', `\n\`\`\`\n\n`);
-                  return errorText;
-                } finally {
-                  if (sandbox) await sandbox.kill();
-                }
-              };
 
               try {
-                const executionOutput = await runCodeInE2BSandbox(code, langDisp);
-                toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success", output: executionOutput } } });
+                const execResult = await globalWorkspaceService.executeCode(
+                  payload.id as string,
+                  req.body?.workspaceId,
+                  String(code ?? ''),
+                  String(langDisp).toLowerCase(),
+                  {
+                    userId: payload.id as string,
+                    onStdout: (chunk: string) => sendEvent('text', chunk),
+                    onStderr: (chunk: string) => sendEvent('text', chunk),
+                  }
+                );
+                const combined = [execResult.stdout, execResult.stderr].filter(Boolean).join('\n');
+                const executionOutput = combined || 'Code executed successfully with no output.';
+                sendEvent('text', executionOutput);
+                sendEvent('text', `\n\`\`\`\n\n`);
+                toolResponses.push({
+                  functionResponse: {
+                    name: fc.name,
+                    response: {
+                      status: execResult.exitCode === 0 ? 'success' : 'error',
+                      output: executionOutput,
+                      exitCode: execResult.exitCode,
+                    },
+                  },
+                });
               } catch (err: any) {
-                toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+                const codeStr = isSandboxExecutionError(err) ? err.code : 'EXECUTION_FAILED';
+                const safeErr = redactSandboxSecrets(err?.message || 'Sandbox execution failed');
+                sendEvent('text', `\nExecution error [${codeStr}]: ${safeErr}\n\`\`\`\n\n`);
+                toolResponses.push({
+                  functionResponse: {
+                    name: fc.name,
+                    response: { status: 'failed', code: codeStr, error: safeErr },
+                  },
+                });
               }
             } else if (fc.name === 'read_github_repo') {
               const { repoUrl, filesToRead } = fc.args as any;

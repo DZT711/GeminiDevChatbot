@@ -14,6 +14,10 @@ export type AgentErrorCategory =
   | 'PERMISSION_DENIED_403'
   | 'NETWORK_TIMEOUT'
   | 'WORKSPACE_TOOL_ERROR'
+  | 'EXECUTION_DISABLED'
+  | 'SANDBOX_UNAVAILABLE'
+  | 'WORKSPACE_ACCESS_DENIED'
+  | 'WORKSPACE_PATH_INVALID'
   | 'CODE_SYNTAX_PARSE'
   | 'ABORTED_BY_USER'
   | 'GENERAL_AGENT_ERROR';
@@ -51,7 +55,11 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
                d.code === 'QUOTA_EXCEEDED_429' ? 'QUOTA EXCEEDED' :
                d.code === 'RATE_LIMIT_EXCEEDED_429' ? 'RATE LIMITED' :
                d.code === 'INVALID_API_KEY_400' ? 'API KEY INVALID' :
-               d.code === 'PERMISSION_DENIED_403' ? '403 FORBIDDEN' : 'DEFECT',
+               d.code === 'PERMISSION_DENIED_403' ? '403 FORBIDDEN' :
+               d.code === 'EXECUTION_DISABLED' ? 'SANDBOX DISABLED' :
+               d.code === 'SANDBOX_UNAVAILABLE' || d.code === 'SANDBOX_CONFIGURATION_INVALID' ? 'SANDBOX UNAVAILABLE' :
+               d.code === 'WORKSPACE_ACCESS_DENIED' ? '403 WORKSPACE DENIED' :
+               d.code === 'WORKSPACE_PATH_INVALID' || d.code === 'WORKSPACE_INVALID' ? 'INVALID PATH' : 'DEFECT',
         title: (d.title as string) || 'Execution Error',
         description: (d.message as string) || 'Agent execution encountered an issue.',
         suggestion: (d.suggestion as string) || 'Please try again or inspect error logs.',
@@ -101,6 +109,76 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       title: 'Unsupported Server Provider',
       description: rawStr || 'The selected provider does not have a supported server-side execution adapter.',
       suggestion: 'Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.',
+      isRetryable: false,
+      rawMessage: rawStr
+    };
+  }
+
+  // 0b. Sandbox Disabled / Unavailable / Workspace Access & Path Safety
+  if (
+    lower.includes('execution_disabled') ||
+    lower.includes('cloud sandbox execution is disabled')
+  ) {
+    return {
+      category: 'EXECUTION_DISABLED',
+      statusCode: 503,
+      badge: 'SANDBOX DISABLED',
+      title: 'Cloud Sandbox Execution Disabled',
+      description: rawStr || 'Cloud sandbox execution is currently disabled on the server.',
+      suggestion: 'Enable cloud sandbox execution with valid sandbox credentials in the server environment.',
+      isRetryable: false,
+      rawMessage: rawStr
+    };
+  }
+
+  if (
+    lower.includes('sandbox_unavailable') ||
+    lower.includes('sandbox_configuration_invalid') ||
+    lower.includes('sandbox_creation_failed') ||
+    lower.includes('sandbox_provider_unsupported') ||
+    lower.includes('sandbox_expired')
+  ) {
+    return {
+      category: 'SANDBOX_UNAVAILABLE',
+      statusCode: 503,
+      badge: 'SANDBOX UNAVAILABLE',
+      title: 'Cloud Sandbox Unavailable',
+      description: rawStr || 'The isolated cloud sandbox environment is unavailable or misconfigured.',
+      suggestion: 'Verify the server cloud sandbox provider and credentials, then retry.',
+      isRetryable: true,
+      rawMessage: rawStr
+    };
+  }
+
+  if (
+    lower.includes('workspace_access_denied') ||
+    lower.includes('workspace ownership mismatch')
+  ) {
+    return {
+      category: 'WORKSPACE_ACCESS_DENIED',
+      statusCode: 403,
+      badge: '403 WORKSPACE DENIED',
+      title: 'Workspace Access Denied',
+      description: rawStr || 'You do not have permission to access this workspace or execution.',
+      suggestion: 'Switch to a workspace owned by your authenticated account.',
+      isRetryable: false,
+      rawMessage: rawStr
+    };
+  }
+
+  if (
+    lower.includes('workspace_path_invalid') ||
+    lower.includes('workspace_invalid') ||
+    lower.includes('escapes sandbox root') ||
+    lower.includes('symlink traversal')
+  ) {
+    return {
+      category: 'WORKSPACE_PATH_INVALID',
+      statusCode: 400,
+      badge: 'INVALID PATH',
+      title: 'Invalid Workspace Path or ID',
+      description: rawStr || 'The requested path or workspace identifier failed sandbox validation.',
+      suggestion: 'Use a valid workspace ID and relative paths inside the sandbox workspace root.',
       isRetryable: false,
       rawMessage: rawStr
     };

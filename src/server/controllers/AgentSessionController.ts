@@ -31,10 +31,6 @@ async function resolveUserId(req: express.Request): Promise<string> {
       // Fallback
     }
   }
-  const customHeader = req.headers['x-workspace-user-id'] || req.headers['x-session-user-id'];
-  if (typeof customHeader === 'string' && customHeader.trim()) {
-    return customHeader.trim();
-  }
   return 'default_user';
 }
 

@@ -1,0 +1,1570 @@
+# DevGenie — P01-A-02: Fail-Closed Cloud Sandbox Execution & Host Filesystem Isolation
+
+Act as the lead software engineer implementing the approved DevGenie Master Implementation Plan.
+
+The project owner has officially accepted P01-A-01 and explicitly authorized P01-A-02.
+
+This is an implementation task, not another architecture planning exercise.
+
+Implement secure, fail-closed cloud execution while preserving the existing Agent Runtime architecture and reusable capabilities.
+
+Do not begin later milestones.
+
+---
+
+## 1. Canonical Baseline & Authorization
+
+Repository:
+
+https://github.com/DZT711/GeminiDevChatbot
+
+Branch: main
+
+Accepted P01-A-01 baseline:
+
+d0a438743092be044285e7a4cf44dbfbd112279f
+
+Independent hosted CI verification:
+
+https://github.com/DZT711/GeminiDevChatbot/actions/runs/49842962887
+
+Verified results:
+
+- Clean npm ci: PASS.
+- TypeScript typecheck: PASS.
+- Unit verification: 11/11 PASS.
+- Security regression: 17/17 PASS.
+- Sentinel production build: PASS.
+- Browser/server artifact separation: PASS.
+- Secret isolation verification: PASS.
+- Total: 28/28 verification cases.
+- Transitive initial browser JS: 997.10 KB gzip.
+- Dependency audit: 32 vulnerabilities reported.
+- Production deployment: READY at accepted revision.
+- Authenticated production UI smoke test: PASS after JWT configuration correction.
+
+P01-A-01 is ACCEPTED.
+
+P01-A-02 is AUTHORIZED.
+
+P01-C-01 and all subsequent implementation checkpoints remain unauthorized.
+
+If running in an exported AI Studio snapshot:
+
+- Inspect actual workspace contents.
+- Record HAS_DOT_GIT accurately.
+- Do not fabricate Git provenance.
+- Do not initialize unrelated Git history.
+- Do not claim hosted CI has executed on unpushed changes.
+
+---
+
+## 2. Canonical Documentation & Developer Brain
+
+Read the relevant portions of:
+
+- IMPLEMENTATION_PLAN.md
+- docs/TECHNICAL_DEBT.md
+- docs/LEGACY_ROADMAP_RECONCILIATION.md
+- docs/brain/pages/Project State.md
+- docs/brain/pages/Tasks.md
+- docs/brain/pages/Decisions.md
+- docs/brain/pages/Skills_Auto_Use_Guide.md
+- Existing architecture documentation.
+- Existing workspace provider contracts.
+- Existing execution pipeline contracts.
+- Existing CI and regression tests.
+
+Canonical Notion records:
+
+Project State:
+https://app.notion.com/p/3ebfb68a9070813fb8c9dc6e3c60d051
+
+Accepted P01-A-01:
+https://app.notion.com/p/438fb68a907081e9b4fbcab94d955655
+
+Authorized P01-A-02:
+https://app.notion.com/p/438fb68a907081049629ff8e88d77359
+
+P01 engineering foundation:
+https://app.notion.com/p/437fb68a907081f08891cda9b976f4e7
+
+P02–P03:
+https://app.notion.com/p/437fb68a907081af990bfc7d50308f96
+
+Approved roadmap:
+https://app.notion.com/p/437fb68a9070818b8840c202cbc927d2
+
+ChatGPT has already synchronized the canonical Notion Brain.
+
+Your responsibility is to synchronize the Git-tracked Master Plan and local Brain mirror.
+
+Do not write duplicate records into Notion.
+
+---
+
+## 3. Automatic Skill & Tool Discovery
+
+Discover and reuse relevant installed:
+
+- Skills.
+- MCP tools.
+- Plugins.
+- Connectors.
+- Development harness capabilities.
+- Official SDK documentation.
+
+Prioritize capabilities for:
+
+- Security engineering.
+- Threat modeling.
+- Systematic debugging.
+- Test-driven development.
+- Software architecture.
+- E2B SDK integration.
+- Regression testing.
+- Verification before completion.
+
+Inspect the installed E2B SDK version before using its APIs.
+
+Consult official documentation compatible with the installed version.
+
+Do not assume the latest SDK interfaces are available.
+
+Do not install unnecessary dependencies or replace working abstractions without evidence.
+
+---
+
+## 4. Preserve Approved Architecture
+
+DevGenie is transitioning into a Universal Personal Cloud AI Agent.
+
+It is not exclusively an IDE or coding assistant.
+
+Preserve:
+
+- Provider-agnostic Agent Core.
+- AgentRuntime as orchestration authority.
+- ExecutionPipeline as tool execution boundary.
+- Planner and ToolRegistry separation from execution.
+- PermissionValidator.
+- ResultNormalizer.
+- WorkspaceProvider abstraction.
+- Existing TaskGraph, AgentSession and ChangeSet contracts.
+- Existing conversation identity.
+- Existing useful coding and workspace capabilities.
+- Developer Brain isolation requirements.
+
+Do not introduce a second execution architecture.
+
+Do not move provider-specific SDK logic into the provider-agnostic Agent Core.
+
+Do not allow tool discovery, planning, or reflection to execute commands directly.
+
+---
+
+## 5. P01-A-02 Objective
+
+Eliminate reachable user-triggered or agent-triggered execution on the application host.
+
+Remove unsafe fallback behavior involving:
+
+- Host child_process execution.
+- Host shell execution.
+- Host temporary execution directories.
+- Arbitrary host filesystem reads.
+- Arbitrary host filesystem writes.
+- Local workspace path fallbacks.
+- Unconsented public Judge0 submissions.
+- Host execution triggered when cloud sandbox creation fails.
+
+Replace unsafe execution paths with an explicit cloud sandbox boundary.
+
+E2B is the initial implementation provider.
+
+The architecture must remain capable of supporting other isolated providers in future milestones.
+
+The absence of E2B credentials must never cause execution to fall back to the application host.
+
+---
+
+## 6. Phase A — Execution Surface Inventory
+
+Before making changes, inspect the complete reachable execution surface.
+
+Initial source candidates:
+
+src/server/services/agentIntegration/execution/ToolExecutionAdapter.ts
+
+src/server/workspace/E2BWorkspace.ts
+
+src/server/workspace/E2BWorkspaceProvider.ts
+
+src/server/workspace/activeCommandRegistry.ts
+
+src/server/services/workspace/WorkspaceService.ts
+
+src/server/controllers/WorkspaceController.ts
+
+src/server/controllers/ChatController.ts
+
+src/server/services/agentIntegration/AgentFeatureFlags.ts
+
+src/agent/workspace/
+
+ChangeSetService and its callers.
+
+ExecutionPipeline and its callers.
+
+Terminal controllers and routes.
+
+Workspace file APIs.
+
+Code execution helpers.
+
+Preview and artifact execution paths.
+
+Discover actual file locations rather than assuming this inventory is exhaustive.
+
+Search for direct and indirect usage of:
+
+- child_process
+- exec
+- execSync
+- execFile
+- spawn
+- spawnSync
+- node:child_process
+- os.tmpdir
+- fs
+- node:fs
+- fs/promises
+- isLocalPath
+- process.cwd
+- process.env
+- judge0
+- ce.judge0.com
+- Sandbox.create
+- commands.run
+- filesystem operations
+- dynamic execution
+- shell wrappers
+
+For each occurrence, determine whether it is:
+
+1. User/agent-triggered execution.
+2. Workspace operation.
+3. Trusted application infrastructure.
+4. Build or development tooling.
+5. Test-only code.
+6. Dead or unreachable legacy code.
+
+Do not indiscriminately remove legitimate filesystem operations required for:
+
+- Serving fixed static assets.
+- Reading trusted application configuration.
+- Build tooling.
+- Test fixtures.
+- Explicitly bounded infrastructure operations.
+
+The security requirement concerns reachable untrusted execution and arbitrary user-controlled host access.
+
+Produce an execution-surface inventory with source evidence and final disposition.
+
+---
+
+## 7. Phase B — SandboxProvider Contract
+
+Reuse or extend WorkspaceProvider where appropriate.
+
+Introduce the smallest necessary SandboxProvider abstraction if existing contracts cannot express execution lifecycle requirements.
+
+Conceptual contract:
+
+SandboxProvider
+  - getCapabilities()
+  - create()
+  - connect()
+  - execute()
+  - startCommand()
+  - cancelCommand()
+  - readFile()
+  - writeFile()
+  - listFiles()
+  - createDirectory()
+  - deleteFile()
+  - close()
+  - terminate()
+
+These method names are illustrative.
+
+Adapt existing contracts instead of creating redundant interfaces.
+
+The provider boundary must support:
+
+- Explicit sandbox identity.
+- Authenticated caller ownership.
+- Workspace binding.
+- Controlled command execution.
+- File operation isolation.
+- Execution timeout.
+- Command cancellation where supported.
+- Resource limits.
+- Lifecycle management.
+- Structured failures.
+- Truthful capability reporting.
+
+Keep E2B SDK dependencies in provider-specific server modules.
+
+Do not expose provider SDK objects directly to frontend or Agent Core.
+
+No implicit local execution provider is permitted.
+
+Unsupported provider configuration must fail closed.
+
+---
+
+## 8. Phase C — Fail-Closed Provider Resolution
+
+Introduce or reconcile configuration:
+
+USE_EXECUTION_TOOLS
+
+SANDBOX_PROVIDER
+
+E2B_API_KEY
+
+Requirements:
+
+- USE_EXECUTION_TOOLS=false disables execution capabilities.
+- SANDBOX_PROVIDER explicitly determines the supported sandbox provider.
+- E2B configuration is server-only.
+- Missing E2B_API_KEY prevents sandbox creation.
+- Invalid configuration produces a controlled error.
+- Unknown SANDBOX_PROVIDER is rejected.
+- Provider creation failure never activates host execution.
+- Provider connection failure never activates host filesystem operations.
+- Sandbox termination never causes a local fallback.
+- Expired sandbox handles are not silently treated as host paths.
+
+Consider safe defaults consistent with the Master Plan.
+
+An unset or ambiguous configuration must not activate insecure execution.
+
+The execution kill switch must cover all applicable entry points.
+
+The fail-closed security boundary itself must never be disabled by a feature flag.
+
+---
+
+## 9. Phase D — Remove Host Execution Fallbacks
+
+Priority: Critical.
+
+Refactor ToolExecutionAdapter and all relevant callers.
+
+The following operations must use a verified sandbox boundary or fail closed:
+
+- execute_code
+- run_command
+- terminal execution
+- shell commands
+- Python execution
+- JavaScript execution
+- workspace command execution
+- script execution
+- any indirect execution through Agent tools
+
+Remove reachable fallback usage of:
+
+- child_process.exec
+- child_process.spawn
+- host bash
+- host PowerShell
+- host cmd
+- host temporary script files
+- direct host interpreter execution
+
+If E2B execution fails:
+
+- Return structured failure.
+- Preserve the original tool execution identity.
+- Do not manufacture successful tool output.
+- Do not execute the same operation on another environment without explicit supported policy.
+
+Do not implement automatic provider failover in this checkpoint.
+
+---
+
+## 10. Phase E — Host Filesystem Isolation
+
+Priority: Critical.
+
+Refactor workspace file operations and ChangeSetService.
+
+The following operations must be scoped to the authorized sandbox workspace:
+
+- view_file
+- read_file
+- edit_file
+- write_file
+- list_directory
+- create_directory
+- delete_file
+- rename_file
+- move_file
+- file search
+- file diff
+- ChangeSet preview
+- ChangeSet apply
+- ChangeSet rollback, where supported
+
+Remove arbitrary host filesystem fallback.
+
+Do not interpret user-provided paths as paths on the application server.
+
+A missing sandbox must not permit access to:
+
+- Server source files.
+- Environment configuration.
+- Deployment files.
+- Other users' workspaces.
+- Operating system files.
+- Application credentials.
+- Temporary directories belonging to the host.
+
+Existing local development functionality may become unavailable until an explicit isolated sandbox provider is configured.
+
+Document this limitation instead of preserving insecure compatibility.
+
+---
+
+## 11. Phase F — Workspace Identity & Ownership
+
+Use the approved workspace identifier constraint:
+
+/^[a-zA-Z0-9_-]{1,64}$/
+
+Validate at relevant API and provider boundaries.
+
+Reject:
+
+- Empty identifiers.
+- Excessively long identifiers.
+- Path separators.
+- Traversal components.
+- Control characters.
+- Encoded or ambiguous identifier forms.
+- Unsupported identifier formats.
+
+Do not treat a valid identifier as proof of ownership.
+
+Bind execution context to:
+
+- Verified caller identity.
+- Authorized workspace identity.
+- Sandbox identity.
+- Execution or command identity.
+
+Never authorize execution based solely on:
+
+- x-workspace-user-id
+- x-session-user-id
+- Client-supplied userId.
+- default_user.
+- Arbitrary sandbox IDs.
+- Arbitrary filesystem paths.
+
+Use existing verified authentication infrastructure.
+
+Where an execution route cannot establish trustworthy ownership with the current architecture, disable that route or return an explicit authorization failure.
+
+Do not perform the complete P01-A-03 authentication and RBAC migration.
+
+Minimal authorization containment needed to establish the sandbox boundary is within scope.
+
+A complete tenant ownership and RLS solution remains P01-A-04.
+
+---
+
+## 12. Phase G — Workspace Path Safety
+
+Define one consistent workspace path policy.
+
+Ensure all workspace operations stay within the authorized workspace filesystem boundary.
+
+Handle:
+
+- Relative paths.
+- Absolute sandbox paths where explicitly supported.
+- Parent directory traversal.
+- Mixed separators.
+- Encoded traversal.
+- Null bytes.
+- Empty paths.
+- Symlink escape.
+- Renaming or copying across workspace boundaries.
+
+Do not rely on string-prefix comparison alone.
+
+If the provider cannot reliably enforce the required path semantics, reject the operation rather than claim containment.
+
+Avoid trusting a caller-provided host path even if it appears to refer to an existing local project.
+
+Remember that an isolated sandbox may have its own operating system files. Access to a sandbox file is not equivalent to authorization to expose host files or files outside the approved workspace.
+
+Test these distinctions explicitly.
+
+---
+
+## 13. Phase H — ChangeSet Integration
+
+Preserve existing ChangeSet architecture.
+
+Inspect:
+
+- ChangeSet creation.
+- Diff preview.
+- User approval.
+- Apply operation.
+- Rejection.
+- Rollback.
+- Execution integration.
+
+Requirements:
+
+- ChangeSets reference the correct sandbox workspace.
+- Preview reads only authorized workspace files.
+- Apply writes only authorized workspace files.
+- Missing sandbox returns controlled failure.
+- Cross-workspace or unauthorized ChangeSets are rejected.
+- Failed application does not become a successful ChangeSet.
+- Preserve existing approval semantics.
+- Do not bypass ExecutionPipeline permissions.
+
+Do not implement durable database-backed ChangeSet persistence now.
+
+That belongs to P01-B.
+
+Persistent workspace snapshots and cross-sandbox filesystem restoration belong to P04.
+
+---
+
+## 14. Phase I — Remove Unconsented Judge0 Fallback
+
+Inspect every reachable reference to:
+
+https://ce.judge0.com/submissions
+
+and other Judge0 execution paths.
+
+Requirements:
+
+- No automatic third-party code submission.
+- No Judge0 fallback when E2B is absent.
+- No source code transmission to Judge0 after sandbox failure.
+- No hidden request retry through Judge0.
+- No frontend-only workaround that reintroduces Judge0 execution.
+
+Remove or disable the unapproved path.
+
+If legacy Judge0 support is intentionally retained as historical code, prove that it is unreachable and cannot be activated through ordinary user configuration.
+
+Prefer removing unsafe fallback code over leaving dormant execution shortcuts.
+
+A future explicitly authorized external execution provider would require:
+
+- Provider abstraction.
+- Privacy policy.
+- Explicit consent.
+- Credential governance.
+- Network policy.
+- Capability verification.
+- Dedicated acceptance tests.
+
+Do not implement that future provider now.
+
+---
+
+## 15. Phase J — Structured Sandbox Errors
+
+Return consistent, sanitized execution errors.
+
+Suggested error categories:
+
+EXECUTION_DISABLED
+
+SANDBOX_UNAVAILABLE
+
+SANDBOX_CONFIGURATION_INVALID
+
+SANDBOX_PROVIDER_UNSUPPORTED
+
+SANDBOX_CREATION_FAILED
+
+SANDBOX_EXPIRED
+
+WORKSPACE_INVALID
+
+WORKSPACE_ACCESS_DENIED
+
+WORKSPACE_PATH_INVALID
+
+SANDBOX_CAPABILITY_UNSUPPORTED
+
+EXECUTION_TIMEOUT
+
+EXECUTION_CANCELLED
+
+EXECUTION_FAILED
+
+RESOURCE_LIMIT_EXCEEDED
+
+These names are illustrative.
+
+Reuse existing typed error contracts where practical.
+
+Requirements:
+
+- Distinguish configuration errors from runtime errors.
+- Distinguish authorization failures from provider failures.
+- Do not reveal environment variable values.
+- Do not reveal raw provider credentials.
+- Do not expose internal host paths unnecessarily.
+- Do not fabricate successful execution.
+- Do not fabricate progress or cancellation.
+- Preserve useful safe error messages in frontend UI.
+
+For missing E2B configuration, display an actionable message explaining that isolated execution is unavailable.
+
+Do not suggest disabling security checks or enabling host execution.
+
+---
+
+## 16. Phase K — Resource & Lifecycle Controls
+
+Implement minimum safe lifecycle controls appropriate for this checkpoint.
+
+Inspect the installed SDK's actual support for:
+
+- Sandbox timeout.
+- Command timeout.
+- Command interruption.
+- Background command handles.
+- Sandbox termination.
+- File size limits.
+- Output limits.
+- Reconnection.
+
+Requirements:
+
+- Bound execution duration.
+- Bound command output returned to the application.
+- Bound file operations where practical.
+- Track active commands.
+- Prevent unauthorized command cancellation.
+- Associate active command handles with the correct owner and workspace.
+- Avoid orphaned processes where the provider supports cancellation.
+- Release resources after termination.
+- Distinguish timeout from confirmed cancellation.
+- Do not claim upstream termination unless verified.
+
+The production control plane is Vercel/serverless.
+
+Do not assume one in-memory map provides durable state across serverless instances.
+
+Use existing in-memory registries only where their lifetime and limitations are explicit.
+
+Fail closed when ownership or command identity cannot be verified.
+
+Durable job leases, retries, checkpoints and persistent background execution remain P04.
+
+---
+
+## 17. Phase L — Secret & Privacy Boundaries
+
+Never automatically forward the application's complete environment into the sandbox.
+
+Do not pass process.env wholesale.
+
+Specifically protect:
+
+- JWT_SECRET
+- ENCRYPTION_MASTER_KEY
+- DATABASE_URL
+- GEMINI_API_KEY
+- E2B_API_KEY
+- OAuth secrets
+- Notion credentials
+- GitHub credentials
+- Other users' provider credentials
+
+The E2B provider authentication key is used by the server to access E2B; it must not become an environment variable available to arbitrary sandbox commands.
+
+Only pass explicitly authorized, task-required environment values.
+
+Do not automatically send:
+
+- User conversation history.
+- Unrelated project files.
+- Developer Brain content.
+- Raw credentials.
+- Private application configuration.
+
+Document which data crosses the sandbox provider boundary.
+
+Verify actual SDK capabilities for network restrictions and resource controls.
+
+If a required isolation capability is unavailable, report the limitation and disable the affected capability where necessary.
+
+Do not claim complete sandbox security merely because E2B is used.
+
+---
+
+## 18. Phase M — ExecutionPipeline Integration
+
+Preserve the canonical orchestration flow:
+
+User request
+  -> AgentRuntime
+  -> Planner / ToolRegistry
+  -> ExecutionPipeline
+  -> PermissionValidator
+  -> Authorized workspace resolution
+  -> SandboxProvider
+  -> ResultNormalizer
+  -> AgentRuntime
+  -> Frontend execution state
+
+The planner must not invoke the sandbox directly.
+
+Tool discovery must not perform execution.
+
+Agent Runtime must not bypass ExecutionPipeline.
+
+Legacy terminal or workspace API routes must use the same safe execution boundary or a narrowly scoped equivalent that enforces the same authorization and isolation policy.
+
+Do not create parallel unsafe execution shortcuts.
+
+Preserve existing tool names and result contracts where safe.
+
+---
+
+## 19. Phase N — Frontend Compatibility
+
+Make only the minimal frontend changes needed for truthful sandbox behavior.
+
+Requirements:
+
+- Display execution unavailable when sandbox configuration is missing.
+- Distinguish disabled tools from failed execution.
+- Preserve existing terminal and workspace controls where safe.
+- Do not display execution success after a rejected operation.
+- Do not imply a sandbox is connected when provider creation failed.
+- Avoid misleading spinner or progress states.
+- Preserve existing Chat and Agent functionality unrelated to execution.
+
+Do not implement the Chat-first redesign now.
+
+Do not redesign History, Sidebar, New Chat or Model Settings in this checkpoint.
+
+---
+
+## 20. SEC-02 — Required Security Regression Suite
+
+Implement a dedicated P01-A-02 regression suite.
+
+Use mocked sandbox providers and deterministic fixtures.
+
+Do not require production E2B credentials.
+
+Use dependency injection, spies, or isolated test modules to establish behavioral evidence.
+
+Static source scanning is supplementary, not sufficient by itself.
+
+Required categories:
+
+### A. Missing or invalid configuration
+
+- Execution disabled.
+- Missing E2B_API_KEY.
+- Invalid sandbox provider.
+- Failed Sandbox.create.
+- Failed sandbox connection.
+- Expired sandbox.
+
+Expected:
+
+- Structured error.
+- Zero host execution.
+- Zero arbitrary host filesystem operations.
+- Zero Judge0 submissions.
+
+### B. Host execution isolation
+
+Invoke every applicable execution path:
+
+- execute_code.
+- run_command.
+- Terminal routes.
+- Workspace command execution.
+- Indirect Agent tool execution.
+
+Verify that provider failure never triggers a host command.
+
+Use inert fixtures and spies rather than actually executing unsafe host commands.
+
+### C. Host filesystem isolation
+
+Exercise:
+
+- view_file.
+- edit_file.
+- list_directory.
+- ChangeSet preview.
+- ChangeSet apply.
+- Other discovered file operations.
+
+Use controlled synthetic path inputs representing host paths, traversal and local project references.
+
+Assert no real host file is read or changed.
+
+Do not inspect actual host-sensitive files during tests.
+
+### D. Identity and ownership
+
+Test:
+
+- Invalid workspace ID.
+- Missing authentication.
+- Spoofed user headers.
+- Arbitrary workspace handle.
+- Wrong workspace owner.
+- Cross-user sandbox access.
+- Cross-workspace command cancellation.
+- Guest or unsupported caller identity where applicable.
+
+### E. Positive execution path
+
+Using a mock provider:
+
+- Authorized workspace creation.
+- Successful sandbox command.
+- Successful sandbox file read/write.
+- Correct normalized tool result.
+- Correct execution identity.
+- Successful permitted ChangeSet operation.
+
+### F. Lifecycle failures
+
+Test:
+
+- Timeout.
+- Cancellation.
+- Provider rejection.
+- Invalid command handle.
+- Unexpected provider disconnect.
+- Cleanup.
+- Resource-limit failure.
+- Late completion.
+
+### G. Privacy
+
+Verify:
+
+- Host environment not inherited.
+- Server secrets not passed to sandbox.
+- User-supplied content not submitted to Judge0.
+- Error output redaction.
+- No unrelated workspace data leakage.
+
+### H. Feature flag
+
+Verify that USE_EXECUTION_TOOLS=false disables all applicable execution paths.
+
+Do not allow another feature flag or legacy route to bypass the kill switch.
+
+### I. API and UI behavior
+
+Verify:
+
+- Correct HTTP or tool failure semantics.
+- Actionable SANDBOX_UNAVAILABLE message.
+- No fabricated success.
+- No unhandled rejected promises.
+- No permanent loading state after controlled failure.
+
+Record actual test counts.
+
+---
+
+## 21. RES-04 — Optional Live E2B Qualification
+
+Live E2B verification is separate from required mocked SEC-02 verification.
+
+The project owner has E2B_API_KEY configured in production Vercel.
+
+This does not automatically authorize retrieving that key, extracting it, or running live production workloads.
+
+Do not retrieve production credentials.
+
+Do not run tests against production database or existing user workspaces.
+
+If an explicitly authorized isolated test environment and E2B credentials are available, conduct a small live smoke test using synthetic data:
+
+- Create isolated sandbox.
+- Execute a harmless deterministic command.
+- Create/read a synthetic workspace file.
+- Verify timeout/cancellation only where safely supported.
+- Terminate the test sandbox.
+- Confirm resource cleanup.
+- Record actual provider behavior.
+
+Do not install unnecessary packages or download untrusted code.
+
+Do not use live provider calls in required CI.
+
+If live credentials are unavailable or usage is unauthorized:
+
+RES-04 = BLOCKED / NOT EXECUTED.
+
+This does not block source hardening and mocked SEC-02 completion.
+
+Do not mark live E2B as verified unless actually tested.
+
+---
+
+## 22. CI Integration
+
+Preserve the accepted P01-A-01 GitHub Actions workflow.
+
+Add P01-A-02 regression verification to the existing required test sequence.
+
+Prefer integrating into existing test:security or a clearly named required sandbox-security script.
+
+Do not introduce redundant CI workflows without justification.
+
+Ensure:
+
+- npm ci remains required.
+- package-lock.json remains synchronized.
+- Typecheck passes.
+- Existing unit suite remains intact.
+- Existing security suite remains intact.
+- SEC-02 is executed, not silently skipped.
+- Sentinel build remains mandatory.
+- Secret isolation verification remains mandatory.
+- Bundle measurement remains present.
+- Dependency audit reports actual status.
+- CI requires no production database.
+- CI requires no production E2B credentials.
+- No paid LLM calls.
+- No deployment or migration from CI.
+- No weakened existing security assertions.
+
+Keep local verification and hosted workflow equivalent.
+
+Preserve the historical 18-case activity persistence suite.
+
+Do not rewrite its failures as passing tests.
+
+Use fresh verification evidence.
+
+---
+
+## 23. Production Findings — Master Plan Reconciliation
+
+This section is documentation and backlog synchronization only.
+
+Do not implement these later-stage requirements during P01-A-02.
+
+ChatGPT already synchronized the canonical Notion Brain.
+
+Update existing Git-tracked milestone sections without creating duplicate milestones.
+
+### 23.1 P01-A-01 Acceptance
+
+Record:
+
+- Accepted commit d0a438743092be044285e7a4cf44dbfbd112279f.
+- Hosted CI run 49842962887.
+- 11/11 unit and 17/17 security cases passed.
+- Sentinel build and artifact scan passed.
+- Initial transitive JS 997.10 KB gzip.
+- 32 dependency vulnerabilities remain reported.
+- P01-A-01 independently accepted.
+- P01-A-02 explicitly authorized.
+
+Production smoke verification:
+
+- Production deployed accepted revision.
+- Authenticated /app UI accessible.
+- JWT authentication restored after production configuration correction.
+- Session authentication survives reload.
+- Model selector and System Settings operate.
+- History panel opens and closes.
+
+Limitations:
+
+- No live chat inference verification.
+- Streaming and Stop response not verified.
+- New conversation creation not verified.
+- Message persistence not verified.
+- Live RLS not verified.
+- Live E2B not verified.
+
+Do not mark untested capabilities as passing.
+
+### 23.2 P01-A-06 — Deployment Readiness
+
+Observed production incident:
+
+Google OAuth callback returned HTTP 503:
+
+AUTH_CONFIG_UNAVAILABLE
+
+JWT_SECRET is not configured.
+
+Vercel environment metadata and runtime logs independently confirmed the cause.
+
+The owner configured a sensitive production JWT_SECRET and redeployed.
+
+Authenticated UI access subsequently succeeded.
+
+Add future requirements:
+
+- Explicit required-environment configuration matrix.
+- Predeployment configuration validation.
+- Stable strong JWT signing configuration.
+- Production/preview secret separation.
+- Fail-closed behavior before authentication side effects.
+- Safe readiness reporting.
+- No secret-value disclosure.
+- Actual deployed commit verification.
+- Runtime compatibility verification.
+
+Hosted CI used Node.js 22, while a Vercel runtime log reported Node.js 24.
+
+Reconcile supported runtime versions and test parity in the appropriate milestone.
+
+Do not automatically change production runtime configuration now.
+
+Retain all existing migration safety and TLS requirements.
+
+### 23.3 P01-A-04 — Versioned Credential Encryption
+
+Current encryption secret selection:
+
+ENCRYPTION_MASTER_KEY
+  -> ENCRYPTION_KEY
+  -> JWT_SECRET
+
+Historical versions used JWT-derived encryption and a hardcoded fallback when JWT_SECRET was absent.
+
+Changing encryption material can make historical encrypted credentials unreadable.
+
+Add future requirements:
+
+- Separate signing and encryption secrets.
+- Versioned ciphertext format.
+- AES-256-GCM or approved AEAD.
+- Encryption key version metadata.
+- Historical credential format recognition.
+- Explicit migration strategy.
+- Isolated migration dry-run.
+- Backup and rollback.
+- No silent ciphertext overwrite.
+- No automatic plaintext downgrade.
+- Safe credential re-entry or rotation when recovery is impossible.
+- Verified tenant ownership and RLS.
+
+Do not perform encryption migration now.
+
+Do not rotate credentials or change production environment variables.
+
+### 23.4 P01-C-03 — Model Selection Persistence
+
+Independently reproduced through TinyFish:
+
+Original model:
+
+nvidia/nemotron-3-nano-30b-a3b
+
+Selected model:
+
+nvidia/nemotron-3-nano-30b-a3b:free
+
+The UI selection changed successfully.
+
+The context indicator changed.
+
+After a full reload:
+
+- Authentication remained valid.
+- The model reverted to the original non-free-suffixed selection.
+
+This is a reproduced state persistence defect.
+
+Add regression requirements:
+
+- Provider/model/credential selection is atomic.
+- Selected model survives reload.
+- Restore validated saved configuration.
+- Prevent stale hydration from overriding newer user choices.
+- Prevent session-switch races.
+- Preserve free-only user policy.
+- Explicitly disclose unavailable saved models.
+- Do not silently revert to a potentially paid route.
+
+Root cause is not yet established.
+
+Investigate it in P01-C-03 rather than guessing.
+
+### 23.5 P02-A — Strict Free-Only Routing Policy
+
+Integrate into existing Model Gateway and Adaptive Token Budget Management.
+
+Current source includes fallback models that are not explicitly constrained to free pricing.
+
+Therefore production live chat verification was blocked by the owner's free-only requirement.
+
+Requirements:
+
+- Explicit Free-only routing mode.
+- Zero-cost eligibility verified from applicable provider metadata.
+- Distinguish model publisher from actual execution provider.
+- Verify price and capability freshness.
+- Unknown pricing is ineligible in strict free-only mode.
+- Never silently upgrade to paid inference.
+- Never fall back to another user's credential.
+- Never bypass privacy policy.
+- Re-evaluate eligibility on every retry and model switch.
+- Apply policy to classifiers, planners, reflection, helpers, tool loops and auxiliary inference.
+- Return controlled FREE_ROUTE_UNAVAILABLE or equivalent if no eligible route exists.
+- Record requested and effective model/provider.
+- Disclose eligible fallback.
+- Distinguish free quota exhaustion from paid affordability errors.
+
+A :free model label alone is not sufficient proof of zero-cost execution across the entire task.
+
+Future tests:
+
+- Free primary route succeeds.
+- Free primary returns 402.
+- Free primary returns 429.
+- Paid fallback rejected.
+- Unknown-price fallback rejected.
+- Eligible free fallback allowed.
+- Auxiliary paid classifier rejected.
+- No unauthorized charges.
+- No cross-user key fallback.
+- Privacy constraints preserved.
+
+Do not implement the gateway or free-only policy now.
+
+### 23.6 P03-A — History, Sidebar & New Chat Redesign
+
+Owner requested future improvements to the current History organization.
+
+Observed UI:
+
+- History Archive appears as a separate navigation destination.
+- Recent Pulses is shown in a separate history panel.
+- History panel opens and closes correctly.
+- New Chat was not clearly discoverable during the tested view.
+
+Do not claim that New Chat is definitively absent.
+
+Future design direction:
+
+A Chat-first sidebar with:
+
+- Clear New Chat action.
+- Visible conversation history.
+- Search chats.
+- Chronological groups.
+- Active conversation highlighting.
+- Projects.
+- Tasks.
+- Artifacts.
+- Connections.
+- Settings.
+
+Priority within the redesign:
+
+P0:
+- Direct sidebar history.
+- New Chat.
+- Today/yesterday/last 7 days/older grouping.
+- Search.
+- Rename.
+
+P1:
+- Pin conversations.
+- Project grouping.
+- Archive and restore.
+- Pagination.
+- Accessible keyboard navigation.
+- Mobile responsive behavior.
+
+P2:
+- Full-text message search.
+- Semantic history retrieval coordinated with P05.
+
+P3:
+- Optional automatic tags.
+- Intelligent organization.
+
+Preserve:
+
+- Canonical conversation identity.
+- Existing history records.
+- Legacy conversation links where practical.
+- User ownership.
+- Retention and deletion semantics.
+- Existing message/activity separation.
+
+Do not delete old conversations during redesign.
+
+P01-B owns durable persistence.
+
+P01-C-03 owns canonical state.
+
+P03-A owns product UI.
+
+P04 owns durable task/history integration.
+
+P05 owns permission-filtered semantic retrieval.
+
+### 23.7 P01-C / P03 — Playwright E2E Testing
+
+Add staged browser verification.
+
+P01-C:
+
+- Protected route behavior.
+- Authentication restoration.
+- Missing configuration UI.
+- Security regression.
+- Model persistence.
+- Canonical session state.
+- Existing UI compatibility.
+
+P03:
+
+- New Chat.
+- History search and navigation.
+- Rename/pin/archive behavior.
+- Chat submission.
+- Streaming.
+- Stop response.
+- Reload recovery.
+- Model switching.
+- Free-only policy behavior.
+- Task Inspector.
+- Artifact previews.
+
+Use:
+
+- Deterministic mocked providers.
+- Isolated test accounts.
+- Synthetic conversation data.
+- Safe browser-state fixtures.
+- Privacy-safe failure artifacts.
+- Explicit test authorization.
+
+Optional production smoke testing must verify deployment provenance.
+
+Do not include production credentials in browser test artifacts.
+
+Do not execute unsafe production tools.
+
+Do not make paid model calls without owner authorization.
+
+---
+
+## 24. Update Git-Tracked Documentation
+
+Update existing relevant files:
+
+- IMPLEMENTATION_PLAN.md
+- docs/TECHNICAL_DEBT.md
+- docs/brain/pages/Project State.md
+- docs/brain/pages/Tasks.md
+- docs/brain/pages/Decisions.md
+- docs/brain/pages/P00_Notion_Reconciliation_Proposal.md
+- Relevant architecture and sandbox documentation.
+
+Preserve:
+
+- Existing Master Plan structure.
+- ADR-P00-001 through ADR-P00-009.
+- P00–P12 roadmap.
+- All 56 legacy reconciliation entries.
+- Historical audit evidence.
+- Quarantined knowledge history.
+- Existing technical debt.
+- Deferred capabilities.
+- Adaptive Token Budget requirements.
+- Provider Reliability requirements.
+
+Record the new production findings under their owning milestones.
+
+Do not recreate the Master Plan.
+
+Do not mark backlog requirements implemented.
+
+Update the local Brain with:
+
+- P01-A-01 Done/Accepted.
+- P01-A-02 implementation status based on actual work.
+- Canonical Notion synchronization acknowledgement.
+- Verified sandbox architecture changes.
+- New regression evidence.
+- Remaining limitations.
+- Open security risks.
+
+Do not write secrets, raw user conversations, raw terminal dumps, or hidden reasoning into developer Brain.
+
+---
+
+## 25. Rollback & Emergency Containment
+
+Provide a safe rollback strategy.
+
+The default emergency containment is:
+
+USE_EXECUTION_TOOLS=false
+
+If E2B or another supported sandbox provider regresses:
+
+- Disable affected execution capabilities.
+- Preserve Chat where safe.
+- Return clear structured errors.
+- Preserve user data.
+- Document recovery requirements.
+
+Never roll back by restoring:
+
+- Host command execution.
+- Arbitrary host filesystem access.
+- Unconsented Judge0 execution.
+- Spoofable execution ownership.
+- Insecure local workspace fallbacks.
+
+A rollback that restores critical vulnerabilities is not an acceptable rollback.
+
+---
+
+## 26. Explicit Scope Restrictions
+
+Authorized:
+
+- P01-A-02 source implementation.
+- Execution surface inventory.
+- SandboxProvider boundary.
+- E2B integration hardening.
+- Host execution removal.
+- Host filesystem isolation.
+- Judge0 fallback removal.
+- Minimal execution authorization containment.
+- Resource and lifecycle safeguards.
+- Focused frontend error compatibility.
+- SEC-02 regression tests.
+- CI integration.
+- Documentation synchronization.
+- Safe local verification.
+
+Not authorized:
+
+- Complete P01-A-03 auth/RBAC/OAuth/SSRF migration.
+- Complete P01-A-04 encryption or RLS migration.
+- P01-A-05 Developer Brain runtime removal.
+- P01-A-06 full configuration/migration refactor.
+- P01-B persistence overhaul.
+- P01-C frontend redesign.
+- Unified Model Gateway implementation.
+- Adaptive Token Budget implementation.
+- Free-only routing implementation.
+- History redesign.
+- Full Playwright framework implementation.
+- Daytona or Modal production adapters.
+- Durable workspace snapshots.
+- Background job architecture.
+- Production database migration.
+- Production environment changes.
+- Production credential rotation.
+- Live paid inference.
+- Production sandbox execution without separate authorization.
+- GitHub push or deployment without authorization.
+
+If a required safety property depends on later infrastructure, implement safe containment and document the exact blocker.
+
+Do not keep an unsafe feature operational merely to preserve compatibility.
+
+---
+
+## 27. Required Verification
+
+Run relevant verification commands.
+
+At minimum:
+
+node --version
+
+npm --version
+
+npm ci
+
+npm run typecheck
+
+npm run test:unit
+
+npm run test:security
+
+npm run build
+
+npm run test:build-security
+
+npm run verify:bundle
+
+npm run verify:ci
+
+Include the new SEC-02 suite in the required sequence.
+
+If a dedicated sandbox verification script is added, execute it explicitly.
+
+Ensure actual sentinel configuration is present for required build verification.
+
+Additionally:
+
+- Verify public/server artifact separation.
+- Verify no new browser SDK or secret leakage.
+- Verify no host fallback paths remain reachable.
+- Verify no Judge0 submissions occur in negative tests.
+- Verify sandbox ownership restrictions.
+- Verify feature flag behavior.
+- Verify existing historical regression suite preservation.
+- Verify lockfile consistency.
+- Verify dependency audit status.
+- Verify no unrelated source changes.
+
+Report actual commands, exit codes and test counts.
+
+Do not report tests as passed if skipped or blocked.
+
+---
+
+## 28. Definition of Done
+
+P01-A-02 may be submitted for independent acceptance when:
+
+1. All reachable user/agent-triggered host execution paths have been removed or safely contained.
+2. Arbitrary host filesystem fallback is eliminated.
+3. Unconsented Judge0 submission is eliminated.
+4. Sandbox provider resolution fails closed.
+5. Missing E2B configuration produces controlled errors.
+6. Workspace identity and minimum execution ownership are enforced.
+7. Path safety is verified.
+8. ChangeSet operations respect sandbox boundaries.
+9. Existing execution architecture is preserved.
+10. Secrets are not inherited by sandbox processes.
+11. Required resource and cancellation semantics are truthful.
+12. SEC-02 behavioral regression tests pass.
+13. Previous accepted tests remain passing.
+14. Sentinel build and secret verification pass.
+15. Git-tracked Master Plan and local Brain are synchronized.
+16. Remaining security debt is documented.
+17. Optional live E2B limitations are accurately reported.
+
+Independent hosted CI and source review remain required.
+
+Do not independently mark P01-A-02 accepted.
+
+---
+
+## 29. Commit Preparation
+
+If Git metadata exists, prepare coherent commits.
+
+Suggested grouping:
+
+refactor(sandbox): enforce fail-closed cloud execution boundary
+
+fix(security): eliminate host filesystem and Judge0 fallbacks
+
+test(security): add SEC-02 sandbox isolation regression suite
+
+ci: enforce sandbox security verification
+
+docs: reconcile P01-A-01 acceptance and production findings
+
+Combine related commits if needed for atomic build compatibility.
+
+If Git metadata is unavailable:
+
+- Do not initialize a replacement repository.
+- Produce precise modified/added/deleted file inventory.
+- Identify required export files.
+- Verify package-lock.json inclusion.
+- Verify CI files are tracked or included.
+- Identify generated artifacts according to existing deployment policy.
+
+Do not push or deploy.
+
+---
+
+## 30. Final Report
+
+Return an evidence-based implementation report:
+
+1. Workspace provenance.
+2. Accepted baseline.
+3. Execution surface inventory.
+4. Threat model and trust boundaries.
+5. Architecture changes.
+6. SandboxProvider contract.
+7. E2B integration behavior.
+8. Removed host execution paths.
+9. Removed host filesystem paths.
+10. Judge0 removal evidence.
+11. Workspace ownership.
+12. Path validation and confinement.
+13. ChangeSet integration.
+14. Secret inheritance prevention.
+15. Timeout, cancellation and cleanup.
+16. Execution kill switch.
+17. Structured error behavior.
+18. Frontend compatibility.
+19. SEC-02 test counts.
+20. Existing regression results.
+21. RES-04 live E2B status.
+22. Local CI verification.
+23. Hosted CI status.
+24. Dependency audit.
+25. Bundle measurements.
+26. Master Plan reconciliation.
+27. Local Brain synchronization.
+28. Modified file inventory.
+29. Rollback strategy.
+30. Remaining blockers and limitations.
+
+Use explicit statuses:
+
+PASS
+FAIL
+SKIPPED
+BLOCKED
+NOT EXECUTED
+
+Conclude with exactly one status:
+
+P01-A-02 IMPLEMENTED — INDEPENDENT SOURCE REVIEW & HOSTED CI PENDING
+
+P01-A-02 PARTIALLY IMPLEMENTED — SPECIFIC BLOCKERS REMAIN
+
+P01-A-02 BLOCKED — SECURITY ISOLATION REQUIREMENTS NOT MET
+
+Stop at the independent acceptance gate.
+
+Do not begin P01-C-01 or any other milestone until ChatGPT independently reviews the implementation, verifies hosted CI evidence, and the owner explicitly authorizes continuation.

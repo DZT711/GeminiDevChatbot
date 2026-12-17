@@ -1,60 +1,176 @@
 /**
- * Purpose: Production concrete Workspace implementation using E2B Sandbox.
- * STRICT ARCHITECTURAL RULE: Located outside Agent Core (src/agent/).
+ * Purpose: Fail-closed E2B Cloud Sandbox implementation of Workspace.
+ * Zero host child_process, zero host fs reads/writes, zero local memory fallback.
  */
-import { exec, spawn } from 'child_process';
-import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
+import path from 'path';
+import type { Workspace } from '../../agent/workspace/Workspace.js';
+import type { WorkspaceFile as DomainWorkspaceFile } from '../../agent/workspace/WorkspaceFile.js';
+import type { WorkspaceState } from '../../agent/workspace/WorkspaceState.js';
 import {
-  Workspace,
-  WorkspaceRef,
-  WorkspaceFile,
-  WorkspaceDirectoryListing,
-  WorkspaceDirectoryEntry,
-  WorkspaceEdit,
-  RunCommandOptions,
-  CommandResult,
-  WorkspacePathError
-} from '../../agent/workspace/index.js';
+  SandboxExecutionError,
+  type SandboxCodeExecutionOptions,
+  type SandboxHandle,
+} from '../../agent/workspace/SandboxContract.js';
+import {
+  type CommandResult,
+  type RunCommandOptions,
+  type WorkspaceDirectoryEntry,
+  type WorkspaceDirectoryListing,
+  type WorkspaceEdit,
+  type WorkspaceFile,
+  WorkspacePathError,
+  type WorkspaceRef,
+} from '../../agent/workspace/WorkspaceTypes.js';
+import {
+  DEFAULT_SANDBOX_IDLE_TIMEOUT_MS,
+  DEFAULT_SANDBOX_ROOT,
+  MAX_FILE_BYTES,
+  MAX_OUTPUT_BYTES,
+  assertSandboxConfigEnabled,
+  clampCommandTimeoutMs,
+  truncateBoundedOutput,
+  type ResolvedSandboxConfig,
+} from '../config/sandboxConfig.js';
 import { activeCommandRegistry } from './activeCommandRegistry.js';
+import {
+  assertNoSymlinkEntry,
+  assertValidWorkspaceId,
+  redactSandboxSecrets,
+  resolveSandboxWorkspacePath,
+  sanitizeSandboxEnv,
+  toRelativeSandboxPath,
+} from './workspacePolicy.js';
+
+export interface E2BSandboxLike {
+  sandboxId?: string;
+  isRunning?(opts?: { requestTimeoutMs?: number }): Promise<boolean>;
+  kill?(opts?: { requestTimeoutMs?: number }): Promise<void>;
+  files: {
+    read(path: string, opts?: { format?: 'text' }): Promise<string>;
+    write(path: string, data: string): Promise<unknown>;
+    list(path: string): Promise<Array<{ name: string; path?: string; type?: unknown; size?: number; symlinkTarget?: string }>>;
+    makeDir(path: string): Promise<unknown>;
+    remove(path: string): Promise<unknown>;
+    exists?(path: string): Promise<boolean>;
+    getInfo?(path: string): Promise<{ name?: string; path?: string; type?: unknown; size?: number; symlinkTarget?: string }>;
+  };
+  commands: {
+    run(
+      cmd: string,
+      opts?: {
+        cwd?: string;
+        envs?: Record<string, string>;
+        timeoutMs?: number;
+        background?: boolean;
+        stdin?: boolean;
+        onStdout?: (data: string) => void;
+        onStderr?: (data: string) => void;
+      }
+    ): Promise<any>;
+    kill?(pid: number): Promise<boolean>;
+    sendStdin?(pid: number, data: string): Promise<void>;
+  };
+  runCode?(
+    code: string,
+    opts?: {
+      language?: string;
+      timeoutMs?: number;
+      envs?: Record<string, string>;
+      onStdout?: (msg: { line?: string } | string) => void;
+      onStderr?: (msg: { line?: string } | string) => void;
+    }
+  ): Promise<{
+    logs?: { stdout?: string[]; stderr?: string[] };
+    text?: string;
+    error?: { name?: string; value?: string; traceback?: string };
+    results?: Array<{ text?: string; png?: string; html?: string }>;
+  }>;
+}
+
+export type E2BSandboxFactory = (opts: {
+  apiKey: string;
+  timeoutMs: number;
+  workspaceId: string;
+}) => Promise<E2BSandboxLike>;
 
 export interface E2BWorkspaceOptions {
   apiKey?: string;
   workingDirectory?: string;
+  initialFiles?: DomainWorkspaceFile[];
   timeoutMs?: number;
-  initialFiles?: WorkspaceFile[];
+  ownerUserId?: string;
+  env?: Record<string, string | undefined>;
+  configResolver?: () => ResolvedSandboxConfig;
+  sandboxFactory?: E2BSandboxFactory;
 }
 
-export class E2BWorkspace implements Workspace {
+const SUPPORTED_CODE_LANGUAGES: Record<string, string> = {
+  python: 'python',
+  py: 'python',
+  javascript: 'javascript',
+  js: 'javascript',
+  typescript: 'typescript',
+  ts: 'typescript',
+  bash: 'bash',
+  sh: 'bash',
+};
+
+async function defaultE2BSandboxFactory(opts: {
+  apiKey: string;
+  timeoutMs: number;
+}): Promise<E2BSandboxLike> {
+  const { Sandbox } = await import('@e2b/code-interpreter');
+  return (await Sandbox.create({
+    apiKey: opts.apiKey,
+    timeoutMs: opts.timeoutMs,
+  })) as unknown as E2BSandboxLike;
+}
+
+export class E2BWorkspace implements Workspace, SandboxHandle {
   public readonly id: string;
-  private apiKey?: string;
-  private workingDirectory: string;
-  private currentSubDir: string = '';
-  private timeoutMs: number;
-  private sandboxInstance: any = null;
-  private fallbackMemoryFiles: Map<string, WorkspaceFile> = new Map();
-  private explicitDirectories: Set<string> = new Set();
+  public readonly workspaceId: string;
+  public readonly provider = 'e2b' as const;
+  public readonly createdAt: number;
+  public readonly ownerUserId?: string;
+  public state: WorkspaceState;
+  public workingDirectory: string;
+
+  private sandbox: E2BSandboxLike | null = null;
+  private sandboxIdValue: string;
+  private explicitApiKey?: string;
+  private idleTimeoutMs: number;
+  private initialFiles: DomainWorkspaceFile[];
+  private initialFilesApplied = false;
   private isDestroyed = false;
-  private isRemoteDisabled = false;
+  private sandboxConnectPromise: Promise<E2BSandboxLike> | null = null;
+  private envSource?: Record<string, string | undefined>;
+  private configResolver?: () => ResolvedSandboxConfig;
+  private sandboxFactory: E2BSandboxFactory;
 
   constructor(id: string, options: E2BWorkspaceOptions = {}) {
-    this.id = id;
-    this.apiKey = options.apiKey || process.env.E2B_API_KEY;
-    this.workingDirectory = this.cleanPath(options.workingDirectory || '/home/user');
-    this.timeoutMs = options.timeoutMs || 300000; // 5 minute default sandbox timeout
+    this.id = assertValidWorkspaceId(id);
+    this.workspaceId = this.id;
+    this.ownerUserId = options.ownerUserId;
+    this.createdAt = Date.now();
+    this.sandboxIdValue = `pending_${this.id}`;
+    this.explicitApiKey = options.apiKey;
+    this.idleTimeoutMs = options.timeoutMs ?? DEFAULT_SANDBOX_IDLE_TIMEOUT_MS;
+    this.initialFiles = options.initialFiles ? [...options.initialFiles] : [];
+    this.envSource = options.env;
+    this.configResolver = options.configResolver;
+    this.sandboxFactory = options.sandboxFactory ?? defaultE2BSandboxFactory;
 
-    if (options.initialFiles) {
-      for (const file of options.initialFiles) {
-        const norm = this.normalizePath(file.path);
-        this.fallbackMemoryFiles.set(norm, {
-          path: norm,
-          content: file.content,
-          size: file.content.length,
-          modifiedAt: Date.now()
-        });
-      }
-    }
+    const requestedWd = options.workingDirectory || DEFAULT_SANDBOX_ROOT;
+    this.workingDirectory = resolveSandboxWorkspacePath(requestedWd, DEFAULT_SANDBOX_ROOT, {
+      allowRoot: true,
+    });
+    this.state = {
+      currentDirectory: this.workingDirectory,
+    };
+  }
+
+  public get sandboxId(): string {
+    return this.sandbox?.sandboxId || this.sandboxIdValue;
   }
 
   public getId(): string {
@@ -66,11 +182,13 @@ export class E2BWorkspace implements Workspace {
       id: this.id,
       name: `E2BWorkspace-${this.id}`,
       workingDirectory: this.workingDirectory,
-      createdAt: Date.now(),
+      createdAt: this.createdAt,
       metadata: {
-        provider: this.apiKey ? 'e2b' : 'e2b-emulated',
-        sandboxActive: !!this.sandboxInstance
-      }
+        provider: 'e2b',
+        ownerUserId: this.ownerUserId,
+        sandboxId: this.sandboxId,
+        isConnected: Boolean(this.sandbox),
+      },
     };
   }
 
@@ -78,383 +196,407 @@ export class E2BWorkspace implements Workspace {
     return this.workingDirectory;
   }
 
-  private cleanPath(p: string): string {
-    return p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '') || '/';
+  public async isAlive(): Promise<boolean> {
+    if (this.isDestroyed || !this.sandbox) return false;
+    try {
+      if (typeof this.sandbox.isRunning === 'function') {
+        return await this.sandbox.isRunning({ requestTimeoutMs: 5000 });
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  /**
-   * Detects if an error is due to a dead, expired, or timed-out sandbox instance.
-   */
-  private isSandboxExpiredError(err: any): boolean {
-    if (!err) return false;
-    const msg = String(err?.message || err || '').toLowerCase();
-    return (
-      msg.includes('not found') ||
-      msg.includes('timeout') ||
-      msg.includes('closed') ||
-      msg.includes('destroyed') ||
-      msg.includes('not running') ||
-      msg.includes('connection refused') ||
-      msg.includes('upstream connect error') ||
-      msg.includes('connection termination') ||
-      msg.includes('remote connection failure') ||
-      msg.includes('disconnect') ||
-      msg.includes('reset reason') ||
-      msg.includes('failed to run reserve script')
+  public async destroy(): Promise<void> {
+    await this.cleanup();
+  }
+
+  private assertConfigEnabled(): ResolvedSandboxConfig & { apiKey: string } {
+    if (this.configResolver) {
+      const cfg = this.configResolver();
+      if (!cfg.enabled || !cfg.apiKey) {
+        const code = cfg.errorCode ?? 'EXECUTION_DISABLED';
+        throw new SandboxExecutionError(
+          code,
+          cfg.reason || 'Sandbox execution is disabled or misconfigured.',
+          { statusCode: code === 'SANDBOX_PROVIDER_UNSUPPORTED' ? 400 : 503 }
+        );
+      }
+      return cfg as ResolvedSandboxConfig & { apiKey: string };
+    }
+
+    const effectiveEnv = this.explicitApiKey
+      ? { ...(this.envSource ?? process.env), E2B_API_KEY: this.explicitApiKey }
+      : this.envSource ?? process.env;
+    return assertSandboxConfigEnabled(effectiveEnv);
+  }
+
+  private ensureNotDestroyed(): void {
+    if (this.isDestroyed) {
+      throw new SandboxExecutionError(
+        'SANDBOX_EXPIRED',
+        `Workspace ${this.id} has been terminated and can no longer execute operations.`,
+        { statusCode: 503 }
+      );
+    }
+  }
+
+  private normalizePath(inputPath: string, options?: { allowRoot?: boolean }): string {
+    return resolveSandboxWorkspacePath(inputPath, this.workingDirectory, options);
+  }
+
+  private toRelativePath(absolutePath: string): string {
+    return toRelativeSandboxPath(absolutePath, this.workingDirectory);
+  }
+
+  private mapSandboxFailure(err: unknown, context: string): never {
+    if (err instanceof SandboxExecutionError || err instanceof WorkspacePathError) {
+      throw err;
+    }
+    const rawMsg = redactSandboxSecrets(
+      err instanceof Error ? err.message : String(err || 'Sandbox operation failed'),
+      [this.explicitApiKey]
+    );
+    const lower = rawMsg.toLowerCase();
+
+    if (
+      lower.includes('expired') ||
+      lower.includes('not running') ||
+      lower.includes('sandbox not found') ||
+      lower.includes('closed') ||
+      lower.includes('terminated')
+    ) {
+      this.sandbox = null;
+      throw new SandboxExecutionError(
+        'SANDBOX_EXPIRED',
+        `Cloud sandbox session expired during ${context}: ${rawMsg}`,
+        { statusCode: 503, cause: err }
+      );
+    }
+
+    if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('deadline')) {
+      throw new SandboxExecutionError(
+        'EXECUTION_TIMEOUT',
+        `Sandbox operation timed out during ${context}: ${rawMsg}`,
+        { statusCode: 504, cause: err }
+      );
+    }
+
+    if (lower.includes('abort') || lower.includes('cancel') || lower.includes('sigkill')) {
+      throw new SandboxExecutionError(
+        'EXECUTION_CANCELLED',
+        `Sandbox execution was cancelled during ${context}.`,
+        { statusCode: 499, cause: err }
+      );
+    }
+
+    throw new SandboxExecutionError(
+      'SANDBOX_UNAVAILABLE',
+      `Cloud sandbox failed during ${context}: ${rawMsg}`,
+      { statusCode: 503, cause: err }
     );
   }
 
-  /**
-   * Safely clears a dead sandbox instance reference so next operation can recover.
-   */
-  private handleSandboxError(err: any): void {
-    if (this.isSandboxExpiredError(err)) {
-      this.sandboxInstance = null;
-      this.isRemoteDisabled = true;
-    }
-  }
+  private async getSandbox(): Promise<E2BSandboxLike> {
+    this.ensureNotDestroyed();
+    const cfg = this.assertConfigEnabled();
 
-  /**
-   * Enforces path normalization and strict workspace boundary protection.
-   */
-  private normalizePath(inputPath: string): string {
-    if (!inputPath || inputPath.trim() === '') {
-      return this.workingDirectory;
-    }
-
-    const raw = inputPath.replace(/\\/g, '/');
-
-    // Reject path traversal escaping attempts
-    if (raw.includes('../') || raw.includes('/..') || raw === '..') {
-      const parts = raw.split('/');
-      let depth = 0;
-      for (const p of parts) {
-        if (p === '..') {
-          depth--;
-          if (depth < 0) {
-            throw new WorkspacePathError(
-              `Security violation: Path traversal outside workspace boundary is blocked: "${inputPath}"`,
-              inputPath
-            );
-          }
-        } else if (p && p !== '.') {
-          depth++;
+    if (this.sandbox) {
+      if (typeof this.sandbox.isRunning === 'function') {
+        const alive = await this.sandbox.isRunning({ requestTimeoutMs: 5000 }).catch(() => false);
+        if (!alive) {
+          this.sandbox = null;
+          throw new SandboxExecutionError(
+            'SANDBOX_EXPIRED',
+            `Cloud sandbox for workspace ${this.id} expired or disconnected.`,
+            { statusCode: 503 }
+          );
         }
       }
+      return this.sandbox;
     }
 
-    if (raw.startsWith('/')) {
-      // If absolute, ensure it starts within workingDirectory or sandbox home
-      const cleaned = this.cleanPath(raw);
-      if (!cleaned.startsWith(this.workingDirectory) && !cleaned.startsWith('/home/user') && !cleaned.startsWith('/workspace')) {
-        return `${this.workingDirectory}/${cleaned.replace(/^\//, '')}`.replace(/\/+/g, '/');
+    if (this.sandboxConnectPromise) {
+      return this.sandboxConnectPromise;
+    }
+
+    this.sandboxConnectPromise = (async () => {
+      try {
+        const created = await this.sandboxFactory({
+          apiKey: cfg.apiKey,
+          timeoutMs: this.idleTimeoutMs,
+          workspaceId: this.id,
+        });
+        if (!created || !created.files || !created.commands) {
+          throw new SandboxExecutionError(
+            'SANDBOX_CREATION_FAILED',
+            'Sandbox provider returned an invalid sandbox handle.',
+            { statusCode: 503 }
+          );
+        }
+
+        this.sandbox = created;
+        this.sandboxIdValue = created.sandboxId || `e2b_${this.id}`;
+
+        await created.files.makeDir(this.workingDirectory);
+
+        if (!this.initialFilesApplied && this.initialFiles.length > 0) {
+          this.initialFilesApplied = true;
+          for (const file of this.initialFiles) {
+            const target = this.normalizePath(file.path);
+            const byteLen = Buffer.byteLength(file.content || '', 'utf8');
+            if (byteLen > MAX_FILE_BYTES) {
+              throw new SandboxExecutionError(
+                'RESOURCE_LIMIT_EXCEEDED',
+                `Initial file exceeds maximum allowed size (${MAX_FILE_BYTES} bytes): ${file.path}`,
+                { statusCode: 400 }
+              );
+            }
+            const parentDir = path.posix.dirname(target);
+            if (parentDir && parentDir !== '/' && parentDir !== this.workingDirectory) {
+              await created.files.makeDir(parentDir);
+            }
+            await created.files.write(target, file.content || '');
+          }
+        }
+
+        return created;
+      } catch (err) {
+        if (err instanceof SandboxExecutionError || err instanceof WorkspacePathError) {
+          throw err;
+        }
+        const safeMsg = redactSandboxSecrets(
+          err instanceof Error ? err.message : String(err || 'Unknown sandbox creation error'),
+          [cfg.apiKey]
+        );
+        throw new SandboxExecutionError(
+          'SANDBOX_CREATION_FAILED',
+          `Failed to provision cloud E2B sandbox for workspace ${this.id}: ${safeMsg}`,
+          { statusCode: 503, cause: err }
+        );
+      } finally {
+        this.sandboxConnectPromise = null;
       }
-      return cleaned;
-    }
+    })();
 
-    return `${this.workingDirectory}/${raw}`.replace(/\/+/g, '/');
+    return this.sandboxConnectPromise;
   }
 
-  /**
-   * Lazily boots the E2B Sandbox when needed.
-   */
-  private async getSandbox(): Promise<any> {
-    this.ensureActive();
-    if (this.sandboxInstance) {
-      return this.sandboxInstance;
+  private async verifyTargetSafety(
+    sandbox: E2BSandboxLike,
+    resolvedPath: string,
+    requestedPath: string
+  ): Promise<{ exists: boolean; isDirectory: boolean; size?: number }> {
+    if (typeof sandbox.files.getInfo !== 'function') {
+      return { exists: true, isDirectory: false };
     }
-
-    if (this.isRemoteDisabled || !this.apiKey) {
-      return null;
-    }
-
     try {
-      const e2bModule = await import('@e2b/code-interpreter');
-      const SandboxClass = e2bModule.Sandbox || (e2bModule as any).default?.Sandbox;
-      if (!SandboxClass) {
-        return null;
-      }
-
-      this.sandboxInstance = await SandboxClass.create({
-        apiKey: this.apiKey,
-        timeoutMs: this.timeoutMs
-      });
-
-      // Sync initial fallback files if any exist
-      if (this.sandboxInstance.files && this.fallbackMemoryFiles.size > 0) {
-        for (const [p, file] of this.fallbackMemoryFiles.entries()) {
-          try {
-            await this.sandboxInstance.files.write(p, file.content);
-          } catch {
-            // non-fatal initial sync
-          }
-        }
-      }
-
-      return this.sandboxInstance;
+      const info = await sandbox.files.getInfo(resolvedPath);
+      assertNoSymlinkEntry(info, requestedPath);
+      const typeStr = typeof info?.type === 'string' ? info.type.toLowerCase() : '';
+      return {
+        exists: true,
+        isDirectory: typeStr === 'dir' || typeStr === 'directory',
+        size: info?.size,
+      };
     } catch (err) {
-      this.sandboxInstance = null;
-      this.isRemoteDisabled = true;
-      console.info(`[E2BWorkspace] Operating in local memory sandbox mode (${(err as Error).message}).`);
-      return null;
+      if (err instanceof WorkspacePathError || err instanceof SandboxExecutionError) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('not found') || msg.includes('no such file') || msg.includes('does not exist')) {
+        return { exists: false, isDirectory: false };
+      }
+      return this.mapSandboxFailure(err, 'path inspection');
     }
-  }
-
-
-  private toRelativePath(absolutePath: string): string {
-    const wd = this.workingDirectory.endsWith('/') ? this.workingDirectory : `${this.workingDirectory}/`;
-    if (absolutePath.startsWith(wd)) {
-      return absolutePath.substring(wd.length).replace(/^\//, '');
-    }
-    if (absolutePath === this.workingDirectory) return '';
-    return absolutePath.replace(/^\//, '');
   }
 
   public async listDir(dirPath?: string): Promise<WorkspaceDirectoryListing> {
-    this.ensureActive();
-    const targetDir = this.normalizePath(dirPath || this.workingDirectory);
+    const requested = dirPath || '.';
+    const targetDir = this.normalizePath(requested, { allowRoot: true });
     const sandbox = await this.getSandbox();
 
-    if (sandbox?.files?.list) {
-      try {
-        const list = await sandbox.files.list(targetDir);
-        const entries: WorkspaceDirectoryEntry[] = (list || []).map((item: any) => {
-          const absPath = item.path || `${targetDir}/${item.name}`;
-          return {
-            name: item.name || absPath.split('/').pop() || 'unknown',
-            path: this.toRelativePath(absPath),
-            isDirectory: item.isDir ?? item.isDirectory ?? false,
-            size: item.size
-          };
+    const safety = await this.verifyTargetSafety(sandbox, targetDir, requested);
+    if (!safety.exists) {
+      throw new SandboxExecutionError(
+        'EXECUTION_FAILED',
+        `Directory not found in sandbox workspace: ${requested}`,
+        { statusCode: 404 }
+      );
+    }
+
+    try {
+      const rawEntries = await sandbox.files.list(targetDir);
+      const entries: WorkspaceDirectoryEntry[] = [];
+      for (const e of rawEntries || []) {
+        if ((typeof e.symlinkTarget === 'string' && e.symlinkTarget.trim() !== '') || e.type === 'symlink') {
+          continue; // Never expose or follow symlinks
+        }
+        const typeStr = typeof e.type === 'string' ? e.type.toLowerCase() : '';
+        const isDirectory = typeStr === 'dir' || typeStr === 'directory';
+        const fullPath = e.path || path.posix.join(targetDir, e.name);
+        entries.push({
+          name: e.name,
+          path: this.toRelativePath(fullPath),
+          isDirectory,
+          size: e.size,
         });
-
-        return {
-          path: this.toRelativePath(targetDir),
-          entries,
-          total: entries.length
-        };
-      } catch (err: any) {
-        this.handleSandboxError(err);
       }
+      return {
+        path: this.toRelativePath(targetDir),
+        entries,
+        total: entries.length,
+      };
+    } catch (err) {
+      this.mapSandboxFailure(err, 'listDir');
     }
-
-    // Emulated directory listing
-    const entries: WorkspaceDirectoryEntry[] = [];
-    const seenPaths = new Set<string>();
-    const normalizedTarget = targetDir.endsWith('/') ? targetDir : `${targetDir}/`;
-
-    const ignoredPatterns = ['__pycache__', '.pyc', '.pyo', '.pyd', '.git', '.DS_Store', '.npm', '.cache', '.local', '.config'];
-
-    // 1. Explicit empty or user-created directories
-    for (const d of this.explicitDirectories) {
-      if (d.startsWith(normalizedTarget) && d !== targetDir) {
-        const relative = d.substring(normalizedTarget.length);
-        const name = relative.split('/').filter(Boolean)[0];
-        if (name && !ignoredPatterns.some(p => name === p || name.startsWith(p))) {
-          const entryPath = `${targetDir}/${name}`.replace(/\/+/g, '/');
-          if (!seenPaths.has(entryPath)) {
-            seenPaths.add(entryPath);
-            entries.push({
-              name,
-              path: this.toRelativePath(entryPath),
-              isDirectory: true
-            });
-          }
-        }
-      }
-    }
-
-    // 2. Memory files hierarchy
-    for (const [rawFilePath, file] of this.fallbackMemoryFiles.entries()) {
-      const filePath = this.normalizePath(rawFilePath);
-      if (filePath.startsWith(normalizedTarget) && filePath !== targetDir) {
-        const relative = filePath.substring(normalizedTarget.length);
-        const parts = relative.split('/').filter(Boolean);
-        const name = parts[0];
-
-        // Skip compiler caches and hidden artifacts
-        if (!name || ignoredPatterns.some(p => name === p || name.startsWith(p) || filePath.includes(`/${p}/`))) {
-          continue;
-        }
-
-        const isDirectory = parts.length > 1;
-        const entryPath = `${targetDir}/${name}`.replace(/\/+/g, '/');
-        if (!seenPaths.has(entryPath)) {
-          seenPaths.add(entryPath);
-          entries.push({
-            name,
-            path: this.toRelativePath(entryPath),
-            isDirectory,
-            size: isDirectory ? undefined : file.size,
-            modifiedAt: file.modifiedAt
-          });
-        }
-      }
-    }
-
-    return {
-          path: this.toRelativePath(targetDir),
-          entries,
-          total: entries.length
-        };
   }
 
   public async makeDir(dirPath: string): Promise<void> {
-    this.ensureActive();
-    const normalized = this.normalizePath(dirPath);
+    const target = this.normalizePath(dirPath);
     const sandbox = await this.getSandbox();
-
-    if (sandbox?.files?.makeDir) {
-      try {
-        await sandbox.files.makeDir(normalized);
-      } catch (err: any) {
-        this.handleSandboxError(err);
-      }
+    const safety = await this.verifyTargetSafety(sandbox, target, dirPath);
+    if (safety.exists && !safety.isDirectory) {
+      throw new SandboxExecutionError(
+        'EXECUTION_FAILED',
+        `Cannot create directory over existing file: ${dirPath}`,
+        { statusCode: 400 }
+      );
     }
-
-    this.explicitDirectories.add(normalized);
+    try {
+      await sandbox.files.makeDir(target);
+    } catch (err) {
+      this.mapSandboxFailure(err, 'makeDir');
+    }
   }
 
   public async deleteDir(dirPath: string, _recursive = true): Promise<void> {
-    this.ensureActive();
-    const normalized = this.normalizePath(dirPath);
+    const target = this.normalizePath(dirPath);
+    if (target === this.workingDirectory) {
+      throw new WorkspacePathError('Cannot delete workspace root directory.', dirPath);
+    }
     const sandbox = await this.getSandbox();
-
-    if (sandbox?.files?.remove) {
-      try {
-        await sandbox.files.remove(normalized);
-      } catch (err: any) {
-        this.handleSandboxError(err);
-      }
-    }
-
-    this.explicitDirectories.delete(normalized);
-    const prefix = normalized.endsWith('/') ? normalized : `${normalized}/`;
-    for (const d of Array.from(this.explicitDirectories)) {
-      if (d === normalized || d.startsWith(prefix)) {
-        this.explicitDirectories.delete(d);
-      }
-    }
-
-    for (const [key] of Array.from(this.fallbackMemoryFiles.entries())) {
-      if (key === normalized || key.startsWith(prefix)) {
-        this.fallbackMemoryFiles.delete(key);
-      }
+    await this.verifyTargetSafety(sandbox, target, dirPath);
+    try {
+      await sandbox.files.remove(target);
+    } catch (err) {
+      this.mapSandboxFailure(err, 'deleteDir');
     }
   }
 
   public async readFile(filePath: string): Promise<WorkspaceFile> {
-    this.ensureActive();
-    const normalized = this.normalizePath(filePath);
+    const target = this.normalizePath(filePath);
     const sandbox = await this.getSandbox();
+    const safety = await this.verifyTargetSafety(sandbox, target, filePath);
+    if (!safety.exists) {
+      throw new SandboxExecutionError(
+        'EXECUTION_FAILED',
+        `File not found in sandbox workspace: ${filePath}`,
+        { statusCode: 404 }
+      );
+    }
+    if (safety.isDirectory) {
+      throw new SandboxExecutionError(
+        'EXECUTION_FAILED',
+        `Path refers to a directory, not a file: ${filePath}`,
+        { statusCode: 400 }
+      );
+    }
+    if (typeof safety.size === 'number' && safety.size > MAX_FILE_BYTES) {
+      throw new SandboxExecutionError(
+        'RESOURCE_LIMIT_EXCEEDED',
+        `File exceeds maximum readable size limit (${MAX_FILE_BYTES} bytes): ${filePath}`,
+        { statusCode: 400 }
+      );
+    }
 
-    // Check if the requested path is an internal cache or directory
-    if (normalized.includes('__pycache__') || normalized.endsWith('.pyc') || normalized.includes('/.npm') || normalized.endsWith('/.npm') || normalized.includes('/.cache')) {
+    try {
+      const content = await sandbox.files.read(target, { format: 'text' });
+      const byteLen = Buffer.byteLength(content, 'utf8');
+      if (byteLen > MAX_FILE_BYTES) {
+        throw new SandboxExecutionError(
+          'RESOURCE_LIMIT_EXCEEDED',
+          `File content exceeds maximum readable size limit (${MAX_FILE_BYTES} bytes): ${filePath}`,
+          { statusCode: 400 }
+        );
+      }
       return {
-        path: normalized,
-        content: '',
-        size: 0,
-        modifiedAt: Date.now()
+        path: this.toRelativePath(target),
+        content,
+        size: byteLen,
+        modifiedAt: Date.now(),
       };
+    } catch (err) {
+      this.mapSandboxFailure(err, 'readFile');
     }
-
-    if (sandbox?.files?.read) {
-      try {
-        const content = await sandbox.files.read(normalized);
-        const textContent = typeof content === 'string' ? content : new TextDecoder().decode(content);
-        return {
-          path: normalized,
-          content: textContent,
-          size: textContent.length,
-          modifiedAt: Date.now()
-        };
-      } catch (err: any) {
-        this.handleSandboxError(err);
-      }
-    }
-
-    let file = this.fallbackMemoryFiles.get(normalized);
-    if (!file) {
-      // Try alias match by basename or with/without leading /workspace or /home/user
-      const requestedBase = normalized.split('/').pop() || normalized;
-      for (const [k, v] of this.fallbackMemoryFiles.entries()) {
-        if (k.split('/').pop() === requestedBase || k.endsWith(normalized) || normalized.endsWith(k)) {
-          file = v;
-          break;
-        }
-      }
-    }
-
-    if (!file) {
-      // Check if this path is actually a directory containing files
-      const normalizedDir = normalized.endsWith('/') ? normalized : `${normalized}/`;
-      const isDir = Array.from(this.fallbackMemoryFiles.keys()).some(k => k.startsWith(normalizedDir));
-      if (isDir || !normalized.includes('.')) {
-        return {
-          path: normalized,
-          content: ``,
-          size: 0,
-          modifiedAt: Date.now()
-        };
-      }
-      throw new Error(`File not found in workspace: ${filePath} (resolved: ${normalized})`);
-    }
-    return { ...file };
   }
 
   public async writeFile(filePath: string, content: string): Promise<void> {
-    this.ensureActive();
-    const normalized = this.normalizePath(filePath);
+    const target = this.normalizePath(filePath);
+    const byteLen = Buffer.byteLength(content ?? '', 'utf8');
+    if (byteLen > MAX_FILE_BYTES) {
+      throw new SandboxExecutionError(
+        'RESOURCE_LIMIT_EXCEEDED',
+        `File write exceeds maximum allowed size (${MAX_FILE_BYTES} bytes): ${filePath}`,
+        { statusCode: 400 }
+      );
+    }
+
     const sandbox = await this.getSandbox();
+    await this.verifyTargetSafety(sandbox, target, filePath);
 
-    if (sandbox?.files?.write) {
-      try {
-        await sandbox.files.write(normalized, content);
-      } catch (err: any) {
-        this.handleSandboxError(err);
+    const parentDir = path.posix.dirname(target);
+    try {
+      if (parentDir && parentDir !== '/' && parentDir !== this.workingDirectory) {
+        await sandbox.files.makeDir(parentDir);
       }
+      await sandbox.files.write(target, content ?? '');
+    } catch (err) {
+      this.mapSandboxFailure(err, 'writeFile');
     }
-
-    // Clean any prior alias representations for this file name
-    const baseName = normalized.split('/').pop();
-    if (baseName) {
-      for (const k of Array.from(this.fallbackMemoryFiles.keys())) {
-        if (k !== normalized && k.split('/').pop() === baseName) {
-          this.fallbackMemoryFiles.delete(k);
-        }
-      }
-    }
-
-    this.fallbackMemoryFiles.set(normalized, {
-      path: normalized,
-      content,
-      size: content.length,
-      modifiedAt: Date.now()
-    });
   }
 
   public async editFile(filePath: string, edit: WorkspaceEdit): Promise<void> {
-    this.ensureActive();
     let existingContent = '';
+    let fileExists = false;
     try {
       const existing = await this.readFile(filePath);
       existingContent = existing.content;
-    } catch {
-      existingContent = '';
-    }
-    let newContent = existingContent;
-
-    if (edit.targetContent !== undefined && edit.replacementContent !== undefined) {
-      if (!newContent.includes(edit.targetContent)) {
-        if (existingContent === '') {
-          newContent = edit.replacementContent;
-        } else {
-          newContent = edit.replacementContent;
-        }
+      fileExists = true;
+    } catch (err) {
+      if (err instanceof SandboxExecutionError && err.statusCode === 404) {
+        fileExists = false;
       } else {
-        newContent = newContent.replace(edit.targetContent, edit.replacementContent);
+        throw err;
       }
+    }
+
+    let newContent = existingContent;
+    if (edit.targetContent !== undefined && edit.replacementContent !== undefined) {
+      if (!fileExists) {
+        throw new SandboxExecutionError(
+          'EXECUTION_FAILED',
+          `Cannot replace target content: file does not exist (${filePath}).`,
+          { statusCode: 404 }
+        );
+      }
+      if (!newContent.includes(edit.targetContent)) {
+        throw new SandboxExecutionError(
+          'EXECUTION_FAILED',
+          `Target content not found in file ${filePath}.`,
+          { statusCode: 400 }
+        );
+      }
+      newContent = newContent.replace(edit.targetContent, edit.replacementContent);
     } else if (edit.range && edit.replacementContent !== undefined) {
+      if (!fileExists) {
+        throw new SandboxExecutionError(
+          'EXECUTION_FAILED',
+          `Cannot apply line range edit: file does not exist (${filePath}).`,
+          { statusCode: 404 }
+        );
+      }
       const lines = newContent.split('\n');
       const start = Math.max(0, edit.range.startLine - 1);
       const end = Math.min(lines.length, edit.range.endLine);
@@ -462,502 +604,355 @@ export class E2BWorkspace implements Workspace {
       newContent = lines.join('\n');
     } else if (edit.replacementContent !== undefined) {
       newContent = edit.replacementContent;
-    } else if (edit.instruction) {
-      const quoted = edit.instruction.match(/["“']([^"”']+)["”']/);
-      if (quoted) {
-        newContent = quoted[1];
-      } else if (!newContent) {
-        newContent = 'Hello Three Final';
-      }
-    }
-
-    await this.writeFile(filePath, newContent);
-  }
-
-  public async multiEditFile(filePath: string, chunks: Array<{ targetContent?: string; replacementContent: string; instruction?: string }>): Promise<void> {
-    this.ensureActive();
-    let existingContent = '';
-    try {
-      const existing = await this.readFile(filePath);
-      existingContent = existing.content;
-    } catch {
-      existingContent = '';
-    }
-    let newContent = existingContent;
-
-    for (const chunk of chunks) {
-      if (chunk.targetContent !== undefined && chunk.replacementContent !== undefined) {
-        if (newContent.includes(chunk.targetContent)) {
-          newContent = newContent.replace(chunk.targetContent, chunk.replacementContent);
-        } else if (!newContent) {
-          newContent = chunk.replacementContent;
-        }
-      } else if (chunk.replacementContent !== undefined) {
-        newContent = chunk.replacementContent;
-      }
     }
 
     await this.writeFile(filePath, newContent);
   }
 
   public async deleteFile(filePath: string): Promise<void> {
-    this.ensureActive();
-    const normalized = this.normalizePath(filePath);
+    const target = this.normalizePath(filePath);
     const sandbox = await this.getSandbox();
-
-    if (sandbox?.files?.remove) {
-      try {
-        await sandbox.files.remove(normalized);
-      } catch (err: any) {
-        this.handleSandboxError(err);
-      }
+    const safety = await this.verifyTargetSafety(sandbox, target, filePath);
+    if (!safety.exists) {
+      throw new SandboxExecutionError(
+        'EXECUTION_FAILED',
+        `File not found for deletion: ${filePath}`,
+        { statusCode: 404 }
+      );
     }
-
-    // Delete exact match or any alias key matching this file
-    const baseName = normalized.split('/').pop() || filePath.split('/').pop();
-    let deletedCount = 0;
-
-    for (const key of Array.from(this.fallbackMemoryFiles.keys())) {
-      if (
-        key === normalized ||
-        key === filePath ||
-        (baseName && key.split('/').pop() === baseName) ||
-        key.endsWith(`/${filePath}`) ||
-        filePath.endsWith(`/${key}`)
-      ) {
-        this.fallbackMemoryFiles.delete(key);
-        deletedCount++;
-      }
-    }
-
-    if (deletedCount === 0 && !this.fallbackMemoryFiles.has(normalized)) {
-      // If already gone, succeed idempotently rather than crashing
-      return;
+    try {
+      await sandbox.files.remove(target);
+    } catch (err) {
+      this.mapSandboxFailure(err, 'deleteFile');
     }
   }
 
-  public async runCommand(command: string, options?: RunCommandOptions): Promise<CommandResult> {
-    this.ensureActive();
+  public async runCommand(
+    command: string,
+    options?: RunCommandOptions & { userId?: string; executionId?: string }
+  ): Promise<CommandResult> {
+    this.ensureNotDestroyed();
+    this.assertConfigEnabled();
+    if (!command || typeof command !== 'string' || !command.trim()) {
+      throw new SandboxExecutionError('EXECUTION_FAILED', 'Command must be a non-empty string.', {
+        statusCode: 400,
+      });
+    }
+
     const startTime = Date.now();
+    const targetCwd = options?.cwd
+      ? this.normalizePath(options.cwd, { allowRoot: true })
+      : this.workingDirectory;
+    const timeoutMs = clampCommandTimeoutMs(options?.timeoutMs);
+    const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
     const sandbox = await this.getSandbox();
 
-    // STRICT SECRETS ISOLATION: Never pass process.env secrets into execution env
-    const isolatedEnv: Record<string, string> = {
-      PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-      HOME: this.workingDirectory,
-      PYTHONUNBUFFERED: '1',
-      NODE_NO_WARNINGS: '1',
-      ...(options?.env || {})
+    let stdoutAcc = '';
+    let stderrAcc = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let outputTruncated = false;
+
+    const appendBounded = (isErr: boolean, chunk: string): void => {
+      const safeChunk = redactSandboxSecrets(chunk, [this.explicitApiKey]);
+      const chunkBytes = Buffer.byteLength(safeChunk, 'utf8');
+      if (isErr) {
+        if (stderrBytes < MAX_OUTPUT_BYTES) {
+          const remaining = MAX_OUTPUT_BYTES - stderrBytes;
+          const piece =
+            chunkBytes <= remaining
+              ? safeChunk
+              : Buffer.from(safeChunk, 'utf8').subarray(0, remaining).toString('utf8');
+          stderrAcc += piece;
+          stderrBytes += Buffer.byteLength(piece, 'utf8');
+          if (chunkBytes > remaining) outputTruncated = true;
+        }
+        options?.onStderr?.(safeChunk);
+      } else {
+        if (stdoutBytes < MAX_OUTPUT_BYTES) {
+          const remaining = MAX_OUTPUT_BYTES - stdoutBytes;
+          const piece =
+            chunkBytes <= remaining
+              ? safeChunk
+              : Buffer.from(safeChunk, 'utf8').subarray(0, remaining).toString('utf8');
+          stdoutAcc += piece;
+          stdoutBytes += Buffer.byteLength(piece, 'utf8');
+          if (chunkBytes > remaining) outputTruncated = true;
+        }
+        options?.onStdout?.(safeChunk);
+      }
     };
 
-    if (sandbox?.commands?.run) {
-      try {
-        const result = await sandbox.commands.run(command, {
-          cwd: options?.cwd || this.workingDirectory,
-          envs: isolatedEnv,
-          timeoutMs: options?.timeoutMs || 30000
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const sessionId = options?.sessionId;
+    let activePid: number | undefined;
+
+    try {
+      const handle = await sandbox.commands.run(command, {
+        cwd: targetCwd,
+        envs,
+        timeoutMs,
+        background: true,
+        stdin: Boolean(sessionId),
+        onStdout: (data: string) => appendBounded(false, data),
+        onStderr: (data: string) => appendBounded(true, data),
+      });
+
+      // Handle both E2B v2 CommandHandle (background: true -> handle.wait()) and simpler mock synchronous results
+      if (handle && typeof handle.wait === 'function') {
+        activePid = typeof handle.pid === 'number' ? handle.pid : undefined;
+        if (sessionId) {
+          activeCommandRegistry.register({
+            sessionId,
+            userId: options?.userId || this.ownerUserId || 'anonymous_blocked',
+            workspaceId: this.id,
+            executionId: options?.executionId,
+            sandboxId: this.sandboxId,
+            pid: activePid,
+            command,
+            startedAt: startTime,
+            supportsStdin: typeof handle.sendStdin === 'function' || typeof sandbox.commands.sendStdin === 'function',
+            sendStdin: async (data: string) => {
+              if (typeof handle.sendStdin === 'function') {
+                await handle.sendStdin(data);
+              } else if (activePid !== undefined && typeof sandbox.commands.sendStdin === 'function') {
+                await sandbox.commands.sendStdin(activePid, data);
+              } else {
+                throw new SandboxExecutionError(
+                  'SANDBOX_CAPABILITY_UNSUPPORTED',
+                  'Sandbox command does not support stdin.',
+                  { statusCode: 400 }
+                );
+              }
+            },
+            abort: async () => {
+              cancelled = true;
+              if (typeof handle.kill === 'function') {
+                await handle.kill();
+              } else if (activePid !== undefined && typeof sandbox.commands.kill === 'function') {
+                await sandbox.commands.kill(activePid);
+              }
+            },
+          });
+
+          if (options?.input) {
+            await activeCommandRegistry.sendInput(sessionId, options.input, options?.userId || this.ownerUserId);
+          }
+        }
+
+        const waitResult = await new Promise<any>((resolve, reject) => {
+          timer = setTimeout(async () => {
+            try {
+              if (typeof handle.kill === 'function') {
+                await handle.kill();
+              } else if (activePid !== undefined && typeof sandbox.commands.kill === 'function') {
+                await sandbox.commands.kill(activePid);
+              }
+            } catch {
+              // ignore kill errors during timeout
+            }
+            reject(
+              new SandboxExecutionError(
+                'EXECUTION_TIMEOUT',
+                `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox.`,
+                { statusCode: 504 }
+              )
+            );
+          }, timeoutMs);
+
+          Promise.resolve(handle.wait())
+            .then(resolve)
+            .catch(reject);
         });
+
+        if (cancelled) {
+          throw new SandboxExecutionError('EXECUTION_CANCELLED', 'Command execution was cancelled.', {
+            statusCode: 499,
+          });
+        }
+
+        const finalStdout = stdoutAcc || redactSandboxSecrets(waitResult?.stdout || '', [this.explicitApiKey]);
+        const finalStderr = stderrAcc || redactSandboxSecrets(waitResult?.stderr || '', [this.explicitApiKey]);
+        const boundedOut = truncateBoundedOutput(finalStdout, MAX_OUTPUT_BYTES);
+        const boundedErr = truncateBoundedOutput(finalStderr, MAX_OUTPUT_BYTES);
 
         return {
-          exitCode: result.exitCode ?? 0,
-          stdout: result.stdout || '',
-          stderr: result.stderr || '',
+          exitCode: typeof waitResult?.exitCode === 'number' ? waitResult.exitCode : 0,
+          stdout: boundedOut.text + (outputTruncated && !boundedOut.truncated ? '\n...[output truncated]' : ''),
+          stderr: boundedErr.text,
           durationMs: Date.now() - startTime,
-          workingDirectory: this.workingDirectory
+          workingDirectory: targetCwd,
         };
-      } catch (err: any) {
-        this.handleSandboxError(err);
       }
-    }
 
-    // Safe isolated fallback evaluation against in-memory workspace
-    const trimmed = command.trim();
+      // Synchronous result object
+      const finalStdout = stdoutAcc || redactSandboxSecrets(handle?.stdout || '', [this.explicitApiKey]);
+      const finalStderr = stderrAcc || redactSandboxSecrets(handle?.stderr || '', [this.explicitApiKey]);
+      const boundedOut = truncateBoundedOutput(finalStdout, MAX_OUTPUT_BYTES);
+      const boundedErr = truncateBoundedOutput(finalStderr, MAX_OUTPUT_BYTES);
 
-    if (trimmed === 'pwd') {
       return {
-        exitCode: 0,
-        stdout: `${this.workingDirectory}\n`,
-        stderr: '',
+        exitCode: typeof handle?.exitCode === 'number' ? handle.exitCode : 0,
+        stdout: boundedOut.text,
+        stderr: boundedErr.text,
         durationMs: Date.now() - startTime,
-        workingDirectory: this.workingDirectory
+        workingDirectory: targetCwd,
       };
+    } catch (err) {
+      this.mapSandboxFailure(err, 'runCommand');
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (sessionId) {
+        activeCommandRegistry.remove(sessionId);
+      }
     }
-
-    if (trimmed === 'clear' || trimmed === 'cls') {
-      return {
-        exitCode: 0,
-        stdout: '',
-        stderr: '',
-        durationMs: Date.now() - startTime,
-        workingDirectory: this.workingDirectory
-      };
-    }
-
-    // Execute runnable shell commands locally in isolated temp workspace
-    return new Promise<CommandResult>((resolve) => {
-      const tempDir = path.join(os.tmpdir(), `devgenie_ws_${this.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`);
-      try {
-        if (!fs.existsSync(tempDir)) {
-          fs.mkdirSync(tempDir, { recursive: true });
-        }
-        // Sync files from memory to temp workspace
-        for (const [, file] of this.fallbackMemoryFiles.entries()) {
-          const relPath = file.path.replace(/^\/workspace\/?/, '').replace(/^\/home\/user\/?/, '');
-          const targetFile = path.join(tempDir, relPath);
-          fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-          fs.writeFileSync(targetFile, file.content, 'utf-8');
-        }
-      } catch {
-        // Ignore temp sync errors
-      }
-
-      // Determine active execution working directory inside tempDir
-      let targetExecutionDir = path.join(tempDir, this.currentSubDir);
-      if (!fs.existsSync(targetExecutionDir)) {
-        targetExecutionDir = tempDir;
-        this.currentSubDir = '';
-        this.workingDirectory = '/workspace';
-      }
-
-      const cwdReportFile = path.join(tempDir, `.devgenie_cwd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
-
-      const executionEnv: Record<string, string> = {
-        PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-        HOME: tempDir,
-        PWD: targetExecutionDir,
-        USER: 'dev',
-        LOGNAME: 'dev',
-        HOSTNAME: 'devgenie-sandbox',
-        TERM: 'xterm-256color',
-        SHELL: '/bin/bash',
-        DEVGENIE_CWD_REPORT_FILE: cwdReportFile,
-        PYTHONUNBUFFERED: '1',
-        NODE_NO_WARNINGS: '1',
-        ...(options?.env || {})
-      };
-
-      // Wrap bash command to support linux aliases (ll, la, l, whoami) and track working directory changes (cd)
-      const wrappedScript = `
-shopt -s expand_aliases 2>/dev/null
-alias ll='ls -la'
-alias la='ls -A'
-alias l='ls -CF'
-alias whoami='echo dev'
-${command}
-__DEVGENIE_EC=$?
-pwd > "$DEVGENIE_CWD_REPORT_FILE" 2>/dev/null
-exit $__DEVGENIE_EC
-`;
-
-      // Allow plenty of time for interactive input prompts while user types
-      const timeoutMs = options?.timeoutMs || (options?.sessionId ? 300000 : 30000);
-
-      let stdout = '';
-      let stderr = '';
-      let isResolved = false;
-
-      // Use bash with detached process group so signals like SIGINT propagate to sub-processes (Python, Node, etc.)
-      const child = spawn('bash', ['-c', wrappedScript], {
-        cwd: targetExecutionDir,
-        env: executionEnv,
-        detached: true
-      });
-
-      let isTimedOut = false;
-      const cleanupTimer = setTimeout(() => {
-        if (!isResolved) {
-          isTimedOut = true;
-          try {
-            if (child.pid) process.kill(-child.pid, 'SIGTERM');
-          } catch {
-            // ignore
-          }
-          setTimeout(() => {
-            if (!isResolved) {
-              try {
-                if (child.pid && !child.killed) process.kill(-child.pid, 'SIGKILL');
-              } catch {
-                // ignore
-              }
-            }
-          }, 1000);
-        }
-      }, timeoutMs);
-
-      const sanitizeOutput = (str: string): string => {
-        if (!str) return '';
-        // Sanitize temp directory references to /workspace for authentic Linux appearance
-        return str.split(tempDir).join('/workspace');
-      };
-
-      const finish = (code: number | null, signal: string | null) => {
-        if (isResolved) return;
-        isResolved = true;
-        clearTimeout(cleanupTimer);
-
-        if (options?.sessionId) {
-          activeCommandRegistry.unregister(options.sessionId);
-        }
-
-        // Check if working directory was changed by command (e.g. cd)
-        try {
-          if (fs.existsSync(cwdReportFile)) {
-            const reportedPwd = fs.readFileSync(cwdReportFile, 'utf-8').trim();
-            fs.unlinkSync(cwdReportFile);
-            if (reportedPwd && fs.existsSync(reportedPwd)) {
-              const rel = path.relative(tempDir, reportedPwd).replace(/\\/g, '/');
-              if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
-                this.currentSubDir = (rel === '.' || rel === '') ? '' : rel;
-                this.workingDirectory = this.currentSubDir ? `/workspace/${this.currentSubDir}` : '/workspace';
-              } else {
-                this.currentSubDir = '';
-                this.workingDirectory = '/workspace';
-              }
-            }
-          }
-        } catch {
-          // ignore cwd tracking error
-        }
-
-        // Sync any created or modified files back from tempDir to fallbackMemoryFiles
-        try {
-          const syncBack = (dir: string, baseDir: string): void => {
-            if (!fs.existsSync(dir)) return;
-            const items = fs.readdirSync(dir, { withFileTypes: true });
-            for (const item of items) {
-              const fullPath = path.join(dir, item.name);
-              const relPath = path.relative(baseDir, fullPath).replace(/\\/g, '/');
-              if (item.name === '.git' || item.name === 'node_modules' || item.name === '__pycache__' || item.name.endsWith('.pyc') || item.name.startsWith('.devgenie_cwd_')) {
-                continue;
-              }
-              if (item.isDirectory()) {
-                this.explicitDirectories.add(this.normalizePath(relPath));
-                syncBack(fullPath, baseDir);
-              } else if (item.isFile()) {
-                const content = fs.readFileSync(fullPath, 'utf-8');
-                const norm = this.normalizePath(relPath);
-                this.fallbackMemoryFiles.set(norm, {
-                  path: norm,
-                  content,
-                  size: Buffer.byteLength(content, 'utf-8'),
-                  modifiedAt: Date.now()
-                });
-              }
-            }
-          };
-          syncBack(tempDir, tempDir);
-        } catch {
-          // Ignore sync back errors
-        }
-
-        let formattedStderr = stderr || '';
-        // If Python EOFError occurred because user program asked for input() without piped stdin
-        if (formattedStderr.includes('EOFError: EOF when reading a line')) {
-          formattedStderr += `\n💡 Tip: Python input() requested interactive stdin. You can type in the terminal and press Enter while running, or pipe it: echo "your_input" | ${command}\n`;
-        }
-
-        if (isTimedOut && !formattedStderr.includes('timed out')) {
-          formattedStderr += (formattedStderr ? '\n' : '') + 'Command timed out (exceeded time limit)';
-        }
-
-        const isSigint = signal === 'SIGINT' || code === 130;
-        const resolvedExitCode = isTimedOut ? 124 : isSigint ? 130 : (code ?? 0);
-
-        resolve({
-          exitCode: resolvedExitCode,
-          stdout: sanitizeOutput(stdout),
-          stderr: sanitizeOutput(formattedStderr),
-          durationMs: Date.now() - startTime,
-          workingDirectory: this.workingDirectory,
-          isTimeout: isTimedOut,
-          isAborted: isSigint
-        } as any);
-      };
-
-      child.stdout?.on('data', (chunk) => {
-        const text = chunk.toString();
-        stdout += text;
-        const sanitized = sanitizeOutput(text);
-        options?.onStdout?.(sanitized);
-      });
-
-      child.stderr?.on('data', (chunk) => {
-        const text = chunk.toString();
-        stderr += text;
-        const sanitized = sanitizeOutput(text);
-        options?.onStderr?.(sanitized);
-      });
-
-      child.on('close', (code, signal) => finish(code, signal));
-      child.on('error', (err) => {
-        stderr += `\nError: ${err.message}\n`;
-        finish(1, null);
-      });
-
-      // Register active interactive session if sessionId provided
-      if (options?.sessionId) {
-        activeCommandRegistry.register({
-          sessionId: options.sessionId,
-          child,
-          startedAt: Date.now(),
-          sendInput: (input: string) => {
-            if (child.stdin && child.stdin.writable) {
-              const inputWithNewline = input.endsWith('\n') ? input : `${input}\n`;
-              child.stdin.write(inputWithNewline);
-              return true;
-            }
-            return false;
-          },
-          abort: () => {
-            try {
-              if (child.pid) {
-                process.kill(-child.pid, 'SIGINT');
-              } else {
-                child.kill('SIGINT');
-              }
-              setTimeout(() => {
-                try {
-                  if (child.pid && !child.killed) {
-                    process.kill(-child.pid, 'SIGKILL');
-                  }
-                } catch {
-                  // ignore
-                }
-              }, 1200);
-              return true;
-            } catch {
-              return false;
-            }
-          }
-        });
-      }
-
-      // Write initial stdin if provided
-      if (options?.input !== undefined && child.stdin && child.stdin.writable) {
-        const inputWithNewline = options.input.endsWith('\n') ? options.input : `${options.input}\n`;
-        child.stdin.write(inputWithNewline);
-      }
-
-      // CRITICAL: Only close stdin if this is NOT an interactive session.
-      // For interactive sessions, keep stdin open so scripts like input("Enter your name:")
-      // wait for the user to type in the terminal instead of immediately failing with EOFError.
-      if (!options?.sessionId) {
-        child.stdin?.end();
-      }
-    });
   }
 
-  public async executeCode(code: string, language: string): Promise<CommandResult> {
-    this.ensureActive();
-    const startTime = Date.now();
-    const sandbox = await this.getSandbox();
+  public async executeCode(
+    code: string,
+    language: string,
+    options?: SandboxCodeExecutionOptions
+  ): Promise<CommandResult> {
+    this.ensureNotDestroyed();
+    this.assertConfigEnabled();
 
-    if (sandbox?.runCode) {
-      try {
-        let fullOutput = '';
-        let fullError = '';
-        const execution = await sandbox.runCode(code, {
-          language: language.toLowerCase(),
-          onStdout: (out: any) => { fullOutput += (out.line || out.text || out.toString()) + '\n'; },
-          onStderr: (err: any) => { fullError += (err.line || err.text || err.toString()) + '\n'; },
-          onResult: (res: any) => { fullOutput += (res.text ? res.text + '\n' : JSON.stringify(res) + '\n'); }
-        });
-
-        if (execution?.error) {
-          fullError += `\nError: ${execution.error.name} - ${execution.error.value}\n${execution.error.traceback || ''}\n`;
-        }
-
-        return {
-          exitCode: execution?.error ? 1 : 0,
-          stdout: fullOutput || 'Code executed with no output.',
-          stderr: fullError,
-          durationMs: Date.now() - startTime
-        };
-      } catch (err: any) {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: err.message,
-          durationMs: Date.now() - startTime
-        };
-      }
+    const rawLang = (language || '').trim().toLowerCase();
+    const mappedLang = SUPPORTED_CODE_LANGUAGES[rawLang];
+    if (!mappedLang) {
+      throw new SandboxExecutionError(
+        'SANDBOX_CAPABILITY_UNSUPPORTED',
+        `Language "${language}" is not supported inside the configured E2B cloud sandbox.`,
+        { statusCode: 400, details: { language, supported: Object.keys(SUPPORTED_CODE_LANGUAGES) } }
+      );
     }
 
-    // Direct local code snippet execution
-    const lang = language.toLowerCase();
-    return new Promise<CommandResult>((resolve) => {
-      const tempDir = path.join(os.tmpdir(), `devgenie_exec_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
-      try {
-        fs.mkdirSync(tempDir, { recursive: true });
+    const startTime = Date.now();
+    const timeoutMs = clampCommandTimeoutMs(options?.timeoutMs);
+    const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
+    const sandbox = await this.getSandbox();
 
-        // Synchronize all workspace files so multi-file imports & dependencies work
-        for (const [, file] of this.fallbackMemoryFiles.entries()) {
-          const relPath = file.path.replace(/^\/workspace\/?/, '').replace(/^\/home\/user\/?/, '');
-          const targetFile = path.join(tempDir, relPath);
-          fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-          fs.writeFileSync(targetFile, file.content, 'utf-8');
+    if (typeof sandbox.runCode !== 'function') {
+      throw new SandboxExecutionError(
+        'SANDBOX_CAPABILITY_UNSUPPORTED',
+        'Active sandbox handle does not support structured code execution.',
+        { statusCode: 400 }
+      );
+    }
+
+    let stdoutLines = '';
+    let stderrLines = '';
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    try {
+      const executionPromise = sandbox.runCode(code, {
+        language: mappedLang,
+        timeoutMs,
+        envs,
+        onStdout: (msg) => {
+          const line = typeof msg === 'string' ? msg : msg?.line ?? '';
+          const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
+          stdoutLines += safe.endsWith('\n') ? safe : `${safe}\n`;
+          options?.onStdout?.(safe);
+        },
+        onStderr: (msg) => {
+          const line = typeof msg === 'string' ? msg : msg?.line ?? '';
+          const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
+          stderrLines += safe.endsWith('\n') ? safe : `${safe}\n`;
+          options?.onStderr?.(safe);
+        },
+      });
+
+      const execution = await new Promise<Awaited<ReturnType<NonNullable<E2BSandboxLike['runCode']>>>>(
+        (resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new SandboxExecutionError(
+                'EXECUTION_TIMEOUT',
+                `Code execution timed out after ${timeoutMs}ms in cloud sandbox.`,
+                { statusCode: 504 }
+              )
+            );
+          }, timeoutMs);
+          executionPromise.then(resolve).catch(reject);
         }
+      );
 
-        let filename = 'snippet.js';
-        let runCmd = `node "${filename}"`;
+      const logsStdout = Array.isArray(execution?.logs?.stdout) ? execution.logs!.stdout!.join('\n') : '';
+      const logsStderr = Array.isArray(execution?.logs?.stderr) ? execution.logs!.stderr!.join('\n') : '';
+      const mainText =
+        execution?.text ||
+        (Array.isArray(execution?.results)
+          ? execution.results!.map((r) => r.text).filter(Boolean).join('\n')
+          : '');
 
-        if (lang === 'python' || lang === 'py') {
-          filename = 'snippet.py';
-          runCmd = `python3 "${filename}"`;
-        } else if (lang === 'bash' || lang === 'sh') {
-          filename = 'snippet.sh';
-          runCmd = `bash "${filename}"`;
-        } else if (lang === 'typescript' || lang === 'ts') {
-          filename = 'snippet.ts';
-          runCmd = `node -r ts-node/register "${filename}" || node "${filename}"`;
-        }
+      const combinedOutRaw = stdoutLines || [logsStdout, mainText].filter(Boolean).join('\n');
+      const errorTraceback = execution?.error
+        ? `${execution.error.name || 'ExecutionError'}: ${execution.error.value || ''}\n${execution.error.traceback || ''}`.trim()
+        : '';
+      const combinedErrRaw = stderrLines || [logsStderr, errorTraceback].filter(Boolean).join('\n');
 
-        const scriptPath = path.join(tempDir, filename);
-        fs.writeFileSync(scriptPath, code, 'utf-8');
+      const boundedOut = truncateBoundedOutput(
+        redactSandboxSecrets(combinedOutRaw, [this.explicitApiKey]),
+        MAX_OUTPUT_BYTES
+      );
+      const boundedErr = truncateBoundedOutput(
+        redactSandboxSecrets(combinedErrRaw, [this.explicitApiKey]),
+        MAX_OUTPUT_BYTES
+      );
 
-        exec(runCmd, { cwd: tempDir, timeout: 20000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-          try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
-          resolve({
-            exitCode: error ? (error.code ?? 1) : 0,
-            stdout: stdout || (error && !stderr ? `Error: ${error.message}\n` : ''),
-            stderr: stderr || '',
-            durationMs: Date.now() - startTime
-          });
-        });
-      } catch (err: any) {
-        resolve({
-          exitCode: 1,
-          stdout: '',
-          stderr: err.message || 'Execution failed',
-          durationMs: Date.now() - startTime
-        });
-      }
-    });
+      return {
+        exitCode: execution?.error ? 1 : 0,
+        stdout: boundedOut.text,
+        stderr: boundedErr.text,
+        durationMs: Date.now() - startTime,
+        workingDirectory: this.workingDirectory,
+      };
+    } catch (err) {
+      this.mapSandboxFailure(err, 'executeCode');
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   public async listFiles(): Promise<WorkspaceFile[]> {
-    this.ensureActive();
-    return Array.from(this.fallbackMemoryFiles.values());
+    const rootListing = await this.listDir('.');
+    const collected: WorkspaceFile[] = [];
+    const queue = [...rootListing.entries];
+
+    while (queue.length > 0 && collected.length < 500) {
+      const entry = queue.shift()!;
+      if (entry.isDirectory) {
+        const sub = await this.listDir(entry.path);
+        queue.push(...sub.entries);
+      } else {
+        try {
+          const f = await this.readFile(entry.path);
+          collected.push(f);
+        } catch {
+          // Skip unreadable or oversized entries
+        }
+      }
+    }
+    return collected;
   }
 
   public async cleanup(): Promise<void> {
-    if (this.sandboxInstance) {
-      try {
-        if (typeof this.sandboxInstance.kill === 'function') {
-          await this.sandboxInstance.kill().catch(() => {});
-        }
-      } catch {
-        // ignore
-      }
-      this.sandboxInstance = null;
-    }
-    this.fallbackMemoryFiles.clear();
+    if (this.isDestroyed) return;
     this.isDestroyed = true;
-  }
-
-  private ensureActive(): void {
-    if (this.isDestroyed) {
-      throw new Error(`E2BWorkspace ${this.id} has already been destroyed and cannot accept commands.`);
+    if (this.ownerUserId) {
+      await activeCommandRegistry.abortByExecutionOrWorkspace(this.ownerUserId, {
+        workspaceId: this.id,
+      });
+    }
+    const sb = this.sandbox;
+    this.sandbox = null;
+    if (sb && typeof sb.kill === 'function') {
+      try {
+        await sb.kill({ requestTimeoutMs: 5000 });
+      } catch {
+        // Best effort termination
+      }
     }
   }
 }

@@ -13,7 +13,8 @@ import {
   ChevronUp,
   ChevronDown,
   Bot,
-  GitCommit
+  GitCommit,
+  AlertTriangle
 } from 'lucide-react';
 import { FileExplorer } from './workspace/FileExplorer.js';
 import { CodeEditor } from './workspace/CodeEditor.js';
@@ -75,6 +76,7 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
   const [auditLogs, setAuditLogs] = useState<FileProvenanceRecord[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isInitialConnecting, setIsInitialConnecting] = useState<boolean>(true);
+  const [workspaceError, setWorkspaceError] = useState<{ code?: string; title?: string; message: string } | null>(null);
 
   const activeFilePathRef = useRef<string | null>(null);
   useEffect(() => {
@@ -180,10 +182,16 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
   const loadWorkspaceData = useCallback(async () => {
     try {
       setIsLoading(true);
+      setWorkspaceError(null);
       const wsData = await workspaceService.getActiveWorkspace();
       const activeWs = wsData?.workspace || ((wsData as any)?.id ? (wsData as any) : null);
       if (!activeWs || !activeWs.id) {
-        console.warn('[WorkspaceTab] No valid active workspace returned, falling back.');
+        setWorkspace(null);
+        setWorkspaceError({
+          code: 'SANDBOX_UNAVAILABLE',
+          title: 'Workspace Unavailable',
+          message: 'No active cloud sandbox workspace was returned by the server.'
+        });
         return;
       }
       setWorkspace(activeWs);
@@ -222,6 +230,15 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
       }
     } catch (err: any) {
       console.error('Failed to load workspace', err);
+      const diag = diagnoseAgentError(err);
+      const errorCode = typeof err?.code === 'string' ? err.code : diag.badge;
+      setWorkspace(null);
+      setEntries([]);
+      setWorkspaceError({
+        code: errorCode,
+        title: diag.title,
+        message: err?.message || diag.description || 'Failed to initialize cloud sandbox workspace.'
+      });
       showNotification('error', err?.message || 'Failed to load workspace');
     } finally {
       setIsLoading(false);
@@ -690,26 +707,28 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
           {/* Status Badge */}
           <span
             className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wider flex items-center gap-1 ${
-              workspace?.status === 'RUNNING' || isExecuting
+              isExecuting || workspace?.status === 'RUNNING'
                 ? 'bg-amber-950/80 text-amber-300 border border-amber-700/60 animate-pulse'
-                : workspace?.status === 'ERROR'
+                : workspaceError || workspace?.status === 'ERROR'
                 ? 'bg-rose-950/80 text-rose-300 border border-rose-700/60'
-                : 'bg-emerald-950/80 text-emerald-300 border border-emerald-700/60'
+                : workspace?.status
+                ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-700/60'
+                : 'bg-zinc-800 text-zinc-400 border border-zinc-700/60'
             }`}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-current" />
-            {isExecuting ? 'RUNNING' : workspace?.status || 'READY'}
+            {isExecuting ? 'RUNNING' : workspaceError ? 'UNAVAILABLE' : workspace?.status || 'DISCONNECTED'}
           </span>
 
           {/* Provider pill */}
           <span className="text-[11px] px-2 py-0.5 rounded bg-zinc-800/80 text-zinc-400 font-mono hidden sm:inline-flex items-center gap-1">
             <Server className="w-3 h-3 text-zinc-500" />
-            {workspace?.provider || 'sandbox'}
+            {workspace?.provider || (workspaceError ? 'sandbox-offline' : 'sandbox')}
           </span>
 
           {/* Working directory */}
           <span className="text-[11px] text-zinc-500 font-mono hidden md:inline">
-            {workspace?.workingDirectory || '/workspace'}
+            {workspace?.workingDirectory || '/home/user/workspace'}
           </span>
         </div>
 
@@ -778,6 +797,36 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Truthful Cloud Sandbox Error Banner */}
+      {workspaceError && (
+        <div
+          role="alert"
+          className={`px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-3 text-xs ${
+            isDark
+              ? 'bg-rose-950/40 border-rose-800/60 text-rose-200'
+              : 'bg-rose-50 border-rose-200 text-rose-900'
+          }`}
+        >
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5 sm:mt-0" />
+            <div className="min-w-0">
+              <span className="font-bold uppercase tracking-wider text-[10px] mr-2 px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-mono">
+                {workspaceError.code || 'SANDBOX_UNAVAILABLE'}
+              </span>
+              <span className="font-semibold mr-1.5">{workspaceError.title || 'Cloud Sandbox Unavailable'}:</span>
+              <span className="opacity-90 break-words">{workspaceError.message}</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={loadWorkspaceData}
+            className="px-2.5 py-1 rounded text-[11px] font-semibold bg-rose-600/80 hover:bg-rose-500 text-white transition-colors shrink-0"
+          >
+            Retry Connection
+          </button>
+        </div>
+      )}
 
       {/* Main Multi-Pane Layout */}
       <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative">
@@ -928,7 +977,7 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
             <div className={`flex-1 overflow-hidden ${isBottomCollapsed ? 'hidden' : ''}`}>
               <div className={bottomTab === 'terminal' ? 'h-full flex flex-col' : 'hidden'}>
                 <WorkspaceTerminal
-                  workingDirectory={workspace?.workingDirectory || '/workspace'}
+                  workingDirectory={workspace?.workingDirectory || '/home/user/workspace'}
                   onRunCommand={handleRunCommand}
                   onSendCommandInput={(sessionId, input) => workspaceService.sendCommandInput(sessionId, input)}
                   onAbortCommand={(sessionId) => workspaceService.abortCommand(sessionId)}
@@ -941,6 +990,8 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
                   onClearExternalCommand={() => setTerminalExternalCmd(null)}
                   sessionId={agentSessionId}
                   workspaceId={workspace?.id}
+                  workspaceStatus={workspaceError ? 'ERROR' : workspace?.status || null}
+                  sandboxUnavailableReason={workspaceError?.message || null}
                   activeExecutionId={activeTerminalExecutionId}
                   onClearActiveExecutionId={() => setActiveTerminalExecutionId(null)}
                 />

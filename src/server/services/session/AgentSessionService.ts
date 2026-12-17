@@ -192,7 +192,7 @@ export class AgentSessionService {
 
     // Bridge execution events to session subscribers
     if (executionId) {
-      this.bridgeExecutionEvents(sessionId, executionId);
+      this.bridgeExecutionEvents(sessionId, executionId, userId);
     }
 
     await this.persistSession(session, userId);
@@ -907,13 +907,16 @@ export class AgentSessionService {
   /**
    * Bridges execution events from globalWorkspaceService into session events.
    */
-  private bridgeExecutionEvents(sessionId: string, executionId: string): void {
+  private bridgeExecutionEvents(sessionId: string, executionId: string, userId?: string): void {
     const subKey = `${sessionId}:${executionId}`;
     if (this.executionSubscriptions.has(subKey)) {
       return;
     }
 
-    const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(executionId, (execEvent) => {
+    const sessionMetaUserId = this.activeSessions.get(sessionId)?.metadata?.userId;
+    const effectiveUserId =
+      userId || (typeof sessionMetaUserId === 'string' && sessionMetaUserId.trim() ? sessionMetaUserId : 'system_internal');
+    const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(effectiveUserId, executionId, (execEvent) => {
       const session = this.activeSessions.get(sessionId);
       this.emitSessionEvent({
         type: 'terminal_event',

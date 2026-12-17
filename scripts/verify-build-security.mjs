@@ -177,6 +177,8 @@ export function runBuildSecurityScan(options = {}) {
     { id: 'ENV_REF:OPENROUTER_API_KEY', needle: 'OPENROUTER_API_KEY' },
     { id: 'ENV_REF:OPENAI_API_KEY', needle: 'OPENAI_API_KEY' },
     { id: 'ENV_REF:DATABASE_URL', needle: 'DATABASE_URL' },
+    { id: 'ENV_REF:E2B_API_KEY', needle: 'E2B_API_KEY' },
+    { id: 'ENV_REF:SANDBOX_PROVIDER', needle: 'SANDBOX_PROVIDER' },
   ];
 
   for (const df of distFiles) {

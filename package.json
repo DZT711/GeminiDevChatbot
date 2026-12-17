@@ -13,6 +13,7 @@
     "lint": "tsc --noEmit",
     "test:unit": "tsx src/server/tests/p01a01Unit.test.ts",
     "test:security": "tsx src/server/tests/p01a01SecretIsolation.test.ts",
+    "test:sandbox-security": "tsx src/server/tests/p01a02SandboxIsolation.test.ts",
     "test:build-security": "node scripts/verify-build-security.mjs",
     "verify:bundle": "node scripts/verify-bundle-size.mjs",
     "verify:ci": "node scripts/run-ci-verification.mjs"

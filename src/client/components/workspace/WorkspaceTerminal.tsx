@@ -17,7 +17,7 @@ import {
   Folder,
   Send
 } from 'lucide-react';
-import type { CommandExecutionResult, WorkspaceDirectoryEntry } from '../../services/workspaceService.js';
+import type { CommandExecutionResult, WorkspaceDirectoryEntry, WorkspaceStatus } from '../../services/workspaceService.js';
 import { agentSessionService } from '../../services/agentSessionService.js';
 import type { AgentSessionEvent, TerminalEventData } from '../../../agent/session/AgentSessionEvents.js';
 
@@ -61,6 +61,8 @@ interface WorkspaceTerminalProps {
   onClearExternalCommand?: () => void;
   sessionId?: string | null;
   workspaceId?: string | null;
+  workspaceStatus?: WorkspaceStatus | null;
+  sandboxUnavailableReason?: string | null;
   activeExecutionId?: string | null;
   onClearActiveExecutionId?: () => void;
 }
@@ -251,6 +253,8 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
   onClearExternalCommand,
   sessionId,
   workspaceId,
+  workspaceStatus,
+  sandboxUnavailableReason,
   activeExecutionId,
   onClearActiveExecutionId
 }) => {
@@ -1103,7 +1107,15 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
           </div>
 
           <div className="hidden sm:flex items-center gap-1 text-[10px]">
-            {isAgentCoding ? (
+            {sandboxUnavailableReason || workspaceStatus === 'ERROR' ? (
+              <span
+                className="flex items-center gap-1 text-rose-300 px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-700/50"
+                title={sandboxUnavailableReason || 'Cloud sandbox unavailable'}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                Sandbox Unavailable
+              </span>
+            ) : isAgentCoding ? (
               <span className="flex items-center gap-1 text-purple-300 px-1.5 py-0.5 rounded bg-purple-950/80 border border-purple-800/60 animate-pulse font-medium">
                 <span className="w-1.5 h-1.5 rounded-full bg-purple-400" />
                 Agent Coding Active

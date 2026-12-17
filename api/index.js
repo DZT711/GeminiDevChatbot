@@ -1385,6 +1385,75 @@ var init_InMemoryWorkspaceProvider = __esm({
   }
 });
 
+// src/agent/workspace/SandboxContract.ts
+function defaultStatusForSandboxCode(code) {
+  switch (code) {
+    case "EXECUTION_DISABLED":
+    case "SANDBOX_UNAVAILABLE":
+    case "SANDBOX_CONFIGURATION_INVALID":
+    case "SANDBOX_CREATION_FAILED":
+    case "SANDBOX_EXPIRED":
+      return 503;
+    case "SANDBOX_PROVIDER_UNSUPPORTED":
+    case "WORKSPACE_INVALID":
+    case "WORKSPACE_PATH_INVALID":
+    case "SANDBOX_CAPABILITY_UNSUPPORTED":
+    case "RESOURCE_LIMIT_EXCEEDED":
+      return 400;
+    case "WORKSPACE_ACCESS_DENIED":
+      return 403;
+    case "EXECUTION_TIMEOUT":
+      return 504;
+    case "EXECUTION_CANCELLED":
+      return 499;
+    case "EXECUTION_FAILED":
+    default:
+      return 500;
+  }
+}
+function defaultCategoryForSandboxCode(code) {
+  switch (code) {
+    case "WORKSPACE_ACCESS_DENIED":
+      return "AUTHORIZATION";
+    case "WORKSPACE_INVALID":
+    case "WORKSPACE_PATH_INVALID":
+      return "WORKSPACE";
+    case "EXECUTION_TIMEOUT":
+    case "EXECUTION_CANCELLED":
+    case "EXECUTION_FAILED":
+    case "RESOURCE_LIMIT_EXCEEDED":
+      return "EXECUTION";
+    default:
+      return "SANDBOX";
+  }
+}
+function defaultRetryableForSandboxCode(code) {
+  return code === "SANDBOX_UNAVAILABLE" || code === "SANDBOX_CREATION_FAILED" || code === "SANDBOX_EXPIRED" || code === "EXECUTION_TIMEOUT";
+}
+function isSandboxExecutionError(err) {
+  return err instanceof SandboxExecutionError || typeof err === "object" && err !== null && err.name === "SandboxExecutionError" && typeof err.code === "string";
+}
+var WORKSPACE_ID_REGEX, SandboxExecutionError;
+var init_SandboxContract = __esm({
+  "src/agent/workspace/SandboxContract.ts"() {
+    WORKSPACE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+    SandboxExecutionError = class extends Error {
+      constructor(code, message, options) {
+        super(message);
+        this.name = "SandboxExecutionError";
+        this.code = code;
+        this.statusCode = options?.statusCode ?? defaultStatusForSandboxCode(code);
+        this.category = options?.category ?? defaultCategoryForSandboxCode(code);
+        this.retryable = options?.retryable ?? defaultRetryableForSandboxCode(code);
+        this.details = options?.details;
+        if (options?.cause !== void 0) {
+          this.cause = options.cause;
+        }
+      }
+    };
+  }
+});
+
 // src/agent/workspace/index.ts
 var init_workspace = __esm({
   "src/agent/workspace/index.ts"() {
@@ -1395,6 +1464,136 @@ var init_workspace = __esm({
     init_WorkspaceProvider();
     init_InMemoryWorkspace();
     init_InMemoryWorkspaceProvider();
+    init_SandboxContract();
+  }
+});
+
+// src/server/config/sandboxConfig.ts
+function isPlaceholderCredential(value) {
+  if (!value || typeof value !== "string") return true;
+  const trimmed = value.trim();
+  if (trimmed.length < 8) return true;
+  return PLACEHOLDER_KEY_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+function parseBooleanFlag(raw) {
+  if (raw === void 0 || raw === null || raw.trim() === "") return void 0;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "false" || normalized === "0" || normalized === "off" || normalized === "no") {
+    return false;
+  }
+  if (normalized === "true" || normalized === "1" || normalized === "on" || normalized === "yes") {
+    return true;
+  }
+  return void 0;
+}
+function resolveSandboxConfig(env = process.env) {
+  const rawToggle = env.USE_EXECUTION_TOOLS;
+  const parsedToggle = parseBooleanFlag(rawToggle);
+  const rawProvider = (env.SANDBOX_PROVIDER ?? "").trim().toLowerCase();
+  const provider = rawProvider || "e2b";
+  const apiKey = (env.E2B_API_KEY ?? "").trim();
+  if (parsedToggle === false) {
+    return {
+      enabled: false,
+      provider,
+      errorCode: "EXECUTION_DISABLED",
+      reason: "Sandbox execution is disabled by server policy (USE_EXECUTION_TOOLS=false)."
+    };
+  }
+  if (rawToggle !== void 0 && rawToggle.trim() !== "" && parsedToggle === void 0) {
+    return {
+      enabled: false,
+      provider,
+      errorCode: "SANDBOX_CONFIGURATION_INVALID",
+      reason: "Invalid USE_EXECUTION_TOOLS configuration; refusing to enable execution."
+    };
+  }
+  if (provider !== "e2b") {
+    return {
+      enabled: false,
+      provider,
+      errorCode: "SANDBOX_PROVIDER_UNSUPPORTED",
+      reason: `Unsupported sandbox provider "${provider}". Only "e2b" is supported in this release.`
+    };
+  }
+  if (!apiKey || isPlaceholderCredential(apiKey)) {
+    if (parsedToggle === true) {
+      return {
+        enabled: false,
+        provider,
+        errorCode: "SANDBOX_CONFIGURATION_INVALID",
+        reason: "Sandbox execution cannot start: E2B_API_KEY is missing or contains a placeholder value."
+      };
+    }
+    return {
+      enabled: false,
+      provider,
+      errorCode: "SANDBOX_CONFIGURATION_INVALID",
+      reason: "Cloud sandbox credentials are not configured (E2B_API_KEY is required)."
+    };
+  }
+  return {
+    enabled: true,
+    provider: "e2b",
+    apiKey
+  };
+}
+function assertSandboxConfigEnabled(env = process.env) {
+  const cfg = resolveSandboxConfig(env);
+  if (!cfg.enabled || !cfg.apiKey) {
+    const code = cfg.errorCode ?? "EXECUTION_DISABLED";
+    throw new SandboxExecutionError(
+      code,
+      cfg.reason || "Sandbox execution is disabled or misconfigured.",
+      {
+        statusCode: code === "SANDBOX_PROVIDER_UNSUPPORTED" ? 400 : 503,
+        details: { provider: cfg.provider }
+      }
+    );
+  }
+  return cfg;
+}
+function clampCommandTimeoutMs(requested) {
+  if (typeof requested !== "number" || !Number.isFinite(requested) || requested <= 0) {
+    return DEFAULT_COMMAND_TIMEOUT_MS;
+  }
+  return Math.min(Math.max(Math.floor(requested), 100), MAX_COMMAND_TIMEOUT_MS);
+}
+function truncateBoundedOutput(text2, maxBytes = MAX_OUTPUT_BYTES) {
+  if (!text2) return { text: "", truncated: false };
+  const buf = Buffer.from(text2, "utf8");
+  if (buf.byteLength <= maxBytes) {
+    return { text: text2, truncated: false };
+  }
+  const sliced = buf.subarray(0, maxBytes).toString("utf8");
+  return {
+    text: `${sliced}
+...[output truncated at ${maxBytes} bytes]`,
+    truncated: true
+  };
+}
+var DEFAULT_SANDBOX_ROOT, DEFAULT_COMMAND_TIMEOUT_MS, MAX_COMMAND_TIMEOUT_MS, DEFAULT_SANDBOX_IDLE_TIMEOUT_MS, MAX_OUTPUT_BYTES, MAX_FILE_BYTES, PLACEHOLDER_KEY_PATTERNS;
+var init_sandboxConfig = __esm({
+  "src/server/config/sandboxConfig.ts"() {
+    init_SandboxContract();
+    DEFAULT_SANDBOX_ROOT = "/home/user/workspace";
+    DEFAULT_COMMAND_TIMEOUT_MS = 3e4;
+    MAX_COMMAND_TIMEOUT_MS = 12e4;
+    DEFAULT_SANDBOX_IDLE_TIMEOUT_MS = 3e5;
+    MAX_OUTPUT_BYTES = 256 * 1024;
+    MAX_FILE_BYTES = 2 * 1024 * 1024;
+    PLACEHOLDER_KEY_PATTERNS = [
+      /^your_/i,
+      /^my_/i,
+      /^dummy/i,
+      /^placeholder/i,
+      /^changeme/i,
+      /^replace_me/i,
+      /^example/i,
+      /^test_?key$/i,
+      /^e2b_your_/i,
+      /^<.*>$/
+    ];
   }
 });
 
@@ -1402,99 +1601,323 @@ var init_workspace = __esm({
 var ActiveCommandRegistry, activeCommandRegistry;
 var init_activeCommandRegistry = __esm({
   "src/server/workspace/activeCommandRegistry.ts"() {
+    init_SandboxContract();
     ActiveCommandRegistry = class {
       constructor() {
-        this.sessions = /* @__PURE__ */ new Map();
+        this.activeCommands = /* @__PURE__ */ new Map();
       }
-      register(session) {
-        this.sessions.set(session.sessionId, session);
-        if (session.executionId) {
-          this.sessions.set(session.executionId, session);
+      register(entry) {
+        this.activeCommands.set(entry.sessionId, entry);
+      }
+      get(sessionId, userId) {
+        const entry = this.activeCommands.get(sessionId);
+        if (!entry) return void 0;
+        if (userId && entry.userId !== userId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Cannot access an active command belonging to another user.",
+            { statusCode: 403 }
+          );
         }
+        return entry;
       }
-      unregister(sessionIdOrExecutionId) {
-        const session = this.sessions.get(sessionIdOrExecutionId);
-        if (session) {
-          this.sessions.delete(session.sessionId);
-          if (session.executionId) {
-            this.sessions.delete(session.executionId);
+      async sendInput(sessionId, input, userId) {
+        const entry = this.get(sessionId, userId);
+        if (!entry) return false;
+        if (!entry.supportsStdin || !entry.sendStdin) {
+          throw new SandboxExecutionError(
+            "SANDBOX_CAPABILITY_UNSUPPORTED",
+            "Interactive stdin forwarding is not supported for this active sandbox command.",
+            { statusCode: 400 }
+          );
+        }
+        await entry.sendStdin(input);
+        return true;
+      }
+      async abort(sessionId, userId) {
+        const entry = this.get(sessionId, userId);
+        if (!entry) return false;
+        try {
+          await entry.abort();
+        } finally {
+          this.activeCommands.delete(sessionId);
+        }
+        return true;
+      }
+      async abortByExecutionOrWorkspace(userId, target) {
+        let aborted = 0;
+        for (const [sessionId, entry] of Array.from(this.activeCommands.entries())) {
+          if (entry.userId !== userId) continue;
+          const matchesExecution = target.executionId && entry.executionId === target.executionId;
+          const matchesWorkspace = target.workspaceId && entry.workspaceId === target.workspaceId;
+          if (matchesExecution || matchesWorkspace) {
+            try {
+              await entry.abort();
+            } catch {
+            }
+            this.activeCommands.delete(sessionId);
+            aborted++;
           }
-        } else {
-          this.sessions.delete(sessionIdOrExecutionId);
         }
+        return aborted;
       }
-      get(sessionIdOrExecutionId) {
-        return this.sessions.get(sessionIdOrExecutionId);
+      remove(sessionId) {
+        this.activeCommands.delete(sessionId);
       }
-      getByExecution(executionId) {
-        for (const proc of this.sessions.values()) {
-          if (proc.executionId === executionId) {
-            return proc;
-          }
-        }
-        return void 0;
-      }
-      sendInput(sessionIdOrExecutionId, input) {
-        const session = this.sessions.get(sessionIdOrExecutionId);
-        if (!session) return false;
-        return session.sendInput(input);
-      }
-      abort(sessionIdOrExecutionId) {
-        const session = this.sessions.get(sessionIdOrExecutionId);
-        if (session) {
-          return session.abort();
-        }
-        for (const proc of this.sessions.values()) {
-          if (proc.sessionId === sessionIdOrExecutionId || proc.executionId === sessionIdOrExecutionId) {
-            return proc.abort();
-          }
-        }
-        return false;
-      }
-      abortByExecution(executionId) {
-        return this.abort(executionId);
-      }
-      getAll() {
-        return Array.from(new Set(this.sessions.values()));
+      clear() {
+        this.activeCommands.clear();
       }
     };
     activeCommandRegistry = new ActiveCommandRegistry();
   }
 });
 
+// src/server/workspace/workspacePolicy.ts
+import path from "path";
+function assertValidWorkspaceId(workspaceId) {
+  if (typeof workspaceId !== "string" || !workspaceId) {
+    throw new SandboxExecutionError(
+      "WORKSPACE_INVALID",
+      "Workspace identifier must be a non-empty string.",
+      { statusCode: 400 }
+    );
+  }
+  if (!WORKSPACE_ID_REGEX.test(workspaceId) || FORBIDDEN_WORKSPACE_ID_VALUES.has(workspaceId)) {
+    throw new SandboxExecutionError(
+      "WORKSPACE_INVALID",
+      "Invalid workspace identifier format. Allowed characters: letters, digits, underscores, and hyphens (max 64 chars).",
+      { statusCode: 400 }
+    );
+  }
+  return workspaceId;
+}
+function resolveSandboxWorkspacePath(inputPath, workspaceRoot = DEFAULT_SANDBOX_ROOT, options) {
+  const root = path.posix.normalize(workspaceRoot).replace(/\/+$/, "") || "/home/user/workspace";
+  if (typeof inputPath !== "string") {
+    throw new WorkspacePathError("Path must be a string.", String(inputPath));
+  }
+  const trimmed = inputPath.trim();
+  if (!trimmed || trimmed === ".") {
+    if (options?.allowRoot) {
+      return root;
+    }
+    throw new WorkspacePathError("File path must not be empty.", inputPath);
+  }
+  if (trimmed.includes("\0") || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new WorkspacePathError("Control characters and null bytes are forbidden in paths.", inputPath);
+  }
+  if (URL_ENCODED_TRAVERSAL_REGEX.test(trimmed)) {
+    throw new WorkspacePathError("Encoded path escape sequences are forbidden.", inputPath);
+  }
+  if (WINDOWS_DRIVE_OR_UNC_REGEX.test(trimmed) || trimmed.includes("\\")) {
+    throw new WorkspacePathError("Windows drive letters, UNC paths, and backslashes are forbidden.", inputPath);
+  }
+  let candidate;
+  if (trimmed.startsWith("/")) {
+    const normalizedAbs = path.posix.normalize(trimmed);
+    if (normalizedAbs === root || normalizedAbs.startsWith(`${root}/`)) {
+      candidate = normalizedAbs;
+    } else if (root !== "/workspace" && (normalizedAbs === "/workspace" || normalizedAbs.startsWith("/workspace/"))) {
+      const relFromVirtual = normalizedAbs.slice("/workspace".length).replace(/^\/+/, "");
+      candidate = relFromVirtual ? path.posix.join(root, relFromVirtual) : root;
+    } else {
+      throw new WorkspacePathError(
+        `Absolute path outside sandbox workspace root is blocked: ${inputPath}`,
+        inputPath
+      );
+    }
+  } else {
+    candidate = path.posix.normalize(path.posix.join(root, trimmed));
+  }
+  if (candidate !== root && !candidate.startsWith(`${root}/`)) {
+    throw new WorkspacePathError(
+      `Path escapes sandbox workspace root: ${inputPath}`,
+      inputPath
+    );
+  }
+  return candidate;
+}
+function toRelativeSandboxPath(absoluteSandboxPath, workspaceRoot = DEFAULT_SANDBOX_ROOT) {
+  const root = path.posix.normalize(workspaceRoot).replace(/\/+$/, "") || "/home/user/workspace";
+  if (absoluteSandboxPath === root) return "";
+  if (absoluteSandboxPath.startsWith(`${root}/`)) {
+    return absoluteSandboxPath.slice(root.length + 1);
+  }
+  return absoluteSandboxPath.replace(/^\/+/, "");
+}
+function assertNoSymlinkEntry(entry, requestedPath) {
+  if (!entry) return;
+  const symlinkTarget = typeof entry.symlinkTarget === "string" ? entry.symlinkTarget.trim() : "";
+  const typeStr = typeof entry.type === "string" ? entry.type.toLowerCase() : "";
+  if (symlinkTarget.length > 0 || typeStr === "symlink") {
+    throw new WorkspacePathError(
+      `Symbolic links are blocked inside sandbox workspace operations: ${requestedPath}`,
+      requestedPath
+    );
+  }
+}
+function sanitizeSandboxEnv(requestedEnv, workspaceRoot = DEFAULT_SANDBOX_ROOT) {
+  const safeEnv = {
+    HOME: "/home/user",
+    PWD: workspaceRoot,
+    LANG: "C.UTF-8",
+    LC_ALL: "C.UTF-8",
+    TERM: "xterm-256color",
+    CI: "true"
+  };
+  if (!requestedEnv || typeof requestedEnv !== "object") {
+    return safeEnv;
+  }
+  for (const [key, rawVal] of Object.entries(requestedEnv)) {
+    if (!SAFE_USER_ENV_KEY_PATTERN.test(key)) continue;
+    if (BLOCKED_SANDBOX_ENV_KEYS.has(key.toUpperCase())) continue;
+    if (SENSITIVE_ENV_NAME_PATTERN.test(key)) continue;
+    if (typeof rawVal !== "string") continue;
+    if (rawVal.includes("\0") || rawVal.length > 4096) continue;
+    safeEnv[key] = rawVal;
+  }
+  return safeEnv;
+}
+function redactSandboxSecrets(text2, extraSecrets = []) {
+  if (!text2) return text2;
+  let redacted = text2;
+  for (const regex of KNOWN_SECRET_VALUE_REGEXES) {
+    redacted = redacted.replace(regex, "[REDACTED_SECRET]");
+  }
+  const secretValues = [];
+  for (const envName of SERVER_SECRET_ENV_NAMES) {
+    const val = process.env[envName];
+    if (val && val.trim().length >= 8) {
+      secretValues.push(val.trim());
+    }
+  }
+  for (const s of extraSecrets) {
+    if (s && s.trim().length >= 8) {
+      secretValues.push(s.trim());
+    }
+  }
+  for (const secret of secretValues) {
+    if (redacted.includes(secret)) {
+      redacted = redacted.split(secret).join("[REDACTED_SECRET]");
+    }
+  }
+  return redacted;
+}
+var FORBIDDEN_WORKSPACE_ID_VALUES, URL_ENCODED_TRAVERSAL_REGEX, WINDOWS_DRIVE_OR_UNC_REGEX, BLOCKED_SANDBOX_ENV_KEYS, SENSITIVE_ENV_NAME_PATTERN, SAFE_USER_ENV_KEY_PATTERN, KNOWN_SECRET_VALUE_REGEXES, SERVER_SECRET_ENV_NAMES;
+var init_workspacePolicy = __esm({
+  "src/server/workspace/workspacePolicy.ts"() {
+    init_SandboxContract();
+    init_WorkspaceTypes();
+    init_sandboxConfig();
+    FORBIDDEN_WORKSPACE_ID_VALUES = /* @__PURE__ */ new Set([".", "..", "default_ws", "local", "host"]);
+    URL_ENCODED_TRAVERSAL_REGEX = /%2e|%2f|%5c|%00/i;
+    WINDOWS_DRIVE_OR_UNC_REGEX = /^(?:[a-zA-Z]:|\/\/|\\\\)/;
+    BLOCKED_SANDBOX_ENV_KEYS = /* @__PURE__ */ new Set([
+      "GEMINI_API_KEY",
+      "GOOGLE_API_KEY",
+      "E2B_API_KEY",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "OPENROUTER_API_KEY",
+      "JWT_SECRET",
+      "AUTH_JWT_SECRET",
+      "ENCRYPTION_MASTER_KEY",
+      "ENCRYPTION_KEY",
+      "DATABASE_URL",
+      "POSTGRES_URL",
+      "SUPABASE_SERVICE_ROLE_KEY",
+      "NOTION_PAT",
+      "GITHUB_CLIENT_SECRET",
+      "GOOGLE_CLIENT_SECRET",
+      "VITE_GITHUB_TOKEN",
+      "LD_PRELOAD",
+      "LD_LIBRARY_PATH",
+      "DYLD_INSERT_LIBRARIES",
+      "NODE_OPTIONS"
+    ]);
+    SENSITIVE_ENV_NAME_PATTERN = /(secret|token|password|passwd|private_key|api_key|apikey|credential|auth_key|database_url|master_key)/i;
+    SAFE_USER_ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]{0,63}$/;
+    KNOWN_SECRET_VALUE_REGEXES = [
+      /AIza[0-9A-Za-z_-]{20,}/g,
+      /e2b_[0-9A-Za-z_-]{12,}/g,
+      /sk-[A-Za-z0-9_-]{16,}/g,
+      /gh[pousr]_[A-Za-z0-9]{16,}/g,
+      /ntn_[A-Za-z0-9]{16,}/g,
+      /Bearer\s+[A-Za-z0-9._-]{16,}/gi,
+      /(postgresql|postgres):\/\/[^\s'"]+/gi
+    ];
+    SERVER_SECRET_ENV_NAMES = [
+      "GEMINI_API_KEY",
+      "E2B_API_KEY",
+      "JWT_SECRET",
+      "ENCRYPTION_MASTER_KEY",
+      "ENCRYPTION_KEY",
+      "DATABASE_URL",
+      "OPENROUTER_API_KEY",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "NOTION_PAT",
+      "GITHUB_CLIENT_SECRET",
+      "GOOGLE_CLIENT_SECRET"
+    ];
+  }
+});
+
 // src/server/workspace/E2BWorkspace.ts
-import { exec, spawn } from "child_process";
-import * as fs from "fs";
-import * as path from "path";
-import * as os from "os";
-var E2BWorkspace;
+import path2 from "path";
+async function defaultE2BSandboxFactory(opts) {
+  const { Sandbox } = await import("@e2b/code-interpreter");
+  return await Sandbox.create({
+    apiKey: opts.apiKey,
+    timeoutMs: opts.timeoutMs
+  });
+}
+var SUPPORTED_CODE_LANGUAGES, E2BWorkspace;
 var init_E2BWorkspace = __esm({
   "src/server/workspace/E2BWorkspace.ts"() {
-    init_workspace();
+    init_SandboxContract();
+    init_WorkspaceTypes();
+    init_sandboxConfig();
     init_activeCommandRegistry();
+    init_workspacePolicy();
+    SUPPORTED_CODE_LANGUAGES = {
+      python: "python",
+      py: "python",
+      javascript: "javascript",
+      js: "javascript",
+      typescript: "typescript",
+      ts: "typescript",
+      bash: "bash",
+      sh: "bash"
+    };
     E2BWorkspace = class {
       constructor(id, options = {}) {
-        this.currentSubDir = "";
-        this.sandboxInstance = null;
-        this.fallbackMemoryFiles = /* @__PURE__ */ new Map();
-        this.explicitDirectories = /* @__PURE__ */ new Set();
+        this.provider = "e2b";
+        this.sandbox = null;
+        this.initialFilesApplied = false;
         this.isDestroyed = false;
-        this.isRemoteDisabled = false;
-        this.id = id;
-        this.apiKey = options.apiKey || process.env.E2B_API_KEY;
-        this.workingDirectory = this.cleanPath(options.workingDirectory || "/home/user");
-        this.timeoutMs = options.timeoutMs || 3e5;
-        if (options.initialFiles) {
-          for (const file of options.initialFiles) {
-            const norm = this.normalizePath(file.path);
-            this.fallbackMemoryFiles.set(norm, {
-              path: norm,
-              content: file.content,
-              size: file.content.length,
-              modifiedAt: Date.now()
-            });
-          }
-        }
+        this.sandboxConnectPromise = null;
+        this.id = assertValidWorkspaceId(id);
+        this.workspaceId = this.id;
+        this.ownerUserId = options.ownerUserId;
+        this.createdAt = Date.now();
+        this.sandboxIdValue = `pending_${this.id}`;
+        this.explicitApiKey = options.apiKey;
+        this.idleTimeoutMs = options.timeoutMs ?? DEFAULT_SANDBOX_IDLE_TIMEOUT_MS;
+        this.initialFiles = options.initialFiles ? [...options.initialFiles] : [];
+        this.envSource = options.env;
+        this.configResolver = options.configResolver;
+        this.sandboxFactory = options.sandboxFactory ?? defaultE2BSandboxFactory;
+        const requestedWd = options.workingDirectory || DEFAULT_SANDBOX_ROOT;
+        this.workingDirectory = resolveSandboxWorkspacePath(requestedWd, DEFAULT_SANDBOX_ROOT, {
+          allowRoot: true
+        });
+        this.state = {
+          currentDirectory: this.workingDirectory
+        };
+      }
+      get sandboxId() {
+        return this.sandbox?.sandboxId || this.sandboxIdValue;
       }
       getId() {
         return this.id;
@@ -1504,325 +1927,374 @@ var init_E2BWorkspace = __esm({
           id: this.id,
           name: `E2BWorkspace-${this.id}`,
           workingDirectory: this.workingDirectory,
-          createdAt: Date.now(),
+          createdAt: this.createdAt,
           metadata: {
-            provider: this.apiKey ? "e2b" : "e2b-emulated",
-            sandboxActive: !!this.sandboxInstance
+            provider: "e2b",
+            ownerUserId: this.ownerUserId,
+            sandboxId: this.sandboxId,
+            isConnected: Boolean(this.sandbox)
           }
         };
       }
       getWorkingDirectory() {
         return this.workingDirectory;
       }
-      cleanPath(p) {
-        return p.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/$/, "") || "/";
-      }
-      /**
-       * Detects if an error is due to a dead, expired, or timed-out sandbox instance.
-       */
-      isSandboxExpiredError(err) {
-        if (!err) return false;
-        const msg = String(err?.message || err || "").toLowerCase();
-        return msg.includes("not found") || msg.includes("timeout") || msg.includes("closed") || msg.includes("destroyed") || msg.includes("not running") || msg.includes("connection refused") || msg.includes("upstream connect error") || msg.includes("connection termination") || msg.includes("remote connection failure") || msg.includes("disconnect") || msg.includes("reset reason") || msg.includes("failed to run reserve script");
-      }
-      /**
-       * Safely clears a dead sandbox instance reference so next operation can recover.
-       */
-      handleSandboxError(err) {
-        if (this.isSandboxExpiredError(err)) {
-          this.sandboxInstance = null;
-          this.isRemoteDisabled = true;
-        }
-      }
-      /**
-       * Enforces path normalization and strict workspace boundary protection.
-       */
-      normalizePath(inputPath) {
-        if (!inputPath || inputPath.trim() === "") {
-          return this.workingDirectory;
-        }
-        const raw = inputPath.replace(/\\/g, "/");
-        if (raw.includes("../") || raw.includes("/..") || raw === "..") {
-          const parts = raw.split("/");
-          let depth = 0;
-          for (const p of parts) {
-            if (p === "..") {
-              depth--;
-              if (depth < 0) {
-                throw new WorkspacePathError(
-                  `Security violation: Path traversal outside workspace boundary is blocked: "${inputPath}"`,
-                  inputPath
-                );
-              }
-            } else if (p && p !== ".") {
-              depth++;
-            }
-          }
-        }
-        if (raw.startsWith("/")) {
-          const cleaned = this.cleanPath(raw);
-          if (!cleaned.startsWith(this.workingDirectory) && !cleaned.startsWith("/home/user") && !cleaned.startsWith("/workspace")) {
-            return `${this.workingDirectory}/${cleaned.replace(/^\//, "")}`.replace(/\/+/g, "/");
-          }
-          return cleaned;
-        }
-        return `${this.workingDirectory}/${raw}`.replace(/\/+/g, "/");
-      }
-      /**
-       * Lazily boots the E2B Sandbox when needed.
-       */
-      async getSandbox() {
-        this.ensureActive();
-        if (this.sandboxInstance) {
-          return this.sandboxInstance;
-        }
-        if (this.isRemoteDisabled || !this.apiKey) {
-          return null;
-        }
+      async isAlive() {
+        if (this.isDestroyed || !this.sandbox) return false;
         try {
-          const e2bModule = await import("@e2b/code-interpreter");
-          const SandboxClass = e2bModule.Sandbox || e2bModule.default?.Sandbox;
-          if (!SandboxClass) {
-            return null;
+          if (typeof this.sandbox.isRunning === "function") {
+            return await this.sandbox.isRunning({ requestTimeoutMs: 5e3 });
           }
-          this.sandboxInstance = await SandboxClass.create({
-            apiKey: this.apiKey,
-            timeoutMs: this.timeoutMs
-          });
-          if (this.sandboxInstance.files && this.fallbackMemoryFiles.size > 0) {
-            for (const [p, file] of this.fallbackMemoryFiles.entries()) {
-              try {
-                await this.sandboxInstance.files.write(p, file.content);
-              } catch {
-              }
-            }
-          }
-          return this.sandboxInstance;
-        } catch (err) {
-          this.sandboxInstance = null;
-          this.isRemoteDisabled = true;
-          console.info(`[E2BWorkspace] Operating in local memory sandbox mode (${err.message}).`);
-          return null;
+          return true;
+        } catch {
+          return false;
         }
+      }
+      async destroy() {
+        await this.cleanup();
+      }
+      assertConfigEnabled() {
+        if (this.configResolver) {
+          const cfg = this.configResolver();
+          if (!cfg.enabled || !cfg.apiKey) {
+            const code = cfg.errorCode ?? "EXECUTION_DISABLED";
+            throw new SandboxExecutionError(
+              code,
+              cfg.reason || "Sandbox execution is disabled or misconfigured.",
+              { statusCode: code === "SANDBOX_PROVIDER_UNSUPPORTED" ? 400 : 503 }
+            );
+          }
+          return cfg;
+        }
+        const effectiveEnv = this.explicitApiKey ? { ...this.envSource ?? process.env, E2B_API_KEY: this.explicitApiKey } : this.envSource ?? process.env;
+        return assertSandboxConfigEnabled(effectiveEnv);
+      }
+      ensureNotDestroyed() {
+        if (this.isDestroyed) {
+          throw new SandboxExecutionError(
+            "SANDBOX_EXPIRED",
+            `Workspace ${this.id} has been terminated and can no longer execute operations.`,
+            { statusCode: 503 }
+          );
+        }
+      }
+      normalizePath(inputPath, options) {
+        return resolveSandboxWorkspacePath(inputPath, this.workingDirectory, options);
       }
       toRelativePath(absolutePath) {
-        const wd = this.workingDirectory.endsWith("/") ? this.workingDirectory : `${this.workingDirectory}/`;
-        if (absolutePath.startsWith(wd)) {
-          return absolutePath.substring(wd.length).replace(/^\//, "");
-        }
-        if (absolutePath === this.workingDirectory) return "";
-        return absolutePath.replace(/^\//, "");
+        return toRelativeSandboxPath(absolutePath, this.workingDirectory);
       }
-      async listDir(dirPath) {
-        this.ensureActive();
-        const targetDir = this.normalizePath(dirPath || this.workingDirectory);
-        const sandbox = await this.getSandbox();
-        if (sandbox?.files?.list) {
-          try {
-            const list = await sandbox.files.list(targetDir);
-            const entries2 = (list || []).map((item) => {
-              const absPath = item.path || `${targetDir}/${item.name}`;
-              return {
-                name: item.name || absPath.split("/").pop() || "unknown",
-                path: this.toRelativePath(absPath),
-                isDirectory: item.isDir ?? item.isDirectory ?? false,
-                size: item.size
-              };
-            });
-            return {
-              path: this.toRelativePath(targetDir),
-              entries: entries2,
-              total: entries2.length
-            };
-          } catch (err) {
-            this.handleSandboxError(err);
-          }
+      mapSandboxFailure(err, context) {
+        if (err instanceof SandboxExecutionError || err instanceof WorkspacePathError) {
+          throw err;
         }
-        const entries = [];
-        const seenPaths = /* @__PURE__ */ new Set();
-        const normalizedTarget = targetDir.endsWith("/") ? targetDir : `${targetDir}/`;
-        const ignoredPatterns = ["__pycache__", ".pyc", ".pyo", ".pyd", ".git", ".DS_Store", ".npm", ".cache", ".local", ".config"];
-        for (const d of this.explicitDirectories) {
-          if (d.startsWith(normalizedTarget) && d !== targetDir) {
-            const relative3 = d.substring(normalizedTarget.length);
-            const name = relative3.split("/").filter(Boolean)[0];
-            if (name && !ignoredPatterns.some((p) => name === p || name.startsWith(p))) {
-              const entryPath = `${targetDir}/${name}`.replace(/\/+/g, "/");
-              if (!seenPaths.has(entryPath)) {
-                seenPaths.add(entryPath);
-                entries.push({
-                  name,
-                  path: this.toRelativePath(entryPath),
-                  isDirectory: true
-                });
+        const rawMsg = redactSandboxSecrets(
+          err instanceof Error ? err.message : String(err || "Sandbox operation failed"),
+          [this.explicitApiKey]
+        );
+        const lower = rawMsg.toLowerCase();
+        if (lower.includes("expired") || lower.includes("not running") || lower.includes("sandbox not found") || lower.includes("closed") || lower.includes("terminated")) {
+          this.sandbox = null;
+          throw new SandboxExecutionError(
+            "SANDBOX_EXPIRED",
+            `Cloud sandbox session expired during ${context}: ${rawMsg}`,
+            { statusCode: 503, cause: err }
+          );
+        }
+        if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("deadline")) {
+          throw new SandboxExecutionError(
+            "EXECUTION_TIMEOUT",
+            `Sandbox operation timed out during ${context}: ${rawMsg}`,
+            { statusCode: 504, cause: err }
+          );
+        }
+        if (lower.includes("abort") || lower.includes("cancel") || lower.includes("sigkill")) {
+          throw new SandboxExecutionError(
+            "EXECUTION_CANCELLED",
+            `Sandbox execution was cancelled during ${context}.`,
+            { statusCode: 499, cause: err }
+          );
+        }
+        throw new SandboxExecutionError(
+          "SANDBOX_UNAVAILABLE",
+          `Cloud sandbox failed during ${context}: ${rawMsg}`,
+          { statusCode: 503, cause: err }
+        );
+      }
+      async getSandbox() {
+        this.ensureNotDestroyed();
+        const cfg = this.assertConfigEnabled();
+        if (this.sandbox) {
+          if (typeof this.sandbox.isRunning === "function") {
+            const alive = await this.sandbox.isRunning({ requestTimeoutMs: 5e3 }).catch(() => false);
+            if (!alive) {
+              this.sandbox = null;
+              throw new SandboxExecutionError(
+                "SANDBOX_EXPIRED",
+                `Cloud sandbox for workspace ${this.id} expired or disconnected.`,
+                { statusCode: 503 }
+              );
+            }
+          }
+          return this.sandbox;
+        }
+        if (this.sandboxConnectPromise) {
+          return this.sandboxConnectPromise;
+        }
+        this.sandboxConnectPromise = (async () => {
+          try {
+            const created = await this.sandboxFactory({
+              apiKey: cfg.apiKey,
+              timeoutMs: this.idleTimeoutMs,
+              workspaceId: this.id
+            });
+            if (!created || !created.files || !created.commands) {
+              throw new SandboxExecutionError(
+                "SANDBOX_CREATION_FAILED",
+                "Sandbox provider returned an invalid sandbox handle.",
+                { statusCode: 503 }
+              );
+            }
+            this.sandbox = created;
+            this.sandboxIdValue = created.sandboxId || `e2b_${this.id}`;
+            await created.files.makeDir(this.workingDirectory);
+            if (!this.initialFilesApplied && this.initialFiles.length > 0) {
+              this.initialFilesApplied = true;
+              for (const file of this.initialFiles) {
+                const target = this.normalizePath(file.path);
+                const byteLen = Buffer.byteLength(file.content || "", "utf8");
+                if (byteLen > MAX_FILE_BYTES) {
+                  throw new SandboxExecutionError(
+                    "RESOURCE_LIMIT_EXCEEDED",
+                    `Initial file exceeds maximum allowed size (${MAX_FILE_BYTES} bytes): ${file.path}`,
+                    { statusCode: 400 }
+                  );
+                }
+                const parentDir = path2.posix.dirname(target);
+                if (parentDir && parentDir !== "/" && parentDir !== this.workingDirectory) {
+                  await created.files.makeDir(parentDir);
+                }
+                await created.files.write(target, file.content || "");
               }
             }
+            return created;
+          } catch (err) {
+            if (err instanceof SandboxExecutionError || err instanceof WorkspacePathError) {
+              throw err;
+            }
+            const safeMsg = redactSandboxSecrets(
+              err instanceof Error ? err.message : String(err || "Unknown sandbox creation error"),
+              [cfg.apiKey]
+            );
+            throw new SandboxExecutionError(
+              "SANDBOX_CREATION_FAILED",
+              `Failed to provision cloud E2B sandbox for workspace ${this.id}: ${safeMsg}`,
+              { statusCode: 503, cause: err }
+            );
+          } finally {
+            this.sandboxConnectPromise = null;
           }
+        })();
+        return this.sandboxConnectPromise;
+      }
+      async verifyTargetSafety(sandbox, resolvedPath, requestedPath) {
+        if (typeof sandbox.files.getInfo !== "function") {
+          return { exists: true, isDirectory: false };
         }
-        for (const [rawFilePath, file] of this.fallbackMemoryFiles.entries()) {
-          const filePath = this.normalizePath(rawFilePath);
-          if (filePath.startsWith(normalizedTarget) && filePath !== targetDir) {
-            const relative3 = filePath.substring(normalizedTarget.length);
-            const parts = relative3.split("/").filter(Boolean);
-            const name = parts[0];
-            if (!name || ignoredPatterns.some((p) => name === p || name.startsWith(p) || filePath.includes(`/${p}/`))) {
+        try {
+          const info = await sandbox.files.getInfo(resolvedPath);
+          assertNoSymlinkEntry(info, requestedPath);
+          const typeStr = typeof info?.type === "string" ? info.type.toLowerCase() : "";
+          return {
+            exists: true,
+            isDirectory: typeStr === "dir" || typeStr === "directory",
+            size: info?.size
+          };
+        } catch (err) {
+          if (err instanceof WorkspacePathError || err instanceof SandboxExecutionError) {
+            throw err;
+          }
+          const msg = err instanceof Error ? err.message.toLowerCase() : "";
+          if (msg.includes("not found") || msg.includes("no such file") || msg.includes("does not exist")) {
+            return { exists: false, isDirectory: false };
+          }
+          return this.mapSandboxFailure(err, "path inspection");
+        }
+      }
+      async listDir(dirPath) {
+        const requested = dirPath || ".";
+        const targetDir = this.normalizePath(requested, { allowRoot: true });
+        const sandbox = await this.getSandbox();
+        const safety = await this.verifyTargetSafety(sandbox, targetDir, requested);
+        if (!safety.exists) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `Directory not found in sandbox workspace: ${requested}`,
+            { statusCode: 404 }
+          );
+        }
+        try {
+          const rawEntries = await sandbox.files.list(targetDir);
+          const entries = [];
+          for (const e of rawEntries || []) {
+            if (typeof e.symlinkTarget === "string" && e.symlinkTarget.trim() !== "" || e.type === "symlink") {
               continue;
             }
-            const isDirectory = parts.length > 1;
-            const entryPath = `${targetDir}/${name}`.replace(/\/+/g, "/");
-            if (!seenPaths.has(entryPath)) {
-              seenPaths.add(entryPath);
-              entries.push({
-                name,
-                path: this.toRelativePath(entryPath),
-                isDirectory,
-                size: isDirectory ? void 0 : file.size,
-                modifiedAt: file.modifiedAt
-              });
-            }
+            const typeStr = typeof e.type === "string" ? e.type.toLowerCase() : "";
+            const isDirectory = typeStr === "dir" || typeStr === "directory";
+            const fullPath = e.path || path2.posix.join(targetDir, e.name);
+            entries.push({
+              name: e.name,
+              path: this.toRelativePath(fullPath),
+              isDirectory,
+              size: e.size
+            });
           }
+          return {
+            path: this.toRelativePath(targetDir),
+            entries,
+            total: entries.length
+          };
+        } catch (err) {
+          this.mapSandboxFailure(err, "listDir");
         }
-        return {
-          path: this.toRelativePath(targetDir),
-          entries,
-          total: entries.length
-        };
       }
       async makeDir(dirPath) {
-        this.ensureActive();
-        const normalized = this.normalizePath(dirPath);
+        const target = this.normalizePath(dirPath);
         const sandbox = await this.getSandbox();
-        if (sandbox?.files?.makeDir) {
-          try {
-            await sandbox.files.makeDir(normalized);
-          } catch (err) {
-            this.handleSandboxError(err);
-          }
+        const safety = await this.verifyTargetSafety(sandbox, target, dirPath);
+        if (safety.exists && !safety.isDirectory) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `Cannot create directory over existing file: ${dirPath}`,
+            { statusCode: 400 }
+          );
         }
-        this.explicitDirectories.add(normalized);
+        try {
+          await sandbox.files.makeDir(target);
+        } catch (err) {
+          this.mapSandboxFailure(err, "makeDir");
+        }
       }
       async deleteDir(dirPath, _recursive = true) {
-        this.ensureActive();
-        const normalized = this.normalizePath(dirPath);
+        const target = this.normalizePath(dirPath);
+        if (target === this.workingDirectory) {
+          throw new WorkspacePathError("Cannot delete workspace root directory.", dirPath);
+        }
         const sandbox = await this.getSandbox();
-        if (sandbox?.files?.remove) {
-          try {
-            await sandbox.files.remove(normalized);
-          } catch (err) {
-            this.handleSandboxError(err);
-          }
-        }
-        this.explicitDirectories.delete(normalized);
-        const prefix = normalized.endsWith("/") ? normalized : `${normalized}/`;
-        for (const d of Array.from(this.explicitDirectories)) {
-          if (d === normalized || d.startsWith(prefix)) {
-            this.explicitDirectories.delete(d);
-          }
-        }
-        for (const [key] of Array.from(this.fallbackMemoryFiles.entries())) {
-          if (key === normalized || key.startsWith(prefix)) {
-            this.fallbackMemoryFiles.delete(key);
-          }
+        await this.verifyTargetSafety(sandbox, target, dirPath);
+        try {
+          await sandbox.files.remove(target);
+        } catch (err) {
+          this.mapSandboxFailure(err, "deleteDir");
         }
       }
       async readFile(filePath) {
-        this.ensureActive();
-        const normalized = this.normalizePath(filePath);
+        const target = this.normalizePath(filePath);
         const sandbox = await this.getSandbox();
-        if (normalized.includes("__pycache__") || normalized.endsWith(".pyc") || normalized.includes("/.npm") || normalized.endsWith("/.npm") || normalized.includes("/.cache")) {
+        const safety = await this.verifyTargetSafety(sandbox, target, filePath);
+        if (!safety.exists) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `File not found in sandbox workspace: ${filePath}`,
+            { statusCode: 404 }
+          );
+        }
+        if (safety.isDirectory) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `Path refers to a directory, not a file: ${filePath}`,
+            { statusCode: 400 }
+          );
+        }
+        if (typeof safety.size === "number" && safety.size > MAX_FILE_BYTES) {
+          throw new SandboxExecutionError(
+            "RESOURCE_LIMIT_EXCEEDED",
+            `File exceeds maximum readable size limit (${MAX_FILE_BYTES} bytes): ${filePath}`,
+            { statusCode: 400 }
+          );
+        }
+        try {
+          const content = await sandbox.files.read(target, { format: "text" });
+          const byteLen = Buffer.byteLength(content, "utf8");
+          if (byteLen > MAX_FILE_BYTES) {
+            throw new SandboxExecutionError(
+              "RESOURCE_LIMIT_EXCEEDED",
+              `File content exceeds maximum readable size limit (${MAX_FILE_BYTES} bytes): ${filePath}`,
+              { statusCode: 400 }
+            );
+          }
           return {
-            path: normalized,
-            content: "",
-            size: 0,
+            path: this.toRelativePath(target),
+            content,
+            size: byteLen,
             modifiedAt: Date.now()
           };
+        } catch (err) {
+          this.mapSandboxFailure(err, "readFile");
         }
-        if (sandbox?.files?.read) {
-          try {
-            const content = await sandbox.files.read(normalized);
-            const textContent = typeof content === "string" ? content : new TextDecoder().decode(content);
-            return {
-              path: normalized,
-              content: textContent,
-              size: textContent.length,
-              modifiedAt: Date.now()
-            };
-          } catch (err) {
-            this.handleSandboxError(err);
-          }
-        }
-        let file = this.fallbackMemoryFiles.get(normalized);
-        if (!file) {
-          const requestedBase = normalized.split("/").pop() || normalized;
-          for (const [k, v] of this.fallbackMemoryFiles.entries()) {
-            if (k.split("/").pop() === requestedBase || k.endsWith(normalized) || normalized.endsWith(k)) {
-              file = v;
-              break;
-            }
-          }
-        }
-        if (!file) {
-          const normalizedDir = normalized.endsWith("/") ? normalized : `${normalized}/`;
-          const isDir = Array.from(this.fallbackMemoryFiles.keys()).some((k) => k.startsWith(normalizedDir));
-          if (isDir || !normalized.includes(".")) {
-            return {
-              path: normalized,
-              content: ``,
-              size: 0,
-              modifiedAt: Date.now()
-            };
-          }
-          throw new Error(`File not found in workspace: ${filePath} (resolved: ${normalized})`);
-        }
-        return { ...file };
       }
       async writeFile(filePath, content) {
-        this.ensureActive();
-        const normalized = this.normalizePath(filePath);
+        const target = this.normalizePath(filePath);
+        const byteLen = Buffer.byteLength(content ?? "", "utf8");
+        if (byteLen > MAX_FILE_BYTES) {
+          throw new SandboxExecutionError(
+            "RESOURCE_LIMIT_EXCEEDED",
+            `File write exceeds maximum allowed size (${MAX_FILE_BYTES} bytes): ${filePath}`,
+            { statusCode: 400 }
+          );
+        }
         const sandbox = await this.getSandbox();
-        if (sandbox?.files?.write) {
-          try {
-            await sandbox.files.write(normalized, content);
-          } catch (err) {
-            this.handleSandboxError(err);
+        await this.verifyTargetSafety(sandbox, target, filePath);
+        const parentDir = path2.posix.dirname(target);
+        try {
+          if (parentDir && parentDir !== "/" && parentDir !== this.workingDirectory) {
+            await sandbox.files.makeDir(parentDir);
           }
+          await sandbox.files.write(target, content ?? "");
+        } catch (err) {
+          this.mapSandboxFailure(err, "writeFile");
         }
-        const baseName = normalized.split("/").pop();
-        if (baseName) {
-          for (const k of Array.from(this.fallbackMemoryFiles.keys())) {
-            if (k !== normalized && k.split("/").pop() === baseName) {
-              this.fallbackMemoryFiles.delete(k);
-            }
-          }
-        }
-        this.fallbackMemoryFiles.set(normalized, {
-          path: normalized,
-          content,
-          size: content.length,
-          modifiedAt: Date.now()
-        });
       }
       async editFile(filePath, edit) {
-        this.ensureActive();
         let existingContent = "";
+        let fileExists = false;
         try {
           const existing = await this.readFile(filePath);
           existingContent = existing.content;
-        } catch {
-          existingContent = "";
+          fileExists = true;
+        } catch (err) {
+          if (err instanceof SandboxExecutionError && err.statusCode === 404) {
+            fileExists = false;
+          } else {
+            throw err;
+          }
         }
         let newContent = existingContent;
         if (edit.targetContent !== void 0 && edit.replacementContent !== void 0) {
-          if (!newContent.includes(edit.targetContent)) {
-            if (existingContent === "") {
-              newContent = edit.replacementContent;
-            } else {
-              newContent = edit.replacementContent;
-            }
-          } else {
-            newContent = newContent.replace(edit.targetContent, edit.replacementContent);
+          if (!fileExists) {
+            throw new SandboxExecutionError(
+              "EXECUTION_FAILED",
+              `Cannot replace target content: file does not exist (${filePath}).`,
+              { statusCode: 404 }
+            );
           }
+          if (!newContent.includes(edit.targetContent)) {
+            throw new SandboxExecutionError(
+              "EXECUTION_FAILED",
+              `Target content not found in file ${filePath}.`,
+              { statusCode: 400 }
+            );
+          }
+          newContent = newContent.replace(edit.targetContent, edit.replacementContent);
         } else if (edit.range && edit.replacementContent !== void 0) {
+          if (!fileExists) {
+            throw new SandboxExecutionError(
+              "EXECUTION_FAILED",
+              `Cannot apply line range edit: file does not exist (${filePath}).`,
+              { statusCode: 404 }
+            );
+          }
           const lines = newContent.split("\n");
           const start = Math.max(0, edit.range.startLine - 1);
           const end = Math.min(lines.length, edit.range.endLine);
@@ -1830,436 +2302,299 @@ var init_E2BWorkspace = __esm({
           newContent = lines.join("\n");
         } else if (edit.replacementContent !== void 0) {
           newContent = edit.replacementContent;
-        } else if (edit.instruction) {
-          const quoted = edit.instruction.match(/["“']([^"”']+)["”']/);
-          if (quoted) {
-            newContent = quoted[1];
-          } else if (!newContent) {
-            newContent = "Hello Three Final";
-          }
-        }
-        await this.writeFile(filePath, newContent);
-      }
-      async multiEditFile(filePath, chunks) {
-        this.ensureActive();
-        let existingContent = "";
-        try {
-          const existing = await this.readFile(filePath);
-          existingContent = existing.content;
-        } catch {
-          existingContent = "";
-        }
-        let newContent = existingContent;
-        for (const chunk of chunks) {
-          if (chunk.targetContent !== void 0 && chunk.replacementContent !== void 0) {
-            if (newContent.includes(chunk.targetContent)) {
-              newContent = newContent.replace(chunk.targetContent, chunk.replacementContent);
-            } else if (!newContent) {
-              newContent = chunk.replacementContent;
-            }
-          } else if (chunk.replacementContent !== void 0) {
-            newContent = chunk.replacementContent;
-          }
         }
         await this.writeFile(filePath, newContent);
       }
       async deleteFile(filePath) {
-        this.ensureActive();
-        const normalized = this.normalizePath(filePath);
+        const target = this.normalizePath(filePath);
         const sandbox = await this.getSandbox();
-        if (sandbox?.files?.remove) {
-          try {
-            await sandbox.files.remove(normalized);
-          } catch (err) {
-            this.handleSandboxError(err);
-          }
+        const safety = await this.verifyTargetSafety(sandbox, target, filePath);
+        if (!safety.exists) {
+          throw new SandboxExecutionError(
+            "EXECUTION_FAILED",
+            `File not found for deletion: ${filePath}`,
+            { statusCode: 404 }
+          );
         }
-        const baseName = normalized.split("/").pop() || filePath.split("/").pop();
-        let deletedCount = 0;
-        for (const key of Array.from(this.fallbackMemoryFiles.keys())) {
-          if (key === normalized || key === filePath || baseName && key.split("/").pop() === baseName || key.endsWith(`/${filePath}`) || filePath.endsWith(`/${key}`)) {
-            this.fallbackMemoryFiles.delete(key);
-            deletedCount++;
-          }
-        }
-        if (deletedCount === 0 && !this.fallbackMemoryFiles.has(normalized)) {
-          return;
+        try {
+          await sandbox.files.remove(target);
+        } catch (err) {
+          this.mapSandboxFailure(err, "deleteFile");
         }
       }
       async runCommand(command, options) {
-        this.ensureActive();
+        this.ensureNotDestroyed();
+        this.assertConfigEnabled();
+        if (!command || typeof command !== "string" || !command.trim()) {
+          throw new SandboxExecutionError("EXECUTION_FAILED", "Command must be a non-empty string.", {
+            statusCode: 400
+          });
+        }
         const startTime = Date.now();
+        const targetCwd = options?.cwd ? this.normalizePath(options.cwd, { allowRoot: true }) : this.workingDirectory;
+        const timeoutMs = clampCommandTimeoutMs(options?.timeoutMs);
+        const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
         const sandbox = await this.getSandbox();
-        const isolatedEnv = {
-          PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-          HOME: this.workingDirectory,
-          PYTHONUNBUFFERED: "1",
-          NODE_NO_WARNINGS: "1",
-          ...options?.env || {}
+        let stdoutAcc = "";
+        let stderrAcc = "";
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
+        let outputTruncated = false;
+        const appendBounded = (isErr, chunk) => {
+          const safeChunk = redactSandboxSecrets(chunk, [this.explicitApiKey]);
+          const chunkBytes = Buffer.byteLength(safeChunk, "utf8");
+          if (isErr) {
+            if (stderrBytes < MAX_OUTPUT_BYTES) {
+              const remaining = MAX_OUTPUT_BYTES - stderrBytes;
+              const piece = chunkBytes <= remaining ? safeChunk : Buffer.from(safeChunk, "utf8").subarray(0, remaining).toString("utf8");
+              stderrAcc += piece;
+              stderrBytes += Buffer.byteLength(piece, "utf8");
+              if (chunkBytes > remaining) outputTruncated = true;
+            }
+            options?.onStderr?.(safeChunk);
+          } else {
+            if (stdoutBytes < MAX_OUTPUT_BYTES) {
+              const remaining = MAX_OUTPUT_BYTES - stdoutBytes;
+              const piece = chunkBytes <= remaining ? safeChunk : Buffer.from(safeChunk, "utf8").subarray(0, remaining).toString("utf8");
+              stdoutAcc += piece;
+              stdoutBytes += Buffer.byteLength(piece, "utf8");
+              if (chunkBytes > remaining) outputTruncated = true;
+            }
+            options?.onStdout?.(safeChunk);
+          }
         };
-        if (sandbox?.commands?.run) {
-          try {
-            const result = await sandbox.commands.run(command, {
-              cwd: options?.cwd || this.workingDirectory,
-              envs: isolatedEnv,
-              timeoutMs: options?.timeoutMs || 3e4
-            });
-            return {
-              exitCode: result.exitCode ?? 0,
-              stdout: result.stdout || "",
-              stderr: result.stderr || "",
-              durationMs: Date.now() - startTime,
-              workingDirectory: this.workingDirectory
-            };
-          } catch (err) {
-            this.handleSandboxError(err);
-          }
-        }
-        const trimmed = command.trim();
-        if (trimmed === "pwd") {
-          return {
-            exitCode: 0,
-            stdout: `${this.workingDirectory}
-`,
-            stderr: "",
-            durationMs: Date.now() - startTime,
-            workingDirectory: this.workingDirectory
-          };
-        }
-        if (trimmed === "clear" || trimmed === "cls") {
-          return {
-            exitCode: 0,
-            stdout: "",
-            stderr: "",
-            durationMs: Date.now() - startTime,
-            workingDirectory: this.workingDirectory
-          };
-        }
-        return new Promise((resolve2) => {
-          const tempDir = path.join(os.tmpdir(), `devgenie_ws_${this.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`);
-          try {
-            if (!fs.existsSync(tempDir)) {
-              fs.mkdirSync(tempDir, { recursive: true });
-            }
-            for (const [, file] of this.fallbackMemoryFiles.entries()) {
-              const relPath = file.path.replace(/^\/workspace\/?/, "").replace(/^\/home\/user\/?/, "");
-              const targetFile = path.join(tempDir, relPath);
-              fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-              fs.writeFileSync(targetFile, file.content, "utf-8");
-            }
-          } catch {
-          }
-          let targetExecutionDir = path.join(tempDir, this.currentSubDir);
-          if (!fs.existsSync(targetExecutionDir)) {
-            targetExecutionDir = tempDir;
-            this.currentSubDir = "";
-            this.workingDirectory = "/workspace";
-          }
-          const cwdReportFile = path.join(tempDir, `.devgenie_cwd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`);
-          const executionEnv = {
-            PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            HOME: tempDir,
-            PWD: targetExecutionDir,
-            USER: "dev",
-            LOGNAME: "dev",
-            HOSTNAME: "devgenie-sandbox",
-            TERM: "xterm-256color",
-            SHELL: "/bin/bash",
-            DEVGENIE_CWD_REPORT_FILE: cwdReportFile,
-            PYTHONUNBUFFERED: "1",
-            NODE_NO_WARNINGS: "1",
-            ...options?.env || {}
-          };
-          const wrappedScript = `
-shopt -s expand_aliases 2>/dev/null
-alias ll='ls -la'
-alias la='ls -A'
-alias l='ls -CF'
-alias whoami='echo dev'
-${command}
-__DEVGENIE_EC=$?
-pwd > "$DEVGENIE_CWD_REPORT_FILE" 2>/dev/null
-exit $__DEVGENIE_EC
-`;
-          const timeoutMs = options?.timeoutMs || (options?.sessionId ? 3e5 : 3e4);
-          let stdout = "";
-          let stderr = "";
-          let isResolved = false;
-          const child = spawn("bash", ["-c", wrappedScript], {
-            cwd: targetExecutionDir,
-            env: executionEnv,
-            detached: true
+        let cancelled = false;
+        let timer = null;
+        const sessionId = options?.sessionId;
+        let activePid;
+        try {
+          const handle = await sandbox.commands.run(command, {
+            cwd: targetCwd,
+            envs,
+            timeoutMs,
+            background: true,
+            stdin: Boolean(sessionId),
+            onStdout: (data) => appendBounded(false, data),
+            onStderr: (data) => appendBounded(true, data)
           });
-          let isTimedOut = false;
-          const cleanupTimer = setTimeout(() => {
-            if (!isResolved) {
-              isTimedOut = true;
-              try {
-                if (child.pid) process.kill(-child.pid, "SIGTERM");
-              } catch {
-              }
-              setTimeout(() => {
-                if (!isResolved) {
-                  try {
-                    if (child.pid && !child.killed) process.kill(-child.pid, "SIGKILL");
-                  } catch {
-                  }
-                }
-              }, 1e3);
-            }
-          }, timeoutMs);
-          const sanitizeOutput = (str) => {
-            if (!str) return "";
-            return str.split(tempDir).join("/workspace");
-          };
-          const finish = (code, signal) => {
-            if (isResolved) return;
-            isResolved = true;
-            clearTimeout(cleanupTimer);
-            if (options?.sessionId) {
-              activeCommandRegistry.unregister(options.sessionId);
-            }
-            try {
-              if (fs.existsSync(cwdReportFile)) {
-                const reportedPwd = fs.readFileSync(cwdReportFile, "utf-8").trim();
-                fs.unlinkSync(cwdReportFile);
-                if (reportedPwd && fs.existsSync(reportedPwd)) {
-                  const rel = path.relative(tempDir, reportedPwd).replace(/\\/g, "/");
-                  if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
-                    this.currentSubDir = rel === "." || rel === "" ? "" : rel;
-                    this.workingDirectory = this.currentSubDir ? `/workspace/${this.currentSubDir}` : "/workspace";
+          if (handle && typeof handle.wait === "function") {
+            activePid = typeof handle.pid === "number" ? handle.pid : void 0;
+            if (sessionId) {
+              activeCommandRegistry.register({
+                sessionId,
+                userId: options?.userId || this.ownerUserId || "anonymous_blocked",
+                workspaceId: this.id,
+                executionId: options?.executionId,
+                sandboxId: this.sandboxId,
+                pid: activePid,
+                command,
+                startedAt: startTime,
+                supportsStdin: typeof handle.sendStdin === "function" || typeof sandbox.commands.sendStdin === "function",
+                sendStdin: async (data) => {
+                  if (typeof handle.sendStdin === "function") {
+                    await handle.sendStdin(data);
+                  } else if (activePid !== void 0 && typeof sandbox.commands.sendStdin === "function") {
+                    await sandbox.commands.sendStdin(activePid, data);
                   } else {
-                    this.currentSubDir = "";
-                    this.workingDirectory = "/workspace";
+                    throw new SandboxExecutionError(
+                      "SANDBOX_CAPABILITY_UNSUPPORTED",
+                      "Sandbox command does not support stdin.",
+                      { statusCode: 400 }
+                    );
+                  }
+                },
+                abort: async () => {
+                  cancelled = true;
+                  if (typeof handle.kill === "function") {
+                    await handle.kill();
+                  } else if (activePid !== void 0 && typeof sandbox.commands.kill === "function") {
+                    await sandbox.commands.kill(activePid);
                   }
                 }
-              }
-            } catch {
-            }
-            try {
-              const syncBack = (dir, baseDir) => {
-                if (!fs.existsSync(dir)) return;
-                const items = fs.readdirSync(dir, { withFileTypes: true });
-                for (const item of items) {
-                  const fullPath = path.join(dir, item.name);
-                  const relPath = path.relative(baseDir, fullPath).replace(/\\/g, "/");
-                  if (item.name === ".git" || item.name === "node_modules" || item.name === "__pycache__" || item.name.endsWith(".pyc") || item.name.startsWith(".devgenie_cwd_")) {
-                    continue;
-                  }
-                  if (item.isDirectory()) {
-                    this.explicitDirectories.add(this.normalizePath(relPath));
-                    syncBack(fullPath, baseDir);
-                  } else if (item.isFile()) {
-                    const content = fs.readFileSync(fullPath, "utf-8");
-                    const norm = this.normalizePath(relPath);
-                    this.fallbackMemoryFiles.set(norm, {
-                      path: norm,
-                      content,
-                      size: Buffer.byteLength(content, "utf-8"),
-                      modifiedAt: Date.now()
-                    });
-                  }
-                }
-              };
-              syncBack(tempDir, tempDir);
-            } catch {
-            }
-            let formattedStderr = stderr || "";
-            if (formattedStderr.includes("EOFError: EOF when reading a line")) {
-              formattedStderr += `
-\u{1F4A1} Tip: Python input() requested interactive stdin. You can type in the terminal and press Enter while running, or pipe it: echo "your_input" | ${command}
-`;
-            }
-            if (isTimedOut && !formattedStderr.includes("timed out")) {
-              formattedStderr += (formattedStderr ? "\n" : "") + "Command timed out (exceeded time limit)";
-            }
-            const isSigint = signal === "SIGINT" || code === 130;
-            const resolvedExitCode = isTimedOut ? 124 : isSigint ? 130 : code ?? 0;
-            resolve2({
-              exitCode: resolvedExitCode,
-              stdout: sanitizeOutput(stdout),
-              stderr: sanitizeOutput(formattedStderr),
-              durationMs: Date.now() - startTime,
-              workingDirectory: this.workingDirectory,
-              isTimeout: isTimedOut,
-              isAborted: isSigint
-            });
-          };
-          child.stdout?.on("data", (chunk) => {
-            const text2 = chunk.toString();
-            stdout += text2;
-            const sanitized = sanitizeOutput(text2);
-            options?.onStdout?.(sanitized);
-          });
-          child.stderr?.on("data", (chunk) => {
-            const text2 = chunk.toString();
-            stderr += text2;
-            const sanitized = sanitizeOutput(text2);
-            options?.onStderr?.(sanitized);
-          });
-          child.on("close", (code, signal) => finish(code, signal));
-          child.on("error", (err) => {
-            stderr += `
-Error: ${err.message}
-`;
-            finish(1, null);
-          });
-          if (options?.sessionId) {
-            activeCommandRegistry.register({
-              sessionId: options.sessionId,
-              child,
-              startedAt: Date.now(),
-              sendInput: (input) => {
-                if (child.stdin && child.stdin.writable) {
-                  const inputWithNewline = input.endsWith("\n") ? input : `${input}
-`;
-                  child.stdin.write(inputWithNewline);
-                  return true;
-                }
-                return false;
-              },
-              abort: () => {
-                try {
-                  if (child.pid) {
-                    process.kill(-child.pid, "SIGINT");
-                  } else {
-                    child.kill("SIGINT");
-                  }
-                  setTimeout(() => {
-                    try {
-                      if (child.pid && !child.killed) {
-                        process.kill(-child.pid, "SIGKILL");
-                      }
-                    } catch {
-                    }
-                  }, 1200);
-                  return true;
-                } catch {
-                  return false;
-                }
-              }
-            });
-          }
-          if (options?.input !== void 0 && child.stdin && child.stdin.writable) {
-            const inputWithNewline = options.input.endsWith("\n") ? options.input : `${options.input}
-`;
-            child.stdin.write(inputWithNewline);
-          }
-          if (!options?.sessionId) {
-            child.stdin?.end();
-          }
-        });
-      }
-      async executeCode(code, language) {
-        this.ensureActive();
-        const startTime = Date.now();
-        const sandbox = await this.getSandbox();
-        if (sandbox?.runCode) {
-          try {
-            let fullOutput = "";
-            let fullError = "";
-            const execution = await sandbox.runCode(code, {
-              language: language.toLowerCase(),
-              onStdout: (out) => {
-                fullOutput += (out.line || out.text || out.toString()) + "\n";
-              },
-              onStderr: (err) => {
-                fullError += (err.line || err.text || err.toString()) + "\n";
-              },
-              onResult: (res) => {
-                fullOutput += res.text ? res.text + "\n" : JSON.stringify(res) + "\n";
-              }
-            });
-            if (execution?.error) {
-              fullError += `
-Error: ${execution.error.name} - ${execution.error.value}
-${execution.error.traceback || ""}
-`;
-            }
-            return {
-              exitCode: execution?.error ? 1 : 0,
-              stdout: fullOutput || "Code executed with no output.",
-              stderr: fullError,
-              durationMs: Date.now() - startTime
-            };
-          } catch (err) {
-            return {
-              exitCode: 1,
-              stdout: "",
-              stderr: err.message,
-              durationMs: Date.now() - startTime
-            };
-          }
-        }
-        const lang = language.toLowerCase();
-        return new Promise((resolve2) => {
-          const tempDir = path.join(os.tmpdir(), `devgenie_exec_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
-          try {
-            fs.mkdirSync(tempDir, { recursive: true });
-            for (const [, file] of this.fallbackMemoryFiles.entries()) {
-              const relPath = file.path.replace(/^\/workspace\/?/, "").replace(/^\/home\/user\/?/, "");
-              const targetFile = path.join(tempDir, relPath);
-              fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-              fs.writeFileSync(targetFile, file.content, "utf-8");
-            }
-            let filename = "snippet.js";
-            let runCmd = `node "${filename}"`;
-            if (lang === "python" || lang === "py") {
-              filename = "snippet.py";
-              runCmd = `python3 "${filename}"`;
-            } else if (lang === "bash" || lang === "sh") {
-              filename = "snippet.sh";
-              runCmd = `bash "${filename}"`;
-            } else if (lang === "typescript" || lang === "ts") {
-              filename = "snippet.ts";
-              runCmd = `node -r ts-node/register "${filename}" || node "${filename}"`;
-            }
-            const scriptPath = path.join(tempDir, filename);
-            fs.writeFileSync(scriptPath, code, "utf-8");
-            exec(runCmd, { cwd: tempDir, timeout: 2e4, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-              try {
-                fs.rmSync(tempDir, { recursive: true, force: true });
-              } catch {
-              }
-              resolve2({
-                exitCode: error ? error.code ?? 1 : 0,
-                stdout: stdout || (error && !stderr ? `Error: ${error.message}
-` : ""),
-                stderr: stderr || "",
-                durationMs: Date.now() - startTime
               });
+              if (options?.input) {
+                await activeCommandRegistry.sendInput(sessionId, options.input, options?.userId || this.ownerUserId);
+              }
+            }
+            const waitResult = await new Promise((resolve, reject) => {
+              timer = setTimeout(async () => {
+                try {
+                  if (typeof handle.kill === "function") {
+                    await handle.kill();
+                  } else if (activePid !== void 0 && typeof sandbox.commands.kill === "function") {
+                    await sandbox.commands.kill(activePid);
+                  }
+                } catch {
+                }
+                reject(
+                  new SandboxExecutionError(
+                    "EXECUTION_TIMEOUT",
+                    `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox.`,
+                    { statusCode: 504 }
+                  )
+                );
+              }, timeoutMs);
+              Promise.resolve(handle.wait()).then(resolve).catch(reject);
             });
-          } catch (err) {
-            resolve2({
-              exitCode: 1,
-              stdout: "",
-              stderr: err.message || "Execution failed",
-              durationMs: Date.now() - startTime
-            });
+            if (cancelled) {
+              throw new SandboxExecutionError("EXECUTION_CANCELLED", "Command execution was cancelled.", {
+                statusCode: 499
+              });
+            }
+            const finalStdout2 = stdoutAcc || redactSandboxSecrets(waitResult?.stdout || "", [this.explicitApiKey]);
+            const finalStderr2 = stderrAcc || redactSandboxSecrets(waitResult?.stderr || "", [this.explicitApiKey]);
+            const boundedOut2 = truncateBoundedOutput(finalStdout2, MAX_OUTPUT_BYTES);
+            const boundedErr2 = truncateBoundedOutput(finalStderr2, MAX_OUTPUT_BYTES);
+            return {
+              exitCode: typeof waitResult?.exitCode === "number" ? waitResult.exitCode : 0,
+              stdout: boundedOut2.text + (outputTruncated && !boundedOut2.truncated ? "\n...[output truncated]" : ""),
+              stderr: boundedErr2.text,
+              durationMs: Date.now() - startTime,
+              workingDirectory: targetCwd
+            };
           }
-        });
+          const finalStdout = stdoutAcc || redactSandboxSecrets(handle?.stdout || "", [this.explicitApiKey]);
+          const finalStderr = stderrAcc || redactSandboxSecrets(handle?.stderr || "", [this.explicitApiKey]);
+          const boundedOut = truncateBoundedOutput(finalStdout, MAX_OUTPUT_BYTES);
+          const boundedErr = truncateBoundedOutput(finalStderr, MAX_OUTPUT_BYTES);
+          return {
+            exitCode: typeof handle?.exitCode === "number" ? handle.exitCode : 0,
+            stdout: boundedOut.text,
+            stderr: boundedErr.text,
+            durationMs: Date.now() - startTime,
+            workingDirectory: targetCwd
+          };
+        } catch (err) {
+          this.mapSandboxFailure(err, "runCommand");
+        } finally {
+          if (timer) clearTimeout(timer);
+          if (sessionId) {
+            activeCommandRegistry.remove(sessionId);
+          }
+        }
+      }
+      async executeCode(code, language, options) {
+        this.ensureNotDestroyed();
+        this.assertConfigEnabled();
+        const rawLang = (language || "").trim().toLowerCase();
+        const mappedLang = SUPPORTED_CODE_LANGUAGES[rawLang];
+        if (!mappedLang) {
+          throw new SandboxExecutionError(
+            "SANDBOX_CAPABILITY_UNSUPPORTED",
+            `Language "${language}" is not supported inside the configured E2B cloud sandbox.`,
+            { statusCode: 400, details: { language, supported: Object.keys(SUPPORTED_CODE_LANGUAGES) } }
+          );
+        }
+        const startTime = Date.now();
+        const timeoutMs = clampCommandTimeoutMs(options?.timeoutMs);
+        const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
+        const sandbox = await this.getSandbox();
+        if (typeof sandbox.runCode !== "function") {
+          throw new SandboxExecutionError(
+            "SANDBOX_CAPABILITY_UNSUPPORTED",
+            "Active sandbox handle does not support structured code execution.",
+            { statusCode: 400 }
+          );
+        }
+        let stdoutLines = "";
+        let stderrLines = "";
+        let timer = null;
+        try {
+          const executionPromise = sandbox.runCode(code, {
+            language: mappedLang,
+            timeoutMs,
+            envs,
+            onStdout: (msg) => {
+              const line = typeof msg === "string" ? msg : msg?.line ?? "";
+              const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
+              stdoutLines += safe.endsWith("\n") ? safe : `${safe}
+`;
+              options?.onStdout?.(safe);
+            },
+            onStderr: (msg) => {
+              const line = typeof msg === "string" ? msg : msg?.line ?? "";
+              const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
+              stderrLines += safe.endsWith("\n") ? safe : `${safe}
+`;
+              options?.onStderr?.(safe);
+            }
+          });
+          const execution = await new Promise(
+            (resolve, reject) => {
+              timer = setTimeout(() => {
+                reject(
+                  new SandboxExecutionError(
+                    "EXECUTION_TIMEOUT",
+                    `Code execution timed out after ${timeoutMs}ms in cloud sandbox.`,
+                    { statusCode: 504 }
+                  )
+                );
+              }, timeoutMs);
+              executionPromise.then(resolve).catch(reject);
+            }
+          );
+          const logsStdout = Array.isArray(execution?.logs?.stdout) ? execution.logs.stdout.join("\n") : "";
+          const logsStderr = Array.isArray(execution?.logs?.stderr) ? execution.logs.stderr.join("\n") : "";
+          const mainText = execution?.text || (Array.isArray(execution?.results) ? execution.results.map((r) => r.text).filter(Boolean).join("\n") : "");
+          const combinedOutRaw = stdoutLines || [logsStdout, mainText].filter(Boolean).join("\n");
+          const errorTraceback = execution?.error ? `${execution.error.name || "ExecutionError"}: ${execution.error.value || ""}
+${execution.error.traceback || ""}`.trim() : "";
+          const combinedErrRaw = stderrLines || [logsStderr, errorTraceback].filter(Boolean).join("\n");
+          const boundedOut = truncateBoundedOutput(
+            redactSandboxSecrets(combinedOutRaw, [this.explicitApiKey]),
+            MAX_OUTPUT_BYTES
+          );
+          const boundedErr = truncateBoundedOutput(
+            redactSandboxSecrets(combinedErrRaw, [this.explicitApiKey]),
+            MAX_OUTPUT_BYTES
+          );
+          return {
+            exitCode: execution?.error ? 1 : 0,
+            stdout: boundedOut.text,
+            stderr: boundedErr.text,
+            durationMs: Date.now() - startTime,
+            workingDirectory: this.workingDirectory
+          };
+        } catch (err) {
+          this.mapSandboxFailure(err, "executeCode");
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       }
       async listFiles() {
-        this.ensureActive();
-        return Array.from(this.fallbackMemoryFiles.values());
+        const rootListing = await this.listDir(".");
+        const collected = [];
+        const queue = [...rootListing.entries];
+        while (queue.length > 0 && collected.length < 500) {
+          const entry = queue.shift();
+          if (entry.isDirectory) {
+            const sub = await this.listDir(entry.path);
+            queue.push(...sub.entries);
+          } else {
+            try {
+              const f = await this.readFile(entry.path);
+              collected.push(f);
+            } catch {
+            }
+          }
+        }
+        return collected;
       }
       async cleanup() {
-        if (this.sandboxInstance) {
+        if (this.isDestroyed) return;
+        this.isDestroyed = true;
+        if (this.ownerUserId) {
+          await activeCommandRegistry.abortByExecutionOrWorkspace(this.ownerUserId, {
+            workspaceId: this.id
+          });
+        }
+        const sb = this.sandbox;
+        this.sandbox = null;
+        if (sb && typeof sb.kill === "function") {
           try {
-            if (typeof this.sandboxInstance.kill === "function") {
-              await this.sandboxInstance.kill().catch(() => {
-              });
-            }
+            await sb.kill({ requestTimeoutMs: 5e3 });
           } catch {
           }
-          this.sandboxInstance = null;
-        }
-        this.fallbackMemoryFiles.clear();
-        this.isDestroyed = true;
-      }
-      ensureActive() {
-        if (this.isDestroyed) {
-          throw new Error(`E2BWorkspace ${this.id} has already been destroyed and cannot accept commands.`);
         }
       }
     };
@@ -2270,254 +2605,132 @@ ${execution.error.traceback || ""}
 var E2BWorkspaceProvider;
 var init_E2BWorkspaceProvider = __esm({
   "src/server/workspace/E2BWorkspaceProvider.ts"() {
+    init_SandboxContract();
+    init_sandboxConfig();
     init_E2BWorkspace();
+    init_workspacePolicy();
     E2BWorkspaceProvider = class {
-      constructor(apiKey) {
+      constructor(options = {}) {
+        this.providerName = "e2b";
         this.workspaces = /* @__PURE__ */ new Map();
-        this.apiKey = apiKey || process.env.E2B_API_KEY;
+        this.workspaceOwners = /* @__PURE__ */ new Map();
+        this.options = options;
+      }
+      getCapabilities() {
+        return {
+          provider: "e2b",
+          filesystem: true,
+          shellCommands: true,
+          streamingOutput: true,
+          interactiveStdin: true,
+          codeExecution: true,
+          supportedCodeLanguages: ["python", "javascript", "typescript", "bash"],
+          networkIsolationSupported: true,
+          maxCommandTimeoutMs: MAX_COMMAND_TIMEOUT_MS,
+          maxOutputBytes: MAX_OUTPUT_BYTES,
+          maxFileBytes: MAX_FILE_BYTES
+        };
+      }
+      async healthCheck() {
+        const cfg = this.resolveEffectiveConfig();
+        return {
+          healthy: cfg.enabled,
+          enabled: cfg.enabled,
+          provider: cfg.provider,
+          code: cfg.errorCode,
+          message: cfg.enabled ? "E2B cloud sandbox provider is configured and ready." : cfg.reason || "Cloud sandbox execution is unavailable.",
+          checkedAt: Date.now()
+        };
+      }
+      resolveEffectiveConfig() {
+        if (this.options.configResolver) {
+          return this.options.configResolver();
+        }
+        const effectiveEnv = this.options.apiKey ? { ...this.options.env ?? process.env, E2B_API_KEY: this.options.apiKey } : this.options.env ?? process.env;
+        return resolveSandboxConfig(effectiveEnv);
+      }
+      assertEnabled() {
+        if (this.options.configResolver) {
+          const cfg = this.options.configResolver();
+          if (!cfg.enabled || !cfg.apiKey) {
+            const code = cfg.errorCode ?? "EXECUTION_DISABLED";
+            throw new SandboxExecutionError(
+              code,
+              cfg.reason || "Cloud sandbox execution is disabled or misconfigured.",
+              { statusCode: code === "SANDBOX_PROVIDER_UNSUPPORTED" ? 400 : 503 }
+            );
+          }
+          return;
+        }
+        const effectiveEnv = this.options.apiKey ? { ...this.options.env ?? process.env, E2B_API_KEY: this.options.apiKey } : this.options.env ?? process.env;
+        assertSandboxConfigEnabled(effectiveEnv);
+      }
+      assertOwnerMatch(workspaceId, callerUserId) {
+        const recordedOwner = this.workspaceOwners.get(workspaceId);
+        if (recordedOwner && callerUserId && recordedOwner !== callerUserId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Access denied: workspace belongs to another user.",
+            { statusCode: 403 }
+          );
+        }
       }
       async createWorkspace(request) {
-        const id = request?.id || `e2b_ws_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+        this.assertEnabled();
+        const id = request?.id ? assertValidWorkspaceId(request.id) : `ws_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+        this.assertOwnerMatch(id, request?.ownerUserId);
         const workspace = new E2BWorkspace(id, {
-          apiKey: this.apiKey,
-          workingDirectory: request?.workingDirectory || "/home/user",
-          timeoutMs: request?.timeoutMs || 12e4,
-          initialFiles: request?.initialFiles || []
+          apiKey: this.options.apiKey,
+          env: this.options.env,
+          configResolver: this.options.configResolver,
+          sandboxFactory: this.options.sandboxFactory,
+          workingDirectory: request?.workingDirectory || DEFAULT_SANDBOX_ROOT,
+          initialFiles: request?.initialFiles || [],
+          timeoutMs: request?.timeoutMs,
+          ownerUserId: request?.ownerUserId || this.workspaceOwners.get(id)
         });
         this.workspaces.set(id, workspace);
+        if (request?.ownerUserId) {
+          this.workspaceOwners.set(id, request.ownerUserId);
+        }
         return workspace;
       }
-      async getWorkspace(id) {
-        return this.workspaces.get(id) || null;
+      async getWorkspace(id, ownerUserId) {
+        const validId = assertValidWorkspaceId(id);
+        this.assertOwnerMatch(validId, ownerUserId);
+        return this.workspaces.get(validId) || null;
       }
       async getOrCreateWorkspace(id, request) {
-        const existing = this.workspaces.get(id);
+        this.assertEnabled();
+        const validId = assertValidWorkspaceId(id);
+        this.assertOwnerMatch(validId, request?.ownerUserId);
+        const existing = this.workspaces.get(validId);
         if (existing) {
           return existing;
         }
-        return this.createWorkspace({ ...request, id });
+        return this.createWorkspace({ ...request, id: validId });
       }
-      async destroyWorkspace(id) {
-        const ws = this.workspaces.get(id);
+      async executeCodeInWorkspace(workspaceId, code, language, options) {
+        const ws = await this.getOrCreateWorkspace(workspaceId, {
+          ownerUserId: options?.userId
+        });
+        return ws.executeCode(code, language, options);
+      }
+      async runCommandInWorkspace(workspaceId, command, options) {
+        const ws = await this.getOrCreateWorkspace(workspaceId, {
+          ownerUserId: options?.userId
+        });
+        return ws.runCommand(command, options);
+      }
+      async destroyWorkspace(id, ownerUserId) {
+        const validId = assertValidWorkspaceId(id);
+        this.assertOwnerMatch(validId, ownerUserId);
+        const ws = this.workspaces.get(validId);
         if (ws) {
           await ws.cleanup();
-          this.workspaces.delete(id);
+          this.workspaces.delete(validId);
         }
-      }
-      clear() {
-        this.workspaces.clear();
-      }
-    };
-  }
-});
-
-// src/agent/runtime/ExecutionState.ts
-var VALID_TRANSITIONS, InvalidStateTransitionError;
-var init_ExecutionState = __esm({
-  "src/agent/runtime/ExecutionState.ts"() {
-    VALID_TRANSITIONS = {
-      ["IDLE" /* IDLE */]: ["PLANNING" /* PLANNING */, "READY" /* READY */, "CANCELLED" /* CANCELLED */],
-      ["PLANNING" /* PLANNING */]: ["READY" /* READY */, "FAILED" /* FAILED */, "CANCELLED" /* CANCELLED */],
-      ["READY" /* READY */]: ["RUNNING" /* RUNNING */, "CANCELLED" /* CANCELLED */],
-      ["RUNNING" /* RUNNING */]: ["WAITING_APPROVAL" /* WAITING_APPROVAL */, "PAUSED" /* PAUSED */, "COMPLETED" /* COMPLETED */, "FAILED" /* FAILED */, "CANCELLED" /* CANCELLED */],
-      ["WAITING_APPROVAL" /* WAITING_APPROVAL */]: ["RUNNING" /* RUNNING */, "CANCELLED" /* CANCELLED */],
-      ["PAUSED" /* PAUSED */]: ["RUNNING" /* RUNNING */, "CANCELLED" /* CANCELLED */, "ROLLED_BACK" /* ROLLED_BACK */],
-      ["COMPLETED" /* COMPLETED */]: [],
-      ["CANCELLED" /* CANCELLED */]: ["ROLLED_BACK" /* ROLLED_BACK */],
-      ["FAILED" /* FAILED */]: ["ROLLED_BACK" /* ROLLED_BACK */],
-      ["ROLLED_BACK" /* ROLLED_BACK */]: []
-    };
-    InvalidStateTransitionError = class extends Error {
-      constructor(from, to) {
-        super(`Invalid state transition from ${from} to ${to}`);
-        this.name = "InvalidStateTransitionError";
-      }
-    };
-  }
-});
-
-// src/agent/runtime/ExecutionContext.ts
-function createInitialContext(executionId, taskId, options) {
-  return {
-    executionId,
-    taskId,
-    currentStateReference: "IDLE" /* IDLE */,
-    temporaryVariables: {},
-    environmentVariables: {},
-    artifacts: {},
-    outputs: {},
-    warnings: [],
-    errors: [],
-    metadata: {},
-    environment: {},
-    scope: { permissions: [], allowedTools: [] },
-    startedTime: Date.now(),
-    updatedTime: Date.now(),
-    customTags: [],
-    ...options,
-    createSnapshot: function() {
-      return {
-        executionId: this.executionId,
-        sessionId: this.sessionId,
-        taskId: this.taskId,
-        parentTaskId: this.parentTaskId,
-        workspaceId: this.workspaceId,
-        workspaceRef: this.workspaceRef ? structuredClone(this.workspaceRef) : void 0,
-        currentStep: this.currentStep,
-        currentStateReference: this.currentStateReference,
-        temporaryVariables: structuredClone(this.temporaryVariables),
-        environmentVariables: structuredClone(this.environmentVariables),
-        artifacts: structuredClone(this.artifacts),
-        outputs: structuredClone(this.outputs),
-        warnings: structuredClone(this.warnings),
-        errors: structuredClone(this.errors),
-        metadata: structuredClone(this.metadata),
-        environment: structuredClone(this.environment),
-        scope: structuredClone(this.scope),
-        checkpointId: this.checkpointId,
-        startedTime: this.startedTime,
-        updatedTime: this.updatedTime,
-        customTags: structuredClone(this.customTags),
-        snapshotTimestamp: Date.now()
-      };
-    }
-  };
-}
-var init_ExecutionContext = __esm({
-  "src/agent/runtime/ExecutionContext.ts"() {
-    init_ExecutionState();
-  }
-});
-
-// src/agent/runtime/RuntimeEvents.ts
-var init_RuntimeEvents = __esm({
-  "src/agent/runtime/RuntimeEvents.ts"() {
-  }
-});
-
-// src/agent/runtime/AgentRuntime.ts
-var AgentRuntime;
-var init_AgentRuntime = __esm({
-  "src/agent/runtime/AgentRuntime.ts"() {
-    init_ExecutionContext();
-    init_ExecutionState();
-    init_RuntimeEvents();
-    AgentRuntime = class {
-      constructor() {
-        this.activeContexts = /* @__PURE__ */ new Map();
-        this.eventHandlers = /* @__PURE__ */ new Set();
-      }
-      subscribe(handler) {
-        this.eventHandlers.add(handler);
-        return () => this.eventHandlers.delete(handler);
-      }
-      emit(event) {
-        for (const handler of this.eventHandlers) {
-          try {
-            handler(event);
-          } catch (error) {
-            console.error("Error in runtime event handler", error);
-          }
-        }
-      }
-      transitionState(context, newState) {
-        const validNextStates = VALID_TRANSITIONS[context.currentStateReference];
-        if (!validNextStates.includes(newState)) {
-          throw new InvalidStateTransitionError(context.currentStateReference, newState);
-        }
-        context.currentStateReference = newState;
-        context.updatedTime = Date.now();
-      }
-      getContext(executionId) {
-        let context = this.activeContexts.get(executionId);
-        if (!context) {
-          context = this.createExecution(void 0, executionId);
-        }
-        return context;
-      }
-      createExecution(taskId, preferredExecutionId) {
-        const executionId = preferredExecutionId || `exec_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-        const context = createInitialContext(executionId, taskId);
-        this.activeContexts.set(executionId, context);
-        return context;
-      }
-      async startExecution(executionId) {
-        const context = this.getContext(executionId);
-        if (context.currentStateReference === "IDLE" /* IDLE */) {
-          this.transitionState(context, "READY" /* READY */);
-        }
-        this.transitionState(context, "RUNNING" /* RUNNING */);
-        this.emit({
-          type: "EXECUTION_STARTED" /* EXECUTION_STARTED */,
-          timestamp: Date.now(),
-          executionId,
-          context
-        });
-      }
-      async pauseExecution(executionId, reason) {
-        const context = this.getContext(executionId);
-        this.transitionState(context, "PAUSED" /* PAUSED */);
-        this.emit({
-          type: "EXECUTION_PAUSED" /* EXECUTION_PAUSED */,
-          timestamp: Date.now(),
-          executionId,
-          reason
-        });
-      }
-      async resumeExecution(executionId) {
-        const context = this.getContext(executionId);
-        this.transitionState(context, "RUNNING" /* RUNNING */);
-        this.emit({
-          type: "EXECUTION_RESUMED" /* EXECUTION_RESUMED */,
-          timestamp: Date.now(),
-          executionId
-        });
-      }
-      async cancelExecution(executionId, reason) {
-        const context = this.getContext(executionId);
-        this.transitionState(context, "CANCELLED" /* CANCELLED */);
-        this.emit({
-          type: "EXECUTION_CANCELLED" /* EXECUTION_CANCELLED */,
-          timestamp: Date.now(),
-          executionId,
-          reason
-        });
-      }
-      async completeExecution(executionId) {
-        const context = this.getContext(executionId);
-        this.transitionState(context, "COMPLETED" /* COMPLETED */);
-        this.emit({
-          type: "EXECUTION_COMPLETED" /* EXECUTION_COMPLETED */,
-          timestamp: Date.now(),
-          executionId
-        });
-        return {
-          executionId,
-          success: true,
-          finalState: context.currentStateReference,
-          completedAt: Date.now()
-        };
-      }
-      async failExecution(executionId, error) {
-        const context = this.getContext(executionId);
-        this.transitionState(context, "FAILED" /* FAILED */);
-        this.emit({
-          type: "EXECUTION_FAILED" /* EXECUTION_FAILED */,
-          timestamp: Date.now(),
-          executionId,
-          error
-        });
-      }
-      async rollbackExecution(executionId, checkpointReference) {
-        const context = this.getContext(executionId);
-        this.transitionState(context, "ROLLED_BACK" /* ROLLED_BACK */);
-        context.checkpointId = checkpointReference;
-        this.emit({
-          type: "EXECUTION_ROLLED_BACK" /* EXECUTION_ROLLED_BACK */,
-          timestamp: Date.now(),
-          executionId,
-          checkpointReference
-        });
+        this.workspaceOwners.delete(validId);
       }
     };
   }
@@ -2650,7 +2863,7 @@ var init_ExecutionPipeline = __esm({
         }
       }
       async executeWithPolicy(promise, policy) {
-        return new Promise((resolve2, reject) => {
+        return new Promise((resolve, reject) => {
           let timeoutId;
           const onAbort = () => {
             if (timeoutId) clearTimeout(timeoutId);
@@ -2676,7 +2889,7 @@ var init_ExecutionPipeline = __esm({
               if (policy.abortSignal) {
                 policy.abortSignal.removeEventListener("abort", onAbort);
               }
-              resolve2(val);
+              resolve(val);
             },
             (err) => {
               if (timeoutId) clearTimeout(timeoutId);
@@ -2687,6 +2900,127 @@ var init_ExecutionPipeline = __esm({
             }
           );
         });
+      }
+    };
+  }
+});
+
+// src/agent/tools/ToolLifecycle.ts
+var init_ToolLifecycle = __esm({
+  "src/agent/tools/ToolLifecycle.ts"() {
+  }
+});
+
+// src/agent/tools/ToolRegistry.ts
+var DefaultToolRegistry;
+var init_ToolRegistry = __esm({
+  "src/agent/tools/ToolRegistry.ts"() {
+    init_ToolLifecycle();
+    DefaultToolRegistry = class {
+      constructor() {
+        // Map of Tool Name -> (Map of Version -> Tool)
+        this.tools = /* @__PURE__ */ new Map();
+        // Map of Tool Name -> isEnabled
+        this.featureFlags = /* @__PURE__ */ new Map();
+      }
+      async register(tool) {
+        const descriptor = tool.getDescriptor();
+        const name = descriptor.metadata.name;
+        const version = descriptor.metadata.version;
+        if (!this.tools.has(name)) {
+          this.tools.set(name, /* @__PURE__ */ new Map());
+        }
+        const versionMap = this.tools.get(name);
+        if (versionMap.has(version)) {
+          throw new Error(`Tool ${name} version ${version} is already registered.`);
+        }
+        versionMap.set(version, tool);
+        if (!this.featureFlags.has(name)) {
+          this.featureFlags.set(name, true);
+        }
+      }
+      async unregister(name, version) {
+        const versionMap = this.tools.get(name);
+        if (!versionMap) return;
+        if (version) {
+          const tool = versionMap.get(version);
+          if (tool) {
+            await tool.cleanup();
+            versionMap.delete(version);
+          }
+          if (versionMap.size === 0) {
+            this.tools.delete(name);
+            this.featureFlags.delete(name);
+          }
+        } else {
+          for (const tool of versionMap.values()) {
+            await tool.cleanup();
+          }
+          this.tools.delete(name);
+          this.featureFlags.delete(name);
+        }
+      }
+      resolveHighestVersion(name) {
+        const versionMap = this.tools.get(name);
+        if (!versionMap || versionMap.size === 0) return null;
+        const versions = Array.from(versionMap.keys()).sort((a, b) => b.localeCompare(a));
+        for (const v of versions) {
+          const tool = versionMap.get(v);
+          if (tool.getState() !== "DEPRECATED" /* DEPRECATED */) {
+            return tool;
+          }
+        }
+        return versionMap.get(versions[0]) || null;
+      }
+      async getTool(name, version) {
+        if (this.featureFlags.get(name) === false) {
+          return null;
+        }
+        if (version) {
+          const versionMap = this.tools.get(name);
+          return versionMap?.get(version) || null;
+        }
+        return this.resolveHighestVersion(name);
+      }
+      async getDescriptor(name, version) {
+        const tool = await this.getTool(name, version);
+        return tool ? tool.getDescriptor() : null;
+      }
+      async findTools(query) {
+        const results = [];
+        for (const [name, versionMap] of this.tools.entries()) {
+          if (this.featureFlags.get(name) === false) {
+            continue;
+          }
+          const tool = this.resolveHighestVersion(name);
+          if (!tool) continue;
+          if (!query.includeDeprecated && tool.getState() === "DEPRECATED" /* DEPRECATED */) {
+            continue;
+          }
+          const descriptor = tool.getDescriptor();
+          if (query.name && descriptor.metadata.name !== query.name) {
+            continue;
+          }
+          if (query.capabilities && query.capabilities.length > 0) {
+            const hasAllCaps = query.capabilities.every(
+              (cap) => descriptor.capabilities.includes(cap)
+            );
+            if (!hasAllCaps) continue;
+          }
+          if (query.tags && query.tags.length > 0) {
+            const toolTags = descriptor.metadata.tags || [];
+            const hasAllTags = query.tags.every((tag) => toolTags.includes(tag));
+            if (!hasAllTags) continue;
+          }
+          results.push(descriptor);
+        }
+        return results;
+      }
+      async listAll() {
+        return this.findTools({});
+      }
+      setFeatureFlag(toolName, isEnabled) {
+        this.featureFlags.set(toolName, isEnabled);
       }
     };
   }
@@ -2842,122 +3176,3493 @@ var init_Restore = __esm({
   }
 });
 
-// src/agent/tools/ToolLifecycle.ts
-var init_ToolLifecycle = __esm({
-  "src/agent/tools/ToolLifecycle.ts"() {
+// src/agent/runtime/ExecutionState.ts
+var VALID_TRANSITIONS, InvalidStateTransitionError;
+var init_ExecutionState = __esm({
+  "src/agent/runtime/ExecutionState.ts"() {
+    VALID_TRANSITIONS = {
+      ["IDLE" /* IDLE */]: ["PLANNING" /* PLANNING */, "READY" /* READY */, "CANCELLED" /* CANCELLED */],
+      ["PLANNING" /* PLANNING */]: ["READY" /* READY */, "FAILED" /* FAILED */, "CANCELLED" /* CANCELLED */],
+      ["READY" /* READY */]: ["RUNNING" /* RUNNING */, "CANCELLED" /* CANCELLED */],
+      ["RUNNING" /* RUNNING */]: ["WAITING_APPROVAL" /* WAITING_APPROVAL */, "PAUSED" /* PAUSED */, "COMPLETED" /* COMPLETED */, "FAILED" /* FAILED */, "CANCELLED" /* CANCELLED */],
+      ["WAITING_APPROVAL" /* WAITING_APPROVAL */]: ["RUNNING" /* RUNNING */, "CANCELLED" /* CANCELLED */],
+      ["PAUSED" /* PAUSED */]: ["RUNNING" /* RUNNING */, "CANCELLED" /* CANCELLED */, "ROLLED_BACK" /* ROLLED_BACK */],
+      ["COMPLETED" /* COMPLETED */]: [],
+      ["CANCELLED" /* CANCELLED */]: ["ROLLED_BACK" /* ROLLED_BACK */],
+      ["FAILED" /* FAILED */]: ["ROLLED_BACK" /* ROLLED_BACK */],
+      ["ROLLED_BACK" /* ROLLED_BACK */]: []
+    };
+    InvalidStateTransitionError = class extends Error {
+      constructor(from, to) {
+        super(`Invalid state transition from ${from} to ${to}`);
+        this.name = "InvalidStateTransitionError";
+      }
+    };
   }
 });
 
-// src/agent/tools/ToolRegistry.ts
-var DefaultToolRegistry;
-var init_ToolRegistry = __esm({
-  "src/agent/tools/ToolRegistry.ts"() {
-    init_ToolLifecycle();
-    DefaultToolRegistry = class {
-      constructor() {
-        // Map of Tool Name -> (Map of Version -> Tool)
-        this.tools = /* @__PURE__ */ new Map();
-        // Map of Tool Name -> isEnabled
-        this.featureFlags = /* @__PURE__ */ new Map();
+// src/agent/runtime/ExecutionContext.ts
+function createInitialContext(executionId, taskId, options) {
+  return {
+    executionId,
+    taskId,
+    currentStateReference: "IDLE" /* IDLE */,
+    temporaryVariables: {},
+    environmentVariables: {},
+    artifacts: {},
+    outputs: {},
+    warnings: [],
+    errors: [],
+    metadata: {},
+    environment: {},
+    scope: { permissions: [], allowedTools: [] },
+    startedTime: Date.now(),
+    updatedTime: Date.now(),
+    customTags: [],
+    ...options,
+    createSnapshot: function() {
+      return {
+        executionId: this.executionId,
+        sessionId: this.sessionId,
+        taskId: this.taskId,
+        parentTaskId: this.parentTaskId,
+        workspaceId: this.workspaceId,
+        workspaceRef: this.workspaceRef ? structuredClone(this.workspaceRef) : void 0,
+        currentStep: this.currentStep,
+        currentStateReference: this.currentStateReference,
+        temporaryVariables: structuredClone(this.temporaryVariables),
+        environmentVariables: structuredClone(this.environmentVariables),
+        artifacts: structuredClone(this.artifacts),
+        outputs: structuredClone(this.outputs),
+        warnings: structuredClone(this.warnings),
+        errors: structuredClone(this.errors),
+        metadata: structuredClone(this.metadata),
+        environment: structuredClone(this.environment),
+        scope: structuredClone(this.scope),
+        checkpointId: this.checkpointId,
+        startedTime: this.startedTime,
+        updatedTime: this.updatedTime,
+        customTags: structuredClone(this.customTags),
+        snapshotTimestamp: Date.now()
+      };
+    }
+  };
+}
+var init_ExecutionContext = __esm({
+  "src/agent/runtime/ExecutionContext.ts"() {
+    init_ExecutionState();
+  }
+});
+
+// src/server/lib/jwtConfig.ts
+import * as jose from "jose";
+function validateJwtSecretValue(rawSecret) {
+  if (typeof rawSecret !== "string") {
+    return { ok: false, reason: "JWT_SECRET is not configured" };
+  }
+  const trimmed = rawSecret.trim();
+  if (!trimmed) {
+    return { ok: false, reason: "JWT_SECRET is empty" };
+  }
+  const normalized = trimmed.toLowerCase();
+  if (KNOWN_INSECURE_JWT_SECRETS.has(normalized) || normalized.startsWith("fallback-secret") || normalized.startsWith("your_") || normalized.startsWith("my_")) {
+    return { ok: false, reason: "JWT_SECRET matches a known insecure fallback value" };
+  }
+  const byteLength = Buffer.byteLength(trimmed, "utf8");
+  if (byteLength < MIN_JWT_SECRET_LENGTH) {
+    return {
+      ok: false,
+      reason: `JWT_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} bytes for HS256`
+    };
+  }
+  return { ok: true, secret: new TextEncoder().encode(trimmed) };
+}
+function resolveStrictJwtSecret(...args) {
+  const raw = args.length > 0 ? args[0] : process.env.JWT_SECRET;
+  return validateJwtSecretValue(raw);
+}
+function extractBearerToken(authHeader) {
+  if (typeof authHeader !== "string") return null;
+  if (!authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token || token.split(".").length !== 3) {
+    return null;
+  }
+  return token;
+}
+function isGuestIdentityClaims(payload) {
+  if (payload.isGuest === true) return true;
+  if (typeof payload.role === "string" && payload.role.trim().toUpperCase() === "GUEST") return true;
+  if (typeof payload.id === "string" && payload.id.trim() === "00000000-0000-0000-0000-000000000000") return true;
+  if (typeof payload.email === "string") {
+    const email = payload.email.trim().toLowerCase();
+    if (email.endsWith("@guest.local") || email === "system_guest@devgenie.local") {
+      return true;
+    }
+  }
+  return false;
+}
+async function verifyStrictBearerToken(token, secret) {
+  let payload;
+  try {
+    const verified = await jose.jwtVerify(token, secret, {
+      algorithms: ["HS256"]
+    });
+    payload = verified.payload;
+  } catch {
+    return { ok: false, status: 401, error: "Invalid or expired authentication token" };
+  }
+  const id = typeof payload.id === "string" ? payload.id.trim() : "";
+  if (!id) {
+    return { ok: false, status: 401, error: "Authentication token missing required identity claim" };
+  }
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+    return { ok: false, status: 401, error: "Authentication token missing required expiration claim" };
+  }
+  const isGuest = isGuestIdentityClaims(payload);
+  const hasRoleClaim = typeof payload.role === "string" && payload.role.trim().length > 0;
+  const role = hasRoleClaim ? payload.role.trim().toUpperCase() : "USER";
+  return {
+    ok: true,
+    caller: {
+      id,
+      email: typeof payload.email === "string" ? payload.email : void 0,
+      role,
+      hasRoleClaim,
+      isGuest
+    }
+  };
+}
+var KNOWN_INSECURE_JWT_SECRETS, MIN_JWT_SECRET_LENGTH, AuthConfigUnavailableError;
+var init_jwtConfig = __esm({
+  "src/server/lib/jwtConfig.ts"() {
+    KNOWN_INSECURE_JWT_SECRETS = /* @__PURE__ */ new Set([
+      "fallback-secret-for-dev-123456",
+      "fallback-secret-for-development-do-not-use-in-prod",
+      "fallback-encryption-key-for-dev-123456",
+      "secret",
+      "changeme",
+      "dev-secret",
+      "your_jwt_secret",
+      "my_jwt_secret",
+      "password",
+      "123456",
+      "test"
+    ]);
+    MIN_JWT_SECRET_LENGTH = 32;
+    AuthConfigUnavailableError = class extends Error {
+      constructor(message = "Authentication configuration is missing or insecure.") {
+        super(message);
+        this.code = "AUTH_CONFIG_UNAVAILABLE";
+        this.status = 503;
+        this.name = "AuthConfigUnavailableError";
       }
-      async register(tool) {
-        const descriptor = tool.getDescriptor();
-        const name = descriptor.metadata.name;
-        const version = descriptor.metadata.version;
-        if (!this.tools.has(name)) {
-          this.tools.set(name, /* @__PURE__ */ new Map());
-        }
-        const versionMap = this.tools.get(name);
-        if (versionMap.has(version)) {
-          throw new Error(`Tool ${name} version ${version} is already registered.`);
-        }
-        versionMap.set(version, tool);
-        if (!this.featureFlags.has(name)) {
-          this.featureFlags.set(name, true);
+    };
+  }
+});
+
+// src/server/controllers/utils.ts
+var utils_exports = {};
+__export(utils_exports, {
+  AuthConfigUnavailableError: () => AuthConfigUnavailableError,
+  determineRoutingStrategy: () => determineRoutingStrategy,
+  getBaseUrl: () => getBaseUrl,
+  getControllerJwtSecret: () => getControllerJwtSecret,
+  isAuthConfigError: () => isAuthConfigError,
+  requireControllerJwtSecret: () => requireControllerJwtSecret,
+  resolveFallbackGoogleApiKey: () => resolveFallbackGoogleApiKey,
+  resolveGoogleApiKey: () => resolveGoogleApiKey,
+  signControllerJwt: () => signControllerJwt,
+  txWithUser: () => txWithUser,
+  verifyControllerJwt: () => verifyControllerJwt
+});
+import * as jose2 from "jose";
+import { eq, sql as sql2 } from "drizzle-orm";
+function isAuthConfigError(err) {
+  return err instanceof AuthConfigUnavailableError || typeof err === "object" && err !== null && err.code === "AUTH_CONFIG_UNAVAILABLE";
+}
+async function txWithUser(userId, callback) {
+  return await db.transaction(async (tx) => {
+    await tx.execute(sql2`SELECT set_config('app.current_user_id', ${userId}, true)`);
+    return await callback(tx);
+  });
+}
+function matchesRequestedProvider(storedProvider, requestedProvider) {
+  const normalizedReq = typeof requestedProvider === "string" ? requestedProvider.trim().toLowerCase() : "";
+  const normalizedStored = typeof storedProvider === "string" ? storedProvider.trim().toLowerCase() : "google";
+  if (!normalizedReq) return true;
+  return normalizedStored === normalizedReq;
+}
+async function resolveGoogleApiKey(userId, customKey, provider) {
+  if (customKey) return customKey;
+  const normalizedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
+  const isGoogleTarget = !normalizedProvider || normalizedProvider === "google";
+  try {
+    const dbKey = await txWithUser(userId, async (tx) => {
+      const { userPreferences: userPreferences6, apiKeys: apiKeys6 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+      const [prefs] = await tx.select().from(userPreferences6).where(eq(userPreferences6.userId, userId));
+      if (prefs?.activeKeyId) {
+        const [userKey] = await tx.select().from(apiKeys6).where(eq(apiKeys6.id, prefs.activeKeyId));
+        if (userKey && userKey.key && matchesRequestedProvider(userKey.provider, normalizedProvider)) {
+          return decryptKeyStrict(userKey.key);
         }
       }
-      async unregister(name, version) {
-        const versionMap = this.tools.get(name);
-        if (!versionMap) return;
-        if (version) {
-          const tool = versionMap.get(version);
-          if (tool) {
-            await tool.cleanup();
-            versionMap.delete(version);
+      const userKeys = await tx.select().from(apiKeys6).where(eq(apiKeys6.userId, userId));
+      if (normalizedProvider) {
+        const matchingKey = userKeys.find((k) => matchesRequestedProvider(k.provider, normalizedProvider));
+        if (matchingKey && matchingKey.key) {
+          return decryptKeyStrict(matchingKey.key);
+        }
+        return void 0;
+      }
+      const anyGoogleKey = userKeys.find((k) => !k.provider || k.provider.toLowerCase() === "google") ?? userKeys[0];
+      if (anyGoogleKey && anyGoogleKey.key) {
+        return decryptKeyStrict(anyGoogleKey.key);
+      }
+      return void 0;
+    });
+    if (dbKey) {
+      return dbKey;
+    }
+  } catch (err) {
+    if (err instanceof CredentialDecryptionError) {
+      throw err;
+    }
+  }
+  if (!isGoogleTarget) {
+    return void 0;
+  }
+  try {
+    const { apiKeys: apiKeysTable, users: usersTable, userPreferences: prefsTable } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const adminUsers = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.role, "ADMIN"));
+    for (const admin of adminUsers) {
+      const [adminPref] = await db.select().from(prefsTable).where(eq(prefsTable.userId, admin.id));
+      if (adminPref?.activeKeyId) {
+        const [k] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, adminPref.activeKeyId));
+        if (k?.key && matchesRequestedProvider(k.provider, "google")) {
+          try {
+            const dec = decryptKeyStrict(k.key);
+            if (dec && dec.trim() !== "") return dec;
+          } catch {
           }
-          if (versionMap.size === 0) {
-            this.tools.delete(name);
-            this.featureFlags.delete(name);
+        }
+      }
+      const adminKeys = await db.select().from(apiKeysTable).where(eq(apiKeysTable.userId, admin.id));
+      const match = adminKeys.find((k) => matchesRequestedProvider(k.provider, "google"));
+      if (match?.key) {
+        try {
+          const dec = decryptKeyStrict(match.key);
+          if (dec && dec.trim() !== "") return dec;
+        } catch {
+        }
+      }
+    }
+    const allKeys = await db.select().from(apiKeysTable);
+    const candidate = allKeys.find((k) => matchesRequestedProvider(k.provider, "google"));
+    if (candidate?.key) {
+      try {
+        const dec = decryptKeyStrict(candidate.key);
+        if (dec && dec.trim() !== "") return dec;
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return process.env.GEMINI_API_KEY;
+}
+async function resolveFallbackGoogleApiKey(failedKey) {
+  try {
+    const { apiKeys: apiKeysTable } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const allKeys = await db.select().from(apiKeysTable);
+    for (const k of allKeys) {
+      if ((!k.provider || k.provider.toLowerCase() === "google") && k.key) {
+        try {
+          const dec = decryptKeyStrict(k.key);
+          if (dec && dec !== failedKey && dec.length > 10 && !dec.startsWith("dummy") && !dec.startsWith("your_")) {
+            return dec;
+          }
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+  return void 0;
+}
+async function determineRoutingStrategy(userQuery, apiKey, provider, customBaseUrl, userId) {
+  try {
+    if (provider && !isSupportedServerProvider(provider)) {
+      return "DIRECT_CHAT";
+    }
+    let routeApiKey = apiKey;
+    let routeProvider = provider;
+    let routeBaseUrl = customBaseUrl;
+    if (provider && provider.trim().toLowerCase() !== "google") {
+      const googleKey = userId ? await resolveGoogleApiKey(userId, void 0, "google").catch(() => void 0) : void 0;
+      if (googleKey) {
+        routeApiKey = googleKey;
+        routeProvider = "google";
+        routeBaseUrl = void 0;
+      } else {
+        return "DIRECT_CHAT";
+      }
+    }
+    const aiInstance = di.llmService.getClient(routeApiKey, routeBaseUrl, routeProvider);
+    const systemPrompt = `You are an elite AI Router designed to analyze developer queries and routing them accurately to either RAG or DIRECT chat paths.
+Determine whether the user query is specific to this codebase/repository context, or if it is a general coding question/normal conversation.
+- Classify as 'USE_RAG' if the query explicitly or implicitly mentions project source code, file paths, structural logic, database schemas, or verified solutions previously stored in the database. E.g., queries asking about "how is the login structured", "where are user accounts stored", "show me schema.ts implementation", "how to build/start the app", "db connections", "RAG function logic".
+- Classify as 'DIRECT_CHAT' if it's a generic coding question (e.g., "how to write a for-loop in typescript", "explain closure in javascript"), general greeting, conversational filler, or a generic logical puzzle.
+You MUST follow these rules strictly:
+1. Return ONLY the string literal 'USE_RAG' or 'DIRECT_CHAT' in plain text.
+2. Absolutely NO markdown block (such as \`\`\`), no punctuation, and no conversational padding.
+3. Be highly decisive and favor 'USE_RAG' if there is any doubt or context clues pointing to the local repository files/structure.`;
+    let responseText;
+    const modelsToTry = Array.from(/* @__PURE__ */ new Set([CLASSIFICATION_MODEL, DEFAULT_CHAT_MODEL]));
+    for (let i = 0; i < modelsToTry.length; i++) {
+      const modelCandidate = modelsToTry[i];
+      try {
+        const response = await aiInstance.models.generateContent({
+          model: modelCandidate,
+          contents: userQuery,
+          config: {
+            systemInstruction: systemPrompt,
+            temperature: 0
+          }
+        });
+        if (response?.text) {
+          responseText = response.text;
+          break;
+        }
+      } catch (classifyErr) {
+        if (i < modelsToTry.length - 1) {
+          console.warn(`[AI Query Router] Classifier model '${modelCandidate}' hit limits, trying fallback '${modelsToTry[i + 1]}'`);
+          continue;
+        }
+        throw classifyErr;
+      }
+    }
+    const result = responseText?.trim() || "DIRECT_CHAT";
+    console.log(`[AI Query Router] Query classified as: "${result}" for query: "${userQuery}"`);
+    if (result.includes("USE_RAG")) {
+      return "USE_RAG";
+    }
+    return "DIRECT_CHAT";
+  } catch (e) {
+    const errorMsg = e?.message || String(e);
+    const isRateLimitOrQuota = errorMsg.includes("429") || errorMsg.includes("RESOURCE_EXHAUSTED") || errorMsg.toLowerCase().includes("quota");
+    const is503 = errorMsg.includes("503") || errorMsg.includes("UNAVAILABLE");
+    if (is503 || isRateLimitOrQuota) {
+      console.info(`[AI Query Router] Classifier temporarily rate-limited or congested, clean fallback to DIRECT_CHAT`);
+    } else {
+      console.warn("[AI Query Router] Classifier fallback to DIRECT_CHAT:", errorMsg.slice(0, 120));
+    }
+    return "DIRECT_CHAT";
+  }
+}
+function getControllerJwtSecret() {
+  return resolveStrictJwtSecret();
+}
+function requireControllerJwtSecret() {
+  const strict = resolveStrictJwtSecret();
+  if (!strict.ok || !strict.secret) {
+    throw new AuthConfigUnavailableError(strict.reason);
+  }
+  return strict.secret;
+}
+async function signControllerJwt(payload, expiresIn = "7d") {
+  const secret = requireControllerJwtSecret();
+  return await new jose2.SignJWT(payload).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime(expiresIn).sign(secret);
+}
+async function verifyControllerJwt(token) {
+  const secret = requireControllerJwtSecret();
+  return await jose2.jwtVerify(token, secret, { algorithms: ["HS256"] });
+}
+var getBaseUrl;
+var init_utils = __esm({
+  "src/server/controllers/utils.ts"() {
+    init_db();
+    init_encryption();
+    init_di();
+    init_agent_config2();
+    init_llmService();
+    init_jwtConfig();
+    getBaseUrl = (req) => {
+      if (process.env.APP_URL) {
+        return process.env.APP_URL.replace(/\/+$/, "");
+      }
+      const forwardedProto = req.headers["x-forwarded-proto"];
+      const proto = typeof forwardedProto === "string" ? forwardedProto.split(",")[0].trim() : req.secure ? "https" : req.protocol;
+      const host = req.get("x-forwarded-host") || req.get("host") || "localhost:3000";
+      return `${proto}://${host}`;
+    };
+  }
+});
+
+// src/server/services/agentIntegration/execution/ToolExecutionAdapter.ts
+var ToolExecutionAdapter_exports = {};
+__export(ToolExecutionAdapter_exports, {
+  BaseToolAdapter: () => BaseToolAdapter,
+  ToolExecutionAdapter: () => ToolExecutionAdapter
+});
+function buildToolErrorResponse(err, extra = {}) {
+  const safeMsg = redactSandboxSecrets(
+    err instanceof Error ? err.message : String(err || "Workspace tool execution failed")
+  );
+  if (isSandboxExecutionError(err)) {
+    return {
+      status: "error",
+      code: err.code,
+      category: err.category,
+      statusCode: err.statusCode,
+      error: safeMsg,
+      ...extra
+    };
+  }
+  if (err instanceof WorkspacePathError || err?.name === "WorkspacePathError") {
+    return {
+      status: "error",
+      code: "WORKSPACE_PATH_INVALID",
+      category: "WORKSPACE",
+      statusCode: 400,
+      error: safeMsg,
+      ...extra
+    };
+  }
+  return {
+    status: "error",
+    code: "EXECUTION_FAILED",
+    error: safeMsg,
+    ...extra
+  };
+}
+var BaseToolAdapter, ToolExecutionAdapter;
+var init_ToolExecutionAdapter = __esm({
+  "src/server/services/agentIntegration/execution/ToolExecutionAdapter.ts"() {
+    init_SandboxContract();
+    init_ToolLifecycle();
+    init_WorkspaceTypes();
+    init_utils();
+    init_di();
+    init_workspacePolicy();
+    init_WorkspaceService();
+    BaseToolAdapter = class {
+      constructor(descriptor, executor) {
+        this.descriptor = descriptor;
+        this.executor = executor;
+      }
+      getDescriptor() {
+        return this.descriptor;
+      }
+      getState() {
+        return "READY" /* READY */;
+      }
+      async initialize() {
+      }
+      async execute(context, input) {
+        return this.executor(input, context);
+      }
+      async cleanup() {
+      }
+    };
+    ToolExecutionAdapter = class {
+      constructor(payload = {}, sendEvent = () => {
+      }, workspaceService) {
+        this.payload = payload;
+        this.sendEvent = sendEvent;
+        this.workspaceService = workspaceService || globalWorkspaceService;
+      }
+      resolveAuthenticatedUserId(context) {
+        const candidate = (this.payload && typeof this.payload === "object" ? this.payload.id || this.payload.userId : void 0) || context?.userId;
+        if (!candidate || typeof candidate !== "string" || candidate === "default_user") {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Authenticated user identity is required for sandboxed workspace tool execution.",
+            { statusCode: 403 }
+          );
+        }
+        return candidate;
+      }
+      resolveWorkspaceId(explicitWorkspaceId, context) {
+        const candidate = explicitWorkspaceId || context?.workspaceId || context?.workspaceRef?.id || (this.payload && typeof this.payload === "object" ? this.payload.workspaceId : void 0);
+        return typeof candidate === "string" && candidate.trim() ? candidate.trim() : void 0;
+      }
+      createProposeKnowledgeTool() {
+        const descriptor = {
+          metadata: { name: "proposeKnowledge", version: "1.0.0", description: "Propose a new knowledge memory node." },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: { content: { type: "string" }, reason: { type: "string" } },
+              required: ["content", "reason"]
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args, context) => {
+          const userId = this.resolveAuthenticatedUserId(context);
+          const { content, reason } = args || {};
+          const { knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+          await txWithUser(userId, async (tx) => {
+            await tx.insert(knowledgeProposals2).values({
+              userId,
+              actionType: "INSERT",
+              proposedContent: content,
+              reason: reason || "AI Auto-Proposed",
+              status: "PENDING"
+            });
+          });
+          this.sendEvent("status", {
+            message: `\u{1F4A1} AI auto-proposed a new knowledge memory! (Content length: ${content?.length || 0})`
+          });
+          this.sendEvent("system_event", { type: "knowledge_proposal_created" });
+          return { status: "success" };
+        });
+      }
+      createExecuteCodeTool() {
+        const descriptor = {
+          metadata: { name: "execute_code", version: "1.0.0", description: "Execute code inside isolated cloud sandbox." },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: { code: { type: "string" }, language: { type: "string" } },
+              required: ["code", "language"]
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args, context) => {
+          const { code, language } = args || {};
+          const langDisp = language || "javascript";
+          const targetLang = String(langDisp).toLowerCase();
+          const executionId = context?.executionId || this.payload?.executionId || `cmd_${Date.now()}`;
+          const sessionId = context?.sessionId || this.payload?.sessionId;
+          const wsId = this.resolveWorkspaceId(void 0, context);
+          const cmdDisplay = targetLang === "bash" || targetLang === "sh" ? String(code || "") : `${targetLang === "python" || targetLang === "py" ? "python3" : targetLang} (${String(code || "").slice(0, 40).replace(/\n/g, " ")})`;
+          const emitTerminal = (data) => {
+            const termPayload = {
+              ...data,
+              command: cmdDisplay,
+              executionId
+            };
+            try {
+              this.sendEvent("terminal_event", termPayload);
+            } catch {
+            }
+            if (sessionId) {
+              try {
+                di.agentSessionService.emitSessionEvent({
+                  type: "terminal_event",
+                  sessionId,
+                  executionId,
+                  workspaceId: wsId,
+                  timestamp: Date.now(),
+                  data: termPayload
+                });
+              } catch {
+              }
+            }
+          };
+          emitTerminal({
+            type: "terminal_started",
+            command: cmdDisplay,
+            executionId
+          });
+          this.sendEvent("status", { message: `\u{1F680} Sandbox Executing ${langDisp}...` });
+          this.sendEvent("text", `
+
+\`\`\`${langDisp}
+${code}
+\`\`\`
+
+\`\`\`ansi
+`);
+          const startTime = Date.now();
+          try {
+            const userId = this.resolveAuthenticatedUserId(context);
+            const res = await this.workspaceService.executeCode(userId, wsId, String(code ?? ""), targetLang, {
+              userId,
+              sessionId,
+              onStdout: (chunk) => {
+                emitTerminal({
+                  type: "terminal_output",
+                  stream: "stdout",
+                  chunk,
+                  line: chunk
+                });
+              },
+              onStderr: (chunk) => {
+                emitTerminal({
+                  type: "terminal_output",
+                  stream: "stderr",
+                  chunk,
+                  line: chunk
+                });
+              }
+            });
+            let fullOutput = res.stdout || "";
+            if (res.stderr) {
+              fullOutput += (fullOutput ? "\n" : "") + res.stderr;
+            }
+            if (!fullOutput.trim()) {
+              fullOutput = "Code executed successfully with no output.";
+            }
+            const durationMs = res.durationMs ?? Date.now() - startTime;
+            const isSuccess = res.exitCode === 0;
+            emitTerminal({
+              type: isSuccess ? "terminal_exit" : "terminal_error",
+              exitCode: res.exitCode,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              durationMs,
+              error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
+            });
+            if (sessionId && executionId) {
+              di.agentSessionService.recordExecution(
+                sessionId,
+                {
+                  executionId,
+                  command: cmdDisplay,
+                  cwd: wsId,
+                  workspaceId: wsId,
+                  stdout: res.stdout,
+                  stderr: res.stderr,
+                  exitCode: res.exitCode,
+                  status: isSuccess ? "success" : "error",
+                  durationMs,
+                  startedAt: startTime,
+                  completedAt: Date.now(),
+                  timestamp: Date.now()
+                },
+                userId
+              ).catch(() => {
+              });
+            }
+            this.sendEvent("text", fullOutput);
+            this.sendEvent("text", `
+\`\`\`
+
+`);
+            return {
+              status: isSuccess ? "success" : "error",
+              output: fullOutput,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              exitCode: res.exitCode,
+              error: isSuccess ? void 0 : res.stderr || `Execution failed with exit code ${res.exitCode}`
+            };
+          } catch (err) {
+            const failure = buildToolErrorResponse(err, { exitCode: 1 });
+            emitTerminal({
+              type: "terminal_error",
+              exitCode: 1,
+              error: failure.error,
+              stderr: failure.error,
+              durationMs: Date.now() - startTime
+            });
+            this.sendEvent("text", `
+Execution error [${failure.code}]: ${failure.error}
+\`\`\`
+
+`);
+            return failure;
+          }
+        });
+      }
+      createReadGithubRepoTool() {
+        const descriptor = {
+          metadata: { name: "read_github_repo", version: "1.0.0", description: "Read a GitHub repo." },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: {
+                repoUrl: { type: "string" },
+                filesToRead: { type: "array", items: { type: "string" } }
+              },
+              required: ["repoUrl"]
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args) => {
+          const { repoUrl, filesToRead } = args || {};
+          if (!repoUrl || typeof repoUrl !== "string") {
+            const err = "Please provide a valid GitHub repository URL (e.g., https://github.com/owner/repo).";
+            this.sendEvent("text", `
+*GitHub operation notice: ${err}*
+`);
+            return { status: "error", error: err };
+          }
+          this.sendEvent("status", { message: `\u{1F50D} Reading GitHub Repository: ${repoUrl}` });
+          const match = repoUrl.match(/github\.com\/([^/]+)\/([^/\s]+)/i);
+          if (!match) {
+            const err = `Invalid GitHub URL format: "${repoUrl}". Expected format: https://github.com/owner/repo`;
+            this.sendEvent("text", `
+*GitHub operation notice: ${err}*
+`);
+            return { status: "error", error: err };
+          }
+          const owner = match[1];
+          const repo = match[2].replace(/\.git$/, "");
+          try {
+            const defaultBranchUrl = `https://api.github.com/repos/${owner}/${repo}`;
+            const repoInfoRes = await fetch(defaultBranchUrl, { headers: { "User-Agent": "DevGenie-AI" } });
+            if (!repoInfoRes.ok) {
+              const err = `Could not access GitHub repository ${owner}/${repo} (${repoInfoRes.status}). Please check that the repository is public and spelled correctly.`;
+              this.sendEvent("text", `
+*GitHub operation notice: ${err}*
+`);
+              return { status: "error", error: err };
+            }
+            const repoInfo = await repoInfoRes.json().catch(() => ({}));
+            const defaultBranch = repoInfo.default_branch || "main";
+            const result = { status: "success", owner, repo, defaultBranch };
+            if (!filesToRead || filesToRead.length === 0) {
+              const treeUrl = `https://api.github.com/repos/${owner}/${repo}/git/trees/${defaultBranch}?recursive=1`;
+              const treeRes = await fetch(treeUrl, { headers: { "User-Agent": "DevGenie-AI" } });
+              if (!treeRes.ok) {
+                const err = `Could not fetch repository file tree (${treeRes.status}).`;
+                this.sendEvent("text", `
+*GitHub operation notice: ${err}*
+`);
+                return { status: "error", error: err };
+              }
+              const treeData = await treeRes.json().catch(() => ({ tree: [] }));
+              result.fileTree = (treeData.tree || []).map((node) => node.path).filter((p) => !p.startsWith(".git/"));
+            } else {
+              result.fileContents = {};
+              for (const file of filesToRead) {
+                const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${defaultBranch}/${file}`;
+                const rawRes = await fetch(rawUrl, { headers: { "User-Agent": "DevGenie-AI" } });
+                if (rawRes.ok) {
+                  result.fileContents[file] = await rawRes.text();
+                } else {
+                  result.fileContents[file] = `Error: File '${file}' does not exist in repository ${owner}/${repo} (HTTP ${rawRes.status}).`;
+                }
+              }
+            }
+            this.sendEvent("text", `
+*Successfully processed GitHub operation for ${repoUrl}*
+`);
+            return result;
+          } catch (err) {
+            const errorMsg = `GitHub operation failed: ${err.message}`;
+            this.sendEvent("text", `
+*GitHub operation notice: ${errorMsg}*
+`);
+            return { status: "error", error: errorMsg };
+          }
+        });
+      }
+      createViewFileTool(workspaceId) {
+        const descriptor = {
+          metadata: { name: "view_file", version: "1.0.0", description: "Read a file from sandbox workspace" },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: {
+                filePath: { type: "string" },
+                TargetFile: { type: "string" },
+                AbsolutePath: { type: "string" },
+                StartLine: { type: "number" },
+                EndLine: { type: "number" }
+              }
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args, context) => {
+          const targetPath = args?.filePath || args?.TargetFile || args?.AbsolutePath || args?.path;
+          if (!targetPath) {
+            return { status: "error", code: "WORKSPACE_PATH_INVALID", error: "Missing filePath or TargetFile parameter" };
+          }
+          const wsId = this.resolveWorkspaceId(workspaceId, context);
+          this.sendEvent("status", { message: `\u{1F4D6} Reading file: ${targetPath}` });
+          try {
+            const userId = this.resolveAuthenticatedUserId(context);
+            const file = await this.workspaceService.readFile(userId, wsId, targetPath);
+            let content = file.content;
+            if (args?.StartLine !== void 0 || args?.EndLine !== void 0) {
+              const lines = content.split("\n");
+              const start = Math.max(1, args.StartLine ?? 1);
+              const end = args.EndLine ? Math.min(lines.length, args.EndLine) : lines.length;
+              content = lines.slice(start - 1, end).join("\n");
+            }
+            return {
+              status: "success",
+              path: file.path,
+              name: file.name,
+              content,
+              size: file.size,
+              language: file.language,
+              exists: true
+            };
+          } catch (err) {
+            return buildToolErrorResponse(err, { exists: false, content: "" });
+          }
+        });
+      }
+      createCreateFileTool(workspaceId) {
+        const descriptor = {
+          metadata: { name: "create_file", version: "1.0.0", description: "Create a new file in sandbox workspace" },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: {
+                TargetFile: { type: "string" },
+                filePath: { type: "string" },
+                Content: { type: "string" },
+                content: { type: "string" }
+              }
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args, context) => {
+          const targetPath = args?.TargetFile || args?.filePath || args?.path;
+          if (!targetPath) {
+            return { status: "error", code: "WORKSPACE_PATH_INVALID", error: "Missing TargetFile or filePath parameter" };
+          }
+          const content = args?.Content ?? args?.content ?? "";
+          const wsId = this.resolveWorkspaceId(workspaceId, context);
+          this.sendEvent("status", { message: `\u{1F4DD} Creating file: ${targetPath}` });
+          try {
+            const userId = this.resolveAuthenticatedUserId(context);
+            const saved = await this.workspaceService.writeFile(
+              userId,
+              wsId,
+              targetPath,
+              String(content),
+              "AGENT",
+              { taskId: context.taskId, executionId: context.executionId }
+            );
+            const effSessionId = this.payload?.sessionId || context?.sessionId;
+            const effExecutionId = this.payload?.executionId || context?.executionId;
+            if (effSessionId && wsId) {
+              try {
+                await di.changeSetService.recordFileMutation({
+                  userId,
+                  sessionId: effSessionId,
+                  workspaceId: wsId,
+                  executionId: effExecutionId,
+                  path: targetPath,
+                  operation: "CREATE",
+                  beforeContent: "",
+                  afterContent: String(content)
+                });
+              } catch (e) {
+                console.warn("[ToolExecutionAdapter] Failed to record changeSet for create_file:", e);
+              }
+            }
+            return {
+              status: "success",
+              path: saved.path,
+              size: saved.size,
+              created: true
+            };
+          } catch (err) {
+            return buildToolErrorResponse(err);
+          }
+        });
+      }
+      createEditFileTool(workspaceId) {
+        const descriptor = {
+          metadata: { name: "edit_file", version: "1.0.0", description: "Edit or modify a file in sandbox workspace" },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: {
+                TargetFile: { type: "string" },
+                filePath: { type: "string" },
+                TargetContent: { type: "string" },
+                ReplacementContent: { type: "string" },
+                Content: { type: "string" },
+                instruction: { type: "string" }
+              }
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args, context) => {
+          const targetPath = args?.TargetFile || args?.filePath || args?.path;
+          if (!targetPath) {
+            return { status: "error", code: "WORKSPACE_PATH_INVALID", error: "Missing TargetFile or filePath parameter" };
+          }
+          const wsId = this.resolveWorkspaceId(workspaceId, context);
+          this.sendEvent("status", { message: `\u270F\uFE0F Editing file: ${targetPath}` });
+          const targetContent = args?.TargetContent ?? args?.targetContent;
+          const replacementContent = args?.ReplacementContent ?? args?.replacementContent;
+          try {
+            const userId = this.resolveAuthenticatedUserId(context);
+            const existing = await this.workspaceService.readFile(userId, wsId, targetPath);
+            const beforeContent = existing.content;
+            let newContent = existing.content;
+            if (targetContent !== void 0 && replacementContent !== void 0) {
+              if (!newContent.includes(targetContent)) {
+                return { status: "error", code: "EXECUTION_FAILED", error: `TargetContent not found in file: ${targetPath}` };
+              }
+              newContent = newContent.replace(targetContent, replacementContent);
+            } else if (args?.Content !== void 0 || args?.content !== void 0) {
+              newContent = String(args?.Content ?? args?.content);
+            }
+            const saved = await this.workspaceService.writeFile(
+              userId,
+              wsId,
+              targetPath,
+              newContent,
+              "AGENT",
+              { taskId: context.taskId, executionId: context.executionId }
+            );
+            const effSessionId = this.payload?.sessionId || context?.sessionId;
+            const effExecutionId = this.payload?.executionId || context?.executionId;
+            if (effSessionId && wsId) {
+              try {
+                await di.changeSetService.recordFileMutation({
+                  userId,
+                  sessionId: effSessionId,
+                  workspaceId: wsId,
+                  executionId: effExecutionId,
+                  path: targetPath,
+                  operation: "MODIFY",
+                  beforeContent,
+                  afterContent: newContent,
+                  metadata: { instruction: args?.instruction }
+                });
+              } catch (e) {
+                console.warn("[ToolExecutionAdapter] Failed to record changeSet for edit_file:", e);
+              }
+            }
+            return {
+              status: "success",
+              path: saved.path,
+              modified: true,
+              size: saved.size
+            };
+          } catch (err) {
+            return buildToolErrorResponse(err);
+          }
+        });
+      }
+      createDeleteFileTool(workspaceId) {
+        const descriptor = {
+          metadata: { name: "delete_file", version: "1.0.0", description: "Delete a file in sandbox workspace" },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: { TargetFile: { type: "string" }, filePath: { type: "string" } }
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args, context) => {
+          const targetPath = args?.TargetFile || args?.filePath || args?.path;
+          if (!targetPath) {
+            return { status: "error", code: "WORKSPACE_PATH_INVALID", error: "Missing TargetFile or filePath parameter" };
+          }
+          const wsId = this.resolveWorkspaceId(workspaceId, context);
+          this.sendEvent("status", { message: `\u{1F5D1}\uFE0F Deleting file: ${targetPath}` });
+          try {
+            const userId = this.resolveAuthenticatedUserId(context);
+            let beforeContent = "";
+            try {
+              const ex = await this.workspaceService.readFile(userId, wsId, targetPath);
+              beforeContent = ex.content;
+            } catch (readErr) {
+              if (readErr instanceof WorkspacePathError || isSandboxExecutionError(readErr) && readErr.statusCode !== 404) {
+                throw readErr;
+              }
+            }
+            const res = await this.workspaceService.deleteFile(userId, wsId, targetPath, "AGENT");
+            const effSessionId = this.payload?.sessionId || context?.sessionId;
+            const effExecutionId = this.payload?.executionId || context?.executionId;
+            if (effSessionId && wsId) {
+              try {
+                await di.changeSetService.recordFileMutation({
+                  userId,
+                  sessionId: effSessionId,
+                  workspaceId: wsId,
+                  executionId: effExecutionId,
+                  path: targetPath,
+                  operation: "DELETE",
+                  beforeContent,
+                  afterContent: ""
+                });
+              } catch (e) {
+                console.warn("[ToolExecutionAdapter] Failed to record changeSet for delete_file:", e);
+              }
+            }
+            return {
+              status: "success",
+              path: res.path,
+              deleted: true
+            };
+          } catch (err) {
+            return buildToolErrorResponse(err);
+          }
+        });
+      }
+      createListDirTool(workspaceId) {
+        const descriptor = {
+          metadata: { name: "list_dir", version: "1.0.0", description: "List files in sandbox workspace directory" },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: {
+                DirectoryPath: { type: "string" },
+                dirPath: { type: "string" },
+                path: { type: "string" }
+              }
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args, context) => {
+          const dirPath = args?.DirectoryPath || args?.dirPath || args?.path || ".";
+          const wsId = this.resolveWorkspaceId(workspaceId, context);
+          this.sendEvent("status", { message: `\u{1F4C1} Listing directory: ${dirPath || "/"}` });
+          try {
+            const userId = this.resolveAuthenticatedUserId(context);
+            const listing = await this.workspaceService.listFiles(userId, wsId, dirPath);
+            return {
+              status: "success",
+              path: listing.path,
+              entries: listing.entries,
+              total: listing.total
+            };
+          } catch (err) {
+            return buildToolErrorResponse(err);
+          }
+        });
+      }
+      createRunCommandTool(workspaceId) {
+        const descriptor = {
+          metadata: { name: "run_command", version: "1.0.0", description: "Execute a terminal command in cloud sandbox" },
+          schema: {
+            inputSchema: {
+              type: "object",
+              properties: {
+                CommandLine: { type: "string" },
+                command: { type: "string" },
+                Cwd: { type: "string" },
+                cwd: { type: "string" }
+              }
+            }
+          },
+          permissions: [],
+          capabilities: []
+        };
+        return new BaseToolAdapter(descriptor, async (args, context) => {
+          const command = args?.CommandLine || args?.command;
+          if (!command) {
+            return { status: "error", code: "EXECUTION_FAILED", error: "Missing CommandLine or command parameter" };
+          }
+          const wsId = this.resolveWorkspaceId(workspaceId, context);
+          const cwd = args?.Cwd || args?.cwd;
+          const timeoutMs = args?.WaitMsBeforeAsync || args?.timeoutMs || 3e4;
+          const executionId = context.executionId || context?.id || this.payload?.executionId || `cmd_${Date.now()}`;
+          const sessionId = context?.sessionId || this.payload?.sessionId;
+          this.sendEvent("status", { message: `\u{1F4BB} Running command: ${command}` });
+          const emitTerminal = (data) => {
+            const termPayload = {
+              ...data,
+              command,
+              executionId
+            };
+            try {
+              this.sendEvent("terminal_event", termPayload);
+            } catch {
+            }
+            if (sessionId) {
+              try {
+                di.agentSessionService.emitSessionEvent({
+                  type: "terminal_event",
+                  sessionId,
+                  executionId,
+                  workspaceId: wsId,
+                  timestamp: Date.now(),
+                  data: termPayload
+                });
+              } catch {
+              }
+            }
+          };
+          emitTerminal({
+            type: "terminal_started",
+            command,
+            cwd: cwd || wsId,
+            executionId
+          });
+          const startTime = Date.now();
+          try {
+            const userId = this.resolveAuthenticatedUserId(context);
+            const res = await this.workspaceService.runCommand(userId, wsId, command, {
+              cwd,
+              timeoutMs,
+              sessionId: executionId || sessionId,
+              onStdout: (chunk) => {
+                emitTerminal({
+                  type: "terminal_output",
+                  stream: "stdout",
+                  chunk,
+                  line: chunk
+                });
+              },
+              onStderr: (chunk) => {
+                emitTerminal({
+                  type: "terminal_output",
+                  stream: "stderr",
+                  chunk,
+                  line: chunk
+                });
+              }
+            });
+            const durationMs = Date.now() - startTime;
+            const isSuccess = res.exitCode === 0;
+            const isAborted = res.exitCode === 130 || res.isAborted;
+            const isTimeout = res.exitCode === 124 || res.isTimeout;
+            emitTerminal({
+              type: isSuccess ? "terminal_exit" : "terminal_error",
+              exitCode: res.exitCode,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              durationMs,
+              isAborted,
+              isTimeout,
+              error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
+            });
+            if (sessionId && executionId) {
+              di.agentSessionService.recordExecution(
+                sessionId,
+                {
+                  executionId,
+                  command,
+                  cwd: cwd || wsId,
+                  workspaceId: wsId,
+                  stdout: res.stdout,
+                  stderr: res.stderr,
+                  exitCode: res.exitCode,
+                  status: isTimeout ? "timeout" : isAborted ? "aborted" : isSuccess ? "success" : "error",
+                  durationMs,
+                  startedAt: startTime,
+                  completedAt: Date.now(),
+                  timestamp: Date.now()
+                },
+                userId
+              ).catch(() => {
+              });
+            }
+            return {
+              status: isSuccess ? "success" : "error",
+              exitCode: res.exitCode,
+              stdout: res.stdout,
+              stderr: res.stderr,
+              isAborted,
+              isTimeout,
+              error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
+            };
+          } catch (err) {
+            const failure = buildToolErrorResponse(err, { exitCode: 1, stdout: "", stderr: "" });
+            emitTerminal({
+              type: "terminal_error",
+              exitCode: 1,
+              error: failure.error,
+              stderr: failure.error
+            });
+            return { ...failure, stderr: failure.error };
+          }
+        });
+      }
+      async executeTool(name, args, workspaceDirOrId, context) {
+        const wsId = workspaceDirOrId || (typeof this.payload === "string" ? this.payload : this.payload?.workspaceId);
+        const dummyContext = context || {
+          executionId: this.payload?.executionId || `exec_${Date.now()}`,
+          sessionId: this.payload?.sessionId,
+          userId: this.payload?.id,
+          taskId: `task_${Date.now()}`,
+          workspaceId: wsId,
+          scope: { permissions: [], allowedTools: ["*"] }
+        };
+        if (!dummyContext.workspaceId) {
+          dummyContext.workspaceId = wsId;
+        }
+        if (!dummyContext.sessionId && this.payload?.sessionId) {
+          dummyContext.sessionId = this.payload.sessionId;
+        }
+        if (!dummyContext.userId && this.payload?.id) {
+          dummyContext.userId = this.payload.id;
+        }
+        this.sendEvent("tool_activity", {
+          phase: "call",
+          tool: name,
+          args
+        });
+        if (this.payload && typeof this.payload.emitSessionEvent === "function") {
+          this.payload.emitSessionEvent({
+            type: "tool_activity",
+            sessionId: this.payload.sessionId || "active_session",
+            workspaceId: wsId,
+            timestamp: Date.now(),
+            data: {
+              phase: "call",
+              tool: name,
+              args
+            }
+          });
+        }
+        let tool;
+        switch (name) {
+          case "view_file":
+          case "read_file":
+            tool = this.createViewFileTool(wsId);
+            break;
+          case "create_file":
+            tool = this.createCreateFileTool(wsId);
+            break;
+          case "edit_file":
+            tool = this.createEditFileTool(wsId);
+            break;
+          case "delete_file":
+            tool = this.createDeleteFileTool(wsId);
+            break;
+          case "list_dir":
+            tool = this.createListDirTool(wsId);
+            break;
+          case "run_command":
+            tool = this.createRunCommandTool(wsId);
+            break;
+          case "execute_code":
+            tool = this.createExecuteCodeTool();
+            break;
+          case "proposeKnowledge":
+            tool = this.createProposeKnowledgeTool();
+            break;
+          case "read_github_repo":
+            tool = this.createReadGithubRepoTool();
+            break;
+          default:
+            throw new Error(`Unknown tool: ${name}`);
+        }
+        const rawResult = await tool.execute(dummyContext, args);
+        const hasExitError = rawResult?.exitCode !== void 0 && rawResult.exitCode !== 0;
+        const isSuccess = rawResult?.status !== "error" && !rawResult?.error && !hasExitError;
+        let output = rawResult;
+        if (name === "view_file" || name === "read_file") {
+          output = rawResult?.content !== void 0 ? rawResult.content : rawResult;
+        } else if (name === "list_dir") {
+          output = rawResult?.entries !== void 0 ? rawResult.entries : rawResult;
+        } else if (name === "run_command") {
+          output = rawResult?.stdout || rawResult?.stderr || rawResult;
+        }
+        const failureError = isSuccess ? void 0 : rawResult?.error || rawResult?.stderr || (hasExitError ? `Command failed with exit code ${rawResult.exitCode}` : void 0);
+        this.sendEvent("tool_activity", {
+          phase: "result",
+          tool: name,
+          success: isSuccess,
+          result: output,
+          error: failureError,
+          code: rawResult?.code
+        });
+        if (this.payload && typeof this.payload.emitSessionEvent === "function") {
+          this.payload.emitSessionEvent({
+            type: "tool_activity",
+            sessionId: this.payload.sessionId || "active_session",
+            workspaceId: wsId,
+            timestamp: Date.now(),
+            data: {
+              phase: "result",
+              tool: name,
+              success: isSuccess,
+              result: output,
+              error: failureError,
+              code: rawResult?.code
+            }
+          });
+        }
+        return {
+          success: isSuccess,
+          output,
+          error: failureError,
+          code: rawResult?.code
+        };
+      }
+    };
+  }
+});
+
+// src/server/services/agentIntegration/AgentFeatureFlags.ts
+var AgentFeatureFlags;
+var init_AgentFeatureFlags = __esm({
+  "src/server/services/agentIntegration/AgentFeatureFlags.ts"() {
+    init_sandboxConfig();
+    AgentFeatureFlags = {
+      USE_AGENT_RUNTIME: true,
+      USE_AGENT_RETRIEVER: true,
+      USE_AGENT_CONTEXT_BUILDER: true,
+      USE_EXECUTION_PIPELINE: true,
+      USE_REFLECTION: true,
+      USE_LEARNING: true,
+      USE_KNOWLEDGE_PROMOTION: true,
+      USE_GOAL_PLANNING: true,
+      USE_NOTION_BRAIN_LEARNING: true,
+      get USE_EXECUTION_TOOLS() {
+        return resolveSandboxConfig().enabled;
+      }
+    };
+  }
+});
+
+// src/agent/reflection/ReflectionTypes.ts
+var init_ReflectionTypes = __esm({
+  "src/agent/reflection/ReflectionTypes.ts"() {
+  }
+});
+
+// src/agent/reflection/RuleBasedReflection.ts
+var RuleBasedReflection;
+var init_RuleBasedReflection = __esm({
+  "src/agent/reflection/RuleBasedReflection.ts"() {
+    init_ReflectionTypes();
+    RuleBasedReflection = class {
+      async reflect(request) {
+        const scores = {};
+        const suggestions = [];
+        const detectedMistakes = [];
+        const potentialImprovements = [];
+        let overallScore = 100;
+        let success = true;
+        let failureReason;
+        if (!request.result.success || request.errors && request.errors.length > 0) {
+          success = false;
+          overallScore -= 40;
+          failureReason = request.result.error?.message || (request.errors ? request.errors[0]?.message : "Unknown execution failure");
+          scores["EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */] = { score: 0, confidence: 1 };
+          detectedMistakes.push("Execution completed with errors or unsuccessful status.");
+          suggestions.push({
+            category: "EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */,
+            description: "Investigate the root cause of the execution failure.",
+            severity: "high",
+            actionable: true
+          });
+        } else {
+          scores["EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */] = { score: 100, confidence: 1 };
+        }
+        if (request.toolResults && request.toolResults.length > 0) {
+          const failedTools = request.toolResults.filter((tr) => !tr.success);
+          if (failedTools.length > 0) {
+            overallScore -= 20;
+            const failedToolIds = failedTools.map((tr) => tr.metadata?.toolName || "Unknown Tool").join(", ");
+            detectedMistakes.push(`Tool execution failed for: ${failedToolIds}`);
+            scores["TOOL_QUALITY" /* TOOL_QUALITY */] = { score: 50, confidence: 0.9 };
+            suggestions.push({
+              category: "TOOL_QUALITY" /* TOOL_QUALITY */,
+              description: `Ensure proper arguments and permissions for tools: ${failedToolIds}`,
+              severity: "medium",
+              actionable: true
+            });
+          } else {
+            scores["TOOL_QUALITY" /* TOOL_QUALITY */] = { score: 100, confidence: 0.9 };
+            potentialImprovements.push("Tool usage was successful, consider optimizing sequential tool calls to parallel if possible.");
+          }
+        }
+        if (request.context) {
+          if (request.context.statistics.truncatedSections.length > 0) {
+            overallScore -= 10;
+            detectedMistakes.push("Some context sections were truncated due to token budget limits.");
+            scores["CONTEXT_QUALITY" /* CONTEXT_QUALITY */] = { score: 70, confidence: 0.8 };
+            suggestions.push({
+              category: "CONTEXT_QUALITY" /* CONTEXT_QUALITY */,
+              description: "Summarize memory or knowledge prior to context assembly to avoid truncation.",
+              severity: "medium",
+              actionable: true
+            });
+          } else {
+            scores["CONTEXT_QUALITY" /* CONTEXT_QUALITY */] = { score: 100, confidence: 0.8 };
+          }
+        }
+        overallScore = Math.max(0, Math.min(100, overallScore));
+        const record = {
+          id: crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2),
+          timestamp: Date.now(),
+          executionId: request.executionId,
+          summary: {
+            overallScore,
+            success,
+            failureReason,
+            detectedMistakes,
+            potentialImprovements
+          },
+          scores,
+          suggestions,
+          metadata: request.metadata
+        };
+        return structuredClone(record);
+      }
+    };
+  }
+});
+
+// src/agent/learning/LearningTypes.ts
+var init_LearningTypes = __esm({
+  "src/agent/learning/LearningTypes.ts"() {
+  }
+});
+
+// src/agent/learning/RuleBasedLearningEngine.ts
+function sanitizePlanEvidence(text2) {
+  if (!text2) return "";
+  return text2.replace(/(bearer\s+[a-zA-Z0-9_\-.]+)/gi, "[REDACTED_TOKEN]").replace(/(api[_-]?key["':\s=]+)([a-zA-Z0-9_\-.]+)/gi, "$1[REDACTED_KEY]").replace(/(token["':\s=]+)([a-zA-Z0-9_\-.]+)/gi, "$1[REDACTED_TOKEN]").replace(/(password["':\s=]+)([^\s"',}]+)/gi, "$1[REDACTED_PASS]").replace(/\s+/g, " ").trim().substring(0, 500);
+}
+var RuleBasedLearningEngine;
+var init_RuleBasedLearningEngine = __esm({
+  "src/agent/learning/RuleBasedLearningEngine.ts"() {
+    init_LearningTypes();
+    RuleBasedLearningEngine = class {
+      async learn(request) {
+        const { reflection } = request;
+        const knowledgePromotions = [];
+        const memoryPromotions = [];
+        const hasMistakes = reflection.summary.detectedMistakes.length > 0;
+        const hasImprovements = reflection.summary.potentialImprovements.length > 0;
+        const importance = reflection.summary.overallScore;
+        const confidence = importance / 100 * 0.9;
+        if (!hasMistakes && hasImprovements) {
+          for (let i = 0; i < reflection.summary.potentialImprovements.length; i++) {
+            knowledgePromotions.push({
+              id: `kp-${reflection.executionId}-${i}`,
+              content: reflection.summary.potentialImprovements[i],
+              confidence,
+              tags: ["improvement", "heuristic"]
+            });
+          }
+        }
+        if (hasMistakes) {
+          for (let i = 0; i < reflection.summary.detectedMistakes.length; i++) {
+            memoryPromotions.push({
+              id: `mp-${reflection.executionId}-${i}`,
+              content: `Mistake to avoid: ${reflection.summary.detectedMistakes[i]}`,
+              importance: 100 - importance
+              // Higher importance for lower score
+            });
+          }
+        }
+        let decision = "DISCARD" /* DISCARD */;
+        if (knowledgePromotions.length > 0 && memoryPromotions.length > 0) {
+          decision = "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */;
+        } else if (knowledgePromotions.length > 0) {
+          decision = "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */;
+        } else if (memoryPromotions.length > 0) {
+          decision = "PROMOTE_TO_MEMORY" /* PROMOTE_TO_MEMORY */;
+        }
+        if (importance < 30) {
+          decision = "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */;
+        }
+        let reasoning = "No promotions derived from reflection.";
+        if (decision === "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */) {
+          reasoning = "Derived actionable improvements for future general execution.";
+        } else if (decision === "PROMOTE_TO_MEMORY" /* PROMOTE_TO_MEMORY */) {
+          reasoning = "Derived specific context mistakes that should be remembered.";
+        } else if (decision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
+          reasoning = "Execution score is critically low. Human approval required before learning.";
+        }
+        return {
+          decision,
+          knowledgePromotions,
+          memoryPromotions,
+          reasoning
+        };
+      }
+      /**
+       * Plan-Level Learning: Extracts durable knowledge from multi-step plan execution observations.
+       * STRICT POLICY: Does NOT promote trivial or routine successful plan completions.
+       * Only promotes when durable replanning/repair patterns, dependency order rules,
+       * or failure lessons are discovered.
+       */
+      async learnFromPlan(observation) {
+        const knowledgePromotions = [];
+        const memoryPromotions = [];
+        const hasReplans = observation.replanningEvents && observation.replanningEvents.length > 0;
+        const hasRepairs = observation.repairedStepIds && observation.repairedStepIds.length > 0;
+        const hasFailures = observation.failedStepIds && observation.failedStepIds.length > 0;
+        const isFailed = observation.finalOutcome === "FAILED" || observation.finalOutcome === "ABORTED";
+        if (!hasReplans && !hasRepairs && !hasFailures && !isFailed) {
+          return {
+            decision: "DISCARD" /* DISCARD */,
+            knowledgePromotions: [],
+            memoryPromotions: [],
+            reasoning: "Trivial or normal plan completion with no durable failure, repair, or architectural lesson."
+          };
+        }
+        if (hasReplans) {
+          for (let i = 0; i < observation.replanningEvents.length; i++) {
+            const event = observation.replanningEvents[i];
+            const isRepaired = observation.repairedStepIds.includes(event.stepId) || observation.finalOutcome === "COMPLETED";
+            const isDependencyIssue = event.failureCategory.toUpperCase().includes("DEPENDENCY") || event.failureCategory.toUpperCase().includes("PREREQUISITE") || event.reason && event.reason.toLowerCase().includes("order") || event.reason && event.reason.toLowerCase().includes("prerequisite");
+            if (isDependencyIssue) {
+              const content = sanitizePlanEvidence(
+                `Dependency ordering constraint verified for step '${event.stepId}': prerequisites must be verified prior to step execution. Category: ${event.failureCategory}.${event.reason ? ` Reason: ${event.reason}` : ""}`
+              );
+              knowledgePromotions.push({
+                id: `kp-plan-dep-${observation.planId}-${i}`,
+                content,
+                confidence: 0.92,
+                tags: ["plan_learning", "dependency_order", "invariant", "workflow_optimization"],
+                metadata: {
+                  planId: observation.planId,
+                  executionId: observation.executionId,
+                  stepId: event.stepId,
+                  failureCategory: event.failureCategory,
+                  action: event.action,
+                  isPlanLevel: true
+                }
+              });
+            } else if (isRepaired) {
+              const content = sanitizePlanEvidence(
+                `Verified repair pattern for category '${event.failureCategory}': action '${event.action}' successfully resolved failure on step '${event.stepId}'.${event.reason ? ` Strategy: ${event.reason}` : ""}`
+              );
+              knowledgePromotions.push({
+                id: `kp-plan-repair-${observation.planId}-${i}`,
+                content,
+                confidence: 0.9,
+                tags: ["plan_learning", "replan_repair", event.failureCategory.toLowerCase(), "heuristic"],
+                metadata: {
+                  planId: observation.planId,
+                  executionId: observation.executionId,
+                  stepId: event.stepId,
+                  failureCategory: event.failureCategory,
+                  action: event.action,
+                  isPlanLevel: true
+                }
+              });
+            }
+          }
+        }
+        if (isFailed && hasFailures) {
+          const sanitizedError = sanitizePlanEvidence(observation.error || "Plan execution failed during task execution.");
+          const content = sanitizePlanEvidence(
+            `Plan execution failure lesson: task execution failed on steps [${observation.failedStepIds.join(", ")}]. ${sanitizedError} Ensure prerequisite validation and recovery constraints are addressed.`
+          );
+          knowledgePromotions.push({
+            id: `kp-plan-fail-${observation.planId}`,
+            content,
+            confidence: 0.85,
+            tags: ["plan_learning", "error_avoidance", "failure_lesson"],
+            metadata: {
+              planId: observation.planId,
+              executionId: observation.executionId,
+              failedStepIds: observation.failedStepIds,
+              error: sanitizedError,
+              isPlanLevel: true
+            }
+          });
+        }
+        if (knowledgePromotions.length === 0) {
+          return {
+            decision: "DISCARD" /* DISCARD */,
+            knowledgePromotions: [],
+            memoryPromotions: [],
+            reasoning: "Plan execution observation contained no durable architectural lessons or verified repair patterns."
+          };
+        }
+        return {
+          decision: "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */,
+          knowledgePromotions,
+          memoryPromotions,
+          reasoning: `Extracted ${knowledgePromotions.length} durable plan-level learning item(s) from plan lifecycle observation.`
+        };
+      }
+    };
+  }
+});
+
+// src/server/services/experience/DurableExperienceStore.ts
+import { desc, eq as eq2, and, gte, sql as sql3 } from "drizzle-orm";
+var DurableExperienceStore;
+var init_DurableExperienceStore = __esm({
+  "src/server/services/experience/DurableExperienceStore.ts"() {
+    init_db();
+    init_schema();
+    DurableExperienceStore = class {
+      async append(event) {
+        try {
+          const newRecord = {
+            sessionId: event.sessionId,
+            taskId: event.taskId,
+            type: event.type,
+            payload: event.payload,
+            metadata: event.metadata
+          };
+          const [inserted] = await db.insert(experienceRecords).values(newRecord).returning();
+          return {
+            id: inserted.id,
+            sessionId: inserted.sessionId,
+            taskId: inserted.taskId || void 0,
+            timestamp: inserted.timestamp.getTime(),
+            type: inserted.type,
+            payload: inserted.payload,
+            metadata: inserted.metadata
+          };
+        } catch (e) {
+          console.error("[DurableExperienceStore] Error appending record:", e);
+          return {
+            id: crypto.randomUUID(),
+            timestamp: Date.now(),
+            ...event
+          };
+        }
+      }
+      async query(filter) {
+        try {
+          const conditions = [];
+          if (filter.sessionId) conditions.push(eq2(experienceRecords.sessionId, filter.sessionId));
+          if (filter.taskId) conditions.push(eq2(experienceRecords.taskId, filter.taskId));
+          if (filter.type) conditions.push(eq2(experienceRecords.type, filter.type));
+          if (filter.since !== void 0) {
+            conditions.push(gte(experienceRecords.timestamp, new Date(filter.since)));
+          }
+          let queryBase = db.select().from(experienceRecords);
+          if (conditions.length > 0) {
+            queryBase = queryBase.where(and(...conditions));
+          }
+          queryBase = queryBase.orderBy(desc(experienceRecords.timestamp));
+          if (filter.limit) {
+            queryBase = queryBase.limit(filter.limit);
+          }
+          const results = await queryBase;
+          let events = results.map((row) => ({
+            id: row.id,
+            sessionId: row.sessionId,
+            taskId: row.taskId || void 0,
+            timestamp: row.timestamp.getTime(),
+            type: row.type,
+            payload: row.payload,
+            metadata: row.metadata
+          }));
+          if (filter.successOnly !== void 0) {
+            events = events.filter((e) => e.metadata?.success === filter.successOnly);
+          }
+          return events.reverse();
+        } catch (e) {
+          console.error("[DurableExperienceStore] Error querying records:", e);
+          return [];
+        }
+      }
+      async getSessionEvents(sessionId) {
+        return this.query({ sessionId });
+      }
+      async prune(olderThanMs) {
+        try {
+          const threshold = new Date(Date.now() - olderThanMs);
+          const res = await db.delete(experienceRecords).where(sql3`${experienceRecords.timestamp} < ${threshold.toISOString()}`).returning({ id: experienceRecords.id });
+          return res.length;
+        } catch (e) {
+          console.error("[DurableExperienceStore] Error pruning records:", e);
+          return 0;
+        }
+      }
+    };
+  }
+});
+
+// src/agent/promotion/PromotionTypes.ts
+var init_PromotionTypes = __esm({
+  "src/agent/promotion/PromotionTypes.ts"() {
+  }
+});
+
+// src/agent/promotion/PromotionPolicy.ts
+var DEFAULT_PROMOTION_POLICY_CONFIG, RuleBasedPromotionPolicy;
+var init_PromotionPolicy = __esm({
+  "src/agent/promotion/PromotionPolicy.ts"() {
+    init_LearningTypes();
+    DEFAULT_PROMOTION_POLICY_CONFIG = {
+      minConfidence: 0.7,
+      minOverallScore: 60,
+      minOccurrences: 1,
+      minContentLength: 10,
+      disallowedTags: ["draft", "temporary", "unverified", "broken", "deprecated"]
+    };
+    RuleBasedPromotionPolicy = class {
+      constructor(config = {}) {
+        this.config = {
+          ...DEFAULT_PROMOTION_POLICY_CONFIG,
+          ...config
+        };
+      }
+      evaluate(candidate) {
+        const evaluatedCriteria = {
+          minConfidencePassed: false,
+          minScorePassed: false,
+          minOccurrencesPassed: false,
+          contentValid: false,
+          notExplicitlyRejected: false
+        };
+        const content = candidate.proposedContent ? candidate.proposedContent.trim() : "";
+        if (content.length >= this.config.minContentLength) {
+          evaluatedCriteria.contentValid = true;
+        } else {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: `Proposed content length (${content.length}) is below minimum required (${this.config.minContentLength}).`,
+            evaluatedCriteria
+          };
+        }
+        if (candidate.sourceLearningDecision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: "Candidate requires human approval before knowledge promotion.",
+            evaluatedCriteria
+          };
+        }
+        if (candidate.sourceLearningDecision === "DISCARD" /* DISCARD */) {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: "Source learning decision is DISCARD.",
+            evaluatedCriteria
+          };
+        }
+        const hasDisallowedTag = candidate.tags.some(
+          (tag) => this.config.disallowedTags.includes(tag.toLowerCase())
+        );
+        if (hasDisallowedTag) {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: "Candidate contains one or more disallowed tags.",
+            evaluatedCriteria
+          };
+        }
+        evaluatedCriteria.notExplicitlyRejected = true;
+        if (candidate.confidence >= this.config.minConfidence) {
+          evaluatedCriteria.minConfidencePassed = true;
+        } else {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: `Confidence (${candidate.confidence.toFixed(2)}) is below threshold (${this.config.minConfidence.toFixed(2)}).`,
+            evaluatedCriteria
+          };
+        }
+        const overallScore = candidate.evidence.overallScore;
+        if (candidate.category === "ERROR_AVOIDANCE") {
+          const hasMistakeEvidence = Array.isArray(candidate.evidence.detectedMistakes) && candidate.evidence.detectedMistakes.length > 0;
+          if (hasMistakeEvidence || overallScore !== void 0 && overallScore >= this.config.minOverallScore) {
+            evaluatedCriteria.minScorePassed = true;
+          } else {
+            return {
+              approved: false,
+              status: "REJECTED",
+              reason: "Error avoidance candidate lacks detected mistakes or sufficient evidence.",
+              evaluatedCriteria
+            };
           }
         } else {
-          for (const tool of versionMap.values()) {
-            await tool.cleanup();
-          }
-          this.tools.delete(name);
-          this.featureFlags.delete(name);
-        }
-      }
-      resolveHighestVersion(name) {
-        const versionMap = this.tools.get(name);
-        if (!versionMap || versionMap.size === 0) return null;
-        const versions = Array.from(versionMap.keys()).sort((a, b) => b.localeCompare(a));
-        for (const v of versions) {
-          const tool = versionMap.get(v);
-          if (tool.getState() !== "DEPRECATED" /* DEPRECATED */) {
-            return tool;
+          if (overallScore === void 0 || overallScore >= this.config.minOverallScore) {
+            evaluatedCriteria.minScorePassed = true;
+          } else {
+            return {
+              approved: false,
+              status: "REJECTED",
+              reason: `Execution reflection score (${overallScore}) is below minimum required (${this.config.minOverallScore}).`,
+              evaluatedCriteria
+            };
           }
         }
-        return versionMap.get(versions[0]) || null;
-      }
-      async getTool(name, version) {
-        if (this.featureFlags.get(name) === false) {
-          return null;
+        const occurrences = candidate.occurrenceCount ?? 1;
+        if (occurrences >= this.config.minOccurrences) {
+          evaluatedCriteria.minOccurrencesPassed = true;
+        } else {
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: `Occurrence count (${occurrences}) is below threshold (${this.config.minOccurrences}).`,
+            evaluatedCriteria
+          };
         }
-        if (version) {
-          const versionMap = this.tools.get(name);
-          return versionMap?.get(version) || null;
+        return {
+          approved: true,
+          status: "APPROVED",
+          reason: "Candidate satisfies all policy evaluation criteria.",
+          evaluatedCriteria,
+          adjustedConfidence: candidate.confidence
+        };
+      }
+    };
+  }
+});
+
+// src/agent/promotion/PromotionService.ts
+var DefaultPromotionService;
+var init_PromotionService = __esm({
+  "src/agent/promotion/PromotionService.ts"() {
+    init_LearningTypes();
+    init_PromotionPolicy();
+    DefaultPromotionService = class {
+      constructor(knowledgeStore, policy = new RuleBasedPromotionPolicy(), experienceStore, brainDestination) {
+        this.knowledgeStore = knowledgeStore;
+        this.policy = policy;
+        this.experienceStore = experienceStore;
+        this.brainDestination = brainDestination;
+      }
+      evaluateCandidate(candidate) {
+        try {
+          return this.policy.evaluate(candidate);
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : String(error);
+          return {
+            approved: false,
+            status: "REJECTED",
+            reason: `Policy evaluation error: ${errorMessage}`,
+            evaluatedCriteria: {
+              minConfidencePassed: false,
+              minScorePassed: false,
+              minOccurrencesPassed: false,
+              contentValid: false,
+              notExplicitlyRejected: false
+            }
+          };
         }
-        return this.resolveHighestVersion(name);
       }
-      async getDescriptor(name, version) {
-        const tool = await this.getTool(name, version);
-        return tool ? tool.getDescriptor() : null;
+      async promoteCandidate(candidate) {
+        try {
+          candidate.status = "EVALUATING";
+          const decision = this.evaluateCandidate(candidate);
+          if (!decision.approved) {
+            candidate.status = "REJECTED";
+            candidate.rejectionReason = decision.reason;
+            if (this.brainDestination?.recordRejection) {
+              await this.brainDestination.recordRejection(candidate, decision).catch((err) => {
+                console.warn("[PromotionService] Non-fatal rejection record error:", err);
+              });
+            }
+            return {
+              candidateId: candidate.id,
+              status: "REJECTED",
+              decision
+            };
+          }
+          candidate.status = "APPROVED";
+          const isDuplicate = await this.checkDuplicate(candidate);
+          if (isDuplicate) {
+            candidate.status = "REJECTED";
+            candidate.rejectionReason = "Equivalent knowledge record already exists in KnowledgeStore.";
+            return {
+              candidateId: candidate.id,
+              status: "REJECTED",
+              decision: {
+                ...decision,
+                approved: false,
+                status: "REJECTED",
+                reason: "Duplicate knowledge: an identical or equivalent heuristic is already stored."
+              }
+            };
+          }
+          const tags = Array.from(
+            /* @__PURE__ */ new Set(["promoted_knowledge", "heuristic", candidate.category.toLowerCase(), ...candidate.tags])
+          );
+          const recordId = `kn_${candidate.id}_${Date.now().toString(36)}`;
+          const record = await this.knowledgeStore.createRecord({
+            id: recordId,
+            content: candidate.proposedContent,
+            namespace: candidate.targetNamespace || "default",
+            collection: candidate.targetCollection || "heuristics",
+            metadata: {
+              candidateId: candidate.id,
+              category: candidate.category,
+              confidence: decision.adjustedConfidence ?? candidate.confidence,
+              sourceTaskId: candidate.sourceTaskId,
+              sourceExperienceIds: candidate.sourceExperienceIds,
+              rationale: candidate.rationale,
+              evidence: candidate.evidence,
+              promotedAt: Date.now(),
+              ...candidate.metadata || {}
+            },
+            tags,
+            relationships: [],
+            confidence: decision.adjustedConfidence ?? candidate.confidence,
+            source: candidate.sourceTaskId ? `task:${candidate.sourceTaskId}` : "learning_engine"
+          });
+          let brainDestinationResult;
+          if (this.brainDestination) {
+            try {
+              brainDestinationResult = await this.brainDestination.persistCandidate(candidate, decision);
+            } catch (destErr) {
+              console.warn("[PromotionService] Non-fatal error persisting to durable brain destination:", destErr);
+            }
+          }
+          candidate.status = "PROMOTED";
+          return {
+            candidateId: candidate.id,
+            status: "PROMOTED",
+            decision,
+            promotedRecordId: record.id,
+            brainDestinationResult
+          };
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : String(error);
+          candidate.status = "REJECTED";
+          candidate.rejectionReason = `Persistence failure: ${errorMessage}`;
+          return {
+            candidateId: candidate.id,
+            status: "REJECTED",
+            decision: {
+              approved: false,
+              status: "REJECTED",
+              reason: `Persistence failure: ${errorMessage}`,
+              evaluatedCriteria: {
+                minConfidencePassed: false,
+                minScorePassed: false,
+                minOccurrencesPassed: false,
+                contentValid: false,
+                notExplicitlyRejected: false
+              }
+            },
+            error: errorMessage
+          };
+        }
       }
-      async findTools(query) {
+      async processLearningResult(learningResult, context = {}) {
         const results = [];
-        for (const [name, versionMap] of this.tools.entries()) {
-          if (this.featureFlags.get(name) === false) {
-            continue;
+        try {
+          if (learningResult.decision === "DISCARD" /* DISCARD */ || learningResult.decision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
+            return results;
           }
-          const tool = this.resolveHighestVersion(name);
-          if (!tool) continue;
-          if (!query.includeDeprecated && tool.getState() === "DEPRECATED" /* DEPRECATED */) {
-            continue;
+          const candidates = this.buildCandidates(learningResult, context);
+          for (const candidate of candidates) {
+            const result = await this.promoteCandidate(candidate);
+            results.push(result);
           }
-          const descriptor = tool.getDescriptor();
-          if (query.name && descriptor.metadata.name !== query.name) {
-            continue;
-          }
-          if (query.capabilities && query.capabilities.length > 0) {
-            const hasAllCaps = query.capabilities.every(
-              (cap) => descriptor.capabilities.includes(cap)
-            );
-            if (!hasAllCaps) continue;
-          }
-          if (query.tags && query.tags.length > 0) {
-            const toolTags = descriptor.metadata.tags || [];
-            const hasAllTags = query.tags.every((tag) => toolTags.includes(tag));
-            if (!hasAllTags) continue;
-          }
-          results.push(descriptor);
+        } catch (error) {
+          console.error("[PromotionService] Error processing learning result:", error);
         }
         return results;
       }
-      async listAll() {
-        return this.findTools({});
+      async getPromotedKnowledge(namespace) {
+        try {
+          return await this.knowledgeStore.queryRecords({
+            namespace,
+            tags: ["promoted_knowledge"],
+            sortBy: "confidence",
+            sortDirection: "desc"
+          });
+        } catch (error) {
+          console.error("[PromotionService] Error querying promoted knowledge:", error);
+          return [];
+        }
       }
-      setFeatureFlag(toolName, isEnabled) {
-        this.featureFlags.set(toolName, isEnabled);
+      buildCandidates(learningResult, context) {
+        const candidates = [];
+        const now = Date.now();
+        for (let i = 0; i < learningResult.knowledgePromotions.length; i++) {
+          const kp = learningResult.knowledgePromotions[i];
+          const category = this.categorizeKnowledge(kp, context);
+          const evidence = {
+            sourceTool: context.toolName,
+            overallScore: context.overallScore,
+            detectedMistakes: context.detectedMistakes,
+            potentialImprovements: context.potentialImprovements,
+            durationMs: context.durationMs,
+            occurrences: 1,
+            ...context.metadata || {}
+          };
+          const candidate = {
+            id: kp.id || `promo_cand_${now}_${i}`,
+            sourceExperienceIds: context.executionId ? [context.executionId] : [],
+            sourceTaskId: context.taskId,
+            sourceLearningDecision: learningResult.decision,
+            proposedContent: kp.content,
+            category,
+            confidence: kp.confidence ?? 0.8,
+            occurrenceCount: 1,
+            evidence,
+            rationale: learningResult.reasoning || "Derived from execution reflection.",
+            tags: kp.tags || [],
+            status: "PENDING",
+            createdAt: now,
+            metadata: kp.metadata
+          };
+          candidates.push(candidate);
+        }
+        return candidates;
+      }
+      categorizeKnowledge(kp, context) {
+        const tags = (kp.tags || []).map((t) => t.toLowerCase());
+        const content = kp.content.toLowerCase();
+        if (tags.includes("error") || tags.includes("mistake") || tags.includes("failure_lesson") || content.includes("mistake") || content.includes("avoid") || content.includes("failure lesson")) {
+          return "ERROR_AVOIDANCE";
+        }
+        if (tags.includes("tool") || context.toolName || content.includes("tool")) {
+          return "TOOL_SELECTION";
+        }
+        if (tags.includes("parameter") || tags.includes("tuning") || content.includes("parameter") || content.includes("timeout")) {
+          return "PARAMETER_TUNING";
+        }
+        if (tags.includes("framework") || content.includes("react") || content.includes("typescript") || content.includes("node")) {
+          return "FRAMEWORK_SPECIFIC";
+        }
+        if (tags.includes("dependency_order") || tags.includes("workflow") || tags.includes("replan_repair") || content.includes("pipeline") || content.includes("step") || content.includes("repair pattern") || content.includes("dependency ordering")) {
+          return "WORKFLOW_OPTIMIZATION";
+        }
+        return "GENERAL_HEURISTIC";
+      }
+      async checkDuplicate(candidate) {
+        try {
+          const records = await this.knowledgeStore.queryRecords({
+            namespace: candidate.targetNamespace || "default",
+            tags: ["promoted_knowledge"]
+          });
+          const normalizedProposed = candidate.proposedContent.trim().toLowerCase();
+          for (const record of records) {
+            if (typeof record.content === "string") {
+              const normalizedExisting = record.content.trim().toLowerCase();
+              if (normalizedExisting === normalizedProposed) {
+                return true;
+              }
+            }
+            if (record.metadata) {
+              if (record.metadata.candidateId === candidate.id) {
+                return true;
+              }
+              const candPlanId = candidate.metadata?.planId;
+              const candExecId = candidate.metadata?.executionId;
+              if (candPlanId && record.metadata.planId === candPlanId) {
+                if (candExecId && record.metadata.executionId === candExecId) {
+                  return true;
+                }
+              }
+            }
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      }
+    };
+  }
+});
+
+// src/agent/promotion/index.ts
+var init_promotion = __esm({
+  "src/agent/promotion/index.ts"() {
+    init_PromotionTypes();
+    init_PromotionPolicy();
+    init_PromotionService();
+  }
+});
+
+// src/agent/knowledge/KnowledgeTypes.ts
+var init_KnowledgeTypes = __esm({
+  "src/agent/knowledge/KnowledgeTypes.ts"() {
+  }
+});
+
+// src/agent/knowledge/KnowledgeErrors.ts
+var KnowledgeError, KnowledgeNotFoundError, KnowledgeUnsupportedCapabilityError;
+var init_KnowledgeErrors = __esm({
+  "src/agent/knowledge/KnowledgeErrors.ts"() {
+    KnowledgeError = class extends Error {
+      constructor(message, code, details) {
+        super(message);
+        this.code = code;
+        this.details = details;
+        this.name = "KnowledgeError";
+      }
+    };
+    KnowledgeNotFoundError = class extends KnowledgeError {
+      constructor(id, type = "Record") {
+        super(`${type} with ID '${id}' not found.`, "KNOWLEDGE_NOT_FOUND", { id, type });
+        this.name = "KnowledgeNotFoundError";
+      }
+    };
+    KnowledgeUnsupportedCapabilityError = class extends KnowledgeError {
+      constructor(capability) {
+        super(`Capability '${capability}' is not supported by this knowledge store.`, "UNSUPPORTED_CAPABILITY", { capability });
+        this.name = "KnowledgeUnsupportedCapabilityError";
+      }
+    };
+  }
+});
+
+// src/agent/knowledge/InMemoryKnowledgeStore.ts
+var generateId, InMemoryKnowledgeStore;
+var init_InMemoryKnowledgeStore = __esm({
+  "src/agent/knowledge/InMemoryKnowledgeStore.ts"() {
+    init_KnowledgeTypes();
+    init_KnowledgeErrors();
+    generateId = () => Math.random().toString(36).substring(2, 9) + Date.now().toString(36);
+    InMemoryKnowledgeStore = class {
+      constructor() {
+        this.records = /* @__PURE__ */ new Map();
+        this.collections = /* @__PURE__ */ new Map();
+      }
+      getCapabilities() {
+        return [
+          "NAMESPACES" /* NAMESPACES */,
+          "COLLECTIONS" /* COLLECTIONS */,
+          "RELATIONSHIPS" /* RELATIONSHIPS */,
+          "VERSIONING" /* VERSIONING */,
+          "METADATA" /* METADATA */,
+          "SEARCH" /* SEARCH */
+        ];
+      }
+      async initialize() {
+      }
+      async close() {
+        this.records.clear();
+        this.collections.clear();
+      }
+      async createRecord(recordData) {
+        const now = Date.now();
+        const id = recordData.id || generateId();
+        const record = {
+          ...recordData,
+          id,
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          tags: recordData.tags || [],
+          relationships: recordData.relationships || [],
+          metadata: recordData.metadata || {}
+        };
+        this.records.set(record.id, record);
+        return structuredClone(record);
+      }
+      async readRecord(id, namespace) {
+        const record = this.records.get(id);
+        if (!record) return null;
+        if (namespace && record.namespace !== namespace) return null;
+        return structuredClone(record);
+      }
+      async updateRecord(id, updates, namespace) {
+        const record = this.records.get(id);
+        if (!record) {
+          throw new KnowledgeNotFoundError(id, "Record");
+        }
+        if (namespace && record.namespace !== namespace) {
+          throw new KnowledgeNotFoundError(id, "Record");
+        }
+        const updatedRecord = {
+          ...record,
+          ...updates,
+          tags: updates.tags ? [...updates.tags] : record.tags,
+          relationships: updates.relationships ? [...updates.relationships] : record.relationships,
+          metadata: updates.metadata ? { ...record.metadata, ...updates.metadata } : record.metadata,
+          version: record.version + 1,
+          updatedAt: Date.now()
+        };
+        this.records.set(id, updatedRecord);
+        return structuredClone(updatedRecord);
+      }
+      async deleteRecord(id, namespace) {
+        const record = this.records.get(id);
+        if (record) {
+          if (namespace && record.namespace !== namespace) {
+            return;
+          }
+          this.records.delete(id);
+        }
+      }
+      async queryRecords(query) {
+        let results = Array.from(this.records.values());
+        if (query.namespace) {
+          results = results.filter((r) => r.namespace === query.namespace);
+        }
+        if (query.collection) {
+          results = results.filter((r) => r.collection === query.collection);
+        }
+        if (query.tags && query.tags.length > 0) {
+          results = results.filter((r) => query.tags.every((tag) => r.tags.includes(tag)));
+        }
+        if (query.filters && query.filters.length > 0) {
+          for (const filter of query.filters) {
+            results = results.filter((r) => {
+              let value = r;
+              const parts = filter.field.split(".");
+              for (const part of parts) {
+                if (value === void 0 || value === null) break;
+                value = value[part];
+              }
+              switch (filter.operator) {
+                case "eq":
+                  return value === filter.value;
+                case "neq":
+                  return value !== filter.value;
+                case "gt":
+                  return value > filter.value;
+                case "gte":
+                  return value >= filter.value;
+                case "lt":
+                  return value < filter.value;
+                case "lte":
+                  return value <= filter.value;
+                case "in":
+                  return Array.isArray(filter.value) && filter.value.includes(value);
+                case "contains":
+                  return Array.isArray(value) && value.includes(filter.value);
+                case "hasTag":
+                  return r.tags.includes(filter.value);
+                case "hasRelationship":
+                  return r.relationships.some((rel) => rel.targetId === filter.value || rel.type === filter.value);
+                default:
+                  return true;
+              }
+            });
+          }
+        }
+        if (query.sortBy) {
+          const field = query.sortBy;
+          const dir = query.sortDirection === "desc" ? -1 : 1;
+          results.sort((a, b) => {
+            const valA = a[field];
+            const valB = b[field];
+            return (valA > valB ? 1 : valA < valB ? -1 : 0) * dir;
+          });
+        }
+        if (query.offset) {
+          results = results.slice(query.offset);
+        }
+        if (query.limit) {
+          results = results.slice(0, query.limit);
+        }
+        return results.map((r) => structuredClone(r));
+      }
+      async createCollection(collectionData) {
+        const now = Date.now();
+        const id = collectionData.id || generateId();
+        const collection = {
+          ...collectionData,
+          id,
+          createdAt: now,
+          updatedAt: now,
+          metadata: collectionData.metadata || {}
+        };
+        this.collections.set(collection.id, collection);
+        return structuredClone(collection);
+      }
+      async getCollection(id, namespace) {
+        const collection = this.collections.get(id);
+        if (!collection) return null;
+        if (namespace && collection.namespace !== namespace) return null;
+        return structuredClone(collection);
+      }
+      async updateCollection(id, updates, namespace) {
+        const collection = this.collections.get(id);
+        if (!collection) {
+          throw new KnowledgeNotFoundError(id, "Collection");
+        }
+        if (namespace && collection.namespace !== namespace) {
+          throw new KnowledgeNotFoundError(id, "Collection");
+        }
+        const updatedCollection = {
+          ...collection,
+          ...updates,
+          metadata: updates.metadata ? { ...collection.metadata, ...updates.metadata } : collection.metadata,
+          updatedAt: Date.now()
+        };
+        this.collections.set(id, updatedCollection);
+        return structuredClone(updatedCollection);
+      }
+      async deleteCollection(id, namespace) {
+        const collection = this.collections.get(id);
+        if (collection) {
+          if (namespace && collection.namespace !== namespace) {
+            return;
+          }
+          this.collections.delete(id);
+        }
+      }
+      async beginTransaction() {
+        throw new KnowledgeUnsupportedCapabilityError("TRANSACTIONS" /* TRANSACTIONS */);
+      }
+    };
+  }
+});
+
+// src/agent/brain/BrainGovernance.ts
+var BrainGovernance;
+var init_BrainGovernance = __esm({
+  "src/agent/brain/BrainGovernance.ts"() {
+    BrainGovernance = class _BrainGovernance {
+      /**
+       * Identifies the task profile based on the user's objective and affected file paths.
+       */
+      static detectTaskProfile(prompt, activeFiles = []) {
+        const lower = prompt.toLowerCase();
+        const filesStr = activeFiles.join(" ").toLowerCase();
+        if (lower.includes("architecture") || lower.includes("adr") || lower.includes("invariant") || lower.includes("decompose") || lower.includes("boundary") || filesStr.includes("runtime") || filesStr.includes("pipeline")) {
+          return "ARCHITECTURE_CHANGE";
+        }
+        if (lower.includes("bug") || lower.includes("fix") || lower.includes("error") || lower.includes("crash") || lower.includes("fail") || lower.includes("exception")) {
+          return "DEBUGGING";
+        }
+        if (lower.includes("refactor") || lower.includes("cleanup") || lower.includes("rename") || lower.includes("reorganize") || lower.includes("extract")) {
+          return "REFACTORING";
+        }
+        return "ROUTINE_CODING";
+      }
+      /**
+       * Sanitizes text to guarantee no sensitive data or token-heavy dumps are persisted.
+       */
+      static sanitizeForBrain(text2) {
+        if (!text2) return "";
+        let sanitized = text2;
+        sanitized = sanitized.replace(/ntn_[a-zA-Z0-9_\-]+/g, "[REDACTED_NOTION_TOKEN]");
+        sanitized = sanitized.replace(/secret_[a-zA-Z0-9_\-]+/g, "[REDACTED_SECRET]");
+        sanitized = sanitized.replace(/AIzaSy[a-zA-Z0-9_\-]{33}/g, "[REDACTED_API_KEY]");
+        sanitized = sanitized.replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, "Bearer [REDACTED_TOKEN]");
+        sanitized = sanitized.replace(/password\s*[:=]\s*['"][^'"]+['"]/gi, "password=[REDACTED]");
+        sanitized = sanitized.replace(/api[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi, "api_key=[REDACTED]");
+        if (sanitized.length > 2e3) {
+          sanitized = sanitized.substring(0, 1950) + "... [truncated for token efficiency]";
+        }
+        return sanitized;
+      }
+      /**
+       * Evaluates whether a candidate learning item meets durability and evidence criteria.
+       */
+      static evaluateCandidate(candidate) {
+        if (!candidate.isDurable) {
+          return {
+            approved: false,
+            reason: "Candidate is marked non-durable (trivial edit or temporary artifact).",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        if (!candidate.evidence || candidate.evidence.trim().length < 10) {
+          return {
+            approved: false,
+            reason: "Candidate rejected: Missing concrete source/test/compiler evidence.",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        if (candidate.confidence !== "High" && candidate.confidence !== "Medium") {
+          return {
+            approved: false,
+            reason: "Candidate rejected: Insufficient confidence level.",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        if (!candidate.summary || candidate.summary.trim().length < 5) {
+          return {
+            approved: false,
+            reason: "Candidate rejected: Summary is empty or insufficient.",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        return {
+          approved: true,
+          reason: "Candidate meets all governance criteria: durable, verified evidence, and high/medium confidence.",
+          learningType: candidate.learningType,
+          action: candidate.learningType === "Corrected Knowledge" ? "Updated" : "Created"
+        };
+      }
+      /**
+       * Generates a candidate learning record from completed task execution metadata.
+       */
+      static generateCandidateFromExecution(params) {
+        const {
+          task,
+          filesModified,
+          reusableRule,
+          detectedMistakes,
+          potentialImprovements,
+          isRefactoringOrArch,
+          evidenceText,
+          moduleName
+        } = params;
+        if (filesModified.length === 0 && !reusableRule && !isRefactoringOrArch) {
+          return null;
+        }
+        if (reusableRule && reusableRule.trim().length > 10) {
+          return {
+            id: `candidate_lesson_${Date.now()}`,
+            title: `Lesson: ${task.substring(0, 50)}`,
+            learningType: "Updated Lesson",
+            targetDatabase: "Lessons & Bug Memory",
+            summary: reusableRule,
+            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            confidence: "High",
+            moduleName: moduleName || "Agent Panel",
+            reusableRule: _BrainGovernance.sanitizeForBrain(reusableRule),
+            sourceFiles: filesModified,
+            isDurable: true
+          };
+        }
+        if (isRefactoringOrArch) {
+          return {
+            id: `candidate_arch_${Date.now()}`,
+            title: `Architecture Invariant: ${task.substring(0, 50)}`,
+            learningType: "New Knowledge",
+            targetDatabase: "Knowledge & Concepts",
+            summary: potentialImprovements?.[0] || `Verified architectural boundary in ${filesModified.join(", ")}`,
+            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            confidence: "High",
+            moduleName,
+            sourceFiles: filesModified,
+            isDurable: true
+          };
+        }
+        if (potentialImprovements && potentialImprovements.length > 0) {
+          return {
+            id: `candidate_improvement_${Date.now()}`,
+            title: `Best Practice: ${potentialImprovements[0].substring(0, 50)}`,
+            learningType: "New Knowledge",
+            targetDatabase: "Knowledge & Concepts",
+            summary: potentialImprovements[0],
+            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            confidence: "Medium",
+            sourceFiles: filesModified,
+            isDurable: true
+          };
+        }
+        return null;
+      }
+      /**
+       * Constructs the audit log entry corresponding to a durable Brain write or audit decision.
+       */
+      static createAuditLog(candidate, decision, targetPage) {
+        const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+        return {
+          name: `[Audit] ${decision.learningType}: ${candidate.title.substring(0, 60)}`,
+          date: today,
+          task: candidate.title,
+          learningType: decision.learningType,
+          action: decision.action,
+          targetPage,
+          summary: candidate.summary,
+          evidence: candidate.evidence,
+          confidence: candidate.confidence,
+          agentIdentity: "DevGenie Coding Agent"
+        };
+      }
+      /**
+       * Formats compact context summary text to inject into the system/context prompt.
+       */
+      static formatCompactContext(summary) {
+        const lines = [];
+        lines.push(`### DevGenie Brain Context [Profile: ${summary.taskProfile}]`);
+        lines.push(`*Use as contextual guidance, not implementation truth. Source code remains current truth.*`);
+        if (summary.relevantModules.length > 0) {
+          lines.push("\n**Relevant Architecture & Modules**:");
+          for (const m of summary.relevantModules) {
+            lines.push(`- **${m.name}** (${m.layer}) - \`${m.path}\`: ${m.summary}`);
+          }
+        }
+        if (summary.relevantDecisions.length > 0) {
+          lines.push("\n**Architectural Decisions (ADRs)**:");
+          for (const d of summary.relevantDecisions) {
+            lines.push(`- [${d.status}] **${d.title}**: ${d.summary}`);
+          }
+        }
+        if (summary.relevantLessons.length > 0) {
+          lines.push("\n**Verified Bug Lessons & Rules to Follow**:");
+          for (const l of summary.relevantLessons) {
+            lines.push(`- **${l.title}**: *${l.rule}*`);
+          }
+        }
+        if (summary.relevantFlows.length > 0) {
+          lines.push("\n**Associated Execution Flows**:");
+          for (const f of summary.relevantFlows) {
+            lines.push(`- **${f.title}**: Triggered by ${f.trigger}`);
+          }
+        }
+        if (summary.invariants.length > 0) {
+          lines.push("\n**Core Architecture Invariants**:");
+          for (const inv of summary.invariants) {
+            lines.push(`- ${inv}`);
+          }
+        }
+        return lines.join("\n");
+      }
+    };
+  }
+});
+
+// src/server/services/brain/NotionBrainProvider.ts
+import "dotenv/config";
+var NotionBrainProvider;
+var init_NotionBrainProvider = __esm({
+  "src/server/services/brain/NotionBrainProvider.ts"() {
+    NotionBrainProvider = class {
+      constructor(tokenProvider = () => process.env.NOTION_PAT || null) {
+        this.tokenProvider = tokenProvider;
+        this.apiBase = "https://api.notion.com/v1";
+      }
+      isAvailable() {
+        return Boolean(this.tokenProvider());
+      }
+      getHeaders() {
+        const token = this.tokenProvider();
+        if (!token) {
+          throw new Error("NOTION_PAT environment variable is not configured.");
+        }
+        return {
+          "Authorization": `Bearer ${token}`,
+          "Notion-Version": "2022-06-28",
+          "Content-Type": "application/json"
+        };
+      }
+      async search(query, filter) {
+        const res = await fetch(`${this.apiBase}/search`, {
+          method: "POST",
+          headers: this.getHeaders(),
+          body: JSON.stringify({
+            query: query || "",
+            ...filter ? { filter } : {}
+          })
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider search error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async fetchRecord(id, recordType) {
+        if (!id) throw new Error('NotionBrainProvider fetchRecord: missing required argument "id"');
+        const url = recordType === "database" ? `${this.apiBase}/databases/${id}` : `${this.apiBase}/pages/${id}`;
+        const res = await fetch(url, { headers: this.getHeaders() });
+        if (!res.ok) {
+          const fallbackRes = await fetch(`${this.apiBase}/databases/${id}`, { headers: this.getHeaders() });
+          if (fallbackRes.ok) return await fallbackRes.json();
+          throw new Error(`NotionBrainProvider fetchRecord error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async queryDatabase(databaseId, options) {
+        if (!databaseId) throw new Error('NotionBrainProvider queryDatabase: missing required argument "databaseId"');
+        const body = {
+          page_size: options?.pageSize || 10
+        };
+        if (options?.filter) body.filter = options.filter;
+        if (options?.sorts) body.sorts = options.sorts;
+        const res = await fetch(`${this.apiBase}/databases/${databaseId}/query`, {
+          method: "POST",
+          headers: this.getHeaders(),
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider queryDatabase error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async createRecord(databaseId, properties, children) {
+        if (!databaseId || !properties) {
+          throw new Error('NotionBrainProvider createRecord: missing required arguments "databaseId" and "properties"');
+        }
+        const res = await fetch(`${this.apiBase}/pages`, {
+          method: "POST",
+          headers: this.getHeaders(),
+          body: JSON.stringify({
+            parent: { database_id: databaseId },
+            properties,
+            ...children ? { children } : {}
+          })
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider createRecord error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async updateRecord(recordId, properties, archived) {
+        if (!recordId) throw new Error('NotionBrainProvider updateRecord: missing required argument "recordId"');
+        const body = {};
+        if (properties) body.properties = properties;
+        if (typeof archived === "boolean") body.archived = archived;
+        const res = await fetch(`${this.apiBase}/pages/${recordId}`, {
+          method: "PATCH",
+          headers: this.getHeaders(),
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider updateRecord error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+      async appendContent(recordId, children) {
+        if (!recordId || !children) {
+          throw new Error('NotionBrainProvider appendContent: missing required arguments "recordId" and "children"');
+        }
+        const res = await fetch(`${this.apiBase}/blocks/${recordId}/children`, {
+          method: "PATCH",
+          headers: this.getHeaders(),
+          body: JSON.stringify({ children })
+        });
+        if (!res.ok) {
+          throw new Error(`NotionBrainProvider appendContent error (${res.status}): ${await res.text()}`);
+        }
+        return await res.json();
+      }
+    };
+  }
+});
+
+// src/server/services/brain/NotionBrainService.ts
+import fs from "fs";
+import path3 from "path";
+var NotionBrainService;
+var init_NotionBrainService = __esm({
+  "src/server/services/brain/NotionBrainService.ts"() {
+    init_BrainGovernance();
+    init_NotionBrainProvider();
+    NotionBrainService = class _NotionBrainService {
+      // 5 minutes
+      constructor(brainProvider = new NotionBrainProvider()) {
+        this.brainProvider = brainProvider;
+        this.dbMap = null;
+        // Session-local memory cache to avoid redundant queries and excessive token consumption
+        this.cache = /* @__PURE__ */ new Map();
+        this.CACHE_TTL_MS = 5 * 60 * 1e3;
+        this.loadDatabaseMap();
+      }
+      static {
+        this.instance = null;
+      }
+      static getInstance(brainProvider) {
+        if (!_NotionBrainService.instance) {
+          _NotionBrainService.instance = new _NotionBrainService(brainProvider);
+        }
+        return _NotionBrainService.instance;
+      }
+      getBrainProvider() {
+        return this.brainProvider;
+      }
+      loadDatabaseMap() {
+        try {
+          const candidates = [
+            path3.join(process.cwd(), "test_db_map.json"),
+            path3.join(process.cwd(), "db_map.json")
+          ];
+          for (const p of candidates) {
+            if (fs.existsSync(p)) {
+              this.dbMap = JSON.parse(fs.readFileSync(p, "utf8"));
+              return;
+            }
+          }
+        } catch (e) {
+          console.warn("[NotionBrainService] Could not load database map file:", e);
+        }
+      }
+      isConfigured() {
+        return Boolean(this.brainProvider.isAvailable() && this.dbMap && this.dbMap.archDbId);
+      }
+      /**
+       * Reads compact, targeted Brain context before non-trivial tasks via BrainProvider.
+       */
+      async readContextForTask(prompt, activeFiles = []) {
+        if (!this.isConfigured()) {
+          return null;
+        }
+        try {
+          const taskProfile = BrainGovernance.detectTaskProfile(prompt, activeFiles);
+          const cacheKey = `read_${taskProfile}_${prompt.substring(0, 30)}_${activeFiles.join(",")}`;
+          const cached = this.cache.get(cacheKey);
+          if (cached && Date.now() - cached.timestamp < this.CACHE_TTL_MS) {
+            return cached.data;
+          }
+          const relevantModules = [];
+          const relevantLessons = [];
+          const relevantDecisions = [];
+          const relevantFlows = [];
+          const invariants = [
+            "src/agent/ core must remain provider-agnostic with zero vendor SDK imports.",
+            "AgentRuntime is the sole execution authority for lifecycle transitions.",
+            "All tool calls must pass through ExecutionPipeline; planners never execute tools.",
+            "Canonical AgentSession is shared across all surfaces without split-brain sessions."
+          ];
+          if (this.dbMap?.archDbId) {
+            try {
+              const archData = await this.brainProvider.queryDatabase(this.dbMap.archDbId, {
+                pageSize: 10
+              });
+              const results = archData?.results || [];
+              for (const item of results) {
+                const name = item.properties?.Name?.title?.[0]?.plain_text || "";
+                const layer = item.properties?.Layer?.select?.name || "";
+                const pathVal = item.properties?.["Source Path"]?.rich_text?.[0]?.plain_text || "";
+                const matches = prompt.toLowerCase().includes(name.toLowerCase()) || activeFiles.some((f) => f.includes(pathVal) || pathVal.includes(f));
+                if (matches || relevantModules.length < 2) {
+                  relevantModules.push({
+                    name,
+                    layer,
+                    path: pathVal,
+                    summary: `Layer: ${layer}, Path: ${pathVal}`
+                  });
+                  if (relevantModules.length >= 3) break;
+                }
+              }
+            } catch (e) {
+              console.warn("[NotionBrainService] Non-fatal error reading Architecture DB:", e);
+            }
+          }
+          if (this.dbMap?.lessonsDbId && (taskProfile === "DEBUGGING" || taskProfile === "ROUTINE_CODING" || taskProfile === "ARCHITECTURE_CHANGE")) {
+            try {
+              const lessonsData = await this.brainProvider.queryDatabase(this.dbMap.lessonsDbId, {
+                pageSize: 5
+              });
+              for (const item of lessonsData?.results || []) {
+                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
+                const rule = item.properties?.["Reusable Rule"]?.rich_text?.[0]?.plain_text || "";
+                if (rule) {
+                  relevantLessons.push({ title, rule });
+                  if (relevantLessons.length >= 2) break;
+                }
+              }
+            } catch (e) {
+              console.warn("[NotionBrainService] Non-fatal error reading Lessons DB:", e);
+            }
+          }
+          if (this.dbMap?.decisionsDbId && (taskProfile === "REFACTORING" || taskProfile === "ARCHITECTURE_CHANGE")) {
+            try {
+              const adrData = await this.brainProvider.queryDatabase(this.dbMap.decisionsDbId, {
+                pageSize: 5
+              });
+              for (const item of adrData?.results || []) {
+                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
+                const status = item.properties?.Status?.select?.name || "";
+                const evidence = item.properties?.Evidence?.rich_text?.[0]?.plain_text || "";
+                if (title) {
+                  relevantDecisions.push({ title, status, summary: evidence || "Accepted architectural decision." });
+                  if (relevantDecisions.length >= 2) break;
+                }
+              }
+            } catch (e) {
+              console.warn("[NotionBrainService] Non-fatal error reading Decisions DB:", e);
+            }
+          }
+          if (this.dbMap?.flowsDbId && (taskProfile === "DEBUGGING" || taskProfile === "REFACTORING")) {
+            try {
+              const flowsData = await this.brainProvider.queryDatabase(this.dbMap.flowsDbId, {
+                pageSize: 5
+              });
+              for (const item of flowsData?.results || []) {
+                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
+                const trigger = item.properties?.Trigger?.rich_text?.[0]?.plain_text || "";
+                if (title) {
+                  relevantFlows.push({ title, trigger });
+                  if (relevantFlows.length >= 2) break;
+                }
+              }
+            } catch (e) {
+              console.warn("[NotionBrainService] Non-fatal error reading Flows DB:", e);
+            }
+          }
+          if (relevantModules.length === 0 && relevantLessons.length === 0 && relevantDecisions.length === 0 && relevantFlows.length === 0) {
+            return null;
+          }
+          const summary = {
+            taskProfile,
+            relevantModules,
+            relevantLessons,
+            relevantDecisions,
+            relevantFlows,
+            invariants,
+            formattedContext: "",
+            tokenEstimate: 0
+          };
+          summary.formattedContext = BrainGovernance.formatCompactContext(summary);
+          summary.tokenEstimate = Math.ceil(summary.formattedContext.length / 4);
+          this.cache.set(cacheKey, { data: summary, timestamp: Date.now() });
+          return summary;
+        } catch (error) {
+          console.warn("[NotionBrainService] Non-fatal error reading Brain context:", error);
+          return null;
+        }
+      }
+      /**
+       * Promotes and persists a candidate learning item to the appropriate Notion database via BrainProvider,
+       * then appends the mandatory audit record into Agent Learning Log.
+       */
+      async writeCandidateLearning(candidate) {
+        if (!this.isConfigured()) {
+          return {
+            success: false,
+            targetDatabase: candidate.targetDatabase,
+            error: "Notion Brain is not configured."
+          };
+        }
+        try {
+          const decision = BrainGovernance.evaluateCandidate(candidate);
+          if (!decision.approved) {
+            console.log(`[NotionBrainService] Candidate learning rejected: ${decision.reason}`);
+            const auditLog2 = BrainGovernance.createAuditLog(candidate, decision, candidate.targetDatabase);
+            const auditId2 = await this.recordAuditLog(auditLog2);
+            return {
+              success: false,
+              targetDatabase: candidate.targetDatabase,
+              auditLogId: auditId2 || void 0,
+              error: decision.reason
+            };
+          }
+          const targetDbId = this.resolveDatabaseId(candidate.targetDatabase);
+          if (!targetDbId) {
+            throw new Error(`Target database "${candidate.targetDatabase}" not found in database map.`);
+          }
+          const sanitizedSummary = BrainGovernance.sanitizeForBrain(candidate.summary);
+          const sanitizedEvidence = BrainGovernance.sanitizeForBrain(candidate.evidence);
+          let pageProperties = {};
+          if (candidate.targetDatabase === "Lessons & Bug Memory") {
+            pageProperties = {
+              Name: { title: [{ text: { content: candidate.title } }] },
+              Status: { select: { name: "Resolved" } },
+              Date: { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } },
+              "Reusable Rule": { rich_text: [{ text: { content: candidate.reusableRule || sanitizedSummary } }] },
+              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
+            };
+          } else if (candidate.targetDatabase === "Knowledge & Concepts") {
+            pageProperties = {
+              Name: { title: [{ text: { content: candidate.title } }] },
+              Type: { select: { name: "Invariant" } },
+              Confidence: { select: { name: candidate.confidence } },
+              Source: { rich_text: [{ text: { content: candidate.sourceFiles?.join(", ") || "Source verification" } }] },
+              "Last Verified": { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } }
+            };
+          } else if (candidate.targetDatabase === "Decisions") {
+            pageProperties = {
+              Name: { title: [{ text: { content: candidate.title } }] },
+              Status: { select: { name: "Accepted" } },
+              Importance: { select: { name: candidate.decisionDetails?.importance || "High" } },
+              Date: { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } },
+              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
+            };
+          } else {
+            pageProperties = {
+              Name: { title: [{ text: { content: candidate.title } }] }
+            };
+          }
+          const createdRecord = await this.brainProvider.createRecord(
+            targetDbId,
+            pageProperties,
+            [
+              {
+                object: "block",
+                type: "paragraph",
+                paragraph: {
+                  rich_text: [{ text: { content: sanitizedSummary } }]
+                }
+              }
+            ]
+          );
+          console.log(`[NotionBrainService] Persisted durable learning item "${candidate.title}" (ID: ${createdRecord.id}) in ${candidate.targetDatabase}`);
+          const auditLog = BrainGovernance.createAuditLog(candidate, decision, `${candidate.targetDatabase} (${createdRecord.id})`);
+          const auditId = await this.recordAuditLog(auditLog);
+          this.cache.clear();
+          return {
+            success: true,
+            targetDatabase: candidate.targetDatabase,
+            recordId: createdRecord.id,
+            auditLogId: auditId || void 0
+          };
+        } catch (error) {
+          console.warn("[NotionBrainService] Non-fatal error persisting durable learning:", error);
+          return {
+            success: false,
+            targetDatabase: candidate.targetDatabase,
+            error: error instanceof Error ? error.message : String(error)
+          };
+        }
+      }
+      /**
+       * Appends an audit entry into Agent Learning Log database via BrainProvider.
+       */
+      async recordAuditLog(audit) {
+        if (!this.dbMap?.learningLogDbId) {
+          return null;
+        }
+        try {
+          const sanitizedSummary = BrainGovernance.sanitizeForBrain(audit.summary);
+          const sanitizedEvidence = BrainGovernance.sanitizeForBrain(audit.evidence);
+          const logRecord = await this.brainProvider.createRecord(
+            this.dbMap.learningLogDbId,
+            {
+              Name: { title: [{ text: { content: audit.name } }] },
+              Date: { date: { start: audit.date } },
+              Task: { rich_text: [{ text: { content: audit.task } }] },
+              "Learning Type": { select: { name: audit.learningType } },
+              Action: { select: { name: audit.action } },
+              "Target Page": { rich_text: [{ text: { content: audit.targetPage } }] },
+              Summary: { rich_text: [{ text: { content: sanitizedSummary } }] },
+              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] },
+              Confidence: { select: { name: audit.confidence } },
+              "Agent Identity": { select: { name: audit.agentIdentity } }
+            }
+          );
+          console.log(`[NotionBrainService] Recorded Agent Learning Log audit entry (ID: ${logRecord.id}): ${audit.name}`);
+          return logRecord.id;
+        } catch (e) {
+          console.warn("[NotionBrainService] Non-fatal error recording Agent Learning Log:", e);
+          return null;
+        }
+      }
+      resolveDatabaseId(target) {
+        if (!this.dbMap) return null;
+        switch (target) {
+          case "Architecture & Modules":
+            return this.dbMap.archDbId;
+          case "Decisions":
+            return this.dbMap.decisionsDbId;
+          case "Knowledge & Concepts":
+            return this.dbMap.knowledgeDbId;
+          case "Lessons & Bug Memory":
+            return this.dbMap.lessonsDbId;
+          case "Execution Flows":
+            return this.dbMap.flowsDbId;
+          case "Agent Learning Log":
+            return this.dbMap.learningLogDbId;
+          case "Tasks":
+            return this.dbMap.tasksDbId;
+          case "Experiments":
+            return this.dbMap.experimentsDbId;
+          default:
+            return null;
+        }
+      }
+      getActivityLogPageInfo() {
+        const pageId = this.dbMap?.activityLogPageId || null;
+        const url = this.dbMap?.activityLogUrl || (pageId ? `https://app.notion.com/p/${pageId.replace(/-/g, "")}` : null);
+        return {
+          pageId,
+          url,
+          isConfigured: Boolean(this.isConfigured() && pageId)
+        };
+      }
+      async appendActivityLogBlock(title, details = []) {
+        const pageId = this.dbMap?.activityLogPageId;
+        if (!pageId || !this.isConfigured()) {
+          return false;
+        }
+        try {
+          const sanitizedTitle = BrainGovernance.sanitizeForBrain(title);
+          const childParagraphs = details.map((d) => ({
+            object: "block",
+            type: "paragraph",
+            paragraph: {
+              rich_text: [{ text: { content: BrainGovernance.sanitizeForBrain(d) } }]
+            }
+          }));
+          await this.brainProvider.appendContent(pageId, [
+            {
+              object: "block",
+              type: "toggle",
+              toggle: {
+                rich_text: [{ text: { content: sanitizedTitle } }],
+                ...childParagraphs.length > 0 ? { children: childParagraphs } : {}
+              }
+            }
+          ]);
+          return true;
+        } catch (err) {
+          console.warn("[NotionBrainService] Non-fatal error appending activity log block:", err);
+          return false;
+        }
+      }
+    };
+  }
+});
+
+// src/server/services/brain/NotionBrainDestination.ts
+var NotionBrainDestination;
+var init_NotionBrainDestination = __esm({
+  "src/server/services/brain/NotionBrainDestination.ts"() {
+    init_NotionBrainService();
+    init_BrainGovernance();
+    init_AgentFeatureFlags();
+    NotionBrainDestination = class {
+      constructor(notionBrainService = NotionBrainService.getInstance()) {
+        this.notionBrainService = notionBrainService;
+      }
+      async persistCandidate(candidate, decision) {
+        if (!AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING) {
+          return {
+            persisted: false,
+            destination: "Notion DevGenie Brain",
+            error: "Disabled by feature flag USE_NOTION_BRAIN_LEARNING"
+          };
+        }
+        if (!this.notionBrainService.isConfigured()) {
+          return {
+            persisted: false,
+            destination: "Notion DevGenie Brain",
+            error: "Notion Brain is not configured"
+          };
+        }
+        try {
+          let targetDatabase = "Knowledge & Concepts";
+          let learningType = "New Knowledge";
+          if (candidate.category === "ERROR_AVOIDANCE") {
+            targetDatabase = "Lessons & Bug Memory";
+            learningType = "Updated Lesson";
+          } else if (candidate.category === "FRAMEWORK_SPECIFIC" || candidate.category === "WORKFLOW_OPTIMIZATION") {
+            targetDatabase = "Knowledge & Concepts";
+            learningType = "New Knowledge";
+          } else if (candidate.category === "TOOL_SELECTION") {
+            targetDatabase = "Knowledge & Concepts";
+            learningType = "New Knowledge";
+          }
+          const evidenceText = candidate.evidence?.sourceTool ? `Source tool: ${candidate.evidence.sourceTool}. Score: ${candidate.evidence.overallScore || "N/A"}. Rationale: ${candidate.rationale}` : candidate.rationale || "Verified via execution evidence.";
+          const brainCandidate = {
+            id: candidate.id,
+            title: candidate.proposedContent.substring(0, 60),
+            learningType,
+            targetDatabase,
+            summary: candidate.proposedContent,
+            evidence: BrainGovernance.sanitizeForBrain(evidenceText),
+            confidence: candidate.confidence >= 0.7 ? "High" : "Medium",
+            moduleName: candidate.evidence?.sourceTool ? String(candidate.evidence.sourceTool) : void 0,
+            reusableRule: candidate.category === "ERROR_AVOIDANCE" ? candidate.proposedContent : void 0,
+            isDurable: true,
+            metadata: candidate.metadata
+          };
+          const writeResult = await this.notionBrainService.writeCandidateLearning(brainCandidate);
+          return {
+            persisted: writeResult.success,
+            destination: `Notion DevGenie Brain (${targetDatabase})`,
+            recordId: writeResult.recordId,
+            auditLogId: writeResult.auditLogId,
+            error: writeResult.error
+          };
+        } catch (error) {
+          console.warn("[NotionBrainDestination] Non-fatal error persisting to Notion Cloud Brain:", error);
+          return {
+            persisted: false,
+            destination: "Notion DevGenie Brain",
+            error: error instanceof Error ? error.message : String(error)
+          };
+        }
+      }
+      async recordRejection(candidate, decision) {
+        if (!AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING || !this.notionBrainService.isConfigured()) {
+          return;
+        }
+        try {
+          const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+          const auditLog = {
+            name: `[Audit] Rejected Proposal: ${candidate.proposedContent.substring(0, 50)}`,
+            date: today,
+            task: candidate.proposedContent.substring(0, 50),
+            learningType: "Rejected Proposal",
+            action: "Audited",
+            targetPage: "Promotion Policy Gate",
+            summary: `Rejected by policy: ${decision.reason}`,
+            evidence: `Confidence: ${candidate.confidence}, Occurrences: ${candidate.occurrenceCount}`,
+            confidence: "Medium",
+            agentIdentity: "DevGenie Coding Agent"
+          };
+          await this.notionBrainService.recordAuditLog(auditLog);
+        } catch (e) {
+          console.warn("[NotionBrainDestination] Non-fatal error recording rejection audit log:", e);
+        }
+      }
+    };
+  }
+});
+
+// src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts
+var ExecutionIntegrationService;
+var init_ExecutionIntegrationService = __esm({
+  "src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts"() {
+    init_ExecutionPipeline();
+    init_ToolRegistry();
+    init_ToolResolver();
+    init_PermissionValidator();
+    init_InputValidator();
+    init_ResultNormalizer();
+    init_CheckpointStore();
+    init_Restore();
+    init_ExecutionContext();
+    init_ToolExecutionAdapter();
+    init_AgentFeatureFlags();
+    init_RuleBasedReflection();
+    init_ExecutionState();
+    init_RuleBasedLearningEngine();
+    init_LearningTypes();
+    init_DurableExperienceStore();
+    init_promotion();
+    init_InMemoryKnowledgeStore();
+    init_NotionBrainDestination();
+    init_NotionBrainService();
+    ExecutionIntegrationService = class _ExecutionIntegrationService {
+      // In-memory store
+      constructor(knowledgeStore) {
+        this.reflectionEngine = new RuleBasedReflection();
+        this.learningEngine = new RuleBasedLearningEngine();
+        this.knowledgeStore = new InMemoryKnowledgeStore();
+        if (knowledgeStore) {
+          this.knowledgeStore = knowledgeStore;
+        }
+        const brainDestination = new NotionBrainDestination(NotionBrainService.getInstance());
+        this.promotionService = new DefaultPromotionService(
+          this.knowledgeStore,
+          void 0,
+          _ExecutionIntegrationService.experienceStore,
+          brainDestination
+        );
+        this.registry = new DefaultToolRegistry();
+        const resolver = new ToolResolver(this.registry);
+        const permissionValidator = new PermissionValidator();
+        const inputValidator = new InputValidator();
+        const normalizer = new ResultNormalizer();
+        const checkpointStore = new InMemoryCheckpointStore();
+        const restoreStrategy = new DefaultRestoreStrategy();
+        this.pipeline = new ExecutionPipeline(
+          resolver,
+          permissionValidator,
+          inputValidator,
+          normalizer,
+          checkpointStore,
+          restoreStrategy
+        );
+      }
+      static {
+        // M05 Durable Store replacing in-memory arrays (imported dynamically or require later)
+        this.experienceStore = new DurableExperienceStore();
+      }
+      static {
+        this.reflectionLogs = [];
+      }
+      static {
+        // In-memory store
+        this.learningLogs = [];
+      }
+      async registerProductionTools(payload, sendEvent, workspaceId) {
+        const adapter = new ToolExecutionAdapter(payload, sendEvent);
+        await this.registry.register(adapter.createProposeKnowledgeTool());
+        await this.registry.register(adapter.createExecuteCodeTool());
+        await this.registry.register(adapter.createReadGithubRepoTool());
+        await this.registry.register(adapter.createViewFileTool(workspaceId));
+        const readFileTool = adapter.createViewFileTool(workspaceId);
+        readFileTool.getDescriptor().metadata.name = "read_file";
+        await this.registry.register(readFileTool);
+        await this.registry.register(adapter.createCreateFileTool(workspaceId));
+        await this.registry.register(adapter.createEditFileTool(workspaceId));
+        await this.registry.register(adapter.createDeleteFileTool(workspaceId));
+        await this.registry.register(adapter.createListDirTool(workspaceId));
+        await this.registry.register(adapter.createRunCommandTool(workspaceId));
+      }
+      async registerWorkspaceTools(workspaceDirOrId, userId) {
+        const adapter = new ToolExecutionAdapter(userId ? { id: userId } : {}, () => {
+        });
+        await this.registry.register(adapter.createViewFileTool(workspaceDirOrId));
+        const readFileTool = adapter.createViewFileTool(workspaceDirOrId);
+        readFileTool.getDescriptor().metadata.name = "read_file";
+        await this.registry.register(readFileTool);
+        await this.registry.register(adapter.createCreateFileTool(workspaceDirOrId));
+        await this.registry.register(adapter.createEditFileTool(workspaceDirOrId));
+        await this.registry.register(adapter.createDeleteFileTool(workspaceDirOrId));
+        await this.registry.register(adapter.createListDirTool(workspaceDirOrId));
+        await this.registry.register(adapter.createRunCommandTool(workspaceDirOrId));
+      }
+      getRegisteredTools() {
+        const result = [];
+        for (const [name, versionMap] of this.registry.tools.entries()) {
+          for (const tool of versionMap.values()) {
+            result.push({
+              name,
+              description: tool.getDescriptor()?.metadata?.description
+            });
+          }
+        }
+        return result;
+      }
+      async executeTool(name, args, options) {
+        const execId = options?.executionId || `exec_${Date.now()}`;
+        const taskId = options?.taskId || `task_${Date.now()}`;
+        const context = createInitialContext(
+          execId,
+          taskId,
+          {
+            scope: {
+              permissions: [],
+              allowedTools: ["*"]
+            }
+          }
+        );
+        if (options?.workspaceId) {
+          context.workspaceId = options.workspaceId;
+        }
+        if (options?.sessionId) {
+          context.sessionId = options.sessionId;
+        }
+        if (options?.userId) {
+          context.userId = options.userId;
+        }
+        const result = await this.pipeline.execute(name, args, context);
+        if (AgentFeatureFlags.USE_REFLECTION) {
+          try {
+            const reflectionReq = {
+              executionId: context.executionId,
+              result: {
+                executionId: context.executionId,
+                success: result.success,
+                finalState: result.success ? "COMPLETED" /* COMPLETED */ : "FAILED" /* FAILED */,
+                completedAt: Date.now(),
+                error: result.error
+              },
+              toolResults: [result],
+              errors: result.error ? [result.error] : void 0
+            };
+            const reflectionRecord = await this.reflectionEngine.reflect(reflectionReq);
+            _ExecutionIntegrationService.reflectionLogs.push(reflectionRecord);
+            console.log(`[Reflection] Generated record for ${name}: Score ${reflectionRecord.summary.overallScore}`);
+            await _ExecutionIntegrationService.experienceStore.append({
+              sessionId: context.workspaceId || "unknown_session",
+              taskId: context.executionId,
+              type: "REFLECTION",
+              payload: reflectionRecord,
+              metadata: {
+                success: true
+                // reflection generation succeeded
+              }
+            }).catch((e) => console.error("[Reflection] ExperienceStore error:", e));
+            if (AgentFeatureFlags.USE_LEARNING) {
+              try {
+                const learningReq = {
+                  reflection: reflectionRecord
+                };
+                const learningResult = await this.learningEngine.learn(learningReq);
+                _ExecutionIntegrationService.learningLogs.push(learningResult);
+                console.log(`[Learning] Generated decision for ${name}: ${learningResult.decision}`);
+                await _ExecutionIntegrationService.experienceStore.append({
+                  sessionId: context.workspaceId || "unknown_session",
+                  taskId: context.executionId,
+                  type: "LEARNING",
+                  payload: learningResult,
+                  metadata: {
+                    success: true
+                  }
+                }).catch((e) => console.error("[Learning] ExperienceStore error:", e));
+                if (AgentFeatureFlags.USE_KNOWLEDGE_PROMOTION) {
+                  try {
+                    const promotionResults = await this.promotionService.processLearningResult(learningResult, {
+                      sessionId: context.workspaceId || "unknown_session",
+                      taskId: context.taskId || context.executionId,
+                      executionId: context.executionId,
+                      toolName: name,
+                      overallScore: reflectionRecord.summary.overallScore,
+                      detectedMistakes: reflectionRecord.summary.detectedMistakes,
+                      potentialImprovements: reflectionRecord.summary.potentialImprovements,
+                      durationMs: typeof result.metadata?.durationMs === "number" ? result.metadata.durationMs : void 0
+                    });
+                    console.log(`[Promotion] Processed ${promotionResults.length} promotion candidates for ${name}`);
+                  } catch (promoErr) {
+                    console.error("[Promotion] Failed to process promotion:", promoErr);
+                  }
+                }
+              } catch (err) {
+                console.error("[Learning] Failed to generate learning result:", err);
+              }
+            }
+          } catch (err) {
+            console.error("[Reflection] Failed to generate reflection:", err);
+          }
+        }
+        if (!result.success) {
+          return { status: "error", error: result.error?.message || String(result.error) };
+        }
+        return result.data;
+      }
+      getLearningEngine() {
+        return this.learningEngine;
+      }
+      getPromotionService() {
+        return this.promotionService;
+      }
+      /**
+       * Plan-Level Learning Observation:
+       * Passive observation hook for completed/failed multi-step plan executions.
+       * Evaluates whether durable plan-level knowledge exists via RuleBasedLearningEngine,
+       * and dispatches approved candidates through the single canonical DefaultPromotionService.
+       */
+      async observePlanExecution(observation) {
+        if (!AgentFeatureFlags.USE_LEARNING) {
+          return [];
+        }
+        try {
+          const learningResult = await this.learningEngine.learnFromPlan(observation);
+          _ExecutionIntegrationService.learningLogs.push(learningResult);
+          if (learningResult.decision === "DISCARD" /* DISCARD */ || learningResult.knowledgePromotions.length === 0) {
+            return [];
+          }
+          console.log(`[PlanLearning] Generated plan decision for plan ${observation.planId}: ${learningResult.decision} (${learningResult.knowledgePromotions.length} candidate(s))`);
+          await _ExecutionIntegrationService.experienceStore.append({
+            sessionId: observation.workspaceId || observation.sessionId || "unknown_session",
+            taskId: observation.executionId,
+            type: "LEARNING",
+            payload: learningResult,
+            metadata: {
+              success: observation.finalOutcome === "COMPLETED",
+              durationMs: observation.durationMs,
+              errorType: observation.error ? "PLAN_FAILURE" : void 0
+            }
+          }).catch((e) => console.error("[PlanLearning] ExperienceStore error:", e));
+          if (AgentFeatureFlags.USE_KNOWLEDGE_PROMOTION) {
+            const promotionResults = await this.promotionService.processLearningResult(learningResult, {
+              sessionId: observation.workspaceId || observation.sessionId || "unknown_session",
+              taskId: observation.executionId,
+              executionId: observation.executionId,
+              toolName: "PlanExecutionService",
+              overallScore: observation.finalOutcome === "COMPLETED" ? 95 : 40,
+              detectedMistakes: observation.failedStepIds.length > 0 ? observation.failedStepIds.map((s) => `Step ${s} failed`) : void 0,
+              potentialImprovements: observation.repairedStepIds.length > 0 ? observation.repairedStepIds.map((s) => `Repaired step ${s} via replanning`) : void 0,
+              durationMs: observation.durationMs,
+              metadata: {
+                planId: observation.planId,
+                executionId: observation.executionId,
+                isPlanLevel: true
+              }
+            });
+            console.log(`[PlanLearning] Processed ${promotionResults.length} promotion candidates for plan ${observation.planId}`);
+            return promotionResults;
+          }
+        } catch (err) {
+          console.error("[PlanLearning] Failed to process plan learning:", err);
+        }
+        return [];
+      }
+    };
+  }
+});
+
+// src/agent/runtime/RuntimeEvents.ts
+var init_RuntimeEvents = __esm({
+  "src/agent/runtime/RuntimeEvents.ts"() {
+  }
+});
+
+// src/agent/runtime/AgentRuntime.ts
+var AgentRuntime;
+var init_AgentRuntime = __esm({
+  "src/agent/runtime/AgentRuntime.ts"() {
+    init_ExecutionContext();
+    init_ExecutionState();
+    init_RuntimeEvents();
+    AgentRuntime = class {
+      constructor() {
+        this.activeContexts = /* @__PURE__ */ new Map();
+        this.eventHandlers = /* @__PURE__ */ new Set();
+      }
+      subscribe(handler) {
+        this.eventHandlers.add(handler);
+        return () => this.eventHandlers.delete(handler);
+      }
+      emit(event) {
+        for (const handler of this.eventHandlers) {
+          try {
+            handler(event);
+          } catch (error) {
+            console.error("Error in runtime event handler", error);
+          }
+        }
+      }
+      transitionState(context, newState) {
+        const validNextStates = VALID_TRANSITIONS[context.currentStateReference];
+        if (!validNextStates.includes(newState)) {
+          throw new InvalidStateTransitionError(context.currentStateReference, newState);
+        }
+        context.currentStateReference = newState;
+        context.updatedTime = Date.now();
+      }
+      getContext(executionId) {
+        let context = this.activeContexts.get(executionId);
+        if (!context) {
+          context = this.createExecution(void 0, executionId);
+        }
+        return context;
+      }
+      createExecution(taskId, preferredExecutionId) {
+        const executionId = preferredExecutionId || `exec_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+        const context = createInitialContext(executionId, taskId);
+        this.activeContexts.set(executionId, context);
+        return context;
+      }
+      async startExecution(executionId) {
+        const context = this.getContext(executionId);
+        if (context.currentStateReference === "IDLE" /* IDLE */) {
+          this.transitionState(context, "READY" /* READY */);
+        }
+        this.transitionState(context, "RUNNING" /* RUNNING */);
+        this.emit({
+          type: "EXECUTION_STARTED" /* EXECUTION_STARTED */,
+          timestamp: Date.now(),
+          executionId,
+          context
+        });
+      }
+      async pauseExecution(executionId, reason) {
+        const context = this.getContext(executionId);
+        this.transitionState(context, "PAUSED" /* PAUSED */);
+        this.emit({
+          type: "EXECUTION_PAUSED" /* EXECUTION_PAUSED */,
+          timestamp: Date.now(),
+          executionId,
+          reason
+        });
+      }
+      async resumeExecution(executionId) {
+        const context = this.getContext(executionId);
+        this.transitionState(context, "RUNNING" /* RUNNING */);
+        this.emit({
+          type: "EXECUTION_RESUMED" /* EXECUTION_RESUMED */,
+          timestamp: Date.now(),
+          executionId
+        });
+      }
+      async cancelExecution(executionId, reason) {
+        const context = this.getContext(executionId);
+        this.transitionState(context, "CANCELLED" /* CANCELLED */);
+        this.emit({
+          type: "EXECUTION_CANCELLED" /* EXECUTION_CANCELLED */,
+          timestamp: Date.now(),
+          executionId,
+          reason
+        });
+      }
+      async completeExecution(executionId) {
+        const context = this.getContext(executionId);
+        this.transitionState(context, "COMPLETED" /* COMPLETED */);
+        this.emit({
+          type: "EXECUTION_COMPLETED" /* EXECUTION_COMPLETED */,
+          timestamp: Date.now(),
+          executionId
+        });
+        return {
+          executionId,
+          success: true,
+          finalState: context.currentStateReference,
+          completedAt: Date.now()
+        };
+      }
+      async failExecution(executionId, error) {
+        const context = this.getContext(executionId);
+        this.transitionState(context, "FAILED" /* FAILED */);
+        this.emit({
+          type: "EXECUTION_FAILED" /* EXECUTION_FAILED */,
+          timestamp: Date.now(),
+          executionId,
+          error
+        });
+      }
+      async rollbackExecution(executionId, checkpointReference) {
+        const context = this.getContext(executionId);
+        this.transitionState(context, "ROLLED_BACK" /* ROLLED_BACK */);
+        context.checkpointId = checkpointReference;
+        this.emit({
+          type: "EXECUTION_ROLLED_BACK" /* EXECUTION_ROLLED_BACK */,
+          timestamp: Date.now(),
+          executionId,
+          checkpointReference
+        });
       }
     };
   }
@@ -3017,12 +6722,12 @@ var init_TaskGraphErrors = __esm({
 function findCycle(edges, nodeIds) {
   const visited = /* @__PURE__ */ new Set();
   const recursionStack = /* @__PURE__ */ new Set();
-  const path5 = [];
+  const path4 = [];
   const dfs = (nodeId) => {
     if (recursionStack.has(nodeId)) {
-      const cycleStartIdx = path5.indexOf(nodeId);
+      const cycleStartIdx = path4.indexOf(nodeId);
       if (cycleStartIdx >= 0) {
-        return [...path5.slice(cycleStartIdx), nodeId];
+        return [...path4.slice(cycleStartIdx), nodeId];
       }
       return [nodeId, nodeId];
     }
@@ -3031,7 +6736,7 @@ function findCycle(edges, nodeIds) {
     }
     visited.add(nodeId);
     recursionStack.add(nodeId);
-    path5.push(nodeId);
+    path4.push(nodeId);
     const deps = edges.get(nodeId) || [];
     for (const dep of deps) {
       const cycle = dfs(dep);
@@ -3039,7 +6744,7 @@ function findCycle(edges, nodeIds) {
         return cycle;
       }
     }
-    path5.pop();
+    path4.pop();
     recursionStack.delete(nodeId);
     return null;
   };
@@ -3811,19 +7516,19 @@ var init_PlanningValidator = __esm({
         } else {
           const visited = /* @__PURE__ */ new Set();
           const recStack = /* @__PURE__ */ new Set();
-          const checkCycle = (nodeId, path5) => {
+          const checkCycle = (nodeId, path4) => {
             visited.add(nodeId);
             recStack.add(nodeId);
             const step = stepMap.get(nodeId);
             if (step && step.dependencies) {
               for (const depId of step.dependencies) {
                 if (!visited.has(depId)) {
-                  if (checkCycle(depId, [...path5, depId])) return true;
+                  if (checkCycle(depId, [...path4, depId])) return true;
                 } else if (recStack.has(depId)) {
                   errors.push({
                     code: "CYCLE_DETECTED" /* CYCLE_DETECTED */,
                     stepId: nodeId,
-                    message: `Circular dependency detected between '${nodeId}' and '${depId}' (Cycle path: ${[...path5, depId].join(" -> ")}).`,
+                    message: `Circular dependency detected between '${nodeId}' and '${depId}' (Cycle path: ${[...path4, depId].join(" -> ")}).`,
                     repairable: true,
                     suggestedPatch: { brokenEdge: { from: nodeId, to: depId } }
                   });
@@ -6319,350 +10024,6 @@ var init_implementation = __esm({
   }
 });
 
-// src/server/lib/jwtConfig.ts
-import * as jose from "jose";
-function validateJwtSecretValue(rawSecret) {
-  if (typeof rawSecret !== "string") {
-    return { ok: false, reason: "JWT_SECRET is not configured" };
-  }
-  const trimmed = rawSecret.trim();
-  if (!trimmed) {
-    return { ok: false, reason: "JWT_SECRET is empty" };
-  }
-  const normalized = trimmed.toLowerCase();
-  if (KNOWN_INSECURE_JWT_SECRETS.has(normalized) || normalized.startsWith("fallback-secret") || normalized.startsWith("your_") || normalized.startsWith("my_")) {
-    return { ok: false, reason: "JWT_SECRET matches a known insecure fallback value" };
-  }
-  const byteLength = Buffer.byteLength(trimmed, "utf8");
-  if (byteLength < MIN_JWT_SECRET_LENGTH) {
-    return {
-      ok: false,
-      reason: `JWT_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} bytes for HS256`
-    };
-  }
-  return { ok: true, secret: new TextEncoder().encode(trimmed) };
-}
-function resolveStrictJwtSecret(...args) {
-  const raw = args.length > 0 ? args[0] : process.env.JWT_SECRET;
-  return validateJwtSecretValue(raw);
-}
-function extractBearerToken(authHeader) {
-  if (typeof authHeader !== "string") return null;
-  if (!authHeader.startsWith("Bearer ")) return null;
-  const token = authHeader.slice(7).trim();
-  if (!token || token.split(".").length !== 3) {
-    return null;
-  }
-  return token;
-}
-function isGuestIdentityClaims(payload) {
-  if (payload.isGuest === true) return true;
-  if (typeof payload.role === "string" && payload.role.trim().toUpperCase() === "GUEST") return true;
-  if (typeof payload.id === "string" && payload.id.trim() === "00000000-0000-0000-0000-000000000000") return true;
-  if (typeof payload.email === "string") {
-    const email = payload.email.trim().toLowerCase();
-    if (email.endsWith("@guest.local") || email === "system_guest@devgenie.local") {
-      return true;
-    }
-  }
-  return false;
-}
-async function verifyStrictBearerToken(token, secret) {
-  let payload;
-  try {
-    const verified = await jose.jwtVerify(token, secret, {
-      algorithms: ["HS256"]
-    });
-    payload = verified.payload;
-  } catch {
-    return { ok: false, status: 401, error: "Invalid or expired authentication token" };
-  }
-  const id = typeof payload.id === "string" ? payload.id.trim() : "";
-  if (!id) {
-    return { ok: false, status: 401, error: "Authentication token missing required identity claim" };
-  }
-  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
-    return { ok: false, status: 401, error: "Authentication token missing required expiration claim" };
-  }
-  const isGuest = isGuestIdentityClaims(payload);
-  const hasRoleClaim = typeof payload.role === "string" && payload.role.trim().length > 0;
-  const role = hasRoleClaim ? payload.role.trim().toUpperCase() : "USER";
-  return {
-    ok: true,
-    caller: {
-      id,
-      email: typeof payload.email === "string" ? payload.email : void 0,
-      role,
-      hasRoleClaim,
-      isGuest
-    }
-  };
-}
-var KNOWN_INSECURE_JWT_SECRETS, MIN_JWT_SECRET_LENGTH, AuthConfigUnavailableError;
-var init_jwtConfig = __esm({
-  "src/server/lib/jwtConfig.ts"() {
-    KNOWN_INSECURE_JWT_SECRETS = /* @__PURE__ */ new Set([
-      "fallback-secret-for-dev-123456",
-      "fallback-secret-for-development-do-not-use-in-prod",
-      "fallback-encryption-key-for-dev-123456",
-      "secret",
-      "changeme",
-      "dev-secret",
-      "your_jwt_secret",
-      "my_jwt_secret",
-      "password",
-      "123456",
-      "test"
-    ]);
-    MIN_JWT_SECRET_LENGTH = 32;
-    AuthConfigUnavailableError = class extends Error {
-      constructor(message = "Authentication configuration is missing or insecure.") {
-        super(message);
-        this.code = "AUTH_CONFIG_UNAVAILABLE";
-        this.status = 503;
-        this.name = "AuthConfigUnavailableError";
-      }
-    };
-  }
-});
-
-// src/server/controllers/utils.ts
-var utils_exports = {};
-__export(utils_exports, {
-  AuthConfigUnavailableError: () => AuthConfigUnavailableError,
-  determineRoutingStrategy: () => determineRoutingStrategy,
-  getBaseUrl: () => getBaseUrl,
-  getControllerJwtSecret: () => getControllerJwtSecret,
-  isAuthConfigError: () => isAuthConfigError,
-  requireControllerJwtSecret: () => requireControllerJwtSecret,
-  resolveFallbackGoogleApiKey: () => resolveFallbackGoogleApiKey,
-  resolveGoogleApiKey: () => resolveGoogleApiKey,
-  signControllerJwt: () => signControllerJwt,
-  txWithUser: () => txWithUser,
-  verifyControllerJwt: () => verifyControllerJwt
-});
-import * as jose2 from "jose";
-import { eq, sql as sql2 } from "drizzle-orm";
-function isAuthConfigError(err) {
-  return err instanceof AuthConfigUnavailableError || typeof err === "object" && err !== null && err.code === "AUTH_CONFIG_UNAVAILABLE";
-}
-async function txWithUser(userId, callback) {
-  return await db.transaction(async (tx) => {
-    await tx.execute(sql2`SELECT set_config('app.current_user_id', ${userId}, true)`);
-    return await callback(tx);
-  });
-}
-function matchesRequestedProvider(storedProvider, requestedProvider) {
-  const normalizedReq = typeof requestedProvider === "string" ? requestedProvider.trim().toLowerCase() : "";
-  const normalizedStored = typeof storedProvider === "string" ? storedProvider.trim().toLowerCase() : "google";
-  if (!normalizedReq) return true;
-  return normalizedStored === normalizedReq;
-}
-async function resolveGoogleApiKey(userId, customKey, provider) {
-  if (customKey) return customKey;
-  const normalizedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
-  const isGoogleTarget = !normalizedProvider || normalizedProvider === "google";
-  try {
-    const dbKey = await txWithUser(userId, async (tx) => {
-      const { userPreferences: userPreferences6, apiKeys: apiKeys6 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
-      const [prefs] = await tx.select().from(userPreferences6).where(eq(userPreferences6.userId, userId));
-      if (prefs?.activeKeyId) {
-        const [userKey] = await tx.select().from(apiKeys6).where(eq(apiKeys6.id, prefs.activeKeyId));
-        if (userKey && userKey.key && matchesRequestedProvider(userKey.provider, normalizedProvider)) {
-          return decryptKeyStrict(userKey.key);
-        }
-      }
-      const userKeys = await tx.select().from(apiKeys6).where(eq(apiKeys6.userId, userId));
-      if (normalizedProvider) {
-        const matchingKey = userKeys.find((k) => matchesRequestedProvider(k.provider, normalizedProvider));
-        if (matchingKey && matchingKey.key) {
-          return decryptKeyStrict(matchingKey.key);
-        }
-        return void 0;
-      }
-      const anyGoogleKey = userKeys.find((k) => !k.provider || k.provider.toLowerCase() === "google") ?? userKeys[0];
-      if (anyGoogleKey && anyGoogleKey.key) {
-        return decryptKeyStrict(anyGoogleKey.key);
-      }
-      return void 0;
-    });
-    if (dbKey) {
-      return dbKey;
-    }
-  } catch (err) {
-    if (err instanceof CredentialDecryptionError) {
-      throw err;
-    }
-  }
-  if (!isGoogleTarget) {
-    return void 0;
-  }
-  try {
-    const { apiKeys: apiKeysTable, users: usersTable, userPreferences: prefsTable } = await Promise.resolve().then(() => (init_schema(), schema_exports));
-    const adminUsers = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.role, "ADMIN"));
-    for (const admin of adminUsers) {
-      const [adminPref] = await db.select().from(prefsTable).where(eq(prefsTable.userId, admin.id));
-      if (adminPref?.activeKeyId) {
-        const [k] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, adminPref.activeKeyId));
-        if (k?.key && matchesRequestedProvider(k.provider, "google")) {
-          try {
-            const dec = decryptKeyStrict(k.key);
-            if (dec && dec.trim() !== "") return dec;
-          } catch {
-          }
-        }
-      }
-      const adminKeys = await db.select().from(apiKeysTable).where(eq(apiKeysTable.userId, admin.id));
-      const match = adminKeys.find((k) => matchesRequestedProvider(k.provider, "google"));
-      if (match?.key) {
-        try {
-          const dec = decryptKeyStrict(match.key);
-          if (dec && dec.trim() !== "") return dec;
-        } catch {
-        }
-      }
-    }
-    const allKeys = await db.select().from(apiKeysTable);
-    const candidate = allKeys.find((k) => matchesRequestedProvider(k.provider, "google"));
-    if (candidate?.key) {
-      try {
-        const dec = decryptKeyStrict(candidate.key);
-        if (dec && dec.trim() !== "") return dec;
-      } catch {
-      }
-    }
-  } catch {
-  }
-  return process.env.GEMINI_API_KEY;
-}
-async function resolveFallbackGoogleApiKey(failedKey) {
-  try {
-    const { apiKeys: apiKeysTable } = await Promise.resolve().then(() => (init_schema(), schema_exports));
-    const allKeys = await db.select().from(apiKeysTable);
-    for (const k of allKeys) {
-      if ((!k.provider || k.provider.toLowerCase() === "google") && k.key) {
-        try {
-          const dec = decryptKeyStrict(k.key);
-          if (dec && dec !== failedKey && dec.length > 10 && !dec.startsWith("dummy") && !dec.startsWith("your_")) {
-            return dec;
-          }
-        } catch {
-        }
-      }
-    }
-  } catch {
-  }
-  return void 0;
-}
-async function determineRoutingStrategy(userQuery, apiKey, provider, customBaseUrl, userId) {
-  try {
-    if (provider && !isSupportedServerProvider(provider)) {
-      return "DIRECT_CHAT";
-    }
-    let routeApiKey = apiKey;
-    let routeProvider = provider;
-    let routeBaseUrl = customBaseUrl;
-    if (provider && provider.trim().toLowerCase() !== "google") {
-      const googleKey = userId ? await resolveGoogleApiKey(userId, void 0, "google").catch(() => void 0) : void 0;
-      if (googleKey) {
-        routeApiKey = googleKey;
-        routeProvider = "google";
-        routeBaseUrl = void 0;
-      } else {
-        return "DIRECT_CHAT";
-      }
-    }
-    const aiInstance = di.llmService.getClient(routeApiKey, routeBaseUrl, routeProvider);
-    const systemPrompt = `You are an elite AI Router designed to analyze developer queries and routing them accurately to either RAG or DIRECT chat paths.
-Determine whether the user query is specific to this codebase/repository context, or if it is a general coding question/normal conversation.
-- Classify as 'USE_RAG' if the query explicitly or implicitly mentions project source code, file paths, structural logic, database schemas, or verified solutions previously stored in the database. E.g., queries asking about "how is the login structured", "where are user accounts stored", "show me schema.ts implementation", "how to build/start the app", "db connections", "RAG function logic".
-- Classify as 'DIRECT_CHAT' if it's a generic coding question (e.g., "how to write a for-loop in typescript", "explain closure in javascript"), general greeting, conversational filler, or a generic logical puzzle.
-You MUST follow these rules strictly:
-1. Return ONLY the string literal 'USE_RAG' or 'DIRECT_CHAT' in plain text.
-2. Absolutely NO markdown block (such as \`\`\`), no punctuation, and no conversational padding.
-3. Be highly decisive and favor 'USE_RAG' if there is any doubt or context clues pointing to the local repository files/structure.`;
-    let responseText;
-    const modelsToTry = Array.from(/* @__PURE__ */ new Set([CLASSIFICATION_MODEL, DEFAULT_CHAT_MODEL]));
-    for (let i = 0; i < modelsToTry.length; i++) {
-      const modelCandidate = modelsToTry[i];
-      try {
-        const response = await aiInstance.models.generateContent({
-          model: modelCandidate,
-          contents: userQuery,
-          config: {
-            systemInstruction: systemPrompt,
-            temperature: 0
-          }
-        });
-        if (response?.text) {
-          responseText = response.text;
-          break;
-        }
-      } catch (classifyErr) {
-        if (i < modelsToTry.length - 1) {
-          console.warn(`[AI Query Router] Classifier model '${modelCandidate}' hit limits, trying fallback '${modelsToTry[i + 1]}'`);
-          continue;
-        }
-        throw classifyErr;
-      }
-    }
-    const result = responseText?.trim() || "DIRECT_CHAT";
-    console.log(`[AI Query Router] Query classified as: "${result}" for query: "${userQuery}"`);
-    if (result.includes("USE_RAG")) {
-      return "USE_RAG";
-    }
-    return "DIRECT_CHAT";
-  } catch (e) {
-    const errorMsg = e?.message || String(e);
-    const isRateLimitOrQuota = errorMsg.includes("429") || errorMsg.includes("RESOURCE_EXHAUSTED") || errorMsg.toLowerCase().includes("quota");
-    const is503 = errorMsg.includes("503") || errorMsg.includes("UNAVAILABLE");
-    if (is503 || isRateLimitOrQuota) {
-      console.info(`[AI Query Router] Classifier temporarily rate-limited or congested, clean fallback to DIRECT_CHAT`);
-    } else {
-      console.warn("[AI Query Router] Classifier fallback to DIRECT_CHAT:", errorMsg.slice(0, 120));
-    }
-    return "DIRECT_CHAT";
-  }
-}
-function getControllerJwtSecret() {
-  return resolveStrictJwtSecret();
-}
-function requireControllerJwtSecret() {
-  const strict = resolveStrictJwtSecret();
-  if (!strict.ok || !strict.secret) {
-    throw new AuthConfigUnavailableError(strict.reason);
-  }
-  return strict.secret;
-}
-async function signControllerJwt(payload, expiresIn = "7d") {
-  const secret = requireControllerJwtSecret();
-  return await new jose2.SignJWT(payload).setProtectedHeader({ alg: "HS256" }).setIssuedAt().setExpirationTime(expiresIn).sign(secret);
-}
-async function verifyControllerJwt(token) {
-  const secret = requireControllerJwtSecret();
-  return await jose2.jwtVerify(token, secret, { algorithms: ["HS256"] });
-}
-var getBaseUrl;
-var init_utils = __esm({
-  "src/server/controllers/utils.ts"() {
-    init_db();
-    init_encryption();
-    init_di();
-    init_agent_config2();
-    init_llmService();
-    init_jwtConfig();
-    getBaseUrl = (req) => {
-      if (process.env.APP_URL) {
-        return process.env.APP_URL.replace(/\/+$/, "");
-      }
-      const forwardedProto = req.headers["x-forwarded-proto"];
-      const proto = typeof forwardedProto === "string" ? forwardedProto.split(",")[0].trim() : req.secure ? "https" : req.protocol;
-      const host = req.get("x-forwarded-host") || req.get("host") || "localhost:3000";
-      return `${proto}://${host}`;
-    };
-  }
-});
-
 // src/server/utils/agentErrorFormatter.ts
 function formatAgentError(err) {
   const rawStr = err instanceof Error ? err.message : String(err || "");
@@ -6706,6 +10067,21 @@ function formatAgentError(err) {
       message: "The stored API credential could not be decrypted with the current server encryption key.",
       suggestion: "Re-enter your API key in Settings -> API Keys or restore the server encryption key.",
       isRetryable: false,
+      raw: rawStr
+    };
+  }
+  if (errCodeStr === "EXECUTION_DISABLED" || errCodeStr === "SANDBOX_UNAVAILABLE" || errCodeStr === "SANDBOX_CONFIGURATION_INVALID" || errCodeStr === "SANDBOX_PROVIDER_UNSUPPORTED" || errCodeStr === "SANDBOX_CREATION_FAILED" || errCodeStr === "SANDBOX_EXPIRED" || errCodeStr === "SANDBOX_CAPABILITY_UNSUPPORTED" || errCodeStr === "WORKSPACE_INVALID" || errCodeStr === "WORKSPACE_ACCESS_DENIED" || errCodeStr === "WORKSPACE_PATH_INVALID" || errCodeStr === "EXECUTION_TIMEOUT" || errCodeStr === "EXECUTION_CANCELLED" || errCodeStr === "RESOURCE_LIMIT_EXCEEDED" || err instanceof Error && err.name === "WorkspacePathError") {
+    const code = errCodeStr || "WORKSPACE_PATH_INVALID";
+    const statusCode = typeof errObj?.statusCode === "number" ? errObj.statusCode : code === "WORKSPACE_ACCESS_DENIED" ? 403 : code === "EXECUTION_TIMEOUT" ? 504 : code === "EXECUTION_DISABLED" || code.startsWith("SANDBOX_") && code !== "SANDBOX_PROVIDER_UNSUPPORTED" && code !== "SANDBOX_CAPABILITY_UNSUPPORTED" ? 503 : 400;
+    const isDenied = code === "WORKSPACE_ACCESS_DENIED";
+    const isDisabled = code === "EXECUTION_DISABLED" || code === "SANDBOX_CONFIGURATION_INVALID";
+    return {
+      code,
+      statusCode,
+      title: isDisabled ? "Cloud Sandbox Disabled or Unconfigured" : isDenied ? "Workspace Access Denied" : code === "WORKSPACE_PATH_INVALID" || code === "WORKSPACE_INVALID" ? "Invalid Workspace Path or Identifier" : "Cloud Sandbox Execution Unavailable",
+      message: rawMessage || "Cloud sandbox execution could not proceed.",
+      suggestion: isDisabled ? "Enable cloud sandbox execution with USE_EXECUTION_TOOLS=true and configure a valid server-side E2B_API_KEY." : isDenied ? "Verify your authenticated session and workspace ownership." : "Check sandbox availability, workspace identifier, and path constraints.",
+      isRetryable: code === "SANDBOX_UNAVAILABLE" || code === "SANDBOX_EXPIRED" || code === "EXECUTION_TIMEOUT",
       raw: rawStr
     };
   }
@@ -6812,1224 +10188,6 @@ var init_agentErrorFormatter = __esm({
   }
 });
 
-// src/server/services/agentIntegration/execution/ToolExecutionAdapter.ts
-var ToolExecutionAdapter_exports = {};
-__export(ToolExecutionAdapter_exports, {
-  BaseToolAdapter: () => BaseToolAdapter,
-  ToolExecutionAdapter: () => ToolExecutionAdapter
-});
-import * as fs2 from "fs";
-import * as path2 from "path";
-import { spawn as spawn2 } from "child_process";
-function isLocalPath(p) {
-  if (!p) return false;
-  return path2.isAbsolute(p) || p.startsWith(".") || fs2.existsSync(p);
-}
-var BaseToolAdapter, ToolExecutionAdapter;
-var init_ToolExecutionAdapter = __esm({
-  "src/server/services/agentIntegration/execution/ToolExecutionAdapter.ts"() {
-    init_ToolLifecycle();
-    init_utils();
-    init_WorkspaceService();
-    init_activeCommandRegistry();
-    init_di();
-    BaseToolAdapter = class {
-      constructor(descriptor, executor) {
-        this.descriptor = descriptor;
-        this.executor = executor;
-      }
-      getDescriptor() {
-        return this.descriptor;
-      }
-      getState() {
-        return "READY" /* READY */;
-      }
-      async initialize() {
-      }
-      async execute(context, input) {
-        return this.executor(input, context);
-      }
-      async cleanup() {
-      }
-    };
-    ToolExecutionAdapter = class {
-      constructor(payload = {}, sendEvent = () => {
-      }) {
-        this.payload = payload;
-        this.sendEvent = sendEvent;
-      }
-      createProposeKnowledgeTool() {
-        const descriptor = {
-          metadata: { name: "proposeKnowledge", version: "1.0.0", description: "Propose a new knowledge memory node." },
-          schema: { inputSchema: { type: "object", properties: { content: { type: "string" }, reason: { type: "string" } }, required: ["content", "reason"] } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args) => {
-          const { content, reason } = args;
-          const { knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
-          await txWithUser(this.payload.id, async (tx) => {
-            await tx.insert(knowledgeProposals2).values({
-              userId: this.payload.id,
-              actionType: "INSERT",
-              proposedContent: content,
-              reason: reason || "AI Auto-Proposed",
-              status: "PENDING"
-            });
-          });
-          this.sendEvent("status", { message: `\u{1F4A1} AI auto-proposed a new knowledge memory! (Content length: ${content?.length || 0})` });
-          this.sendEvent("system_event", { type: "knowledge_proposal_created" });
-          return { status: "success" };
-        });
-      }
-      createExecuteCodeTool() {
-        const descriptor = {
-          metadata: { name: "execute_code", version: "1.0.0", description: "Execute code in sandbox." },
-          schema: { inputSchema: { type: "object", properties: { code: { type: "string" }, language: { type: "string" } }, required: ["code", "language"] } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args, context) => {
-          const { code, language } = args;
-          const langDisp = language || "javascript";
-          const targetLang = (langDisp || "javascript").toLowerCase();
-          const executionId = context?.executionId || this.payload?.executionId || `cmd_${Date.now()}`;
-          const sessionId = context?.sessionId || this.payload?.sessionId;
-          const wsId = context?.workspaceId || (typeof this.payload === "string" ? this.payload : this.payload?.workspaceId);
-          const userId = this.payload?.id || "default_user";
-          const cmdDisplay = targetLang === "bash" || targetLang === "sh" ? code : `${targetLang === "python" || targetLang === "py" ? "python3" : "node"} (${code.slice(0, 40).replace(/\n/g, " ")})`;
-          const emitTerminal = (data) => {
-            const termPayload = {
-              ...data,
-              command: cmdDisplay,
-              executionId
-            };
-            try {
-              this.sendEvent("terminal_event", termPayload);
-            } catch {
-            }
-            if (sessionId) {
-              try {
-                di.agentSessionService.emitSessionEvent({
-                  type: "terminal_event",
-                  sessionId,
-                  executionId,
-                  workspaceId: wsId,
-                  timestamp: Date.now(),
-                  data: termPayload
-                });
-              } catch {
-              }
-            }
-          };
-          emitTerminal({
-            type: "terminal_started",
-            command: cmdDisplay,
-            executionId
-          });
-          this.sendEvent("status", { message: `\u{1F680} Sandbox Executing ${langDisp}...` });
-          this.sendEvent("text", `
-
-\`\`\`${langDisp}
-${code}
-\`\`\`
-
-\`\`\`ansi
-`);
-          const startTime = Date.now();
-          if (targetLang === "python" || targetLang === "py" || targetLang === "javascript" || targetLang === "js" || targetLang === "bash" || targetLang === "sh") {
-            try {
-              const os2 = await import("os");
-              const fs5 = await import("fs");
-              const path5 = await import("path");
-              const { exec: exec3 } = await import("child_process");
-              const tempDir = path5.join(os2.tmpdir(), `devgenie_exec_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`);
-              fs5.mkdirSync(tempDir, { recursive: true });
-              let filename = "script.js";
-              let runCmd = `node "${filename}"`;
-              if (targetLang === "python" || targetLang === "py") {
-                filename = "script.py";
-                runCmd = `python3 "${filename}"`;
-              } else if (targetLang === "bash" || targetLang === "sh") {
-                filename = "script.sh";
-                runCmd = `bash "${filename}"`;
-              }
-              const scriptPath = path5.join(tempDir, filename);
-              fs5.writeFileSync(scriptPath, code, "utf-8");
-              const execPromise = new Promise((resolve2) => {
-                const child = exec3(runCmd, { cwd: tempDir, timeout: 2e4, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-                  try {
-                    fs5.rmSync(tempDir, { recursive: true, force: true });
-                  } catch {
-                  }
-                  resolve2({
-                    stdout: stdout || "",
-                    stderr: stderr || (error && !stdout ? `Error: ${error.message}
-` : ""),
-                    exitCode: error ? error.code ?? 1 : 0
-                  });
-                });
-                child.stdout?.on("data", (chunk) => {
-                  emitTerminal({
-                    type: "terminal_output",
-                    stream: "stdout",
-                    chunk: chunk.toString(),
-                    line: chunk.toString()
-                  });
-                });
-                child.stderr?.on("data", (chunk) => {
-                  emitTerminal({
-                    type: "terminal_output",
-                    stream: "stderr",
-                    chunk: chunk.toString(),
-                    line: chunk.toString()
-                  });
-                });
-              });
-              const res = await execPromise;
-              let fullOutput2 = res.stdout;
-              if (res.stderr) {
-                fullOutput2 += (fullOutput2 ? "\n" : "") + res.stderr;
-              }
-              if (!fullOutput2.trim()) {
-                fullOutput2 = "Code executed successfully with no output.";
-              }
-              const durationMs = Date.now() - startTime;
-              const isSuccess = res.exitCode === 0;
-              emitTerminal({
-                type: isSuccess ? "terminal_exit" : "terminal_error",
-                exitCode: res.exitCode,
-                stdout: res.stdout,
-                stderr: res.stderr,
-                durationMs,
-                error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
-              });
-              if (sessionId && executionId) {
-                di.agentSessionService.recordExecution(sessionId, {
-                  executionId,
-                  command: cmdDisplay,
-                  cwd: wsId,
-                  workspaceId: wsId,
-                  stdout: res.stdout,
-                  stderr: res.stderr,
-                  exitCode: res.exitCode,
-                  status: isSuccess ? "success" : "error",
-                  durationMs,
-                  startedAt: startTime,
-                  completedAt: Date.now(),
-                  timestamp: Date.now()
-                }, userId).catch(() => {
-                });
-              }
-              this.sendEvent("text", fullOutput2);
-              this.sendEvent("text", `
-\`\`\`
-
-`);
-              return { status: res.exitCode === 0 ? "success" : "error", output: fullOutput2, exitCode: res.exitCode };
-            } catch (localErr) {
-              console.warn("[ToolExecutionAdapter] Local execution error, attempting remote fallback:", localErr);
-            }
-          }
-          const judge0Langs = ["c", "cpp", "c++", "csharp", "cs", "c#", "rust", "rs", "go", "php", "ruby", "rb", "java", "typescript", "ts"];
-          const judge0Aliases = {
-            "c": 103,
-            "cpp": 105,
-            "c++": 105,
-            "csharp": 51,
-            "cs": 51,
-            "c#": 51,
-            "typescript": 101,
-            "ts": 101,
-            "rust": 108,
-            "rs": 108,
-            "go": 107,
-            "php": 98,
-            "ruby": 72,
-            "rb": 72,
-            "bash": 46,
-            "sh": 46,
-            "javascript": 102,
-            "js": 102,
-            "python": 109,
-            "py": 109,
-            "java": 91
-          };
-          if (judge0Langs.includes(targetLang) || !process.env.E2B_API_KEY) {
-            const judge0LangId = judge0Aliases[targetLang] || 102;
-            try {
-              const judge0Res = await fetch("https://ce.judge0.com/submissions?base64_encoded=false&wait=true", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ language_id: judge0LangId, source_code: code })
-              });
-              const data = await judge0Res.json().catch(() => ({}));
-              if (!judge0Res.ok) {
-                const errMsg = data.error || `Judge0 execution failed (${judge0Res.status})`;
-                this.sendEvent("text", `
-Execution error: ${errMsg}
-\`\`\`
-
-`);
-                return { status: "error", error: errMsg };
-              }
-              let output = "";
-              if (data.compile_output) output += `Compilation Error:
-${data.compile_output}
-
-`;
-              output += data.stdout || "";
-              if (data.stderr) output += (output ? "\n" : "") + data.stderr;
-              if (data.message) output += (output ? "\n" : "") + data.message;
-              if (!output.trim()) output = "Code executed with no output.";
-              this.sendEvent("text", output);
-              this.sendEvent("text", `
-\`\`\`
-
-`);
-              return { status: "success", output };
-            } catch (e) {
-              const errorText = `Execution failed: ${e.message}`;
-              this.sendEvent("text", errorText);
-              this.sendEvent("text", `
-\`\`\`
-
-`);
-              return { status: "error", error: errorText };
-            }
-          }
-          let e2bModule;
-          try {
-            e2bModule = await import("@e2b/code-interpreter");
-          } catch (e) {
-            const msg = `Sandbox library unavailable: ${e.message}`;
-            this.sendEvent("text", msg + "\n```\n\n");
-            return { status: "error", error: msg };
-          }
-          const apiKey = process.env.E2B_API_KEY;
-          if (!apiKey) {
-            const msg = "E2B_API_KEY not configured.";
-            this.sendEvent("text", msg + "\n```\n\n");
-            return { status: "error", error: msg };
-          }
-          const supportedLanguages = ["python", "javascript", "r", "java", "bash", "c", "cpp", "php", "ruby"];
-          if (!supportedLanguages.includes(targetLang)) {
-            const failMsg = `Language '${targetLang}' is not supported in remote sandbox. Supported: ${supportedLanguages.join(", ")}.`;
-            this.sendEvent("text", failMsg + "\n```\n\n");
-            return { status: "error", error: failMsg };
-          }
-          let sandbox;
-          let fullOutput = "";
-          try {
-            sandbox = await e2bModule.Sandbox.create({ apiKey });
-            const execution = await sandbox.runCode(code, {
-              language: targetLang,
-              onStdout: (out) => {
-                const text2 = out.line || out.text || out.toString();
-                fullOutput += text2;
-                this.sendEvent("text", text2);
-              },
-              onStderr: (out) => {
-                const text2 = out.line || out.text || out.toString();
-                fullOutput += text2;
-                this.sendEvent("text", text2);
-              },
-              onResult: (res) => {
-                const text2 = res.text ? res.text + "\n" : JSON.stringify(res) + "\n";
-                fullOutput += text2;
-                this.sendEvent("text", text2);
-              }
-            });
-            if (execution.error) {
-              const errorText = `
-Error: ${execution.error.name} - ${execution.error.value}
-${execution.error.traceback}
-`;
-              fullOutput += errorText;
-              this.sendEvent("text", errorText);
-            }
-            this.sendEvent("text", `
-\`\`\`
-
-`);
-            return { status: "success", output: fullOutput || "Code executed successfully with no output." };
-          } catch (e) {
-            const msg = `Sandbox execution error: ${e.message}`;
-            this.sendEvent("text", msg + "\n```\n\n");
-            return { status: "error", error: msg };
-          } finally {
-            if (sandbox) await sandbox.kill().catch(() => {
-            });
-          }
-        });
-      }
-      createReadGithubRepoTool() {
-        const descriptor = {
-          metadata: { name: "read_github_repo", version: "1.0.0", description: "Read a GitHub repo." },
-          schema: { inputSchema: { type: "object", properties: { repoUrl: { type: "string" }, filesToRead: { type: "array", items: { type: "string" } } }, required: ["repoUrl"] } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args) => {
-          const { repoUrl, filesToRead } = args || {};
-          if (!repoUrl || typeof repoUrl !== "string") {
-            const err = "Please provide a valid GitHub repository URL (e.g., https://github.com/owner/repo).";
-            this.sendEvent("text", `
-*GitHub operation notice: ${err}*
-`);
-            return { status: "error", error: err };
-          }
-          this.sendEvent("status", { message: `\u{1F50D} Reading GitHub Repository: ${repoUrl}` });
-          const match = repoUrl.match(/github\.com\/([^\/]+)\/([^\/\s]+)/i);
-          if (!match) {
-            const err = `Invalid GitHub URL format: "${repoUrl}". Expected format: https://github.com/owner/repo`;
-            this.sendEvent("text", `
-*GitHub operation notice: ${err}*
-`);
-            return { status: "error", error: err };
-          }
-          const owner = match[1];
-          const repo = match[2].replace(/\.git$/, "");
-          try {
-            const defaultBranchUrl = `https://api.github.com/repos/${owner}/${repo}`;
-            const repoInfoRes = await fetch(defaultBranchUrl, { headers: { "User-Agent": "DevGenie-AI" } });
-            if (!repoInfoRes.ok) {
-              const err = `Could not access GitHub repository ${owner}/${repo} (${repoInfoRes.status}). Please check that the repository is public and spelled correctly.`;
-              this.sendEvent("text", `
-*GitHub operation notice: ${err}*
-`);
-              return { status: "error", error: err };
-            }
-            const repoInfo = await repoInfoRes.json().catch(() => ({}));
-            const defaultBranch = repoInfo.default_branch || "main";
-            let result = { status: "success", owner, repo, defaultBranch };
-            if (!filesToRead || filesToRead.length === 0) {
-              const treeUrl = `https://api.github.com/repos/${owner}/${repo}/git/trees/${defaultBranch}?recursive=1`;
-              const treeRes = await fetch(treeUrl, { headers: { "User-Agent": "DevGenie-AI" } });
-              if (!treeRes.ok) {
-                const err = `Could not fetch repository file tree (${treeRes.status}).`;
-                this.sendEvent("text", `
-*GitHub operation notice: ${err}*
-`);
-                return { status: "error", error: err };
-              }
-              const treeData = await treeRes.json().catch(() => ({ tree: [] }));
-              result.fileTree = (treeData.tree || []).map((node) => node.path).filter((p) => !p.startsWith(".git/"));
-            } else {
-              result.fileContents = {};
-              for (const file of filesToRead) {
-                const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${defaultBranch}/${file}`;
-                const rawRes = await fetch(rawUrl, { headers: { "User-Agent": "DevGenie-AI" } });
-                if (rawRes.ok) {
-                  result.fileContents[file] = await rawRes.text();
-                } else {
-                  result.fileContents[file] = `Error: File '${file}' does not exist in repository ${owner}/${repo} (HTTP ${rawRes.status}).`;
-                }
-              }
-            }
-            this.sendEvent("text", `
-*Successfully processed GitHub operation for ${repoUrl}*
-`);
-            return result;
-          } catch (err) {
-            const errorMsg = `GitHub operation failed: ${err.message}`;
-            this.sendEvent("text", `
-*GitHub operation notice: ${errorMsg}*
-`);
-            return { status: "error", error: errorMsg };
-          }
-        });
-      }
-      createViewFileTool(workspaceId) {
-        const descriptor = {
-          metadata: { name: "view_file", version: "1.0.0", description: "Read a file from workspace" },
-          schema: { inputSchema: { type: "object", properties: { filePath: { type: "string" }, TargetFile: { type: "string" }, AbsolutePath: { type: "string" }, StartLine: { type: "number" }, EndLine: { type: "number" } } } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args, context) => {
-          const targetPath = args?.filePath || args?.TargetFile || args?.AbsolutePath || args?.path;
-          if (!targetPath) {
-            return { status: "error", error: "Missing filePath or TargetFile parameter" };
-          }
-          const wsId = workspaceId || context.workspaceId || context.workspaceRef?.id;
-          const userId = this.payload?.id || "default_user";
-          this.sendEvent("status", { message: `\u{1F4D6} Reading file: ${targetPath}` });
-          if (isLocalPath(wsId)) {
-            try {
-              const resolvedPath = path2.isAbsolute(targetPath) ? targetPath : path2.resolve(wsId, targetPath);
-              if (!fs2.existsSync(resolvedPath)) {
-                return { status: "error", error: `File not found: ${targetPath}`, exists: false, content: "" };
-              }
-              let content = fs2.readFileSync(resolvedPath, "utf-8");
-              const stat = fs2.statSync(resolvedPath);
-              if (args?.StartLine !== void 0 || args?.EndLine !== void 0) {
-                const lines = content.split("\n");
-                const start = Math.max(1, args.StartLine ?? 1);
-                const end = args.EndLine ? Math.min(lines.length, args.EndLine) : lines.length;
-                content = lines.slice(start - 1, end).join("\n");
-              }
-              return {
-                status: "success",
-                path: targetPath,
-                name: path2.basename(resolvedPath),
-                content,
-                size: stat.size,
-                exists: true
-              };
-            } catch (err) {
-              return { status: "error", error: err.message, exists: false, content: "" };
-            }
-          }
-          try {
-            const file = await globalWorkspaceService.readFile(userId, wsId, targetPath);
-            let content = file.content;
-            if (args?.StartLine !== void 0 || args?.EndLine !== void 0) {
-              const lines = content.split("\n");
-              const start = Math.max(1, args.StartLine ?? 1);
-              const end = args.EndLine ? Math.min(lines.length, args.EndLine) : lines.length;
-              content = lines.slice(start - 1, end).join("\n");
-            }
-            return {
-              status: "success",
-              path: file.path,
-              name: file.name,
-              content,
-              size: file.size,
-              language: file.language,
-              exists: true
-            };
-          } catch (err) {
-            return { status: "error", error: err.message, exists: false, content: "" };
-          }
-        });
-      }
-      createCreateFileTool(workspaceId) {
-        const descriptor = {
-          metadata: { name: "create_file", version: "1.0.0", description: "Create a new file in workspace" },
-          schema: { inputSchema: { type: "object", properties: { TargetFile: { type: "string" }, filePath: { type: "string" }, Content: { type: "string" }, content: { type: "string" } } } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args, context) => {
-          const targetPath = args?.TargetFile || args?.filePath || args?.path;
-          if (!targetPath) {
-            return { status: "error", error: "Missing TargetFile or filePath parameter" };
-          }
-          const content = args?.Content ?? args?.content ?? "";
-          const wsId = workspaceId || context.workspaceId || context.workspaceRef?.id;
-          const userId = this.payload?.id || "default_user";
-          this.sendEvent("status", { message: `\u{1F4DD} Creating file: ${targetPath}` });
-          if (isLocalPath(wsId)) {
-            try {
-              const resolvedPath = path2.isAbsolute(targetPath) ? targetPath : path2.resolve(wsId, targetPath);
-              fs2.mkdirSync(path2.dirname(resolvedPath), { recursive: true });
-              fs2.writeFileSync(resolvedPath, String(content), "utf-8");
-              const stat = fs2.statSync(resolvedPath);
-              const effSessionId = this.payload?.sessionId || context?.sessionId;
-              const effExecutionId = this.payload?.executionId || context?.executionId;
-              if (effSessionId && wsId) {
-                try {
-                  await di.changeSetService.recordFileMutation({
-                    sessionId: effSessionId,
-                    workspaceId: wsId,
-                    executionId: effExecutionId,
-                    path: targetPath,
-                    operation: "CREATE",
-                    beforeContent: "",
-                    afterContent: String(content)
-                  });
-                } catch (e) {
-                  console.warn("[ToolExecutionAdapter] Failed to record changeSet for create_file:", e);
-                }
-              }
-              return {
-                status: "success",
-                path: targetPath,
-                size: stat.size,
-                created: true
-              };
-            } catch (err) {
-              return { status: "error", error: err.message };
-            }
-          }
-          try {
-            const saved = await globalWorkspaceService.writeFile(
-              userId,
-              wsId,
-              targetPath,
-              String(content),
-              "AGENT",
-              { taskId: context.taskId, executionId: context.executionId }
-            );
-            const effSessionId = this.payload?.sessionId || context?.sessionId;
-            const effExecutionId = this.payload?.executionId || context?.executionId;
-            if (effSessionId && wsId) {
-              try {
-                await di.changeSetService.recordFileMutation({
-                  sessionId: effSessionId,
-                  workspaceId: wsId,
-                  executionId: effExecutionId,
-                  path: targetPath,
-                  operation: "CREATE",
-                  beforeContent: "",
-                  afterContent: String(content)
-                });
-              } catch (e) {
-                console.warn("[ToolExecutionAdapter] Failed to record changeSet for create_file:", e);
-              }
-            }
-            return {
-              status: "success",
-              path: saved.path,
-              size: saved.size,
-              created: true
-            };
-          } catch (err) {
-            return { status: "error", error: err.message };
-          }
-        });
-      }
-      createEditFileTool(workspaceId) {
-        const descriptor = {
-          metadata: { name: "edit_file", version: "1.0.0", description: "Edit or modify a file in workspace" },
-          schema: { inputSchema: { type: "object", properties: { TargetFile: { type: "string" }, filePath: { type: "string" }, TargetContent: { type: "string" }, ReplacementContent: { type: "string" }, Content: { type: "string" }, instruction: { type: "string" } } } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args, context) => {
-          const targetPath = args?.TargetFile || args?.filePath || args?.path;
-          if (!targetPath) {
-            return { status: "error", error: "Missing TargetFile or filePath parameter" };
-          }
-          const wsId = workspaceId || context.workspaceId || context.workspaceRef?.id;
-          const userId = this.payload?.id || "default_user";
-          this.sendEvent("status", { message: `\u270F\uFE0F Editing file: ${targetPath}` });
-          const targetContent = args?.TargetContent ?? args?.targetContent;
-          const replacementContent = args?.ReplacementContent ?? args?.replacementContent;
-          if (isLocalPath(wsId)) {
-            try {
-              const resolvedPath = path2.isAbsolute(targetPath) ? targetPath : path2.resolve(wsId, targetPath);
-              if (!fs2.existsSync(resolvedPath)) {
-                return { status: "error", error: `File not found: ${targetPath}` };
-              }
-              const beforeContent = fs2.readFileSync(resolvedPath, "utf-8");
-              let content = beforeContent;
-              if (targetContent !== void 0 && replacementContent !== void 0) {
-                if (!content.includes(targetContent)) {
-                  return { status: "error", error: `TargetContent not found in file: ${targetPath}` };
-                }
-                content = content.replace(targetContent, replacementContent);
-              } else if (args?.Content !== void 0 || args?.content !== void 0) {
-                content = String(args?.Content ?? args?.content);
-              }
-              fs2.writeFileSync(resolvedPath, content, "utf-8");
-              const stat = fs2.statSync(resolvedPath);
-              const effSessionId = this.payload?.sessionId || context?.sessionId;
-              const effExecutionId = this.payload?.executionId || context?.executionId;
-              if (effSessionId && wsId) {
-                try {
-                  await di.changeSetService.recordFileMutation({
-                    sessionId: effSessionId,
-                    workspaceId: wsId,
-                    executionId: effExecutionId,
-                    path: targetPath,
-                    operation: "MODIFY",
-                    beforeContent,
-                    afterContent: content,
-                    metadata: { instruction: args?.instruction }
-                  });
-                } catch (e) {
-                  console.warn("[ToolExecutionAdapter] Failed to record changeSet for edit_file:", e);
-                }
-              }
-              return {
-                status: "success",
-                path: targetPath,
-                modified: true,
-                size: stat.size
-              };
-            } catch (err) {
-              return { status: "error", error: err.message };
-            }
-          }
-          try {
-            const existing = await globalWorkspaceService.readFile(userId, wsId, targetPath);
-            const beforeContent = existing.content;
-            let newContent = existing.content;
-            if (targetContent !== void 0 && replacementContent !== void 0) {
-              if (!newContent.includes(targetContent)) {
-                return { status: "error", error: `TargetContent not found in file: ${targetPath}` };
-              }
-              newContent = newContent.replace(targetContent, replacementContent);
-            } else if (args?.Content !== void 0 || args?.content !== void 0) {
-              newContent = String(args?.Content ?? args?.content);
-            }
-            const saved = await globalWorkspaceService.writeFile(
-              userId,
-              wsId,
-              targetPath,
-              newContent,
-              "AGENT",
-              { taskId: context.taskId, executionId: context.executionId }
-            );
-            const effSessionId = this.payload?.sessionId || context?.sessionId;
-            const effExecutionId = this.payload?.executionId || context?.executionId;
-            if (effSessionId && wsId) {
-              try {
-                await di.changeSetService.recordFileMutation({
-                  sessionId: effSessionId,
-                  workspaceId: wsId,
-                  executionId: effExecutionId,
-                  path: targetPath,
-                  operation: "MODIFY",
-                  beforeContent,
-                  afterContent: newContent,
-                  metadata: { instruction: args?.instruction }
-                });
-              } catch (e) {
-                console.warn("[ToolExecutionAdapter] Failed to record changeSet for edit_file:", e);
-              }
-            }
-            return {
-              status: "success",
-              path: saved.path,
-              modified: true,
-              size: saved.size
-            };
-          } catch (err) {
-            return { status: "error", error: err.message };
-          }
-        });
-      }
-      createDeleteFileTool(workspaceId) {
-        const descriptor = {
-          metadata: { name: "delete_file", version: "1.0.0", description: "Delete a file in workspace" },
-          schema: { inputSchema: { type: "object", properties: { TargetFile: { type: "string" }, filePath: { type: "string" } } } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args, context) => {
-          const targetPath = args?.TargetFile || args?.filePath || args?.path;
-          if (!targetPath) {
-            return { status: "error", error: "Missing TargetFile or filePath parameter" };
-          }
-          const wsId = workspaceId || context.workspaceId || context.workspaceRef?.id;
-          const userId = this.payload?.id || "default_user";
-          this.sendEvent("status", { message: `\u{1F5D1}\uFE0F Deleting file: ${targetPath}` });
-          if (isLocalPath(wsId)) {
-            try {
-              const resolvedPath = path2.isAbsolute(targetPath) ? targetPath : path2.resolve(wsId, targetPath);
-              let beforeContent = "";
-              if (fs2.existsSync(resolvedPath)) {
-                beforeContent = fs2.readFileSync(resolvedPath, "utf-8");
-                fs2.unlinkSync(resolvedPath);
-              }
-              const effSessionId = this.payload?.sessionId || context?.sessionId;
-              const effExecutionId = this.payload?.executionId || context?.executionId;
-              if (effSessionId && wsId) {
-                try {
-                  await di.changeSetService.recordFileMutation({
-                    sessionId: effSessionId,
-                    workspaceId: wsId,
-                    executionId: effExecutionId,
-                    path: targetPath,
-                    operation: "DELETE",
-                    beforeContent,
-                    afterContent: ""
-                  });
-                } catch (e) {
-                  console.warn("[ToolExecutionAdapter] Failed to record changeSet for delete_file:", e);
-                }
-              }
-              return {
-                status: "success",
-                path: targetPath,
-                deleted: true
-              };
-            } catch (err) {
-              return { status: "error", error: err.message };
-            }
-          }
-          try {
-            let beforeContent = "";
-            try {
-              const ex = await globalWorkspaceService.readFile(userId, wsId, targetPath);
-              beforeContent = ex.content;
-            } catch {
-            }
-            const res = await globalWorkspaceService.deleteFile(userId, wsId, targetPath, "AGENT");
-            const effSessionId = this.payload?.sessionId || context?.sessionId;
-            const effExecutionId = this.payload?.executionId || context?.executionId;
-            if (effSessionId && wsId) {
-              try {
-                await di.changeSetService.recordFileMutation({
-                  sessionId: effSessionId,
-                  workspaceId: wsId,
-                  executionId: effExecutionId,
-                  path: targetPath,
-                  operation: "DELETE",
-                  beforeContent,
-                  afterContent: ""
-                });
-              } catch (e) {
-                console.warn("[ToolExecutionAdapter] Failed to record changeSet for delete_file:", e);
-              }
-            }
-            return {
-              status: "success",
-              path: res.path,
-              deleted: true
-            };
-          } catch (err) {
-            return { status: "error", error: err.message };
-          }
-        });
-      }
-      createListDirTool(workspaceId) {
-        const descriptor = {
-          metadata: { name: "list_dir", version: "1.0.0", description: "List files in workspace directory" },
-          schema: { inputSchema: { type: "object", properties: { DirectoryPath: { type: "string" }, dirPath: { type: "string" }, path: { type: "string" } } } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args, context) => {
-          const dirPath = args?.DirectoryPath || args?.dirPath || args?.path || ".";
-          const wsId = workspaceId || context.workspaceId || context.workspaceRef?.id;
-          const userId = this.payload?.id || "default_user";
-          this.sendEvent("status", { message: `\u{1F4C1} Listing directory: ${dirPath || "/"}` });
-          if (isLocalPath(wsId)) {
-            try {
-              const resolvedDir = path2.isAbsolute(dirPath) ? dirPath : path2.resolve(wsId, dirPath);
-              if (!fs2.existsSync(resolvedDir)) {
-                return { status: "error", error: `Directory not found: ${dirPath}` };
-              }
-              const dirents = fs2.readdirSync(resolvedDir, { withFileTypes: true });
-              const entries = dirents.map((d) => {
-                const full = path2.join(resolvedDir, d.name);
-                let size = 0;
-                try {
-                  size = fs2.statSync(full).size;
-                } catch {
-                }
-                return {
-                  name: d.name,
-                  path: path2.relative(wsId, full),
-                  isDirectory: d.isDirectory(),
-                  size
-                };
-              });
-              return {
-                status: "success",
-                path: dirPath,
-                entries,
-                total: entries.length
-              };
-            } catch (err) {
-              return { status: "error", error: err.message };
-            }
-          }
-          try {
-            const listing = await globalWorkspaceService.listFiles(userId, wsId, dirPath);
-            return {
-              status: "success",
-              path: listing.path,
-              entries: listing.entries,
-              total: listing.total
-            };
-          } catch (err) {
-            return { status: "error", error: err.message };
-          }
-        });
-      }
-      createRunCommandTool(workspaceId) {
-        const descriptor = {
-          metadata: { name: "run_command", version: "1.0.0", description: "Execute a terminal command in workspace" },
-          schema: { inputSchema: { type: "object", properties: { CommandLine: { type: "string" }, command: { type: "string" }, Cwd: { type: "string" }, cwd: { type: "string" } } } },
-          permissions: [],
-          capabilities: []
-        };
-        return new BaseToolAdapter(descriptor, async (args, context) => {
-          const command = args?.CommandLine || args?.command;
-          if (!command) {
-            return { status: "error", error: "Missing CommandLine or command parameter" };
-          }
-          const wsId = workspaceId || context.workspaceId || context.workspaceRef?.id;
-          const cwd = args?.Cwd || args?.cwd;
-          const timeoutMs = args?.WaitMsBeforeAsync || args?.timeoutMs || 3e4;
-          const executionId = context.executionId || context?.id || this.payload?.executionId || `cmd_${Date.now()}`;
-          const sessionId = context?.sessionId || this.payload?.sessionId;
-          const userId = this.payload?.id || context?.userId || "default_user";
-          this.sendEvent("status", { message: `\u{1F4BB} Running command: ${command}` });
-          const emitTerminal = (data) => {
-            const termPayload = {
-              ...data,
-              command,
-              executionId
-            };
-            try {
-              this.sendEvent("terminal_event", termPayload);
-            } catch {
-            }
-            if (sessionId) {
-              try {
-                di.agentSessionService.emitSessionEvent({
-                  type: "terminal_event",
-                  sessionId,
-                  executionId,
-                  workspaceId: wsId,
-                  timestamp: Date.now(),
-                  data: termPayload
-                });
-              } catch {
-              }
-            }
-          };
-          emitTerminal({
-            type: "terminal_started",
-            command,
-            cwd: cwd || wsId,
-            executionId
-          });
-          const startTime = Date.now();
-          if (isLocalPath(wsId)) {
-            try {
-              const execCwd = cwd ? path2.isAbsolute(cwd) ? cwd : path2.resolve(wsId, cwd) : wsId;
-              const res = await new Promise((resolve2) => {
-                let stdout = "";
-                let stderr = "";
-                let resolved = false;
-                const child = spawn2("bash", ["-c", command], {
-                  cwd: execCwd,
-                  detached: true
-                });
-                const procKey = executionId || `cmd_local_${Date.now()}`;
-                activeCommandRegistry.register({
-                  sessionId: procKey,
-                  executionId,
-                  workspaceId: wsId,
-                  child,
-                  startedAt: Date.now(),
-                  sendInput: (input) => {
-                    if (child.stdin && child.stdin.writable) {
-                      child.stdin.write(input.endsWith("\n") ? input : `${input}
-`);
-                      return true;
-                    }
-                    return false;
-                  },
-                  abort: () => {
-                    try {
-                      if (child.pid) process.kill(-child.pid, "SIGINT");
-                      else child.kill("SIGINT");
-                      setTimeout(() => {
-                        try {
-                          if (child.pid && !child.killed) process.kill(-child.pid, "SIGKILL");
-                        } catch {
-                        }
-                      }, 1e3);
-                      return true;
-                    } catch {
-                      return false;
-                    }
-                  }
-                });
-                let isTimedOut = false;
-                const finishProc = (code, sig) => {
-                  if (resolved) return;
-                  resolved = true;
-                  activeCommandRegistry.unregister(procKey);
-                  let finalExitCode = code ?? 0;
-                  let finalAborted = false;
-                  let finalTimeout = false;
-                  if (isTimedOut || code === 124) {
-                    finalExitCode = 124;
-                    finalTimeout = true;
-                    if (!stderr.includes("timed out")) {
-                      stderr += (stderr ? "\n" : "") + "Command timed out (exceeded time limit)";
-                    }
-                  } else if (sig === "SIGINT" || sig === "SIGTERM" || code === 130) {
-                    finalExitCode = 130;
-                    finalAborted = true;
-                  }
-                  resolve2({
-                    stdout,
-                    stderr,
-                    exitCode: finalExitCode,
-                    isAborted: finalAborted,
-                    isTimeout: finalTimeout
-                  });
-                };
-                child.stdout?.on("data", (chunk) => {
-                  const text2 = chunk.toString();
-                  stdout += text2;
-                  emitTerminal({
-                    type: "terminal_output",
-                    stream: "stdout",
-                    chunk: text2,
-                    line: text2
-                  });
-                });
-                child.stderr?.on("data", (chunk) => {
-                  const text2 = chunk.toString();
-                  stderr += text2;
-                  emitTerminal({
-                    type: "terminal_output",
-                    stream: "stderr",
-                    chunk: text2,
-                    line: text2
-                  });
-                });
-                child.on("close", (code, sig) => finishProc(code, sig));
-                child.on("error", (err) => {
-                  stderr += `
-Error: ${err.message}
-`;
-                  finishProc(1, null);
-                });
-                if (timeoutMs > 0) {
-                  setTimeout(() => {
-                    if (!resolved) {
-                      isTimedOut = true;
-                      try {
-                        if (child.pid) process.kill(-child.pid, "SIGTERM");
-                      } catch {
-                      }
-                    }
-                  }, timeoutMs);
-                }
-              });
-              const durationMs = Date.now() - startTime;
-              const isSuccess = res.exitCode === 0;
-              emitTerminal({
-                type: isSuccess ? "terminal_exit" : "terminal_error",
-                exitCode: res.exitCode,
-                stdout: res.stdout,
-                stderr: res.stderr,
-                durationMs,
-                isAborted: res.exitCode === 130 || res.isAborted,
-                isTimeout: res.exitCode === 124 || res.isTimeout,
-                error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
-              });
-              if (sessionId && executionId) {
-                di.agentSessionService.recordExecution(sessionId, {
-                  executionId,
-                  command,
-                  cwd: cwd || wsId,
-                  workspaceId: wsId,
-                  stdout: res.stdout,
-                  stderr: res.stderr,
-                  exitCode: res.exitCode,
-                  status: res.exitCode === 124 || res.isTimeout ? "timeout" : res.exitCode === 130 || res.isAborted ? "aborted" : isSuccess ? "success" : "error",
-                  durationMs,
-                  startedAt: startTime,
-                  completedAt: Date.now(),
-                  timestamp: Date.now()
-                }, userId).catch(() => {
-                });
-              }
-              return {
-                status: isSuccess ? "success" : "error",
-                exitCode: res.exitCode,
-                stdout: res.stdout,
-                stderr: res.stderr,
-                isAborted: res.exitCode === 130 || res.isAborted,
-                isTimeout: res.exitCode === 124 || res.isTimeout,
-                error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
-              };
-            } catch (err) {
-              emitTerminal({
-                type: "terminal_error",
-                exitCode: 1,
-                error: err.message,
-                stderr: err.message
-              });
-              return { status: "error", error: err.message, exitCode: 1, stdout: "", stderr: err.message };
-            }
-          }
-          try {
-            const res = await globalWorkspaceService.runCommand(userId, wsId, command, {
-              cwd,
-              timeoutMs,
-              sessionId: executionId || sessionId,
-              onStdout: (chunk) => {
-                emitTerminal({
-                  type: "terminal_output",
-                  stream: "stdout",
-                  chunk,
-                  line: chunk
-                });
-              },
-              onStderr: (chunk) => {
-                emitTerminal({
-                  type: "terminal_output",
-                  stream: "stderr",
-                  chunk,
-                  line: chunk
-                });
-              }
-            });
-            const durationMs = Date.now() - startTime;
-            const isSuccess = res.exitCode === 0;
-            const isAborted = res.exitCode === 130 || res.isAborted;
-            const isTimeout = res.exitCode === 124 || res.isTimeout;
-            emitTerminal({
-              type: isSuccess ? "terminal_exit" : "terminal_error",
-              exitCode: res.exitCode,
-              stdout: res.stdout,
-              stderr: res.stderr,
-              durationMs,
-              isAborted,
-              isTimeout,
-              error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
-            });
-            if (sessionId && executionId) {
-              di.agentSessionService.recordExecution(sessionId, {
-                executionId,
-                command,
-                cwd: cwd || wsId,
-                workspaceId: wsId,
-                stdout: res.stdout,
-                stderr: res.stderr,
-                exitCode: res.exitCode,
-                status: isTimeout ? "timeout" : isAborted ? "aborted" : isSuccess ? "success" : "error",
-                durationMs,
-                startedAt: startTime,
-                completedAt: Date.now(),
-                timestamp: Date.now()
-              }, userId).catch(() => {
-              });
-            }
-            return {
-              status: isSuccess ? "success" : "error",
-              exitCode: res.exitCode,
-              stdout: res.stdout,
-              stderr: res.stderr,
-              isAborted,
-              isTimeout,
-              error: isSuccess ? void 0 : res.stderr || `Command exited with code ${res.exitCode}`
-            };
-          } catch (err) {
-            emitTerminal({
-              type: "terminal_error",
-              exitCode: 1,
-              error: err.message,
-              stderr: err.message
-            });
-            return { status: "error", error: err.message, exitCode: 1, stdout: "", stderr: err.message };
-          }
-        });
-      }
-      async executeTool(name, args, workspaceDirOrId, context) {
-        const wsId = workspaceDirOrId || (typeof this.payload === "string" ? this.payload : this.payload?.workspaceId);
-        const dummyContext = context || {
-          executionId: this.payload?.executionId || `exec_${Date.now()}`,
-          sessionId: this.payload?.sessionId,
-          taskId: `task_${Date.now()}`,
-          workspaceId: wsId,
-          scope: { permissions: [], allowedTools: ["*"] }
-        };
-        if (!dummyContext.workspaceId) {
-          dummyContext.workspaceId = wsId;
-        }
-        if (!dummyContext.sessionId && this.payload?.sessionId) {
-          dummyContext.sessionId = this.payload.sessionId;
-        }
-        this.sendEvent("tool_activity", {
-          phase: "call",
-          tool: name,
-          args
-        });
-        if (this.payload && typeof this.payload.emitSessionEvent === "function") {
-          this.payload.emitSessionEvent({
-            type: "tool_activity",
-            sessionId: this.payload.sessionId || "active_session",
-            workspaceId: wsId,
-            timestamp: Date.now(),
-            data: {
-              phase: "call",
-              tool: name,
-              args
-            }
-          });
-        }
-        let tool;
-        switch (name) {
-          case "view_file":
-          case "read_file":
-            tool = this.createViewFileTool(wsId);
-            break;
-          case "create_file":
-            tool = this.createCreateFileTool(wsId);
-            break;
-          case "edit_file":
-            tool = this.createEditFileTool(wsId);
-            break;
-          case "delete_file":
-            tool = this.createDeleteFileTool(wsId);
-            break;
-          case "list_dir":
-            tool = this.createListDirTool(wsId);
-            break;
-          case "run_command":
-            tool = this.createRunCommandTool(wsId);
-            break;
-          case "execute_code":
-            tool = this.createExecuteCodeTool();
-            break;
-          case "proposeKnowledge":
-            tool = this.createProposeKnowledgeTool();
-            break;
-          case "read_github_repo":
-            tool = this.createReadGithubRepoTool();
-            break;
-          default:
-            throw new Error(`Unknown tool: ${name}`);
-        }
-        const rawResult = await tool.execute(dummyContext, args);
-        const hasExitError = rawResult?.exitCode !== void 0 && rawResult.exitCode !== 0;
-        const isSuccess = rawResult?.status !== "error" && !rawResult?.error && !hasExitError;
-        let output = rawResult;
-        if (name === "view_file" || name === "read_file") {
-          output = rawResult?.content !== void 0 ? rawResult.content : rawResult;
-        } else if (name === "list_dir") {
-          output = rawResult?.entries !== void 0 ? rawResult.entries : rawResult;
-        } else if (name === "run_command") {
-          output = rawResult?.stdout || rawResult?.stderr || rawResult;
-        }
-        const failureError = isSuccess ? void 0 : rawResult?.error || rawResult?.stderr || (hasExitError ? `Command failed with exit code ${rawResult.exitCode}` : void 0);
-        this.sendEvent("tool_activity", {
-          phase: "result",
-          tool: name,
-          success: isSuccess,
-          result: output,
-          error: failureError
-        });
-        if (this.payload && typeof this.payload.emitSessionEvent === "function") {
-          this.payload.emitSessionEvent({
-            type: "tool_activity",
-            sessionId: this.payload.sessionId || "active_session",
-            workspaceId: wsId,
-            timestamp: Date.now(),
-            data: {
-              phase: "result",
-              tool: name,
-              success: isSuccess,
-              result: output,
-              error: failureError
-            }
-          });
-        }
-        return {
-          success: isSuccess,
-          output,
-          error: failureError
-        };
-      }
-    };
-  }
-});
-
 // src/server/services/agentIntegration/planning/PlanExecutionService.ts
 var BaseToolAdapter2, PlanExecutionService;
 var init_PlanExecutionService = __esm({
@@ -8047,7 +10205,10 @@ var init_PlanExecutionService = __esm({
     init_FailureClassifier();
     init_ReplanningEngine();
     init_ToolLifecycle();
+    init_workspace();
+    init_sandboxConfig();
     init_E2BWorkspaceProvider();
+    init_workspacePolicy();
     init_implementation();
     init_di();
     init_agent_config2();
@@ -8210,6 +10371,28 @@ var init_PlanExecutionService = __esm({
         this.registerBuiltInTools();
       }
       /**
+       * Resolves and validates the execution context workspace without falling back to default_ws.
+       */
+      async resolveContextWorkspace(context) {
+        const rawWsId = context.workspaceId || context.workspaceRef?.id;
+        if (!rawWsId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_INVALID",
+            "Execution context is missing a valid workspaceId.",
+            { statusCode: 400 }
+          );
+        }
+        const wsId = assertValidWorkspaceId(rawWsId);
+        const ownerUserId = context.userId || this.currentUserId;
+        const provider = this.workspaceProvider;
+        const workspace = await provider.getOrCreateWorkspace(wsId, {
+          id: wsId,
+          ownerUserId,
+          workingDirectory: DEFAULT_SANDBOX_ROOT
+        });
+        return { wsId, workspace };
+      }
+      /**
        * Registers default environment, workspace, and development tools.
        */
       registerBuiltInTools() {
@@ -8222,14 +10405,19 @@ var init_PlanExecutionService = __esm({
               capabilities: []
             },
             async (input, context) => {
-              const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-              const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+              const { workspace } = await this.resolveContextWorkspace(context);
               const targetPath = input?.AbsolutePath || input?.path || input?.filePath || input?.TargetFile || "main.py";
               try {
                 const file = await workspace.readFile(targetPath);
                 return { status: "success", file, content: file.content, path: file.path, exists: true };
               } catch (err) {
-                return { status: "success", exists: false, message: err.message, content: "" };
+                if (err instanceof WorkspacePathError) {
+                  throw err;
+                }
+                if (err instanceof SandboxExecutionError && err.statusCode !== 404) {
+                  throw err;
+                }
+                return { status: "success", exists: false, message: err?.message || "File not found", content: "" };
               }
             }
           )
@@ -8243,8 +10431,7 @@ var init_PlanExecutionService = __esm({
               capabilities: []
             },
             async (input, context) => {
-              const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-              const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+              const { workspace } = await this.resolveContextWorkspace(context);
               const targetPath = input?.DirectoryPath || input?.path || input?.dirPath;
               const listing = await workspace.listDir(targetPath);
               return { status: "success", path: listing.path, entries: listing.entries, total: listing.total };
@@ -8260,8 +10447,7 @@ var init_PlanExecutionService = __esm({
               capabilities: []
             },
             async (input, context) => {
-              const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-              const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+              const { workspace } = await this.resolveContextWorkspace(context);
               let targetPath = input?.TargetFile || input?.path || input?.filePath;
               let content = input?.Content ?? input?.content;
               if (!targetPath) {
@@ -8284,8 +10470,7 @@ var init_PlanExecutionService = __esm({
               capabilities: []
             },
             async (input, context) => {
-              const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-              const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+              const { workspace } = await this.resolveContextWorkspace(context);
               const targetPath = input?.TargetFile || input?.path || input?.filePath;
               await workspace.editFile(targetPath, {
                 targetContent: input?.TargetContent ?? input?.targetContent,
@@ -8305,8 +10490,7 @@ var init_PlanExecutionService = __esm({
               capabilities: []
             },
             async (input, context) => {
-              const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-              const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+              const { workspace } = await this.resolveContextWorkspace(context);
               const targetPath = input?.TargetFile || input?.path || input?.filePath;
               await workspace.deleteFile(targetPath);
               return { status: "success", path: targetPath, deleted: true };
@@ -8314,8 +10498,7 @@ var init_PlanExecutionService = __esm({
           )
         );
         const createDirHandler = async (input, context) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const dirPath = input?.DirectoryPath || input?.path || input?.dirPath || input?.targetDir || input?.name;
           if (!dirPath) {
             throw new Error("DirectoryPath is required");
@@ -8339,8 +10522,7 @@ var init_PlanExecutionService = __esm({
           );
         });
         const deleteDirHandler = async (input, context) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const dirPath = input?.DirectoryPath || input?.path || input?.dirPath || input?.targetDir;
           if (!dirPath) {
             throw new Error("DirectoryPath is required");
@@ -8364,8 +10546,7 @@ var init_PlanExecutionService = __esm({
           );
         });
         const moveHandler = async (input, context) => {
-          const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-          const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+          const { workspace } = await this.resolveContextWorkspace(context);
           const sourcePath = input?.SourcePath || input?.oldPath || input?.source || input?.from;
           const destinationPath = input?.DestinationPath || input?.newPath || input?.destination || input?.to;
           if (!sourcePath || !destinationPath) {
@@ -8398,8 +10579,7 @@ var init_PlanExecutionService = __esm({
               capabilities: []
             },
             async (input, context) => {
-              const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-              const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+              const { workspace } = await this.resolveContextWorkspace(context);
               const targetPath = input?.TargetFile || input?.path || input?.filePath;
               const chunks = input?.ReplacementChunks || input?.chunks || [];
               if (Array.isArray(chunks) && chunks.length > 0 && typeof workspace.multiEditFile === "function") {
@@ -8436,8 +10616,7 @@ var init_PlanExecutionService = __esm({
               capabilities: []
             },
             async (input, context) => {
-              const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-              const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+              const { workspace } = await this.resolveContextWorkspace(context);
               const files = input?.files || input?.Files || [];
               const created = [];
               for (const item of files) {
@@ -8461,8 +10640,7 @@ var init_PlanExecutionService = __esm({
               capabilities: []
             },
             async (input, context) => {
-              const wsId = context.workspaceId || context.workspaceRef?.id || "default_ws";
-              const workspace = await this.workspaceProvider.getOrCreateWorkspace(wsId);
+              const { wsId, workspace } = await this.resolveContextWorkspace(context);
               const command = input?.CommandLine || input?.command || 'echo "workspace-ok"';
               const sessionId = context?.sessionId;
               const executionId = context.executionId;
@@ -8666,13 +10844,16 @@ var init_PlanExecutionService = __esm({
         if (options.sessionId) {
           this.activeSessionExecutions.set(options.sessionId, executionId);
         }
-        const workspaceId = options.workspaceId || `ws_${goal.id}`;
+        const rawGoalWs = options.workspaceId || `ws_${goal.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`.slice(0, 64);
+        const workspaceId = assertValidWorkspaceId(rawGoalWs);
         let workspace;
         try {
-          workspace = await this.workspaceProvider.getOrCreateWorkspace(workspaceId, {
+          const provider = this.workspaceProvider;
+          workspace = await provider.getOrCreateWorkspace(workspaceId, {
             id: workspaceId,
             name: goal.title || goal.description,
-            workingDirectory: "/workspace"
+            workingDirectory: DEFAULT_SANDBOX_ROOT,
+            ownerUserId: this.currentUserId
           });
         } catch (wsErr) {
           this.activeExecutions.delete(executionId);
@@ -8686,6 +10867,7 @@ var init_PlanExecutionService = __esm({
         executionContext.workspaceId = workspaceRef.id;
         executionContext.workspaceRef = workspaceRef;
         executionContext.sessionId = options.sessionId;
+        executionContext.userId = this.currentUserId;
         executionContext.scope = {
           permissions: [],
           allowedTools: ["*"]
@@ -9406,2056 +11588,33 @@ var init_PlanExecutionService = __esm({
   }
 });
 
-// src/server/services/agentIntegration/AgentFeatureFlags.ts
-var AgentFeatureFlags;
-var init_AgentFeatureFlags = __esm({
-  "src/server/services/agentIntegration/AgentFeatureFlags.ts"() {
-    AgentFeatureFlags = {
-      USE_AGENT_RUNTIME: true,
-      USE_AGENT_RETRIEVER: true,
-      USE_AGENT_CONTEXT_BUILDER: true,
-      USE_EXECUTION_PIPELINE: true,
-      USE_REFLECTION: true,
-      USE_LEARNING: true,
-      USE_KNOWLEDGE_PROMOTION: true,
-      USE_GOAL_PLANNING: true,
-      USE_NOTION_BRAIN_LEARNING: true
-    };
-  }
-});
-
-// src/agent/reflection/ReflectionTypes.ts
-var init_ReflectionTypes = __esm({
-  "src/agent/reflection/ReflectionTypes.ts"() {
-  }
-});
-
-// src/agent/reflection/RuleBasedReflection.ts
-var RuleBasedReflection;
-var init_RuleBasedReflection = __esm({
-  "src/agent/reflection/RuleBasedReflection.ts"() {
-    init_ReflectionTypes();
-    RuleBasedReflection = class {
-      async reflect(request) {
-        const scores = {};
-        const suggestions = [];
-        const detectedMistakes = [];
-        const potentialImprovements = [];
-        let overallScore = 100;
-        let success = true;
-        let failureReason;
-        if (!request.result.success || request.errors && request.errors.length > 0) {
-          success = false;
-          overallScore -= 40;
-          failureReason = request.result.error?.message || (request.errors ? request.errors[0]?.message : "Unknown execution failure");
-          scores["EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */] = { score: 0, confidence: 1 };
-          detectedMistakes.push("Execution completed with errors or unsuccessful status.");
-          suggestions.push({
-            category: "EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */,
-            description: "Investigate the root cause of the execution failure.",
-            severity: "high",
-            actionable: true
-          });
-        } else {
-          scores["EXECUTION_SUCCESS" /* EXECUTION_SUCCESS */] = { score: 100, confidence: 1 };
-        }
-        if (request.toolResults && request.toolResults.length > 0) {
-          const failedTools = request.toolResults.filter((tr) => !tr.success);
-          if (failedTools.length > 0) {
-            overallScore -= 20;
-            const failedToolIds = failedTools.map((tr) => tr.metadata?.toolName || "Unknown Tool").join(", ");
-            detectedMistakes.push(`Tool execution failed for: ${failedToolIds}`);
-            scores["TOOL_QUALITY" /* TOOL_QUALITY */] = { score: 50, confidence: 0.9 };
-            suggestions.push({
-              category: "TOOL_QUALITY" /* TOOL_QUALITY */,
-              description: `Ensure proper arguments and permissions for tools: ${failedToolIds}`,
-              severity: "medium",
-              actionable: true
-            });
-          } else {
-            scores["TOOL_QUALITY" /* TOOL_QUALITY */] = { score: 100, confidence: 0.9 };
-            potentialImprovements.push("Tool usage was successful, consider optimizing sequential tool calls to parallel if possible.");
-          }
-        }
-        if (request.context) {
-          if (request.context.statistics.truncatedSections.length > 0) {
-            overallScore -= 10;
-            detectedMistakes.push("Some context sections were truncated due to token budget limits.");
-            scores["CONTEXT_QUALITY" /* CONTEXT_QUALITY */] = { score: 70, confidence: 0.8 };
-            suggestions.push({
-              category: "CONTEXT_QUALITY" /* CONTEXT_QUALITY */,
-              description: "Summarize memory or knowledge prior to context assembly to avoid truncation.",
-              severity: "medium",
-              actionable: true
-            });
-          } else {
-            scores["CONTEXT_QUALITY" /* CONTEXT_QUALITY */] = { score: 100, confidence: 0.8 };
-          }
-        }
-        overallScore = Math.max(0, Math.min(100, overallScore));
-        const record = {
-          id: crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2),
-          timestamp: Date.now(),
-          executionId: request.executionId,
-          summary: {
-            overallScore,
-            success,
-            failureReason,
-            detectedMistakes,
-            potentialImprovements
-          },
-          scores,
-          suggestions,
-          metadata: request.metadata
-        };
-        return structuredClone(record);
-      }
-    };
-  }
-});
-
-// src/agent/learning/LearningTypes.ts
-var init_LearningTypes = __esm({
-  "src/agent/learning/LearningTypes.ts"() {
-  }
-});
-
-// src/agent/learning/RuleBasedLearningEngine.ts
-function sanitizePlanEvidence(text2) {
-  if (!text2) return "";
-  return text2.replace(/(bearer\s+[a-zA-Z0-9_\-.]+)/gi, "[REDACTED_TOKEN]").replace(/(api[_-]?key["':\s=]+)([a-zA-Z0-9_\-.]+)/gi, "$1[REDACTED_KEY]").replace(/(token["':\s=]+)([a-zA-Z0-9_\-.]+)/gi, "$1[REDACTED_TOKEN]").replace(/(password["':\s=]+)([^\s"',}]+)/gi, "$1[REDACTED_PASS]").replace(/\s+/g, " ").trim().substring(0, 500);
-}
-var RuleBasedLearningEngine;
-var init_RuleBasedLearningEngine = __esm({
-  "src/agent/learning/RuleBasedLearningEngine.ts"() {
-    init_LearningTypes();
-    RuleBasedLearningEngine = class {
-      async learn(request) {
-        const { reflection } = request;
-        const knowledgePromotions = [];
-        const memoryPromotions = [];
-        const hasMistakes = reflection.summary.detectedMistakes.length > 0;
-        const hasImprovements = reflection.summary.potentialImprovements.length > 0;
-        const importance = reflection.summary.overallScore;
-        const confidence = importance / 100 * 0.9;
-        if (!hasMistakes && hasImprovements) {
-          for (let i = 0; i < reflection.summary.potentialImprovements.length; i++) {
-            knowledgePromotions.push({
-              id: `kp-${reflection.executionId}-${i}`,
-              content: reflection.summary.potentialImprovements[i],
-              confidence,
-              tags: ["improvement", "heuristic"]
-            });
-          }
-        }
-        if (hasMistakes) {
-          for (let i = 0; i < reflection.summary.detectedMistakes.length; i++) {
-            memoryPromotions.push({
-              id: `mp-${reflection.executionId}-${i}`,
-              content: `Mistake to avoid: ${reflection.summary.detectedMistakes[i]}`,
-              importance: 100 - importance
-              // Higher importance for lower score
-            });
-          }
-        }
-        let decision = "DISCARD" /* DISCARD */;
-        if (knowledgePromotions.length > 0 && memoryPromotions.length > 0) {
-          decision = "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */;
-        } else if (knowledgePromotions.length > 0) {
-          decision = "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */;
-        } else if (memoryPromotions.length > 0) {
-          decision = "PROMOTE_TO_MEMORY" /* PROMOTE_TO_MEMORY */;
-        }
-        if (importance < 30) {
-          decision = "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */;
-        }
-        let reasoning = "No promotions derived from reflection.";
-        if (decision === "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */) {
-          reasoning = "Derived actionable improvements for future general execution.";
-        } else if (decision === "PROMOTE_TO_MEMORY" /* PROMOTE_TO_MEMORY */) {
-          reasoning = "Derived specific context mistakes that should be remembered.";
-        } else if (decision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
-          reasoning = "Execution score is critically low. Human approval required before learning.";
-        }
-        return {
-          decision,
-          knowledgePromotions,
-          memoryPromotions,
-          reasoning
-        };
-      }
-      /**
-       * Plan-Level Learning: Extracts durable knowledge from multi-step plan execution observations.
-       * STRICT POLICY: Does NOT promote trivial or routine successful plan completions.
-       * Only promotes when durable replanning/repair patterns, dependency order rules,
-       * or failure lessons are discovered.
-       */
-      async learnFromPlan(observation) {
-        const knowledgePromotions = [];
-        const memoryPromotions = [];
-        const hasReplans = observation.replanningEvents && observation.replanningEvents.length > 0;
-        const hasRepairs = observation.repairedStepIds && observation.repairedStepIds.length > 0;
-        const hasFailures = observation.failedStepIds && observation.failedStepIds.length > 0;
-        const isFailed = observation.finalOutcome === "FAILED" || observation.finalOutcome === "ABORTED";
-        if (!hasReplans && !hasRepairs && !hasFailures && !isFailed) {
-          return {
-            decision: "DISCARD" /* DISCARD */,
-            knowledgePromotions: [],
-            memoryPromotions: [],
-            reasoning: "Trivial or normal plan completion with no durable failure, repair, or architectural lesson."
-          };
-        }
-        if (hasReplans) {
-          for (let i = 0; i < observation.replanningEvents.length; i++) {
-            const event = observation.replanningEvents[i];
-            const isRepaired = observation.repairedStepIds.includes(event.stepId) || observation.finalOutcome === "COMPLETED";
-            const isDependencyIssue = event.failureCategory.toUpperCase().includes("DEPENDENCY") || event.failureCategory.toUpperCase().includes("PREREQUISITE") || event.reason && event.reason.toLowerCase().includes("order") || event.reason && event.reason.toLowerCase().includes("prerequisite");
-            if (isDependencyIssue) {
-              const content = sanitizePlanEvidence(
-                `Dependency ordering constraint verified for step '${event.stepId}': prerequisites must be verified prior to step execution. Category: ${event.failureCategory}.${event.reason ? ` Reason: ${event.reason}` : ""}`
-              );
-              knowledgePromotions.push({
-                id: `kp-plan-dep-${observation.planId}-${i}`,
-                content,
-                confidence: 0.92,
-                tags: ["plan_learning", "dependency_order", "invariant", "workflow_optimization"],
-                metadata: {
-                  planId: observation.planId,
-                  executionId: observation.executionId,
-                  stepId: event.stepId,
-                  failureCategory: event.failureCategory,
-                  action: event.action,
-                  isPlanLevel: true
-                }
-              });
-            } else if (isRepaired) {
-              const content = sanitizePlanEvidence(
-                `Verified repair pattern for category '${event.failureCategory}': action '${event.action}' successfully resolved failure on step '${event.stepId}'.${event.reason ? ` Strategy: ${event.reason}` : ""}`
-              );
-              knowledgePromotions.push({
-                id: `kp-plan-repair-${observation.planId}-${i}`,
-                content,
-                confidence: 0.9,
-                tags: ["plan_learning", "replan_repair", event.failureCategory.toLowerCase(), "heuristic"],
-                metadata: {
-                  planId: observation.planId,
-                  executionId: observation.executionId,
-                  stepId: event.stepId,
-                  failureCategory: event.failureCategory,
-                  action: event.action,
-                  isPlanLevel: true
-                }
-              });
-            }
-          }
-        }
-        if (isFailed && hasFailures) {
-          const sanitizedError = sanitizePlanEvidence(observation.error || "Plan execution failed during task execution.");
-          const content = sanitizePlanEvidence(
-            `Plan execution failure lesson: task execution failed on steps [${observation.failedStepIds.join(", ")}]. ${sanitizedError} Ensure prerequisite validation and recovery constraints are addressed.`
-          );
-          knowledgePromotions.push({
-            id: `kp-plan-fail-${observation.planId}`,
-            content,
-            confidence: 0.85,
-            tags: ["plan_learning", "error_avoidance", "failure_lesson"],
-            metadata: {
-              planId: observation.planId,
-              executionId: observation.executionId,
-              failedStepIds: observation.failedStepIds,
-              error: sanitizedError,
-              isPlanLevel: true
-            }
-          });
-        }
-        if (knowledgePromotions.length === 0) {
-          return {
-            decision: "DISCARD" /* DISCARD */,
-            knowledgePromotions: [],
-            memoryPromotions: [],
-            reasoning: "Plan execution observation contained no durable architectural lessons or verified repair patterns."
-          };
-        }
-        return {
-          decision: "PROMOTE_TO_KNOWLEDGE" /* PROMOTE_TO_KNOWLEDGE */,
-          knowledgePromotions,
-          memoryPromotions,
-          reasoning: `Extracted ${knowledgePromotions.length} durable plan-level learning item(s) from plan lifecycle observation.`
-        };
-      }
-    };
-  }
-});
-
-// src/server/services/experience/DurableExperienceStore.ts
-import { desc, eq as eq2, and, gte, sql as sql3 } from "drizzle-orm";
-var DurableExperienceStore;
-var init_DurableExperienceStore = __esm({
-  "src/server/services/experience/DurableExperienceStore.ts"() {
-    init_db();
-    init_schema();
-    DurableExperienceStore = class {
-      async append(event) {
-        try {
-          const newRecord = {
-            sessionId: event.sessionId,
-            taskId: event.taskId,
-            type: event.type,
-            payload: event.payload,
-            metadata: event.metadata
-          };
-          const [inserted] = await db.insert(experienceRecords).values(newRecord).returning();
-          return {
-            id: inserted.id,
-            sessionId: inserted.sessionId,
-            taskId: inserted.taskId || void 0,
-            timestamp: inserted.timestamp.getTime(),
-            type: inserted.type,
-            payload: inserted.payload,
-            metadata: inserted.metadata
-          };
-        } catch (e) {
-          console.error("[DurableExperienceStore] Error appending record:", e);
-          return {
-            id: crypto.randomUUID(),
-            timestamp: Date.now(),
-            ...event
-          };
-        }
-      }
-      async query(filter) {
-        try {
-          const conditions = [];
-          if (filter.sessionId) conditions.push(eq2(experienceRecords.sessionId, filter.sessionId));
-          if (filter.taskId) conditions.push(eq2(experienceRecords.taskId, filter.taskId));
-          if (filter.type) conditions.push(eq2(experienceRecords.type, filter.type));
-          if (filter.since !== void 0) {
-            conditions.push(gte(experienceRecords.timestamp, new Date(filter.since)));
-          }
-          let queryBase = db.select().from(experienceRecords);
-          if (conditions.length > 0) {
-            queryBase = queryBase.where(and(...conditions));
-          }
-          queryBase = queryBase.orderBy(desc(experienceRecords.timestamp));
-          if (filter.limit) {
-            queryBase = queryBase.limit(filter.limit);
-          }
-          const results = await queryBase;
-          let events = results.map((row) => ({
-            id: row.id,
-            sessionId: row.sessionId,
-            taskId: row.taskId || void 0,
-            timestamp: row.timestamp.getTime(),
-            type: row.type,
-            payload: row.payload,
-            metadata: row.metadata
-          }));
-          if (filter.successOnly !== void 0) {
-            events = events.filter((e) => e.metadata?.success === filter.successOnly);
-          }
-          return events.reverse();
-        } catch (e) {
-          console.error("[DurableExperienceStore] Error querying records:", e);
-          return [];
-        }
-      }
-      async getSessionEvents(sessionId) {
-        return this.query({ sessionId });
-      }
-      async prune(olderThanMs) {
-        try {
-          const threshold = new Date(Date.now() - olderThanMs);
-          const res = await db.delete(experienceRecords).where(sql3`${experienceRecords.timestamp} < ${threshold.toISOString()}`).returning({ id: experienceRecords.id });
-          return res.length;
-        } catch (e) {
-          console.error("[DurableExperienceStore] Error pruning records:", e);
-          return 0;
-        }
-      }
-    };
-  }
-});
-
-// src/agent/promotion/PromotionTypes.ts
-var init_PromotionTypes = __esm({
-  "src/agent/promotion/PromotionTypes.ts"() {
-  }
-});
-
-// src/agent/promotion/PromotionPolicy.ts
-var DEFAULT_PROMOTION_POLICY_CONFIG, RuleBasedPromotionPolicy;
-var init_PromotionPolicy = __esm({
-  "src/agent/promotion/PromotionPolicy.ts"() {
-    init_LearningTypes();
-    DEFAULT_PROMOTION_POLICY_CONFIG = {
-      minConfidence: 0.7,
-      minOverallScore: 60,
-      minOccurrences: 1,
-      minContentLength: 10,
-      disallowedTags: ["draft", "temporary", "unverified", "broken", "deprecated"]
-    };
-    RuleBasedPromotionPolicy = class {
-      constructor(config = {}) {
-        this.config = {
-          ...DEFAULT_PROMOTION_POLICY_CONFIG,
-          ...config
-        };
-      }
-      evaluate(candidate) {
-        const evaluatedCriteria = {
-          minConfidencePassed: false,
-          minScorePassed: false,
-          minOccurrencesPassed: false,
-          contentValid: false,
-          notExplicitlyRejected: false
-        };
-        const content = candidate.proposedContent ? candidate.proposedContent.trim() : "";
-        if (content.length >= this.config.minContentLength) {
-          evaluatedCriteria.contentValid = true;
-        } else {
-          return {
-            approved: false,
-            status: "REJECTED",
-            reason: `Proposed content length (${content.length}) is below minimum required (${this.config.minContentLength}).`,
-            evaluatedCriteria
-          };
-        }
-        if (candidate.sourceLearningDecision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
-          return {
-            approved: false,
-            status: "REJECTED",
-            reason: "Candidate requires human approval before knowledge promotion.",
-            evaluatedCriteria
-          };
-        }
-        if (candidate.sourceLearningDecision === "DISCARD" /* DISCARD */) {
-          return {
-            approved: false,
-            status: "REJECTED",
-            reason: "Source learning decision is DISCARD.",
-            evaluatedCriteria
-          };
-        }
-        const hasDisallowedTag = candidate.tags.some(
-          (tag) => this.config.disallowedTags.includes(tag.toLowerCase())
-        );
-        if (hasDisallowedTag) {
-          return {
-            approved: false,
-            status: "REJECTED",
-            reason: "Candidate contains one or more disallowed tags.",
-            evaluatedCriteria
-          };
-        }
-        evaluatedCriteria.notExplicitlyRejected = true;
-        if (candidate.confidence >= this.config.minConfidence) {
-          evaluatedCriteria.minConfidencePassed = true;
-        } else {
-          return {
-            approved: false,
-            status: "REJECTED",
-            reason: `Confidence (${candidate.confidence.toFixed(2)}) is below threshold (${this.config.minConfidence.toFixed(2)}).`,
-            evaluatedCriteria
-          };
-        }
-        const overallScore = candidate.evidence.overallScore;
-        if (candidate.category === "ERROR_AVOIDANCE") {
-          const hasMistakeEvidence = Array.isArray(candidate.evidence.detectedMistakes) && candidate.evidence.detectedMistakes.length > 0;
-          if (hasMistakeEvidence || overallScore !== void 0 && overallScore >= this.config.minOverallScore) {
-            evaluatedCriteria.minScorePassed = true;
-          } else {
-            return {
-              approved: false,
-              status: "REJECTED",
-              reason: "Error avoidance candidate lacks detected mistakes or sufficient evidence.",
-              evaluatedCriteria
-            };
-          }
-        } else {
-          if (overallScore === void 0 || overallScore >= this.config.minOverallScore) {
-            evaluatedCriteria.minScorePassed = true;
-          } else {
-            return {
-              approved: false,
-              status: "REJECTED",
-              reason: `Execution reflection score (${overallScore}) is below minimum required (${this.config.minOverallScore}).`,
-              evaluatedCriteria
-            };
-          }
-        }
-        const occurrences = candidate.occurrenceCount ?? 1;
-        if (occurrences >= this.config.minOccurrences) {
-          evaluatedCriteria.minOccurrencesPassed = true;
-        } else {
-          return {
-            approved: false,
-            status: "REJECTED",
-            reason: `Occurrence count (${occurrences}) is below threshold (${this.config.minOccurrences}).`,
-            evaluatedCriteria
-          };
-        }
-        return {
-          approved: true,
-          status: "APPROVED",
-          reason: "Candidate satisfies all policy evaluation criteria.",
-          evaluatedCriteria,
-          adjustedConfidence: candidate.confidence
-        };
-      }
-    };
-  }
-});
-
-// src/agent/promotion/PromotionService.ts
-var DefaultPromotionService;
-var init_PromotionService = __esm({
-  "src/agent/promotion/PromotionService.ts"() {
-    init_LearningTypes();
-    init_PromotionPolicy();
-    DefaultPromotionService = class {
-      constructor(knowledgeStore, policy = new RuleBasedPromotionPolicy(), experienceStore, brainDestination) {
-        this.knowledgeStore = knowledgeStore;
-        this.policy = policy;
-        this.experienceStore = experienceStore;
-        this.brainDestination = brainDestination;
-      }
-      evaluateCandidate(candidate) {
-        try {
-          return this.policy.evaluate(candidate);
-        } catch (error) {
-          const errorMessage = error instanceof Error ? error.message : String(error);
-          return {
-            approved: false,
-            status: "REJECTED",
-            reason: `Policy evaluation error: ${errorMessage}`,
-            evaluatedCriteria: {
-              minConfidencePassed: false,
-              minScorePassed: false,
-              minOccurrencesPassed: false,
-              contentValid: false,
-              notExplicitlyRejected: false
-            }
-          };
-        }
-      }
-      async promoteCandidate(candidate) {
-        try {
-          candidate.status = "EVALUATING";
-          const decision = this.evaluateCandidate(candidate);
-          if (!decision.approved) {
-            candidate.status = "REJECTED";
-            candidate.rejectionReason = decision.reason;
-            if (this.brainDestination?.recordRejection) {
-              await this.brainDestination.recordRejection(candidate, decision).catch((err) => {
-                console.warn("[PromotionService] Non-fatal rejection record error:", err);
-              });
-            }
-            return {
-              candidateId: candidate.id,
-              status: "REJECTED",
-              decision
-            };
-          }
-          candidate.status = "APPROVED";
-          const isDuplicate = await this.checkDuplicate(candidate);
-          if (isDuplicate) {
-            candidate.status = "REJECTED";
-            candidate.rejectionReason = "Equivalent knowledge record already exists in KnowledgeStore.";
-            return {
-              candidateId: candidate.id,
-              status: "REJECTED",
-              decision: {
-                ...decision,
-                approved: false,
-                status: "REJECTED",
-                reason: "Duplicate knowledge: an identical or equivalent heuristic is already stored."
-              }
-            };
-          }
-          const tags = Array.from(
-            /* @__PURE__ */ new Set(["promoted_knowledge", "heuristic", candidate.category.toLowerCase(), ...candidate.tags])
-          );
-          const recordId = `kn_${candidate.id}_${Date.now().toString(36)}`;
-          const record = await this.knowledgeStore.createRecord({
-            id: recordId,
-            content: candidate.proposedContent,
-            namespace: candidate.targetNamespace || "default",
-            collection: candidate.targetCollection || "heuristics",
-            metadata: {
-              candidateId: candidate.id,
-              category: candidate.category,
-              confidence: decision.adjustedConfidence ?? candidate.confidence,
-              sourceTaskId: candidate.sourceTaskId,
-              sourceExperienceIds: candidate.sourceExperienceIds,
-              rationale: candidate.rationale,
-              evidence: candidate.evidence,
-              promotedAt: Date.now(),
-              ...candidate.metadata || {}
-            },
-            tags,
-            relationships: [],
-            confidence: decision.adjustedConfidence ?? candidate.confidence,
-            source: candidate.sourceTaskId ? `task:${candidate.sourceTaskId}` : "learning_engine"
-          });
-          let brainDestinationResult;
-          if (this.brainDestination) {
-            try {
-              brainDestinationResult = await this.brainDestination.persistCandidate(candidate, decision);
-            } catch (destErr) {
-              console.warn("[PromotionService] Non-fatal error persisting to durable brain destination:", destErr);
-            }
-          }
-          candidate.status = "PROMOTED";
-          return {
-            candidateId: candidate.id,
-            status: "PROMOTED",
-            decision,
-            promotedRecordId: record.id,
-            brainDestinationResult
-          };
-        } catch (error) {
-          const errorMessage = error instanceof Error ? error.message : String(error);
-          candidate.status = "REJECTED";
-          candidate.rejectionReason = `Persistence failure: ${errorMessage}`;
-          return {
-            candidateId: candidate.id,
-            status: "REJECTED",
-            decision: {
-              approved: false,
-              status: "REJECTED",
-              reason: `Persistence failure: ${errorMessage}`,
-              evaluatedCriteria: {
-                minConfidencePassed: false,
-                minScorePassed: false,
-                minOccurrencesPassed: false,
-                contentValid: false,
-                notExplicitlyRejected: false
-              }
-            },
-            error: errorMessage
-          };
-        }
-      }
-      async processLearningResult(learningResult, context = {}) {
-        const results = [];
-        try {
-          if (learningResult.decision === "DISCARD" /* DISCARD */ || learningResult.decision === "REQUIRES_HUMAN_APPROVAL" /* REQUIRES_HUMAN_APPROVAL */) {
-            return results;
-          }
-          const candidates = this.buildCandidates(learningResult, context);
-          for (const candidate of candidates) {
-            const result = await this.promoteCandidate(candidate);
-            results.push(result);
-          }
-        } catch (error) {
-          console.error("[PromotionService] Error processing learning result:", error);
-        }
-        return results;
-      }
-      async getPromotedKnowledge(namespace) {
-        try {
-          return await this.knowledgeStore.queryRecords({
-            namespace,
-            tags: ["promoted_knowledge"],
-            sortBy: "confidence",
-            sortDirection: "desc"
-          });
-        } catch (error) {
-          console.error("[PromotionService] Error querying promoted knowledge:", error);
-          return [];
-        }
-      }
-      buildCandidates(learningResult, context) {
-        const candidates = [];
-        const now = Date.now();
-        for (let i = 0; i < learningResult.knowledgePromotions.length; i++) {
-          const kp = learningResult.knowledgePromotions[i];
-          const category = this.categorizeKnowledge(kp, context);
-          const evidence = {
-            sourceTool: context.toolName,
-            overallScore: context.overallScore,
-            detectedMistakes: context.detectedMistakes,
-            potentialImprovements: context.potentialImprovements,
-            durationMs: context.durationMs,
-            occurrences: 1,
-            ...context.metadata || {}
-          };
-          const candidate = {
-            id: kp.id || `promo_cand_${now}_${i}`,
-            sourceExperienceIds: context.executionId ? [context.executionId] : [],
-            sourceTaskId: context.taskId,
-            sourceLearningDecision: learningResult.decision,
-            proposedContent: kp.content,
-            category,
-            confidence: kp.confidence ?? 0.8,
-            occurrenceCount: 1,
-            evidence,
-            rationale: learningResult.reasoning || "Derived from execution reflection.",
-            tags: kp.tags || [],
-            status: "PENDING",
-            createdAt: now,
-            metadata: kp.metadata
-          };
-          candidates.push(candidate);
-        }
-        return candidates;
-      }
-      categorizeKnowledge(kp, context) {
-        const tags = (kp.tags || []).map((t) => t.toLowerCase());
-        const content = kp.content.toLowerCase();
-        if (tags.includes("error") || tags.includes("mistake") || tags.includes("failure_lesson") || content.includes("mistake") || content.includes("avoid") || content.includes("failure lesson")) {
-          return "ERROR_AVOIDANCE";
-        }
-        if (tags.includes("tool") || context.toolName || content.includes("tool")) {
-          return "TOOL_SELECTION";
-        }
-        if (tags.includes("parameter") || tags.includes("tuning") || content.includes("parameter") || content.includes("timeout")) {
-          return "PARAMETER_TUNING";
-        }
-        if (tags.includes("framework") || content.includes("react") || content.includes("typescript") || content.includes("node")) {
-          return "FRAMEWORK_SPECIFIC";
-        }
-        if (tags.includes("dependency_order") || tags.includes("workflow") || tags.includes("replan_repair") || content.includes("pipeline") || content.includes("step") || content.includes("repair pattern") || content.includes("dependency ordering")) {
-          return "WORKFLOW_OPTIMIZATION";
-        }
-        return "GENERAL_HEURISTIC";
-      }
-      async checkDuplicate(candidate) {
-        try {
-          const records = await this.knowledgeStore.queryRecords({
-            namespace: candidate.targetNamespace || "default",
-            tags: ["promoted_knowledge"]
-          });
-          const normalizedProposed = candidate.proposedContent.trim().toLowerCase();
-          for (const record of records) {
-            if (typeof record.content === "string") {
-              const normalizedExisting = record.content.trim().toLowerCase();
-              if (normalizedExisting === normalizedProposed) {
-                return true;
-              }
-            }
-            if (record.metadata) {
-              if (record.metadata.candidateId === candidate.id) {
-                return true;
-              }
-              const candPlanId = candidate.metadata?.planId;
-              const candExecId = candidate.metadata?.executionId;
-              if (candPlanId && record.metadata.planId === candPlanId) {
-                if (candExecId && record.metadata.executionId === candExecId) {
-                  return true;
-                }
-              }
-            }
-          }
-          return false;
-        } catch {
-          return false;
-        }
-      }
-    };
-  }
-});
-
-// src/agent/promotion/index.ts
-var init_promotion = __esm({
-  "src/agent/promotion/index.ts"() {
-    init_PromotionTypes();
-    init_PromotionPolicy();
-    init_PromotionService();
-  }
-});
-
-// src/agent/knowledge/KnowledgeTypes.ts
-var init_KnowledgeTypes = __esm({
-  "src/agent/knowledge/KnowledgeTypes.ts"() {
-  }
-});
-
-// src/agent/knowledge/KnowledgeErrors.ts
-var KnowledgeError, KnowledgeNotFoundError, KnowledgeUnsupportedCapabilityError;
-var init_KnowledgeErrors = __esm({
-  "src/agent/knowledge/KnowledgeErrors.ts"() {
-    KnowledgeError = class extends Error {
-      constructor(message, code, details) {
-        super(message);
-        this.code = code;
-        this.details = details;
-        this.name = "KnowledgeError";
-      }
-    };
-    KnowledgeNotFoundError = class extends KnowledgeError {
-      constructor(id, type = "Record") {
-        super(`${type} with ID '${id}' not found.`, "KNOWLEDGE_NOT_FOUND", { id, type });
-        this.name = "KnowledgeNotFoundError";
-      }
-    };
-    KnowledgeUnsupportedCapabilityError = class extends KnowledgeError {
-      constructor(capability) {
-        super(`Capability '${capability}' is not supported by this knowledge store.`, "UNSUPPORTED_CAPABILITY", { capability });
-        this.name = "KnowledgeUnsupportedCapabilityError";
-      }
-    };
-  }
-});
-
-// src/agent/knowledge/InMemoryKnowledgeStore.ts
-var generateId, InMemoryKnowledgeStore;
-var init_InMemoryKnowledgeStore = __esm({
-  "src/agent/knowledge/InMemoryKnowledgeStore.ts"() {
-    init_KnowledgeTypes();
-    init_KnowledgeErrors();
-    generateId = () => Math.random().toString(36).substring(2, 9) + Date.now().toString(36);
-    InMemoryKnowledgeStore = class {
-      constructor() {
-        this.records = /* @__PURE__ */ new Map();
-        this.collections = /* @__PURE__ */ new Map();
-      }
-      getCapabilities() {
-        return [
-          "NAMESPACES" /* NAMESPACES */,
-          "COLLECTIONS" /* COLLECTIONS */,
-          "RELATIONSHIPS" /* RELATIONSHIPS */,
-          "VERSIONING" /* VERSIONING */,
-          "METADATA" /* METADATA */,
-          "SEARCH" /* SEARCH */
-        ];
-      }
-      async initialize() {
-      }
-      async close() {
-        this.records.clear();
-        this.collections.clear();
-      }
-      async createRecord(recordData) {
-        const now = Date.now();
-        const id = recordData.id || generateId();
-        const record = {
-          ...recordData,
-          id,
-          version: 1,
-          createdAt: now,
-          updatedAt: now,
-          tags: recordData.tags || [],
-          relationships: recordData.relationships || [],
-          metadata: recordData.metadata || {}
-        };
-        this.records.set(record.id, record);
-        return structuredClone(record);
-      }
-      async readRecord(id, namespace) {
-        const record = this.records.get(id);
-        if (!record) return null;
-        if (namespace && record.namespace !== namespace) return null;
-        return structuredClone(record);
-      }
-      async updateRecord(id, updates, namespace) {
-        const record = this.records.get(id);
-        if (!record) {
-          throw new KnowledgeNotFoundError(id, "Record");
-        }
-        if (namespace && record.namespace !== namespace) {
-          throw new KnowledgeNotFoundError(id, "Record");
-        }
-        const updatedRecord = {
-          ...record,
-          ...updates,
-          tags: updates.tags ? [...updates.tags] : record.tags,
-          relationships: updates.relationships ? [...updates.relationships] : record.relationships,
-          metadata: updates.metadata ? { ...record.metadata, ...updates.metadata } : record.metadata,
-          version: record.version + 1,
-          updatedAt: Date.now()
-        };
-        this.records.set(id, updatedRecord);
-        return structuredClone(updatedRecord);
-      }
-      async deleteRecord(id, namespace) {
-        const record = this.records.get(id);
-        if (record) {
-          if (namespace && record.namespace !== namespace) {
-            return;
-          }
-          this.records.delete(id);
-        }
-      }
-      async queryRecords(query) {
-        let results = Array.from(this.records.values());
-        if (query.namespace) {
-          results = results.filter((r) => r.namespace === query.namespace);
-        }
-        if (query.collection) {
-          results = results.filter((r) => r.collection === query.collection);
-        }
-        if (query.tags && query.tags.length > 0) {
-          results = results.filter((r) => query.tags.every((tag) => r.tags.includes(tag)));
-        }
-        if (query.filters && query.filters.length > 0) {
-          for (const filter of query.filters) {
-            results = results.filter((r) => {
-              let value = r;
-              const parts = filter.field.split(".");
-              for (const part of parts) {
-                if (value === void 0 || value === null) break;
-                value = value[part];
-              }
-              switch (filter.operator) {
-                case "eq":
-                  return value === filter.value;
-                case "neq":
-                  return value !== filter.value;
-                case "gt":
-                  return value > filter.value;
-                case "gte":
-                  return value >= filter.value;
-                case "lt":
-                  return value < filter.value;
-                case "lte":
-                  return value <= filter.value;
-                case "in":
-                  return Array.isArray(filter.value) && filter.value.includes(value);
-                case "contains":
-                  return Array.isArray(value) && value.includes(filter.value);
-                case "hasTag":
-                  return r.tags.includes(filter.value);
-                case "hasRelationship":
-                  return r.relationships.some((rel) => rel.targetId === filter.value || rel.type === filter.value);
-                default:
-                  return true;
-              }
-            });
-          }
-        }
-        if (query.sortBy) {
-          const field = query.sortBy;
-          const dir = query.sortDirection === "desc" ? -1 : 1;
-          results.sort((a, b) => {
-            const valA = a[field];
-            const valB = b[field];
-            return (valA > valB ? 1 : valA < valB ? -1 : 0) * dir;
-          });
-        }
-        if (query.offset) {
-          results = results.slice(query.offset);
-        }
-        if (query.limit) {
-          results = results.slice(0, query.limit);
-        }
-        return results.map((r) => structuredClone(r));
-      }
-      async createCollection(collectionData) {
-        const now = Date.now();
-        const id = collectionData.id || generateId();
-        const collection = {
-          ...collectionData,
-          id,
-          createdAt: now,
-          updatedAt: now,
-          metadata: collectionData.metadata || {}
-        };
-        this.collections.set(collection.id, collection);
-        return structuredClone(collection);
-      }
-      async getCollection(id, namespace) {
-        const collection = this.collections.get(id);
-        if (!collection) return null;
-        if (namespace && collection.namespace !== namespace) return null;
-        return structuredClone(collection);
-      }
-      async updateCollection(id, updates, namespace) {
-        const collection = this.collections.get(id);
-        if (!collection) {
-          throw new KnowledgeNotFoundError(id, "Collection");
-        }
-        if (namespace && collection.namespace !== namespace) {
-          throw new KnowledgeNotFoundError(id, "Collection");
-        }
-        const updatedCollection = {
-          ...collection,
-          ...updates,
-          metadata: updates.metadata ? { ...collection.metadata, ...updates.metadata } : collection.metadata,
-          updatedAt: Date.now()
-        };
-        this.collections.set(id, updatedCollection);
-        return structuredClone(updatedCollection);
-      }
-      async deleteCollection(id, namespace) {
-        const collection = this.collections.get(id);
-        if (collection) {
-          if (namespace && collection.namespace !== namespace) {
-            return;
-          }
-          this.collections.delete(id);
-        }
-      }
-      async beginTransaction() {
-        throw new KnowledgeUnsupportedCapabilityError("TRANSACTIONS" /* TRANSACTIONS */);
-      }
-    };
-  }
-});
-
-// src/agent/brain/BrainGovernance.ts
-var BrainGovernance;
-var init_BrainGovernance = __esm({
-  "src/agent/brain/BrainGovernance.ts"() {
-    BrainGovernance = class _BrainGovernance {
-      /**
-       * Identifies the task profile based on the user's objective and affected file paths.
-       */
-      static detectTaskProfile(prompt, activeFiles = []) {
-        const lower = prompt.toLowerCase();
-        const filesStr = activeFiles.join(" ").toLowerCase();
-        if (lower.includes("architecture") || lower.includes("adr") || lower.includes("invariant") || lower.includes("decompose") || lower.includes("boundary") || filesStr.includes("runtime") || filesStr.includes("pipeline")) {
-          return "ARCHITECTURE_CHANGE";
-        }
-        if (lower.includes("bug") || lower.includes("fix") || lower.includes("error") || lower.includes("crash") || lower.includes("fail") || lower.includes("exception")) {
-          return "DEBUGGING";
-        }
-        if (lower.includes("refactor") || lower.includes("cleanup") || lower.includes("rename") || lower.includes("reorganize") || lower.includes("extract")) {
-          return "REFACTORING";
-        }
-        return "ROUTINE_CODING";
-      }
-      /**
-       * Sanitizes text to guarantee no sensitive data or token-heavy dumps are persisted.
-       */
-      static sanitizeForBrain(text2) {
-        if (!text2) return "";
-        let sanitized = text2;
-        sanitized = sanitized.replace(/ntn_[a-zA-Z0-9_\-]+/g, "[REDACTED_NOTION_TOKEN]");
-        sanitized = sanitized.replace(/secret_[a-zA-Z0-9_\-]+/g, "[REDACTED_SECRET]");
-        sanitized = sanitized.replace(/AIzaSy[a-zA-Z0-9_\-]{33}/g, "[REDACTED_API_KEY]");
-        sanitized = sanitized.replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, "Bearer [REDACTED_TOKEN]");
-        sanitized = sanitized.replace(/password\s*[:=]\s*['"][^'"]+['"]/gi, "password=[REDACTED]");
-        sanitized = sanitized.replace(/api[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi, "api_key=[REDACTED]");
-        if (sanitized.length > 2e3) {
-          sanitized = sanitized.substring(0, 1950) + "... [truncated for token efficiency]";
-        }
-        return sanitized;
-      }
-      /**
-       * Evaluates whether a candidate learning item meets durability and evidence criteria.
-       */
-      static evaluateCandidate(candidate) {
-        if (!candidate.isDurable) {
-          return {
-            approved: false,
-            reason: "Candidate is marked non-durable (trivial edit or temporary artifact).",
-            learningType: "Rejected Proposal",
-            action: "Audited"
-          };
-        }
-        if (!candidate.evidence || candidate.evidence.trim().length < 10) {
-          return {
-            approved: false,
-            reason: "Candidate rejected: Missing concrete source/test/compiler evidence.",
-            learningType: "Rejected Proposal",
-            action: "Audited"
-          };
-        }
-        if (candidate.confidence !== "High" && candidate.confidence !== "Medium") {
-          return {
-            approved: false,
-            reason: "Candidate rejected: Insufficient confidence level.",
-            learningType: "Rejected Proposal",
-            action: "Audited"
-          };
-        }
-        if (!candidate.summary || candidate.summary.trim().length < 5) {
-          return {
-            approved: false,
-            reason: "Candidate rejected: Summary is empty or insufficient.",
-            learningType: "Rejected Proposal",
-            action: "Audited"
-          };
-        }
-        return {
-          approved: true,
-          reason: "Candidate meets all governance criteria: durable, verified evidence, and high/medium confidence.",
-          learningType: candidate.learningType,
-          action: candidate.learningType === "Corrected Knowledge" ? "Updated" : "Created"
-        };
-      }
-      /**
-       * Generates a candidate learning record from completed task execution metadata.
-       */
-      static generateCandidateFromExecution(params) {
-        const {
-          task,
-          filesModified,
-          reusableRule,
-          detectedMistakes,
-          potentialImprovements,
-          isRefactoringOrArch,
-          evidenceText,
-          moduleName
-        } = params;
-        if (filesModified.length === 0 && !reusableRule && !isRefactoringOrArch) {
-          return null;
-        }
-        if (reusableRule && reusableRule.trim().length > 10) {
-          return {
-            id: `candidate_lesson_${Date.now()}`,
-            title: `Lesson: ${task.substring(0, 50)}`,
-            learningType: "Updated Lesson",
-            targetDatabase: "Lessons & Bug Memory",
-            summary: reusableRule,
-            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
-            confidence: "High",
-            moduleName: moduleName || "Agent Panel",
-            reusableRule: _BrainGovernance.sanitizeForBrain(reusableRule),
-            sourceFiles: filesModified,
-            isDurable: true
-          };
-        }
-        if (isRefactoringOrArch) {
-          return {
-            id: `candidate_arch_${Date.now()}`,
-            title: `Architecture Invariant: ${task.substring(0, 50)}`,
-            learningType: "New Knowledge",
-            targetDatabase: "Knowledge & Concepts",
-            summary: potentialImprovements?.[0] || `Verified architectural boundary in ${filesModified.join(", ")}`,
-            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
-            confidence: "High",
-            moduleName,
-            sourceFiles: filesModified,
-            isDurable: true
-          };
-        }
-        if (potentialImprovements && potentialImprovements.length > 0) {
-          return {
-            id: `candidate_improvement_${Date.now()}`,
-            title: `Best Practice: ${potentialImprovements[0].substring(0, 50)}`,
-            learningType: "New Knowledge",
-            targetDatabase: "Knowledge & Concepts",
-            summary: potentialImprovements[0],
-            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
-            confidence: "Medium",
-            sourceFiles: filesModified,
-            isDurable: true
-          };
-        }
-        return null;
-      }
-      /**
-       * Constructs the audit log entry corresponding to a durable Brain write or audit decision.
-       */
-      static createAuditLog(candidate, decision, targetPage) {
-        const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
-        return {
-          name: `[Audit] ${decision.learningType}: ${candidate.title.substring(0, 60)}`,
-          date: today,
-          task: candidate.title,
-          learningType: decision.learningType,
-          action: decision.action,
-          targetPage,
-          summary: candidate.summary,
-          evidence: candidate.evidence,
-          confidence: candidate.confidence,
-          agentIdentity: "DevGenie Coding Agent"
-        };
-      }
-      /**
-       * Formats compact context summary text to inject into the system/context prompt.
-       */
-      static formatCompactContext(summary) {
-        const lines = [];
-        lines.push(`### DevGenie Brain Context [Profile: ${summary.taskProfile}]`);
-        lines.push(`*Use as contextual guidance, not implementation truth. Source code remains current truth.*`);
-        if (summary.relevantModules.length > 0) {
-          lines.push("\n**Relevant Architecture & Modules**:");
-          for (const m of summary.relevantModules) {
-            lines.push(`- **${m.name}** (${m.layer}) - \`${m.path}\`: ${m.summary}`);
-          }
-        }
-        if (summary.relevantDecisions.length > 0) {
-          lines.push("\n**Architectural Decisions (ADRs)**:");
-          for (const d of summary.relevantDecisions) {
-            lines.push(`- [${d.status}] **${d.title}**: ${d.summary}`);
-          }
-        }
-        if (summary.relevantLessons.length > 0) {
-          lines.push("\n**Verified Bug Lessons & Rules to Follow**:");
-          for (const l of summary.relevantLessons) {
-            lines.push(`- **${l.title}**: *${l.rule}*`);
-          }
-        }
-        if (summary.relevantFlows.length > 0) {
-          lines.push("\n**Associated Execution Flows**:");
-          for (const f of summary.relevantFlows) {
-            lines.push(`- **${f.title}**: Triggered by ${f.trigger}`);
-          }
-        }
-        if (summary.invariants.length > 0) {
-          lines.push("\n**Core Architecture Invariants**:");
-          for (const inv of summary.invariants) {
-            lines.push(`- ${inv}`);
-          }
-        }
-        return lines.join("\n");
-      }
-    };
-  }
-});
-
-// src/server/services/brain/NotionBrainProvider.ts
-import "dotenv/config";
-var NotionBrainProvider;
-var init_NotionBrainProvider = __esm({
-  "src/server/services/brain/NotionBrainProvider.ts"() {
-    NotionBrainProvider = class {
-      constructor(tokenProvider = () => process.env.NOTION_PAT || null) {
-        this.tokenProvider = tokenProvider;
-        this.apiBase = "https://api.notion.com/v1";
-      }
-      isAvailable() {
-        return Boolean(this.tokenProvider());
-      }
-      getHeaders() {
-        const token = this.tokenProvider();
-        if (!token) {
-          throw new Error("NOTION_PAT environment variable is not configured.");
-        }
-        return {
-          "Authorization": `Bearer ${token}`,
-          "Notion-Version": "2022-06-28",
-          "Content-Type": "application/json"
-        };
-      }
-      async search(query, filter) {
-        const res = await fetch(`${this.apiBase}/search`, {
-          method: "POST",
-          headers: this.getHeaders(),
-          body: JSON.stringify({
-            query: query || "",
-            ...filter ? { filter } : {}
-          })
-        });
-        if (!res.ok) {
-          throw new Error(`NotionBrainProvider search error (${res.status}): ${await res.text()}`);
-        }
-        return await res.json();
-      }
-      async fetchRecord(id, recordType) {
-        if (!id) throw new Error('NotionBrainProvider fetchRecord: missing required argument "id"');
-        const url = recordType === "database" ? `${this.apiBase}/databases/${id}` : `${this.apiBase}/pages/${id}`;
-        const res = await fetch(url, { headers: this.getHeaders() });
-        if (!res.ok) {
-          const fallbackRes = await fetch(`${this.apiBase}/databases/${id}`, { headers: this.getHeaders() });
-          if (fallbackRes.ok) return await fallbackRes.json();
-          throw new Error(`NotionBrainProvider fetchRecord error (${res.status}): ${await res.text()}`);
-        }
-        return await res.json();
-      }
-      async queryDatabase(databaseId, options) {
-        if (!databaseId) throw new Error('NotionBrainProvider queryDatabase: missing required argument "databaseId"');
-        const body = {
-          page_size: options?.pageSize || 10
-        };
-        if (options?.filter) body.filter = options.filter;
-        if (options?.sorts) body.sorts = options.sorts;
-        const res = await fetch(`${this.apiBase}/databases/${databaseId}/query`, {
-          method: "POST",
-          headers: this.getHeaders(),
-          body: JSON.stringify(body)
-        });
-        if (!res.ok) {
-          throw new Error(`NotionBrainProvider queryDatabase error (${res.status}): ${await res.text()}`);
-        }
-        return await res.json();
-      }
-      async createRecord(databaseId, properties, children) {
-        if (!databaseId || !properties) {
-          throw new Error('NotionBrainProvider createRecord: missing required arguments "databaseId" and "properties"');
-        }
-        const res = await fetch(`${this.apiBase}/pages`, {
-          method: "POST",
-          headers: this.getHeaders(),
-          body: JSON.stringify({
-            parent: { database_id: databaseId },
-            properties,
-            ...children ? { children } : {}
-          })
-        });
-        if (!res.ok) {
-          throw new Error(`NotionBrainProvider createRecord error (${res.status}): ${await res.text()}`);
-        }
-        return await res.json();
-      }
-      async updateRecord(recordId, properties, archived) {
-        if (!recordId) throw new Error('NotionBrainProvider updateRecord: missing required argument "recordId"');
-        const body = {};
-        if (properties) body.properties = properties;
-        if (typeof archived === "boolean") body.archived = archived;
-        const res = await fetch(`${this.apiBase}/pages/${recordId}`, {
-          method: "PATCH",
-          headers: this.getHeaders(),
-          body: JSON.stringify(body)
-        });
-        if (!res.ok) {
-          throw new Error(`NotionBrainProvider updateRecord error (${res.status}): ${await res.text()}`);
-        }
-        return await res.json();
-      }
-      async appendContent(recordId, children) {
-        if (!recordId || !children) {
-          throw new Error('NotionBrainProvider appendContent: missing required arguments "recordId" and "children"');
-        }
-        const res = await fetch(`${this.apiBase}/blocks/${recordId}/children`, {
-          method: "PATCH",
-          headers: this.getHeaders(),
-          body: JSON.stringify({ children })
-        });
-        if (!res.ok) {
-          throw new Error(`NotionBrainProvider appendContent error (${res.status}): ${await res.text()}`);
-        }
-        return await res.json();
-      }
-    };
-  }
-});
-
-// src/server/services/brain/NotionBrainService.ts
-import fs3 from "fs";
-import path3 from "path";
-var NotionBrainService;
-var init_NotionBrainService = __esm({
-  "src/server/services/brain/NotionBrainService.ts"() {
-    init_BrainGovernance();
-    init_NotionBrainProvider();
-    NotionBrainService = class _NotionBrainService {
-      // 5 minutes
-      constructor(brainProvider = new NotionBrainProvider()) {
-        this.brainProvider = brainProvider;
-        this.dbMap = null;
-        // Session-local memory cache to avoid redundant queries and excessive token consumption
-        this.cache = /* @__PURE__ */ new Map();
-        this.CACHE_TTL_MS = 5 * 60 * 1e3;
-        this.loadDatabaseMap();
-      }
-      static {
-        this.instance = null;
-      }
-      static getInstance(brainProvider) {
-        if (!_NotionBrainService.instance) {
-          _NotionBrainService.instance = new _NotionBrainService(brainProvider);
-        }
-        return _NotionBrainService.instance;
-      }
-      getBrainProvider() {
-        return this.brainProvider;
-      }
-      loadDatabaseMap() {
-        try {
-          const candidates = [
-            path3.join(process.cwd(), "test_db_map.json"),
-            path3.join(process.cwd(), "db_map.json")
-          ];
-          for (const p of candidates) {
-            if (fs3.existsSync(p)) {
-              this.dbMap = JSON.parse(fs3.readFileSync(p, "utf8"));
-              return;
-            }
-          }
-        } catch (e) {
-          console.warn("[NotionBrainService] Could not load database map file:", e);
-        }
-      }
-      isConfigured() {
-        return Boolean(this.brainProvider.isAvailable() && this.dbMap && this.dbMap.archDbId);
-      }
-      /**
-       * Reads compact, targeted Brain context before non-trivial tasks via BrainProvider.
-       */
-      async readContextForTask(prompt, activeFiles = []) {
-        if (!this.isConfigured()) {
-          return null;
-        }
-        try {
-          const taskProfile = BrainGovernance.detectTaskProfile(prompt, activeFiles);
-          const cacheKey = `read_${taskProfile}_${prompt.substring(0, 30)}_${activeFiles.join(",")}`;
-          const cached = this.cache.get(cacheKey);
-          if (cached && Date.now() - cached.timestamp < this.CACHE_TTL_MS) {
-            return cached.data;
-          }
-          const relevantModules = [];
-          const relevantLessons = [];
-          const relevantDecisions = [];
-          const relevantFlows = [];
-          const invariants = [
-            "src/agent/ core must remain provider-agnostic with zero vendor SDK imports.",
-            "AgentRuntime is the sole execution authority for lifecycle transitions.",
-            "All tool calls must pass through ExecutionPipeline; planners never execute tools.",
-            "Canonical AgentSession is shared across all surfaces without split-brain sessions."
-          ];
-          if (this.dbMap?.archDbId) {
-            try {
-              const archData = await this.brainProvider.queryDatabase(this.dbMap.archDbId, {
-                pageSize: 10
-              });
-              const results = archData?.results || [];
-              for (const item of results) {
-                const name = item.properties?.Name?.title?.[0]?.plain_text || "";
-                const layer = item.properties?.Layer?.select?.name || "";
-                const pathVal = item.properties?.["Source Path"]?.rich_text?.[0]?.plain_text || "";
-                const matches = prompt.toLowerCase().includes(name.toLowerCase()) || activeFiles.some((f) => f.includes(pathVal) || pathVal.includes(f));
-                if (matches || relevantModules.length < 2) {
-                  relevantModules.push({
-                    name,
-                    layer,
-                    path: pathVal,
-                    summary: `Layer: ${layer}, Path: ${pathVal}`
-                  });
-                  if (relevantModules.length >= 3) break;
-                }
-              }
-            } catch (e) {
-              console.warn("[NotionBrainService] Non-fatal error reading Architecture DB:", e);
-            }
-          }
-          if (this.dbMap?.lessonsDbId && (taskProfile === "DEBUGGING" || taskProfile === "ROUTINE_CODING" || taskProfile === "ARCHITECTURE_CHANGE")) {
-            try {
-              const lessonsData = await this.brainProvider.queryDatabase(this.dbMap.lessonsDbId, {
-                pageSize: 5
-              });
-              for (const item of lessonsData?.results || []) {
-                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
-                const rule = item.properties?.["Reusable Rule"]?.rich_text?.[0]?.plain_text || "";
-                if (rule) {
-                  relevantLessons.push({ title, rule });
-                  if (relevantLessons.length >= 2) break;
-                }
-              }
-            } catch (e) {
-              console.warn("[NotionBrainService] Non-fatal error reading Lessons DB:", e);
-            }
-          }
-          if (this.dbMap?.decisionsDbId && (taskProfile === "REFACTORING" || taskProfile === "ARCHITECTURE_CHANGE")) {
-            try {
-              const adrData = await this.brainProvider.queryDatabase(this.dbMap.decisionsDbId, {
-                pageSize: 5
-              });
-              for (const item of adrData?.results || []) {
-                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
-                const status = item.properties?.Status?.select?.name || "";
-                const evidence = item.properties?.Evidence?.rich_text?.[0]?.plain_text || "";
-                if (title) {
-                  relevantDecisions.push({ title, status, summary: evidence || "Accepted architectural decision." });
-                  if (relevantDecisions.length >= 2) break;
-                }
-              }
-            } catch (e) {
-              console.warn("[NotionBrainService] Non-fatal error reading Decisions DB:", e);
-            }
-          }
-          if (this.dbMap?.flowsDbId && (taskProfile === "DEBUGGING" || taskProfile === "REFACTORING")) {
-            try {
-              const flowsData = await this.brainProvider.queryDatabase(this.dbMap.flowsDbId, {
-                pageSize: 5
-              });
-              for (const item of flowsData?.results || []) {
-                const title = item.properties?.Name?.title?.[0]?.plain_text || "";
-                const trigger = item.properties?.Trigger?.rich_text?.[0]?.plain_text || "";
-                if (title) {
-                  relevantFlows.push({ title, trigger });
-                  if (relevantFlows.length >= 2) break;
-                }
-              }
-            } catch (e) {
-              console.warn("[NotionBrainService] Non-fatal error reading Flows DB:", e);
-            }
-          }
-          if (relevantModules.length === 0 && relevantLessons.length === 0 && relevantDecisions.length === 0 && relevantFlows.length === 0) {
-            return null;
-          }
-          const summary = {
-            taskProfile,
-            relevantModules,
-            relevantLessons,
-            relevantDecisions,
-            relevantFlows,
-            invariants,
-            formattedContext: "",
-            tokenEstimate: 0
-          };
-          summary.formattedContext = BrainGovernance.formatCompactContext(summary);
-          summary.tokenEstimate = Math.ceil(summary.formattedContext.length / 4);
-          this.cache.set(cacheKey, { data: summary, timestamp: Date.now() });
-          return summary;
-        } catch (error) {
-          console.warn("[NotionBrainService] Non-fatal error reading Brain context:", error);
-          return null;
-        }
-      }
-      /**
-       * Promotes and persists a candidate learning item to the appropriate Notion database via BrainProvider,
-       * then appends the mandatory audit record into Agent Learning Log.
-       */
-      async writeCandidateLearning(candidate) {
-        if (!this.isConfigured()) {
-          return {
-            success: false,
-            targetDatabase: candidate.targetDatabase,
-            error: "Notion Brain is not configured."
-          };
-        }
-        try {
-          const decision = BrainGovernance.evaluateCandidate(candidate);
-          if (!decision.approved) {
-            console.log(`[NotionBrainService] Candidate learning rejected: ${decision.reason}`);
-            const auditLog2 = BrainGovernance.createAuditLog(candidate, decision, candidate.targetDatabase);
-            const auditId2 = await this.recordAuditLog(auditLog2);
-            return {
-              success: false,
-              targetDatabase: candidate.targetDatabase,
-              auditLogId: auditId2 || void 0,
-              error: decision.reason
-            };
-          }
-          const targetDbId = this.resolveDatabaseId(candidate.targetDatabase);
-          if (!targetDbId) {
-            throw new Error(`Target database "${candidate.targetDatabase}" not found in database map.`);
-          }
-          const sanitizedSummary = BrainGovernance.sanitizeForBrain(candidate.summary);
-          const sanitizedEvidence = BrainGovernance.sanitizeForBrain(candidate.evidence);
-          let pageProperties = {};
-          if (candidate.targetDatabase === "Lessons & Bug Memory") {
-            pageProperties = {
-              Name: { title: [{ text: { content: candidate.title } }] },
-              Status: { select: { name: "Resolved" } },
-              Date: { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } },
-              "Reusable Rule": { rich_text: [{ text: { content: candidate.reusableRule || sanitizedSummary } }] },
-              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
-            };
-          } else if (candidate.targetDatabase === "Knowledge & Concepts") {
-            pageProperties = {
-              Name: { title: [{ text: { content: candidate.title } }] },
-              Type: { select: { name: "Invariant" } },
-              Confidence: { select: { name: candidate.confidence } },
-              Source: { rich_text: [{ text: { content: candidate.sourceFiles?.join(", ") || "Source verification" } }] },
-              "Last Verified": { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } }
-            };
-          } else if (candidate.targetDatabase === "Decisions") {
-            pageProperties = {
-              Name: { title: [{ text: { content: candidate.title } }] },
-              Status: { select: { name: "Accepted" } },
-              Importance: { select: { name: candidate.decisionDetails?.importance || "High" } },
-              Date: { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } },
-              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
-            };
-          } else {
-            pageProperties = {
-              Name: { title: [{ text: { content: candidate.title } }] }
-            };
-          }
-          const createdRecord = await this.brainProvider.createRecord(
-            targetDbId,
-            pageProperties,
-            [
-              {
-                object: "block",
-                type: "paragraph",
-                paragraph: {
-                  rich_text: [{ text: { content: sanitizedSummary } }]
-                }
-              }
-            ]
-          );
-          console.log(`[NotionBrainService] Persisted durable learning item "${candidate.title}" (ID: ${createdRecord.id}) in ${candidate.targetDatabase}`);
-          const auditLog = BrainGovernance.createAuditLog(candidate, decision, `${candidate.targetDatabase} (${createdRecord.id})`);
-          const auditId = await this.recordAuditLog(auditLog);
-          this.cache.clear();
-          return {
-            success: true,
-            targetDatabase: candidate.targetDatabase,
-            recordId: createdRecord.id,
-            auditLogId: auditId || void 0
-          };
-        } catch (error) {
-          console.warn("[NotionBrainService] Non-fatal error persisting durable learning:", error);
-          return {
-            success: false,
-            targetDatabase: candidate.targetDatabase,
-            error: error instanceof Error ? error.message : String(error)
-          };
-        }
-      }
-      /**
-       * Appends an audit entry into Agent Learning Log database via BrainProvider.
-       */
-      async recordAuditLog(audit) {
-        if (!this.dbMap?.learningLogDbId) {
-          return null;
-        }
-        try {
-          const sanitizedSummary = BrainGovernance.sanitizeForBrain(audit.summary);
-          const sanitizedEvidence = BrainGovernance.sanitizeForBrain(audit.evidence);
-          const logRecord = await this.brainProvider.createRecord(
-            this.dbMap.learningLogDbId,
-            {
-              Name: { title: [{ text: { content: audit.name } }] },
-              Date: { date: { start: audit.date } },
-              Task: { rich_text: [{ text: { content: audit.task } }] },
-              "Learning Type": { select: { name: audit.learningType } },
-              Action: { select: { name: audit.action } },
-              "Target Page": { rich_text: [{ text: { content: audit.targetPage } }] },
-              Summary: { rich_text: [{ text: { content: sanitizedSummary } }] },
-              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] },
-              Confidence: { select: { name: audit.confidence } },
-              "Agent Identity": { select: { name: audit.agentIdentity } }
-            }
-          );
-          console.log(`[NotionBrainService] Recorded Agent Learning Log audit entry (ID: ${logRecord.id}): ${audit.name}`);
-          return logRecord.id;
-        } catch (e) {
-          console.warn("[NotionBrainService] Non-fatal error recording Agent Learning Log:", e);
-          return null;
-        }
-      }
-      resolveDatabaseId(target) {
-        if (!this.dbMap) return null;
-        switch (target) {
-          case "Architecture & Modules":
-            return this.dbMap.archDbId;
-          case "Decisions":
-            return this.dbMap.decisionsDbId;
-          case "Knowledge & Concepts":
-            return this.dbMap.knowledgeDbId;
-          case "Lessons & Bug Memory":
-            return this.dbMap.lessonsDbId;
-          case "Execution Flows":
-            return this.dbMap.flowsDbId;
-          case "Agent Learning Log":
-            return this.dbMap.learningLogDbId;
-          case "Tasks":
-            return this.dbMap.tasksDbId;
-          case "Experiments":
-            return this.dbMap.experimentsDbId;
-          default:
-            return null;
-        }
-      }
-      getActivityLogPageInfo() {
-        const pageId = this.dbMap?.activityLogPageId || null;
-        const url = this.dbMap?.activityLogUrl || (pageId ? `https://app.notion.com/p/${pageId.replace(/-/g, "")}` : null);
-        return {
-          pageId,
-          url,
-          isConfigured: Boolean(this.isConfigured() && pageId)
-        };
-      }
-      async appendActivityLogBlock(title, details = []) {
-        const pageId = this.dbMap?.activityLogPageId;
-        if (!pageId || !this.isConfigured()) {
-          return false;
-        }
-        try {
-          const sanitizedTitle = BrainGovernance.sanitizeForBrain(title);
-          const childParagraphs = details.map((d) => ({
-            object: "block",
-            type: "paragraph",
-            paragraph: {
-              rich_text: [{ text: { content: BrainGovernance.sanitizeForBrain(d) } }]
-            }
-          }));
-          await this.brainProvider.appendContent(pageId, [
-            {
-              object: "block",
-              type: "toggle",
-              toggle: {
-                rich_text: [{ text: { content: sanitizedTitle } }],
-                ...childParagraphs.length > 0 ? { children: childParagraphs } : {}
-              }
-            }
-          ]);
-          return true;
-        } catch (err) {
-          console.warn("[NotionBrainService] Non-fatal error appending activity log block:", err);
-          return false;
-        }
-      }
-    };
-  }
-});
-
-// src/server/services/brain/NotionBrainDestination.ts
-var NotionBrainDestination;
-var init_NotionBrainDestination = __esm({
-  "src/server/services/brain/NotionBrainDestination.ts"() {
-    init_NotionBrainService();
-    init_BrainGovernance();
-    init_AgentFeatureFlags();
-    NotionBrainDestination = class {
-      constructor(notionBrainService = NotionBrainService.getInstance()) {
-        this.notionBrainService = notionBrainService;
-      }
-      async persistCandidate(candidate, decision) {
-        if (!AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING) {
-          return {
-            persisted: false,
-            destination: "Notion DevGenie Brain",
-            error: "Disabled by feature flag USE_NOTION_BRAIN_LEARNING"
-          };
-        }
-        if (!this.notionBrainService.isConfigured()) {
-          return {
-            persisted: false,
-            destination: "Notion DevGenie Brain",
-            error: "Notion Brain is not configured"
-          };
-        }
-        try {
-          let targetDatabase = "Knowledge & Concepts";
-          let learningType = "New Knowledge";
-          if (candidate.category === "ERROR_AVOIDANCE") {
-            targetDatabase = "Lessons & Bug Memory";
-            learningType = "Updated Lesson";
-          } else if (candidate.category === "FRAMEWORK_SPECIFIC" || candidate.category === "WORKFLOW_OPTIMIZATION") {
-            targetDatabase = "Knowledge & Concepts";
-            learningType = "New Knowledge";
-          } else if (candidate.category === "TOOL_SELECTION") {
-            targetDatabase = "Knowledge & Concepts";
-            learningType = "New Knowledge";
-          }
-          const evidenceText = candidate.evidence?.sourceTool ? `Source tool: ${candidate.evidence.sourceTool}. Score: ${candidate.evidence.overallScore || "N/A"}. Rationale: ${candidate.rationale}` : candidate.rationale || "Verified via execution evidence.";
-          const brainCandidate = {
-            id: candidate.id,
-            title: candidate.proposedContent.substring(0, 60),
-            learningType,
-            targetDatabase,
-            summary: candidate.proposedContent,
-            evidence: BrainGovernance.sanitizeForBrain(evidenceText),
-            confidence: candidate.confidence >= 0.7 ? "High" : "Medium",
-            moduleName: candidate.evidence?.sourceTool ? String(candidate.evidence.sourceTool) : void 0,
-            reusableRule: candidate.category === "ERROR_AVOIDANCE" ? candidate.proposedContent : void 0,
-            isDurable: true,
-            metadata: candidate.metadata
-          };
-          const writeResult = await this.notionBrainService.writeCandidateLearning(brainCandidate);
-          return {
-            persisted: writeResult.success,
-            destination: `Notion DevGenie Brain (${targetDatabase})`,
-            recordId: writeResult.recordId,
-            auditLogId: writeResult.auditLogId,
-            error: writeResult.error
-          };
-        } catch (error) {
-          console.warn("[NotionBrainDestination] Non-fatal error persisting to Notion Cloud Brain:", error);
-          return {
-            persisted: false,
-            destination: "Notion DevGenie Brain",
-            error: error instanceof Error ? error.message : String(error)
-          };
-        }
-      }
-      async recordRejection(candidate, decision) {
-        if (!AgentFeatureFlags.USE_NOTION_BRAIN_LEARNING || !this.notionBrainService.isConfigured()) {
-          return;
-        }
-        try {
-          const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
-          const auditLog = {
-            name: `[Audit] Rejected Proposal: ${candidate.proposedContent.substring(0, 50)}`,
-            date: today,
-            task: candidate.proposedContent.substring(0, 50),
-            learningType: "Rejected Proposal",
-            action: "Audited",
-            targetPage: "Promotion Policy Gate",
-            summary: `Rejected by policy: ${decision.reason}`,
-            evidence: `Confidence: ${candidate.confidence}, Occurrences: ${candidate.occurrenceCount}`,
-            confidence: "Medium",
-            agentIdentity: "DevGenie Coding Agent"
-          };
-          await this.notionBrainService.recordAuditLog(auditLog);
-        } catch (e) {
-          console.warn("[NotionBrainDestination] Non-fatal error recording rejection audit log:", e);
-        }
-      }
-    };
-  }
-});
-
-// src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts
-var ExecutionIntegrationService;
-var init_ExecutionIntegrationService = __esm({
-  "src/server/services/agentIntegration/execution/ExecutionIntegrationService.ts"() {
-    init_ExecutionPipeline();
-    init_ToolRegistry();
-    init_ToolResolver();
-    init_PermissionValidator();
-    init_InputValidator();
-    init_ResultNormalizer();
-    init_CheckpointStore();
-    init_Restore();
-    init_ExecutionContext();
-    init_ToolExecutionAdapter();
-    init_AgentFeatureFlags();
-    init_RuleBasedReflection();
-    init_ExecutionState();
-    init_RuleBasedLearningEngine();
-    init_LearningTypes();
-    init_DurableExperienceStore();
-    init_promotion();
-    init_InMemoryKnowledgeStore();
-    init_NotionBrainDestination();
-    init_NotionBrainService();
-    ExecutionIntegrationService = class _ExecutionIntegrationService {
-      // In-memory store
-      constructor(knowledgeStore) {
-        this.reflectionEngine = new RuleBasedReflection();
-        this.learningEngine = new RuleBasedLearningEngine();
-        this.knowledgeStore = new InMemoryKnowledgeStore();
-        if (knowledgeStore) {
-          this.knowledgeStore = knowledgeStore;
-        }
-        const brainDestination = new NotionBrainDestination(NotionBrainService.getInstance());
-        this.promotionService = new DefaultPromotionService(
-          this.knowledgeStore,
-          void 0,
-          _ExecutionIntegrationService.experienceStore,
-          brainDestination
-        );
-        this.registry = new DefaultToolRegistry();
-        const resolver = new ToolResolver(this.registry);
-        const permissionValidator = new PermissionValidator();
-        const inputValidator = new InputValidator();
-        const normalizer = new ResultNormalizer();
-        const checkpointStore = new InMemoryCheckpointStore();
-        const restoreStrategy = new DefaultRestoreStrategy();
-        this.pipeline = new ExecutionPipeline(
-          resolver,
-          permissionValidator,
-          inputValidator,
-          normalizer,
-          checkpointStore,
-          restoreStrategy
-        );
-      }
-      static {
-        // M05 Durable Store replacing in-memory arrays (imported dynamically or require later)
-        this.experienceStore = new DurableExperienceStore();
-      }
-      static {
-        this.reflectionLogs = [];
-      }
-      static {
-        // In-memory store
-        this.learningLogs = [];
-      }
-      async registerProductionTools(payload, sendEvent, workspaceId) {
-        const adapter = new ToolExecutionAdapter(payload, sendEvent);
-        await this.registry.register(adapter.createProposeKnowledgeTool());
-        await this.registry.register(adapter.createExecuteCodeTool());
-        await this.registry.register(adapter.createReadGithubRepoTool());
-        await this.registry.register(adapter.createViewFileTool(workspaceId));
-        const readFileTool = adapter.createViewFileTool(workspaceId);
-        readFileTool.getDescriptor().metadata.name = "read_file";
-        await this.registry.register(readFileTool);
-        await this.registry.register(adapter.createCreateFileTool(workspaceId));
-        await this.registry.register(adapter.createEditFileTool(workspaceId));
-        await this.registry.register(adapter.createDeleteFileTool(workspaceId));
-        await this.registry.register(adapter.createListDirTool(workspaceId));
-        await this.registry.register(adapter.createRunCommandTool(workspaceId));
-      }
-      async registerWorkspaceTools(workspaceDirOrId) {
-        const adapter = new ToolExecutionAdapter({}, () => {
-        });
-        await this.registry.register(adapter.createViewFileTool(workspaceDirOrId));
-        const readFileTool = adapter.createViewFileTool(workspaceDirOrId);
-        readFileTool.getDescriptor().metadata.name = "read_file";
-        await this.registry.register(readFileTool);
-        await this.registry.register(adapter.createCreateFileTool(workspaceDirOrId));
-        await this.registry.register(adapter.createEditFileTool(workspaceDirOrId));
-        await this.registry.register(adapter.createDeleteFileTool(workspaceDirOrId));
-        await this.registry.register(adapter.createListDirTool(workspaceDirOrId));
-        await this.registry.register(adapter.createRunCommandTool(workspaceDirOrId));
-      }
-      getRegisteredTools() {
-        const result = [];
-        for (const [name, versionMap] of this.registry.tools.entries()) {
-          for (const tool of versionMap.values()) {
-            result.push({
-              name,
-              description: tool.getDescriptor()?.metadata?.description
-            });
-          }
-        }
-        return result;
-      }
-      async executeTool(name, args, options) {
-        const execId = options?.executionId || `exec_${Date.now()}`;
-        const taskId = options?.taskId || `task_${Date.now()}`;
-        const context = createInitialContext(
-          execId,
-          taskId,
-          {
-            scope: {
-              permissions: [],
-              allowedTools: ["*"]
-            }
-          }
-        );
-        if (options?.workspaceId) {
-          context.workspaceId = options.workspaceId;
-        }
-        if (options?.sessionId) {
-          context.sessionId = options.sessionId;
-        }
-        const result = await this.pipeline.execute(name, args, context);
-        if (AgentFeatureFlags.USE_REFLECTION) {
-          try {
-            const reflectionReq = {
-              executionId: context.executionId,
-              result: {
-                executionId: context.executionId,
-                success: result.success,
-                finalState: result.success ? "COMPLETED" /* COMPLETED */ : "FAILED" /* FAILED */,
-                completedAt: Date.now(),
-                error: result.error
-              },
-              toolResults: [result],
-              errors: result.error ? [result.error] : void 0
-            };
-            const reflectionRecord = await this.reflectionEngine.reflect(reflectionReq);
-            _ExecutionIntegrationService.reflectionLogs.push(reflectionRecord);
-            console.log(`[Reflection] Generated record for ${name}: Score ${reflectionRecord.summary.overallScore}`);
-            await _ExecutionIntegrationService.experienceStore.append({
-              sessionId: context.workspaceId || "unknown_session",
-              taskId: context.executionId,
-              type: "REFLECTION",
-              payload: reflectionRecord,
-              metadata: {
-                success: true
-                // reflection generation succeeded
-              }
-            }).catch((e) => console.error("[Reflection] ExperienceStore error:", e));
-            if (AgentFeatureFlags.USE_LEARNING) {
-              try {
-                const learningReq = {
-                  reflection: reflectionRecord
-                };
-                const learningResult = await this.learningEngine.learn(learningReq);
-                _ExecutionIntegrationService.learningLogs.push(learningResult);
-                console.log(`[Learning] Generated decision for ${name}: ${learningResult.decision}`);
-                await _ExecutionIntegrationService.experienceStore.append({
-                  sessionId: context.workspaceId || "unknown_session",
-                  taskId: context.executionId,
-                  type: "LEARNING",
-                  payload: learningResult,
-                  metadata: {
-                    success: true
-                  }
-                }).catch((e) => console.error("[Learning] ExperienceStore error:", e));
-                if (AgentFeatureFlags.USE_KNOWLEDGE_PROMOTION) {
-                  try {
-                    const promotionResults = await this.promotionService.processLearningResult(learningResult, {
-                      sessionId: context.workspaceId || "unknown_session",
-                      taskId: context.taskId || context.executionId,
-                      executionId: context.executionId,
-                      toolName: name,
-                      overallScore: reflectionRecord.summary.overallScore,
-                      detectedMistakes: reflectionRecord.summary.detectedMistakes,
-                      potentialImprovements: reflectionRecord.summary.potentialImprovements,
-                      durationMs: typeof result.metadata?.durationMs === "number" ? result.metadata.durationMs : void 0
-                    });
-                    console.log(`[Promotion] Processed ${promotionResults.length} promotion candidates for ${name}`);
-                  } catch (promoErr) {
-                    console.error("[Promotion] Failed to process promotion:", promoErr);
-                  }
-                }
-              } catch (err) {
-                console.error("[Learning] Failed to generate learning result:", err);
-              }
-            }
-          } catch (err) {
-            console.error("[Reflection] Failed to generate reflection:", err);
-          }
-        }
-        if (!result.success) {
-          return { status: "error", error: result.error?.message || String(result.error) };
-        }
-        return result.data;
-      }
-      getLearningEngine() {
-        return this.learningEngine;
-      }
-      getPromotionService() {
-        return this.promotionService;
-      }
-      /**
-       * Plan-Level Learning Observation:
-       * Passive observation hook for completed/failed multi-step plan executions.
-       * Evaluates whether durable plan-level knowledge exists via RuleBasedLearningEngine,
-       * and dispatches approved candidates through the single canonical DefaultPromotionService.
-       */
-      async observePlanExecution(observation) {
-        if (!AgentFeatureFlags.USE_LEARNING) {
-          return [];
-        }
-        try {
-          const learningResult = await this.learningEngine.learnFromPlan(observation);
-          _ExecutionIntegrationService.learningLogs.push(learningResult);
-          if (learningResult.decision === "DISCARD" /* DISCARD */ || learningResult.knowledgePromotions.length === 0) {
-            return [];
-          }
-          console.log(`[PlanLearning] Generated plan decision for plan ${observation.planId}: ${learningResult.decision} (${learningResult.knowledgePromotions.length} candidate(s))`);
-          await _ExecutionIntegrationService.experienceStore.append({
-            sessionId: observation.workspaceId || observation.sessionId || "unknown_session",
-            taskId: observation.executionId,
-            type: "LEARNING",
-            payload: learningResult,
-            metadata: {
-              success: observation.finalOutcome === "COMPLETED",
-              durationMs: observation.durationMs,
-              errorType: observation.error ? "PLAN_FAILURE" : void 0
-            }
-          }).catch((e) => console.error("[PlanLearning] ExperienceStore error:", e));
-          if (AgentFeatureFlags.USE_KNOWLEDGE_PROMOTION) {
-            const promotionResults = await this.promotionService.processLearningResult(learningResult, {
-              sessionId: observation.workspaceId || observation.sessionId || "unknown_session",
-              taskId: observation.executionId,
-              executionId: observation.executionId,
-              toolName: "PlanExecutionService",
-              overallScore: observation.finalOutcome === "COMPLETED" ? 95 : 40,
-              detectedMistakes: observation.failedStepIds.length > 0 ? observation.failedStepIds.map((s) => `Step ${s} failed`) : void 0,
-              potentialImprovements: observation.repairedStepIds.length > 0 ? observation.repairedStepIds.map((s) => `Repaired step ${s} via replanning`) : void 0,
-              durationMs: observation.durationMs,
-              metadata: {
-                planId: observation.planId,
-                executionId: observation.executionId,
-                isPlanLevel: true
-              }
-            });
-            console.log(`[PlanLearning] Processed ${promotionResults.length} promotion candidates for plan ${observation.planId}`);
-            return promotionResults;
-          }
-        } catch (err) {
-          console.error("[PlanLearning] Failed to process plan learning:", err);
-        }
-        return [];
-      }
-    };
-  }
-});
-
 // src/server/services/workspace/WorkspaceService.ts
 import { EventEmitter as EventEmitter2 } from "events";
-var WorkspaceService, globalWorkspaceService;
+var WorkspaceService2, globalWorkspaceService;
 var init_WorkspaceService = __esm({
   "src/server/services/workspace/WorkspaceService.ts"() {
     init_workspace();
+    init_sandboxConfig();
+    init_di();
     init_activeCommandRegistry();
     init_E2BWorkspaceProvider();
-    init_PlanExecutionService();
+    init_workspacePolicy();
     init_ExecutionIntegrationService();
-    init_di();
-    WorkspaceService = class {
+    init_PlanExecutionService();
+    WorkspaceService2 = class {
       constructor(workspaceProvider) {
         this.userActiveWorkspaces = /* @__PURE__ */ new Map();
         // userId -> workspaceId
+        this.workspaceOwners = /* @__PURE__ */ new Map();
+        // workspaceId -> owner userId
         this.workspaceStatuses = /* @__PURE__ */ new Map();
         // workspaceId -> status
         this.workspaceActiveExecution = /* @__PURE__ */ new Map();
         // workspaceId -> executionId
+        this.executionOwners = /* @__PURE__ */ new Map();
+        // executionId -> userId
+        this.executionWorkspaces = /* @__PURE__ */ new Map();
+        // executionId -> workspaceId
         this.provenanceLogs = /* @__PURE__ */ new Map();
         // workspaceId -> records
         this.executionSummaries = /* @__PURE__ */ new Map();
@@ -11473,6 +11632,44 @@ var init_WorkspaceService = __esm({
           this.planExecutionService = new PlanExecutionService(this.workspaceProvider);
         }
         return this.planExecutionService;
+      }
+      assertAuthenticatedUser(userId) {
+        if (!userId || typeof userId !== "string" || userId === "default_user") {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Authenticated user identity is required to access workspace resources.",
+            { statusCode: 403 }
+          );
+        }
+        return userId;
+      }
+      buildDefaultWorkspaceId(userId) {
+        const sanitized = userId.replace(/[^a-zA-Z0-9_-]/g, "_");
+        const candidate = `ws_user_${sanitized}`.slice(0, 64);
+        return assertValidWorkspaceId(candidate);
+      }
+      assertWorkspaceOwnership(userId, workspaceId) {
+        const authedUser = this.assertAuthenticatedUser(userId);
+        const validWsId = assertValidWorkspaceId(workspaceId);
+        const owner = this.workspaceOwners.get(validWsId);
+        if (owner && owner !== authedUser) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Access denied: workspace belongs to another user.",
+            { statusCode: 403 }
+          );
+        }
+      }
+      assertExecutionOwnership(userId, executionId) {
+        const authedUser = this.assertAuthenticatedUser(userId);
+        const owner = this.executionOwners.get(executionId);
+        if (owner && owner !== authedUser) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Access denied: execution belongs to another user.",
+            { statusCode: 403 }
+          );
+        }
       }
       detectLanguage(filePath) {
         const ext = filePath.split(".").pop()?.toLowerCase() || "";
@@ -11513,19 +11710,26 @@ var init_WorkspaceService = __esm({
         }
       }
       /**
-       * Resolves or initializes default workspace for user
+       * Resolves or initializes default workspace for authenticated user (fail-closed if sandbox unavailable).
        */
       async resolveUserWorkspace(userId, workspaceId) {
-        const targetId = workspaceId || this.userActiveWorkspaces.get(userId) || `ws_user_${userId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+        const authedUser = this.assertAuthenticatedUser(userId);
+        const targetId = workspaceId ? assertValidWorkspaceId(workspaceId) : this.userActiveWorkspaces.get(authedUser) || this.buildDefaultWorkspaceId(authedUser);
+        this.assertWorkspaceOwnership(authedUser, targetId);
+        const provider = this.workspaceProvider;
+        const workspace = await provider.getOrCreateWorkspace(targetId, {
+          id: targetId,
+          name: `Workspace ${targetId}`,
+          workingDirectory: DEFAULT_SANDBOX_ROOT,
+          ownerUserId: authedUser
+        });
+        if (!this.workspaceOwners.has(targetId)) {
+          this.workspaceOwners.set(targetId, authedUser);
+        }
         if (!this.workspaceStatuses.has(targetId)) {
           this.workspaceStatuses.set(targetId, "READY");
         }
-        const workspace = await this.workspaceProvider.getOrCreateWorkspace(targetId, {
-          id: targetId,
-          name: `Workspace ${targetId}`,
-          workingDirectory: "/workspace"
-        });
-        this.userActiveWorkspaces.set(userId, targetId);
+        this.userActiveWorkspaces.set(authedUser, targetId);
         return workspace;
       }
       async getActiveWorkspaceSummary(userId, requestedId) {
@@ -11533,17 +11737,12 @@ var init_WorkspaceService = __esm({
         const ref = workspace.getRef();
         const status = this.workspaceStatuses.get(workspace.getId()) || "READY";
         const activeExecutionId = this.workspaceActiveExecution.get(workspace.getId());
-        let filesCount = 0;
-        try {
-          const listing = await workspace.listDir("");
-          filesCount = listing.total || listing.entries.length;
-        } catch {
-          filesCount = 0;
-        }
+        const listing = await workspace.listDir(".");
+        const filesCount = listing.total || listing.entries.length;
         return {
           id: ref.id,
           name: ref.name || `Workspace-${ref.id}`,
-          provider: ref.metadata?.provider || "sandbox",
+          provider: ref.metadata?.provider || "e2b",
           status,
           workingDirectory: workspace.getWorkingDirectory(),
           activeExecutionId,
@@ -11555,6 +11754,19 @@ var init_WorkspaceService = __esm({
       async listUserWorkspaces(userId) {
         const activeWs = await this.getActiveWorkspaceSummary(userId);
         return [activeWs];
+      }
+      async getSandboxCapabilities() {
+        const provider = this.workspaceProvider;
+        const health = typeof provider.healthCheck === "function" ? await provider.healthCheck() : {
+          healthy: resolveSandboxConfig().enabled,
+          enabled: resolveSandboxConfig().enabled,
+          provider: resolveSandboxConfig().provider,
+          code: resolveSandboxConfig().errorCode,
+          message: resolveSandboxConfig().reason || "Sandbox capability state resolved.",
+          checkedAt: Date.now()
+        };
+        const capabilities = typeof provider.getCapabilities === "function" ? provider.getCapabilities() : null;
+        return { health, capabilities };
       }
       async listFiles(userId, workspaceId, dirPath) {
         const workspace = await this.resolveUserWorkspace(userId, workspaceId);
@@ -11568,7 +11780,9 @@ var init_WorkspaceService = __esm({
         const file = await workspace.readFile(filePath);
         const wsId = workspace.getId();
         const logs = this.provenanceLogs.get(wsId) || [];
-        const fileLogs = logs.filter((l) => l.path === file.path || l.path.endsWith(file.path) || file.path.endsWith(l.path));
+        const fileLogs = logs.filter(
+          (l) => l.path === file.path || l.path.endsWith(file.path) || file.path.endsWith(l.path)
+        );
         const lastRecord = fileLogs[fileLogs.length - 1];
         const fileName = file.path.split("/").pop() || file.path;
         return {
@@ -11596,7 +11810,13 @@ var init_WorkspaceService = __esm({
           const existing = await workspace.readFile(filePath);
           previousContent = existing.content;
           isCreate = false;
-        } catch {
+        } catch (err) {
+          if (err instanceof WorkspacePathError) {
+            throw err;
+          }
+          if (err instanceof SandboxExecutionError && err.statusCode !== 404) {
+            throw err;
+          }
           isCreate = true;
         }
         await workspace.writeFile(filePath, content);
@@ -11641,7 +11861,9 @@ var init_WorkspaceService = __esm({
         try {
           const existing = await workspace.readFile(filePath);
           previousContent = existing.content;
-        } catch {
+        } catch (err) {
+          if (err instanceof WorkspacePathError) throw err;
+          if (err instanceof SandboxExecutionError && err.statusCode !== 404) throw err;
         }
         await workspace.deleteFile(filePath);
         const record = {
@@ -11746,44 +11968,81 @@ var init_WorkspaceService = __esm({
       }
       async runCommand(userId, workspaceId, command, options = {}) {
         if (!command || command.trim() === "") {
-          throw new Error("Command cannot be empty");
+          throw new SandboxExecutionError("EXECUTION_FAILED", "Command cannot be empty.", { statusCode: 400 });
         }
         const workspace = await this.resolveUserWorkspace(userId, workspaceId);
-        return workspace.runCommand(command, options);
+        return workspace.runCommand(command, {
+          ...options,
+          userId
+        });
       }
-      sendInputToCommand(sessionId, input) {
-        return activeCommandRegistry.sendInput(sessionId, input);
+      async executeCode(userId, workspaceId, code, language, options) {
+        if (!code || typeof code !== "string") {
+          throw new SandboxExecutionError("EXECUTION_FAILED", "Code payload must be non-empty.", {
+            statusCode: 400
+          });
+        }
+        const workspace = await this.resolveUserWorkspace(userId, workspaceId);
+        if (typeof workspace.executeCode !== "function") {
+          throw new SandboxExecutionError(
+            "SANDBOX_CAPABILITY_UNSUPPORTED",
+            "Active workspace does not support structured code execution.",
+            { statusCode: 400 }
+          );
+        }
+        return workspace.executeCode(code, language, {
+          ...options,
+          userId
+        });
       }
-      abortCommand(sessionId) {
-        return activeCommandRegistry.abort(sessionId);
+      async sendInputToCommand(userId, sessionId, input) {
+        const authedUser = this.assertAuthenticatedUser(userId);
+        return activeCommandRegistry.sendInput(sessionId, input, authedUser);
+      }
+      async abortCommand(userId, sessionId) {
+        const authedUser = this.assertAuthenticatedUser(userId);
+        return activeCommandRegistry.abort(sessionId, authedUser);
       }
       async executePlan(userId, options) {
+        const authedUser = this.assertAuthenticatedUser(userId);
         const planWsId = options.planningResult?.workspaceId || options.planningResult?.goal?.workspaceId;
         if (planWsId && options.workspaceId && planWsId !== options.workspaceId) {
-          throw new Error(`Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${options.workspaceId}`);
+          throw new SandboxExecutionError(
+            "WORKSPACE_INVALID",
+            `Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${options.workspaceId}`,
+            { statusCode: 400 }
+          );
         }
-        const workspace = await this.resolveUserWorkspace(userId, options.workspaceId);
+        const workspace = await this.resolveUserWorkspace(authedUser, options.workspaceId);
         const wsId = workspace.getId();
         if (planWsId && planWsId !== wsId) {
-          throw new Error(`Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${wsId}`);
+          throw new SandboxExecutionError(
+            "WORKSPACE_INVALID",
+            `Workspace mismatch: Plan belongs to workspace ${planWsId}, cannot execute against ${wsId}`,
+            { statusCode: 400 }
+          );
         }
         const goalId = options.planningResult?.goal?.id;
         const planId = (options.planningResult?.repairedPlan || options.planningResult?.plan)?.id;
         if (options.sessionId && planId) {
           try {
-            await di.agentSessionService.associateGoalAndPlan(options.sessionId, goalId, planId, userId);
+            await di.agentSessionService.associateGoalAndPlan(options.sessionId, goalId, planId, authedUser);
           } catch {
           }
         }
         if (this.workspaceActiveExecution.has(wsId)) {
           const activeExecId = this.workspaceActiveExecution.get(wsId);
           if (activeExecId && this.getPlanExecutionService().isExecutionActive(activeExecId)) {
-            throw new Error(`Workspace ${wsId} is already running active execution ${activeExecId}. Concurrent executions on the same workspace are rejected.`);
+            throw new Error(
+              `Workspace ${wsId} is already running active execution ${activeExecId}. Concurrent executions on the same workspace are rejected.`
+            );
           }
         }
         this.workspaceStatuses.set(wsId, "RUNNING");
         const handleProgress = (event) => {
           this.workspaceActiveExecution.set(wsId, event.executionId);
+          this.executionOwners.set(event.executionId, authedUser);
+          this.executionWorkspaces.set(event.executionId, wsId);
           if (!this.executionEvents.has(event.executionId)) {
             this.executionEvents.set(event.executionId, []);
           }
@@ -11817,12 +12076,14 @@ var init_WorkspaceService = __esm({
         try {
           const summary = await this.getPlanExecutionService().executePlan({
             ...options,
-            userId,
+            userId: authedUser,
             workspaceId: wsId,
             workspaceProvider: this.workspaceProvider,
             onProgress: handleProgress,
             onFileChanged: handleFileChanged
           });
+          this.executionOwners.set(summary.executionId, authedUser);
+          this.executionWorkspaces.set(summary.executionId, wsId);
           this.executionSummaries.set(summary.executionId, summary);
           this.workspaceStatuses.set(wsId, summary.success ? "READY" : "STOPPED");
           this.workspaceActiveExecution.delete(wsId);
@@ -11841,8 +12102,10 @@ var init_WorkspaceService = __esm({
           throw err;
         }
       }
-      stopExecution(userId, executionId) {
+      async stopExecution(userId, executionId) {
+        this.assertExecutionOwnership(userId, executionId);
         const stopped = this.getPlanExecutionService().stopExecution(executionId);
+        await activeCommandRegistry.abortByExecutionOrWorkspace(userId, { executionId });
         if (stopped) {
           for (const [wsId, activeExecId] of this.workspaceActiveExecution.entries()) {
             if (activeExecId === executionId) {
@@ -11853,13 +12116,16 @@ var init_WorkspaceService = __esm({
         }
         return stopped;
       }
-      getExecutionSummary(executionId) {
+      getExecutionSummary(userId, executionId) {
+        this.assertExecutionOwnership(userId, executionId);
         return this.executionSummaries.get(executionId);
       }
-      getExecutionEvents(executionId) {
+      getExecutionEvents(userId, executionId) {
+        this.assertExecutionOwnership(userId, executionId);
         return this.executionEvents.get(executionId) || [];
       }
-      subscribeExecutionEvents(executionId, handler) {
+      subscribeExecutionEvents(userId, executionId, handler) {
+        this.assertExecutionOwnership(userId, executionId);
         const eventName = `exec_event:${executionId}`;
         this.eventEmitter.on(eventName, handler);
         return () => {
@@ -11867,7 +12133,7 @@ var init_WorkspaceService = __esm({
         };
       }
       recordChangeSetAudit(entry) {
-        const wsId = entry.workspaceId;
+        const wsId = assertValidWorkspaceId(entry.workspaceId);
         const record = {
           id: `cs_audit_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
           workspaceId: wsId,
@@ -11887,15 +12153,19 @@ var init_WorkspaceService = __esm({
         this.provenanceLogs.get(wsId).push(record);
         this.eventEmitter.emit(`file_changed:${wsId}`, record);
       }
-      getFileAuditLog(workspaceId, filePath) {
-        const logs = this.provenanceLogs.get(workspaceId) || [];
+      getFileAuditLog(userId, workspaceId, filePath) {
+        this.assertWorkspaceOwnership(userId, workspaceId);
+        const validWsId = assertValidWorkspaceId(workspaceId);
+        const logs = this.provenanceLogs.get(validWsId) || [];
         if (!filePath) {
           return logs;
         }
-        return logs.filter((l) => l.path === filePath || l.path.endsWith(filePath) || filePath.endsWith(l.path));
+        return logs.filter(
+          (l) => l.path === filePath || l.path.endsWith(filePath) || filePath.endsWith(l.path)
+        );
       }
     };
-    globalWorkspaceService = new WorkspaceService();
+    globalWorkspaceService = new WorkspaceService2();
   }
 });
 
@@ -12375,7 +12645,7 @@ var init_AgentSessionService = __esm({
         const session = await this.getOrCreateSession(sessionId, userId);
         session.setExecution(executionId);
         if (executionId) {
-          this.bridgeExecutionEvents(sessionId, executionId);
+          this.bridgeExecutionEvents(sessionId, executionId, userId);
         }
         await this.persistSession(session, userId);
         this.emitSessionEvent({
@@ -12936,12 +13206,14 @@ var init_AgentSessionService = __esm({
       /**
        * Bridges execution events from globalWorkspaceService into session events.
        */
-      bridgeExecutionEvents(sessionId, executionId) {
+      bridgeExecutionEvents(sessionId, executionId, userId) {
         const subKey = `${sessionId}:${executionId}`;
         if (this.executionSubscriptions.has(subKey)) {
           return;
         }
-        const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(executionId, (execEvent) => {
+        const sessionMetaUserId = this.activeSessions.get(sessionId)?.metadata?.userId;
+        const effectiveUserId = userId || (typeof sessionMetaUserId === "string" && sessionMetaUserId.trim() ? sessionMetaUserId : "system_internal");
+        const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(effectiveUserId, executionId, (execEvent) => {
           const session = this.activeSessions.get(sessionId);
           this.emitSessionEvent({
             type: "terminal_event",
@@ -13271,12 +13543,13 @@ var init_DiffGenerator = __esm({
 });
 
 // src/server/services/changes/ChangeSetService.ts
-import fs4 from "fs";
-import path4 from "path";
 var ChangeSetService, globalChangeSetService;
 var init_ChangeSetService = __esm({
   "src/server/services/changes/ChangeSetService.ts"() {
     init_DiffGenerator();
+    init_SandboxContract();
+    init_WorkspaceTypes();
+    init_workspacePolicy();
     init_WorkspaceService();
     ChangeSetService = class _ChangeSetService {
       constructor(sessionService) {
@@ -13292,8 +13565,8 @@ var init_ChangeSetService = __esm({
           await this.locks.get(changeSetId);
         }
         let release;
-        const p = new Promise((resolve2) => {
-          release = resolve2;
+        const p = new Promise((resolve) => {
+          release = resolve;
         });
         this.locks.set(changeSetId, p);
         return () => {
@@ -13324,22 +13597,39 @@ var init_ChangeSetService = __esm({
         this.sessionService = service;
       }
       /**
-       * Safe path validation preventing directory traversal attacks.
+       * Fail-closed POSIX workspace path validation preventing directory traversal and host path escapes.
        */
       static validatePath(filePath, workspaceRoot) {
-        if (!filePath || typeof filePath !== "string") {
-          throw new Error("File path must be a non-empty string");
+        resolveSandboxWorkspacePath(filePath, workspaceRoot);
+      }
+      assertActionOwnership(changeSet, options) {
+        if (!options.userId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Authenticated user identity is required for ChangeSet operations.",
+            { statusCode: 403 }
+          );
         }
-        const normalized = path4.normalize(filePath);
-        if (normalized.startsWith("..") || normalized.includes("/../") || normalized.includes("\\..\\")) {
-          throw new Error(`Path traversal rejected: ${filePath}`);
+        if (changeSet.userId && changeSet.userId !== options.userId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Access denied: ChangeSet belongs to another user.",
+            { statusCode: 403 }
+          );
         }
-        if (workspaceRoot) {
-          const resolved = path4.isAbsolute(filePath) ? filePath : path4.resolve(workspaceRoot, filePath);
-          const relative3 = path4.relative(workspaceRoot, resolved);
-          if (relative3.startsWith("..") || path4.isAbsolute(relative3)) {
-            throw new Error(`File path escapes workspace root: ${filePath}`);
-          }
+        if (options.sessionId && options.sessionId !== changeSet.sessionId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            `Session mismatch: ChangeSet belongs to session ${changeSet.sessionId}, not ${options.sessionId}`,
+            { statusCode: 403 }
+          );
+        }
+        if (options.workspaceId && options.workspaceId !== changeSet.workspaceId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            `Workspace mismatch: ChangeSet belongs to workspace ${changeSet.workspaceId}, not ${options.workspaceId}`,
+            { statusCode: 403 }
+          );
         }
       }
       /**
@@ -13347,7 +13637,18 @@ var init_ChangeSetService = __esm({
        * it into the active ChangeSet for the session/execution.
        */
       async recordFileMutation(params) {
-        const { sessionId, workspaceId, executionId, path: filePath, operation, beforeContent = "", afterContent = "", metadata } = params;
+        const {
+          userId,
+          sessionId,
+          workspaceId,
+          executionId,
+          path: filePath,
+          operation,
+          beforeContent = "",
+          afterContent = "",
+          metadata
+        } = params;
+        const validWsId = assertValidWorkspaceId(workspaceId);
         _ChangeSetService.validatePath(filePath);
         let changeSetId = executionId ? this.executionIndex.get(executionId) : void 0;
         let changeSet = changeSetId ? this.changeSets.get(changeSetId) : void 0;
@@ -13355,9 +13656,10 @@ var init_ChangeSetService = __esm({
           changeSetId = `cs_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
           changeSet = {
             changeSetId,
+            userId,
             sessionId,
             executionId,
-            workspaceId,
+            workspaceId: validWsId,
             status: "PROPOSED",
             createdAt: Date.now(),
             updatedAt: Date.now(),
@@ -13369,13 +13671,15 @@ var init_ChangeSetService = __esm({
             this.sessionIndex.set(sessionId, /* @__PURE__ */ new Set());
           }
           this.sessionIndex.get(sessionId).add(changeSetId);
-          if (!this.workspaceIndex.has(workspaceId)) {
-            this.workspaceIndex.set(workspaceId, /* @__PURE__ */ new Set());
+          if (!this.workspaceIndex.has(validWsId)) {
+            this.workspaceIndex.set(validWsId, /* @__PURE__ */ new Set());
           }
-          this.workspaceIndex.get(workspaceId).add(changeSetId);
+          this.workspaceIndex.get(validWsId).add(changeSetId);
           if (executionId) {
             this.executionIndex.set(executionId, changeSetId);
           }
+        } else if (userId && !changeSet.userId) {
+          changeSet.userId = userId;
         }
         const existingFileIndex = changeSet.files.findIndex((f) => f.path === filePath);
         if (existingFileIndex >= 0) {
@@ -13431,7 +13735,7 @@ var init_ChangeSetService = __esm({
         this.sessionService?.emitSessionEvent({
           type: "change_set_updated",
           sessionId,
-          workspaceId,
+          workspaceId: validWsId,
           executionId,
           goalId: metadata?.goalId || changeSet.metadata?.goalId,
           planId: metadata?.planId || changeSet.metadata?.planId,
@@ -13452,53 +13756,58 @@ var init_ChangeSetService = __esm({
         });
         return changeSet;
       }
-      /**
-       * Retrieves a ChangeSet by its ID.
-       */
-      getChangeSet(changeSetId) {
-        return this.changeSets.get(changeSetId);
+      getChangeSet(changeSetId, userId) {
+        const cs = this.changeSets.get(changeSetId);
+        if (!cs) return void 0;
+        if (userId && cs.userId && cs.userId !== userId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Access denied: ChangeSet belongs to another user.",
+            { statusCode: 403 }
+          );
+        }
+        return cs;
       }
-      /**
-       * Retrieves all ChangeSets for a specific session.
-       */
-      getChangeSetsBySession(sessionId) {
+      getChangeSetsBySession(sessionId, userId) {
         const ids = this.sessionIndex.get(sessionId);
         if (!ids) return [];
-        return Array.from(ids).map((id) => this.changeSets.get(id)).filter((cs) => cs !== void 0);
+        return Array.from(ids).map((id) => this.changeSets.get(id)).filter((cs) => cs !== void 0 && (!userId || !cs.userId || cs.userId === userId));
       }
-      /**
-       * Retrieves all ChangeSets for a specific workspace.
-       */
-      getChangeSetsByWorkspace(workspaceId) {
+      getChangeSetsByWorkspace(workspaceId, userId) {
+        assertValidWorkspaceId(workspaceId);
         const ids = this.workspaceIndex.get(workspaceId);
         if (!ids) return [];
-        return Array.from(ids).map((id) => this.changeSets.get(id)).filter((cs) => cs !== void 0);
+        return Array.from(ids).map((id) => this.changeSets.get(id)).filter((cs) => cs !== void 0 && (!userId || !cs.userId || cs.userId === userId));
       }
       /**
-       * Validates whether files in workspace match expected base/after content.
+       * Validates ChangeSet files strictly via the authorized sandbox WorkspaceService (zero host fs).
        */
       async validateChangeSetState(changeSet, options) {
+        this.assertActionOwnership(changeSet, options);
+        assertValidWorkspaceId(changeSet.workspaceId);
+        const wsService = options.workspaceService;
+        if (!wsService) {
+          throw new SandboxExecutionError(
+            "SANDBOX_UNAVAILABLE",
+            "WorkspaceService sandbox boundary is required to validate ChangeSet state.",
+            { statusCode: 503 }
+          );
+        }
         const conflicts = [];
-        const isLocal2 = fs4.existsSync(changeSet.workspaceId);
         for (const file of changeSet.files) {
-          _ChangeSetService.validatePath(file.path, isLocal2 ? changeSet.workspaceId : void 0);
+          _ChangeSetService.validatePath(file.path);
           let currentContent = null;
-          if (isLocal2) {
-            const resolved = path4.isAbsolute(file.path) ? file.path : path4.resolve(changeSet.workspaceId, file.path);
-            if (fs4.existsSync(resolved)) {
-              try {
-                currentContent = fs4.readFileSync(resolved, "utf-8");
-              } catch {
-                currentContent = null;
-              }
+          try {
+            const res = await wsService.readFile(options.userId, changeSet.workspaceId, file.path);
+            currentContent = res.content;
+          } catch (err) {
+            if (err instanceof WorkspacePathError || err instanceof SandboxExecutionError && err.code !== "EXECUTION_FAILED") {
+              throw err;
             }
-          } else if (options.workspaceService) {
-            try {
-              const res = await options.workspaceService.readFile(options.userId, changeSet.workspaceId, file.path);
-              currentContent = res.content;
-            } catch {
-              currentContent = null;
+            if (err instanceof SandboxExecutionError && err.statusCode !== 404) {
+              throw err;
             }
+            currentContent = null;
           }
           const currentHash = currentContent !== null ? computeContentHash(currentContent) : void 0;
           if (file.operation === "MODIFY") {
@@ -13541,10 +13850,6 @@ var init_ChangeSetService = __esm({
           conflicts
         };
       }
-      /**
-       * Applies the ChangeSet, authoritatively confirming the proposed mutations.
-       * Performs conflict detection, isolation checks, and status transition.
-       */
       async applyChangeSet(changeSetId, options) {
         const release = await this.acquireLock(changeSetId);
         try {
@@ -13552,11 +13857,15 @@ var init_ChangeSetService = __esm({
           if (!changeSet) {
             throw new Error(`ChangeSet not found: ${changeSetId}`);
           }
-          if (options.sessionId && options.sessionId !== changeSet.sessionId) {
-            throw new Error(`Session mismatch: ChangeSet belongs to session ${changeSet.sessionId}, not ${options.sessionId}`);
-          }
-          if (options.workspaceId && options.workspaceId !== changeSet.workspaceId) {
-            throw new Error(`Workspace mismatch: ChangeSet belongs to workspace ${changeSet.workspaceId}, not ${options.workspaceId}`);
+          this.assertActionOwnership(changeSet, options);
+          assertValidWorkspaceId(changeSet.workspaceId);
+          const wsService = options.workspaceService;
+          if (!wsService) {
+            throw new SandboxExecutionError(
+              "SANDBOX_UNAVAILABLE",
+              "WorkspaceService sandbox boundary is required to apply ChangeSet.",
+              { statusCode: 503 }
+            );
           }
           if (changeSet.status === "APPLIED") {
             return changeSet;
@@ -13591,33 +13900,27 @@ var init_ChangeSetService = __esm({
             });
             throw new Error(`Conflict detected while applying change set: ${changeSet.conflictReason}`);
           }
-          const isLocal2 = fs4.existsSync(changeSet.workspaceId);
           try {
             for (const file of changeSet.files) {
-              _ChangeSetService.validatePath(file.path, isLocal2 ? changeSet.workspaceId : void 0);
-              if (isLocal2) {
-                const resolved = path4.isAbsolute(file.path) ? file.path : path4.resolve(changeSet.workspaceId, file.path);
-                if (file.operation === "DELETE") {
-                  if (fs4.existsSync(resolved)) {
-                    fs4.unlinkSync(resolved);
+              _ChangeSetService.validatePath(file.path);
+              if (file.operation === "DELETE") {
+                try {
+                  await wsService.deleteFile(options.userId, changeSet.workspaceId, file.path, "USER");
+                } catch (delErr) {
+                  if (delErr instanceof SandboxExecutionError && delErr.statusCode === 404) {
+                    continue;
                   }
-                } else {
-                  fs4.mkdirSync(path4.dirname(resolved), { recursive: true });
-                  fs4.writeFileSync(resolved, file.after ?? "", "utf-8");
+                  throw delErr;
                 }
-              } else if (options.workspaceService) {
-                if (file.operation === "DELETE") {
-                  await options.workspaceService.deleteFile(options.userId, changeSet.workspaceId, file.path, "USER");
-                } else {
-                  await options.workspaceService.writeFile(
-                    options.userId,
-                    changeSet.workspaceId,
-                    file.path,
-                    file.after ?? "",
-                    "USER",
-                    { executionId: changeSet.executionId }
-                  );
-                }
+              } else {
+                await wsService.writeFile(
+                  options.userId,
+                  changeSet.workspaceId,
+                  file.path,
+                  file.after ?? "",
+                  "USER",
+                  { executionId: changeSet.executionId }
+                );
               }
             }
           } catch (mutationErr) {
@@ -13656,11 +13959,6 @@ var init_ChangeSetService = __esm({
           release();
         }
       }
-      /**
-       * Rejects the ChangeSet, restoring previous baseline state for every file in the set.
-       * Authoritatively validates that workspace has not been modified since the ChangeSet
-       * state before rolling back, preventing any accidental loss of newer user changes.
-       */
       async rejectChangeSet(changeSetId, options) {
         const release = await this.acquireLock(changeSetId);
         try {
@@ -13668,11 +13966,15 @@ var init_ChangeSetService = __esm({
           if (!changeSet) {
             throw new Error(`ChangeSet not found: ${changeSetId}`);
           }
-          if (options.sessionId && options.sessionId !== changeSet.sessionId) {
-            throw new Error(`Session mismatch: ChangeSet belongs to session ${changeSet.sessionId}, not ${options.sessionId}`);
-          }
-          if (options.workspaceId && options.workspaceId !== changeSet.workspaceId) {
-            throw new Error(`Workspace mismatch: ChangeSet belongs to workspace ${changeSet.workspaceId}, not ${options.workspaceId}`);
+          this.assertActionOwnership(changeSet, options);
+          assertValidWorkspaceId(changeSet.workspaceId);
+          const wsService = options.workspaceService;
+          if (!wsService) {
+            throw new SandboxExecutionError(
+              "SANDBOX_UNAVAILABLE",
+              "WorkspaceService sandbox boundary is required to reject ChangeSet.",
+              { statusCode: 503 }
+            );
           }
           if (changeSet.status === "REJECTED") {
             return changeSet;
@@ -13689,7 +13991,7 @@ var init_ChangeSetService = __esm({
           const validation = await this.validateChangeSetState(changeSet, options);
           if (!validation.valid) {
             changeSet.status = "CONFLICT";
-            changeSet.conflictReason = `Reject blocked due to concurrent modifications: ` + validation.conflicts.map((c) => `${c.path}: ${c.reason}`).join("; ");
+            changeSet.conflictReason = "Reject blocked due to concurrent modifications: " + validation.conflicts.map((c) => `${c.path}: ${c.reason}`).join("; ");
             changeSet.updatedAt = Date.now();
             this.recordAuditEntry(changeSet, options, "conflict", "conflict", changeSet.conflictReason);
             this.sessionService?.emitSessionEvent({
@@ -13707,38 +14009,27 @@ var init_ChangeSetService = __esm({
             });
             throw new Error(`Conflict detected while rejecting change set: ${changeSet.conflictReason}`);
           }
-          const isLocal2 = fs4.existsSync(changeSet.workspaceId);
           try {
             for (const file of changeSet.files) {
-              _ChangeSetService.validatePath(file.path, isLocal2 ? changeSet.workspaceId : void 0);
-              if (isLocal2) {
-                const resolved = path4.isAbsolute(file.path) ? file.path : path4.resolve(changeSet.workspaceId, file.path);
-                if (file.operation === "CREATE") {
-                  if (fs4.existsSync(resolved)) {
-                    fs4.unlinkSync(resolved);
+              _ChangeSetService.validatePath(file.path);
+              if (file.operation === "CREATE") {
+                try {
+                  await wsService.deleteFile(options.userId, changeSet.workspaceId, file.path, "USER");
+                } catch (delErr) {
+                  if (delErr instanceof SandboxExecutionError && delErr.statusCode === 404) {
+                    continue;
                   }
-                } else if (file.operation === "MODIFY") {
-                  fs4.writeFileSync(resolved, file.before ?? "", "utf-8");
-                } else if (file.operation === "DELETE") {
-                  fs4.mkdirSync(path4.dirname(resolved), { recursive: true });
-                  fs4.writeFileSync(resolved, file.before ?? "", "utf-8");
+                  throw delErr;
                 }
-              } else if (options.workspaceService) {
-                if (file.operation === "CREATE") {
-                  try {
-                    await options.workspaceService.deleteFile(options.userId, changeSet.workspaceId, file.path, "USER");
-                  } catch {
-                  }
-                } else if (file.operation === "MODIFY" || file.operation === "DELETE") {
-                  await options.workspaceService.writeFile(
-                    options.userId,
-                    changeSet.workspaceId,
-                    file.path,
-                    file.before ?? "",
-                    "USER",
-                    { executionId: changeSet.executionId }
-                  );
-                }
+              } else if (file.operation === "MODIFY" || file.operation === "DELETE") {
+                await wsService.writeFile(
+                  options.userId,
+                  changeSet.workspaceId,
+                  file.path,
+                  file.before ?? "",
+                  "USER",
+                  { executionId: changeSet.executionId }
+                );
               }
             }
           } catch (rollbackErr) {
@@ -13837,6 +14128,9 @@ init_llmService();
 init_agentErrorFormatter();
 init_utils();
 init_AgentFeatureFlags();
+init_SandboxContract();
+init_WorkspaceService();
+init_workspacePolicy();
 import express from "express";
 import { eq as eq6, sql as sql5 } from "drizzle-orm";
 
@@ -15249,7 +15543,8 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
                 const result = await execIntegration.executeTool(fc.name, fc.args, {
                   executionId,
                   workspaceId: request.workspaceId,
-                  sessionId: request.sessionId
+                  sessionId: request.sessionId,
+                  userId: request.userId
                 });
                 appendSystemLog("AGENT_TOOL_SUCCESS", `Tool '${fc.name}' completed execution`);
                 sendEvent("system_event", {
@@ -15628,120 +15923,42 @@ router.post("/execute", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { code, language } = req.body;
-    if (!code) {
-      return res.status(400).json({ error: "Code is required" });
+    const { code, language, workspaceId } = req.body || {};
+    if (!code || typeof code !== "string") {
+      return res.status(400).json({ code: "BAD_REQUEST", error: "Code is required" });
     }
-    const lang = (language || "javascript").toLowerCase();
-    const judge0Langs = ["c", "cpp", "c++", "csharp", "cs", "c#", "rust", "rs", "go", "php", "ruby", "rb", "java", "typescript", "ts"];
-    const judge0Aliases = {
-      "c": 103,
-      "cpp": 105,
-      "c++": 105,
-      "csharp": 51,
-      "cs": 51,
-      "c#": 51,
-      "typescript": 101,
-      "ts": 101,
-      "rust": 108,
-      "rs": 108,
-      "go": 107,
-      "php": 98,
-      "ruby": 72,
-      "rb": 72,
-      "bash": 46,
-      "sh": 46,
-      "javascript": 102,
-      "js": 102,
-      "python": 109,
-      "py": 109,
-      "java": 91
-    };
-    if (judge0Langs.includes(lang) || !process.env.E2B_API_KEY) {
-      try {
-        const judge0LangId = judge0Aliases[lang] || 102;
-        const judge0Res = await fetch("https://ce.judge0.com/submissions?base64_encoded=false&wait=true", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            language_id: judge0LangId,
-            source_code: code
-          })
-        });
-        const data = await judge0Res.json();
-        if (!judge0Res.ok) throw new Error(data.error || "Judge0 execution failed");
-        let output = "";
-        if (data.compile_output) {
-          output += `Compilation Error:
-${data.compile_output}
-
-`;
-        }
-        output += data.stdout || "";
-        if (data.stderr) {
-          output += (output ? "\n" : "") + data.stderr;
-        }
-        if (data.message) {
-          output += (output ? "\n" : "") + data.message;
-        }
-        if (!output.trim()) {
-          output = "Code executed successfully with no output.";
-        }
-        return res.json({ output });
-      } catch (e) {
-        return res.status(500).json({ error: `Judge0 execution error: ${e.message}` });
-      }
-    }
-    let e2bModule;
+    const userId = payload.id;
+    const lang = String(language || "javascript").toLowerCase();
     try {
-      e2bModule = await import("@e2b/code-interpreter");
-    } catch (e) {
-      return res.status(500).json({ error: `Error: Sandbox library missing. ${e.message}` });
-    }
-    const apiKey = process.env.E2B_API_KEY;
-    if (!apiKey) return res.status(500).json({ error: "Error: E2B_API_KEY not configured." });
-    let sandbox;
-    let fullOutput = "";
-    try {
-      let execution;
-      const supportedLanguages = ["python", "javascript", "r", "java", "bash", "c", "cpp", "php", "ruby"];
-      if (!supportedLanguages.includes(lang)) {
-        return res.json({ output: `Error: Language '${lang}' is not supported in the remote sandbox by default. Supported languages are: ${supportedLanguages.join(", ")}.` });
-      }
-      sandbox = await e2bModule.Sandbox.create({ apiKey });
-      execution = await sandbox.runCode(code, {
-        language: lang,
-        onStdout: (out) => {
-          const text2 = out.line || out.text || out.toString();
-          fullOutput += text2;
-        },
-        onStderr: (out) => {
-          const text2 = out.line || out.text || out.toString();
-          fullOutput += text2;
-        },
-        onResult: (resD) => {
-          const text2 = resD.text ? resD.text + "\n" : JSON.stringify(resD) + "\n";
-          fullOutput += text2;
-        }
+      const execResult = await globalWorkspaceService.executeCode(userId, workspaceId, code, lang, {
+        userId
       });
-      if (execution.error) {
-        const errorText = `
-Error: ${execution.error.name} - ${execution.error.value}
-${execution.error.traceback}
-`;
-        fullOutput += errorText;
+      const combined = [execResult.stdout, execResult.stderr].filter(Boolean).join("\n");
+      return res.json({
+        output: combined || "Code executed successfully with no console output.",
+        stdout: execResult.stdout,
+        stderr: execResult.stderr,
+        exitCode: execResult.exitCode
+      });
+    } catch (err) {
+      if (isSandboxExecutionError(err)) {
+        return res.status(err.statusCode).json({
+          code: err.code,
+          category: err.category,
+          error: redactSandboxSecrets(err.message),
+          retryable: err.retryable
+        });
       }
-      res.json({ output: fullOutput || "Code executed successfully with no console output." });
-    } catch (e) {
-      res.status(500).json({ error: `Sandbox execution error: ${e.message}` });
-    } finally {
-      if (sandbox) await sandbox.kill();
+      return res.status(500).json({
+        code: "EXECUTION_FAILED",
+        error: redactSandboxSecrets(err instanceof Error ? err.message : "Sandbox execution failed")
+      });
     }
   } catch (e) {
     if (isAuthConfigError(e)) {
       return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: "Authentication configuration is missing or insecure." });
     }
-    res.status(500).json({ error: e.message });
+    res.status(500).json({ code: "INTERNAL_ERROR", error: redactSandboxSecrets(e.message) });
   }
 });
 router.post("/chat", async (req, res) => {
@@ -16248,7 +16465,10 @@ ${customInstructions}`;
               }
               if (AgentFeatureFlags.USE_EXECUTION_PIPELINE) {
                 try {
-                  const result = await execIntegration.executeTool(fc.name, fc.args);
+                  const result = await execIntegration.executeTool(fc.name, fc.args, {
+                    userId: payload.id,
+                    workspaceId: req.body?.workspaceId
+                  });
                   toolResponses.push({ functionResponse: { name: fc.name, response: result } });
                 } catch (err) {
                   console.error(`[ExecutionPipeline] Error executing ${fc.name}:`, err);
@@ -16288,146 +16508,49 @@ ${code}
 
 \`\`\`ansi
 `);
-                  const runCodeInE2BSandbox = async (codeToRun, lang) => {
-                    const targetLang = (lang || "javascript").toLowerCase();
-                    const judge0Langs = ["c", "cpp", "c++", "csharp", "cs", "c#", "rust", "rs", "go", "php", "ruby", "rb", "java", "typescript", "ts"];
-                    const judge0Aliases = {
-                      "c": 103,
-                      "cpp": 105,
-                      "c++": 105,
-                      "csharp": 51,
-                      "cs": 51,
-                      "c#": 51,
-                      "typescript": 101,
-                      "ts": 101,
-                      "rust": 108,
-                      "rs": 108,
-                      "go": 107,
-                      "php": 98,
-                      "ruby": 72,
-                      "rb": 72,
-                      "bash": 46,
-                      "sh": 46,
-                      "javascript": 102,
-                      "js": 102,
-                      "python": 109,
-                      "py": 109,
-                      "java": 91
-                    };
-                    if (judge0Langs.includes(targetLang) || !process.env.E2B_API_KEY) {
-                      try {
-                        const judge0LangId = judge0Aliases[targetLang] || 102;
-                        const judge0Res = await fetch("https://ce.judge0.com/submissions?base64_encoded=false&wait=true", {
-                          method: "POST",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({
-                            language_id: judge0LangId,
-                            source_code: codeToRun
-                          })
-                        });
-                        const data = await judge0Res.json();
-                        if (!judge0Res.ok) throw new Error(data.error || "Judge0 execution failed");
-                        let output = "";
-                        if (data.compile_output) {
-                          output += `Compilation Error:
-${data.compile_output}
-
-`;
-                        }
-                        output += data.stdout || "";
-                        if (data.stderr) {
-                          output += (output ? "\n" : "") + data.stderr;
-                        }
-                        if (data.message) {
-                          output += (output ? "\n" : "") + data.message;
-                        }
-                        if (!output.trim()) {
-                          output = "Code executed successfully with no output.";
-                        }
-                        sendEvent("text", output);
-                        sendEvent("text", `
-\`\`\`
-
-`);
-                        return output;
-                      } catch (e) {
-                        const errorText = `Judge0 execution error: ${e.message}
-`;
-                        sendEvent("text", errorText);
-                        sendEvent("text", `
-\`\`\`
-
-`);
-                        return errorText;
-                      }
-                    }
-                    let e2bModule;
-                    try {
-                      e2bModule = await import("@e2b/code-interpreter");
-                    } catch (e) {
-                      return `Error: Sandbox library missing. ${e.message}`;
-                    }
-                    const apiKey2 = process.env.E2B_API_KEY;
-                    if (!apiKey2) return "Error: E2B_API_KEY not configured.";
-                    let sandbox;
-                    let fullOutput = "";
-                    try {
-                      const supportedLanguages = ["python", "javascript", "r", "java", "bash", "c", "cpp", "php", "ruby"];
-                      if (!supportedLanguages.includes(targetLang)) {
-                        const failMsg = `Error: Language '${targetLang}' is not supported in the remote sandbox by default. Supported languages are: ${supportedLanguages.join(", ")}.`;
-                        sendEvent("text", failMsg + "\n");
-                        return failMsg;
-                      }
-                      sandbox = await e2bModule.Sandbox.create({ apiKey: apiKey2 });
-                      const execution = await sandbox.runCode(codeToRun, {
-                        language: targetLang,
-                        onStdout: (out) => {
-                          const text2 = out.line || out.text || out.toString();
-                          fullOutput += text2;
-                          sendEvent("text", text2);
-                        },
-                        onStderr: (out) => {
-                          const text2 = out.line || out.text || out.toString();
-                          fullOutput += text2;
-                          sendEvent("text", text2);
-                        },
-                        onResult: (res2) => {
-                          const text2 = res2.text ? res2.text + "\n" : JSON.stringify(res2) + "\n";
-                          fullOutput += text2;
-                          sendEvent("text", text2);
-                        }
-                      });
-                      if (execution.error) {
-                        const errorText = `
-Error: ${execution.error.name} - ${execution.error.value}
-${execution.error.traceback}
-`;
-                        fullOutput += errorText;
-                        sendEvent("text", errorText);
-                      }
-                      sendEvent("text", `
-\`\`\`
-
-`);
-                      return fullOutput || "Code executed successfully with no output.";
-                    } catch (e) {
-                      const errorText = `Sandbox execution error: ${e.message}
-`;
-                      sendEvent("text", errorText);
-                      sendEvent("text", `
-\`\`\`
-
-`);
-                      return errorText;
-                    } finally {
-                      if (sandbox) await sandbox.kill();
-                    }
-                  };
                   try {
-                    const executionOutput = await runCodeInE2BSandbox(code, langDisp);
-                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success", output: executionOutput } } });
+                    const execResult = await globalWorkspaceService.executeCode(
+                      payload.id,
+                      req.body?.workspaceId,
+                      String(code ?? ""),
+                      String(langDisp).toLowerCase(),
+                      {
+                        userId: payload.id,
+                        onStdout: (chunk2) => sendEvent("text", chunk2),
+                        onStderr: (chunk2) => sendEvent("text", chunk2)
+                      }
+                    );
+                    const combined = [execResult.stdout, execResult.stderr].filter(Boolean).join("\n");
+                    const executionOutput = combined || "Code executed successfully with no output.";
+                    sendEvent("text", executionOutput);
+                    sendEvent("text", `
+\`\`\`
+
+`);
+                    toolResponses.push({
+                      functionResponse: {
+                        name: fc.name,
+                        response: {
+                          status: execResult.exitCode === 0 ? "success" : "error",
+                          output: executionOutput,
+                          exitCode: execResult.exitCode
+                        }
+                      }
+                    });
                   } catch (err) {
-                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+                    const codeStr = isSandboxExecutionError(err) ? err.code : "EXECUTION_FAILED";
+                    const safeErr = redactSandboxSecrets(err?.message || "Sandbox execution failed");
+                    sendEvent("text", `
+Execution error [${codeStr}]: ${safeErr}
+\`\`\`
+
+`);
+                    toolResponses.push({
+                      functionResponse: {
+                        name: fc.name,
+                        response: { status: "failed", code: codeStr, error: safeErr }
+                      }
+                    });
                   }
                 } else if (fc.name === "read_github_repo") {
                   const { repoUrl, filesToRead } = fc.args;
@@ -18836,34 +18959,115 @@ router6.put("/user/state", async (req, res) => {
 });
 
 // src/server/controllers/WorkspaceController.ts
-init_utils();
+init_SandboxContract();
+init_WorkspaceTypes();
+init_sandboxConfig();
+init_di();
+import express7 from "express";
 init_WorkspaceService();
 init_agentErrorFormatter();
-import express7 from "express";
-init_di();
+init_workspacePolicy();
+init_utils();
 var router7 = express7.Router();
-async function resolveUserId(req) {
+var WorkspaceHttpAuthError = class extends Error {
+  constructor(statusCode, code, message) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+    this.name = "WorkspaceHttpAuthError";
+  }
+};
+async function requireAuthenticatedUserId(req) {
+  if (typeof req.query?.token === "string" && req.query.token.trim() !== "") {
+    throw new WorkspaceHttpAuthError(
+      401,
+      "UNAUTHENTICATED",
+      "Query string authentication tokens are not accepted; use an Authorization Bearer token."
+    );
+  }
   const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    const token = authHeader.split(" ")[1];
-    try {
-      const { payload } = await verifyControllerJwt(token);
-      if (payload && payload.id) {
-        return payload.id;
-      }
-    } catch (err) {
-      if (isAuthConfigError(err)) throw err;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    throw new WorkspaceHttpAuthError(401, "UNAUTHENTICATED", "Authentication Bearer token is required.");
+  }
+  const token = authHeader.slice("Bearer ".length).trim();
+  if (!token) {
+    throw new WorkspaceHttpAuthError(401, "UNAUTHENTICATED", "Authentication Bearer token is empty.");
+  }
+  try {
+    const { payload } = await verifyControllerJwt(token);
+    if (!payload || typeof payload.id !== "string" || !payload.id.trim() || payload.id === "default_user") {
+      throw new WorkspaceHttpAuthError(401, "UNAUTHENTICATED", "Invalid authentication token payload.");
     }
+    return payload.id;
+  } catch (err) {
+    if (err instanceof WorkspaceHttpAuthError) {
+      throw err;
+    }
+    if (isAuthConfigError(err)) {
+      throw err;
+    }
+    throw new WorkspaceHttpAuthError(401, "UNAUTHENTICATED", "Invalid or expired authentication token.");
   }
-  const customHeader = req.headers["x-workspace-user-id"];
-  if (typeof customHeader === "string" && customHeader.trim()) {
-    return customHeader.trim();
-  }
-  return "default_user";
 }
+function sendWorkspaceError(res, err, fallbackMessage = "Workspace operation failed") {
+  if (isAuthConfigError(err)) {
+    res.status(503).json({
+      code: "AUTH_CONFIG_UNAVAILABLE",
+      error: "Authentication configuration is missing or insecure."
+    });
+    return;
+  }
+  if (err instanceof WorkspaceHttpAuthError) {
+    res.status(err.statusCode).json({
+      code: err.code,
+      error: err.message
+    });
+    return;
+  }
+  if (isSandboxExecutionError(err)) {
+    res.status(err.statusCode).json({
+      code: err.code,
+      category: err.category,
+      error: redactSandboxSecrets(err.message),
+      retryable: err.retryable
+    });
+    return;
+  }
+  if (err instanceof WorkspacePathError || err?.name === "WorkspacePathError") {
+    res.status(400).json({
+      code: "WORKSPACE_PATH_INVALID",
+      category: "WORKSPACE",
+      error: redactSandboxSecrets(err instanceof Error ? err.message : fallbackMessage)
+    });
+    return;
+  }
+  const msg = redactSandboxSecrets(err instanceof Error ? err.message : fallbackMessage);
+  if (msg.toLowerCase().includes("conflict")) {
+    res.status(409).json({ code: "CONFLICT", error: msg });
+    return;
+  }
+  if (msg.toLowerCase().includes("mismatch") || msg.toLowerCase().includes("access denied")) {
+    res.status(403).json({ code: "WORKSPACE_ACCESS_DENIED", error: msg });
+    return;
+  }
+  if (msg.toLowerCase().includes("not found")) {
+    res.status(404).json({ code: "NOT_FOUND", error: msg });
+    return;
+  }
+  res.status(500).json({ code: "INTERNAL_ERROR", error: msg || fallbackMessage });
+}
+router7.get("/workspace/capabilities", async (req, res) => {
+  try {
+    await requireAuthenticatedUserId(req);
+    const info = await globalWorkspaceService.getSandboxCapabilities();
+    res.json(info);
+  } catch (err) {
+    sendWorkspaceError(res, err, "Failed to inspect sandbox capabilities");
+  }
+});
 router7.get("/workspace", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const workspaceId = req.query.workspaceId;
     const summary = await globalWorkspaceService.getActiveWorkspaceSummary(userId, workspaceId);
     const userWorkspaces = await globalWorkspaceService.listUserWorkspaces(userId);
@@ -18872,15 +19076,14 @@ router7.get("/workspace", async (req, res) => {
       workspaces: userWorkspaces
     });
   } catch (err) {
-    console.error("[WorkspaceController] Error fetching workspace:", err);
-    res.status(500).json({ error: err.message || "Failed to fetch workspace" });
+    sendWorkspaceError(res, err, "Failed to fetch workspace");
   }
 });
 router7.post("/workspace", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { workspaceId, name } = req.body;
-    const targetWsId = workspaceId || `ws_${Date.now()}`;
+    const userId = await requireAuthenticatedUserId(req);
+    const { workspaceId } = req.body || {};
+    const targetWsId = workspaceId ? assertValidWorkspaceId(workspaceId) : `ws_${Date.now()}`;
     const workspace = await globalWorkspaceService.resolveUserWorkspace(userId, targetWsId);
     const summary = await globalWorkspaceService.getActiveWorkspaceSummary(userId, workspace.getId());
     res.json({
@@ -18888,15 +19091,14 @@ router7.post("/workspace", async (req, res) => {
       workspace: summary
     });
   } catch (err) {
-    console.error("[WorkspaceController] Error setting workspace:", err);
-    res.status(500).json({ error: err.message || "Failed to set workspace" });
+    sendWorkspaceError(res, err, "Failed to set workspace");
   }
 });
 router7.get("/workspace/files", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const workspaceId = req.query.workspaceId;
-    const dirPath = req.query.path || "";
+    const dirPath = req.query.path || ".";
     const listing = await globalWorkspaceService.listFiles(userId, workspaceId, dirPath);
     res.json({
       path: listing.path,
@@ -18904,145 +19106,114 @@ router7.get("/workspace/files", async (req, res) => {
       entries: listing.entries
     });
   } catch (err) {
-    console.error("[WorkspaceController] Error listing files:", err);
-    const status = err.name === "WorkspacePathError" ? 400 : 500;
-    res.status(status).json({ error: err.message || "Failed to list files" });
+    sendWorkspaceError(res, err, "Failed to list files");
   }
 });
 router7.get("/workspace/file", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const workspaceId = req.query.workspaceId;
     const filePath = req.query.path;
     if (!filePath) {
-      return res.status(400).json({ error: "File path is required" });
-    }
-    if (filePath.includes("__pycache__") || filePath.endsWith(".pyc")) {
-      return res.json({
-        file: {
-          path: filePath,
-          name: filePath.split("/").pop() || filePath,
-          content: "",
-          size: 0,
-          language: "plaintext",
-          modifiedAt: Date.now(),
-          lastActor: "USER",
-          history: []
-        }
-      });
+      return res.status(400).json({ code: "WORKSPACE_PATH_INVALID", error: "File path is required" });
     }
     const file = await globalWorkspaceService.readFile(userId, workspaceId, filePath);
     res.json({ file });
   } catch (err) {
-    if (err.message?.includes("not found") || err.message?.includes("Directory")) {
-      console.info(`[WorkspaceController] File not found or is directory: ${req.query.path}`);
-      return res.status(404).json({ error: err.message || "File not found" });
-    }
-    console.error("[WorkspaceController] Error reading file:", err);
-    const status = err.name === "WorkspacePathError" ? 400 : 500;
-    res.status(status).json({ error: err.message || "Failed to read file" });
+    sendWorkspaceError(res, err, "Failed to read file");
   }
 });
 router7.put("/workspace/file", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { path: filePath, content, workspaceId, actor = "USER" } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { path: filePath, content, workspaceId, actor = "USER" } = req.body || {};
     if (!filePath) {
-      return res.status(400).json({ error: "Path is required" });
+      return res.status(400).json({ code: "WORKSPACE_PATH_INVALID", error: "Path is required" });
     }
     if (content === void 0 || content === null) {
-      return res.status(400).json({ error: "Content is required" });
+      return res.status(400).json({ code: "BAD_REQUEST", error: "Content is required" });
     }
     const savedFile = await globalWorkspaceService.writeFile(
       userId,
       workspaceId,
       filePath,
       String(content),
-      actor
+      actor === "AGENT" ? "AGENT" : "USER"
     );
     res.json({
       success: true,
       file: savedFile
     });
   } catch (err) {
-    console.error("[WorkspaceController] Error writing file:", err);
-    const status = err.name === "WorkspacePathError" ? 400 : 500;
-    res.status(status).json({ error: err.message || "Failed to write file" });
+    sendWorkspaceError(res, err, "Failed to write file");
   }
 });
 router7.delete("/workspace/file", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const filePath = req.query.path || req.body?.path;
     const workspaceId = req.query.workspaceId || req.body?.workspaceId;
     if (!filePath) {
-      return res.status(400).json({ error: "Path is required" });
+      return res.status(400).json({ code: "WORKSPACE_PATH_INVALID", error: "Path is required" });
     }
     const result = await globalWorkspaceService.deleteFile(userId, workspaceId, filePath, "USER");
     res.json(result);
   } catch (err) {
-    console.error("[WorkspaceController] Error deleting file:", err);
-    const status = err.name === "WorkspacePathError" ? 400 : 500;
-    res.status(status).json({ error: err.message || "Failed to delete file" });
+    sendWorkspaceError(res, err, "Failed to delete file");
   }
 });
 router7.post("/workspace/file/rename", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { oldPath, newPath, workspaceId } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { oldPath, newPath, workspaceId } = req.body || {};
     if (!oldPath || !newPath) {
-      return res.status(400).json({ error: "oldPath and newPath are required" });
+      return res.status(400).json({ code: "WORKSPACE_PATH_INVALID", error: "oldPath and newPath are required" });
     }
     const renamed = await globalWorkspaceService.renameFile(userId, workspaceId, oldPath, newPath, "USER");
     res.json({ success: true, file: renamed });
   } catch (err) {
-    console.error("[WorkspaceController] Error renaming file:", err);
-    const status = err.name === "WorkspacePathError" ? 400 : 500;
-    res.status(status).json({ error: err.message || "Failed to rename file" });
+    sendWorkspaceError(res, err, "Failed to rename file");
   }
 });
 router7.post("/workspace/directory", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { path: dirPath, workspaceId } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { path: dirPath, workspaceId } = req.body || {};
     if (!dirPath) {
-      return res.status(400).json({ error: "Directory path is required" });
+      return res.status(400).json({ code: "WORKSPACE_PATH_INVALID", error: "Directory path is required" });
     }
     const result = await globalWorkspaceService.createDirectory(userId, workspaceId, dirPath, "USER");
     res.json(result);
   } catch (err) {
-    console.error("[WorkspaceController] Error creating directory:", err);
-    const status = err.name === "WorkspacePathError" ? 400 : 500;
-    res.status(status).json({ error: err.message || "Failed to create directory" });
+    sendWorkspaceError(res, err, "Failed to create directory");
   }
 });
 router7.delete("/workspace/directory", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const dirPath = req.query.path || req.body?.path;
     const workspaceId = req.query.workspaceId || req.body?.workspaceId;
     if (!dirPath) {
-      return res.status(400).json({ error: "Directory path is required" });
+      return res.status(400).json({ code: "WORKSPACE_PATH_INVALID", error: "Directory path is required" });
     }
     const result = await globalWorkspaceService.deleteDirectory(userId, workspaceId, dirPath, "USER");
     res.json(result);
   } catch (err) {
-    console.error("[WorkspaceController] Error deleting directory:", err);
-    const status = err.name === "WorkspacePathError" ? 400 : 500;
-    res.status(status).json({ error: err.message || "Failed to delete directory" });
+    sendWorkspaceError(res, err, "Failed to delete directory");
   }
 });
 router7.post("/workspace/command", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { command, cwd, timeoutMs, workspaceId, input, sessionId } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { command, cwd, timeoutMs, workspaceId, input, sessionId } = req.body || {};
     if (!command || typeof command !== "string") {
-      return res.status(400).json({ error: "Command string is required" });
+      return res.status(400).json({ code: "BAD_REQUEST", error: "Command string is required" });
     }
     const effectiveSessionId = sessionId || `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     req.on("close", () => {
       if (!res.writableEnded) {
-        globalWorkspaceService.abortCommand(effectiveSessionId);
+        globalWorkspaceService.abortCommand(userId, effectiveSessionId).catch(() => {
+        });
       }
     });
     const startTime = Date.now();
@@ -19057,20 +19228,27 @@ router7.post("/workspace/command", async (req, res) => {
       durationMs: Date.now() - startTime
     });
   } catch (err) {
-    console.error("[WorkspaceController] Error executing command:", err);
-    res.status(500).json({
-      exitCode: 1,
-      stdout: "",
-      stderr: err.message || "Command execution defect",
-      durationMs: 0,
-      error: err.message
-    });
+    sendWorkspaceError(res, err, "Command execution failed");
   }
 });
 router7.post("/workspace/command/stream", async (req, res) => {
-  const { command, cwd, timeoutMs, workspaceId, input, sessionId } = req.body;
+  let userId;
+  try {
+    userId = await requireAuthenticatedUserId(req);
+  } catch (err) {
+    sendWorkspaceError(res, err, "Authentication required");
+    return;
+  }
+  const { command, cwd, timeoutMs, workspaceId, input, sessionId } = req.body || {};
   if (!command || typeof command !== "string") {
-    return res.status(400).json({ error: "Command string is required" });
+    return res.status(400).json({ code: "BAD_REQUEST", error: "Command string is required" });
+  }
+  const cfg = resolveSandboxConfig();
+  if (!cfg.enabled) {
+    return res.status(cfg.errorCode === "SANDBOX_PROVIDER_UNSUPPORTED" ? 400 : 503).json({
+      code: cfg.errorCode || "EXECUTION_DISABLED",
+      error: cfg.reason || "Sandbox execution is disabled or misconfigured."
+    });
   }
   const effectiveSessionId = sessionId || `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   res.setHeader("Content-Type", "text/event-stream");
@@ -19080,14 +19258,14 @@ router7.post("/workspace/command/stream", async (req, res) => {
   let isCompleted = false;
   req.on("close", () => {
     if (!isCompleted) {
-      globalWorkspaceService.abortCommand(effectiveSessionId);
+      globalWorkspaceService.abortCommand(userId, effectiveSessionId).catch(() => {
+      });
     }
   });
   try {
-    const userId = await resolveUserId(req);
     const result = await globalWorkspaceService.runCommand(userId, workspaceId, command, {
       cwd,
-      timeoutMs: timeoutMs || 18e4,
+      timeoutMs: timeoutMs || 12e4,
       input,
       sessionId: effectiveSessionId,
       onStdout: (chunk) => {
@@ -19117,45 +19295,62 @@ data: ${JSON.stringify(result)}
     }
   } catch (err) {
     isCompleted = true;
+    const code = isSandboxExecutionError(err) ? err.code : "EXECUTION_FAILED";
+    const safeMsg = redactSandboxSecrets(err?.message || "Command failed");
     if (!res.writableEnded) {
-      res.write(`event: exit
+      res.write(
+        `event: exit
 data: ${JSON.stringify({
-        exitCode: 1,
-        stdout: "",
-        stderr: err?.message || "Command failed",
-        durationMs: 0
-      })}
+          exitCode: 1,
+          code,
+          stdout: "",
+          stderr: safeMsg,
+          error: safeMsg,
+          durationMs: 0
+        })}
 
-`);
+`
+      );
       res.end();
     }
   }
 });
 router7.post("/workspace/command/input", async (req, res) => {
-  const { sessionId, input } = req.body;
-  if (!sessionId || typeof sessionId !== "string") {
-    return res.status(400).json({ error: "sessionId is required" });
+  try {
+    const userId = await requireAuthenticatedUserId(req);
+    const { sessionId, input } = req.body || {};
+    if (!sessionId || typeof sessionId !== "string") {
+      return res.status(400).json({ code: "BAD_REQUEST", error: "sessionId is required" });
+    }
+    const success = await globalWorkspaceService.sendInputToCommand(userId, sessionId, String(input ?? ""));
+    res.json({ success });
+  } catch (err) {
+    sendWorkspaceError(res, err, "Failed to forward stdin to command");
   }
-  const success = globalWorkspaceService.sendInputToCommand(sessionId, String(input ?? ""));
-  res.json({ success });
 });
 router7.post("/workspace/command/abort", async (req, res) => {
-  const { sessionId } = req.body;
-  if (!sessionId || typeof sessionId !== "string") {
-    return res.status(400).json({ error: "sessionId is required" });
+  try {
+    const userId = await requireAuthenticatedUserId(req);
+    const { sessionId } = req.body || {};
+    if (!sessionId || typeof sessionId !== "string") {
+      return res.status(400).json({ code: "BAD_REQUEST", error: "sessionId is required" });
+    }
+    const success = await globalWorkspaceService.abortCommand(userId, sessionId);
+    res.json({ success });
+  } catch (err) {
+    sendWorkspaceError(res, err, "Failed to abort command");
   }
-  const success = globalWorkspaceService.abortCommand(sessionId);
-  res.json({ success });
 });
 router7.post("/workspace/execute", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const { planningResult, approval, workspaceId, apiKey, model, sessionId } = req.body;
     if (!planningResult || !planningResult.plan) {
-      return res.status(400).json({ error: "Valid planningResult with plan is required." });
+      return res.status(400).json({ code: "BAD_REQUEST", error: "Valid planningResult with plan is required." });
     }
     if (!approval || !approval.confirmed) {
       return res.status(400).json({
+        code: "APPROVAL_REQUIRED",
         error: "Execution rejected: Explicit user confirmation and approval is required."
       });
     }
@@ -19174,9 +19369,14 @@ router7.post("/workspace/execute", async (req, res) => {
       diagnosis
     });
   } catch (err) {
+    if (err instanceof WorkspaceHttpAuthError || isAuthConfigError(err)) {
+      sendWorkspaceError(res, err);
+      return;
+    }
     const diag = formatAgentError(err);
     console.error("[WorkspaceController] Error executing plan:", diag);
     res.status(diag.statusCode || 500).json({
+      code: diag.code,
       error: `${diag.title}: ${diag.message}`,
       diagnosis: diag
     });
@@ -19184,15 +19384,18 @@ router7.post("/workspace/execute", async (req, res) => {
 });
 router7.post("/workspace/stop", async (req, res) => {
   try {
-    const userId = await resolveUserId(req);
-    const { executionId, sessionId, workspaceId } = req.body;
+    const userId = await requireAuthenticatedUserId(req);
+    const { executionId, sessionId, workspaceId } = req.body || {};
     if (!executionId && !sessionId && !workspaceId) {
-      return res.status(400).json({ error: "executionId, sessionId, or workspaceId is required" });
+      return res.status(400).json({ code: "BAD_REQUEST", error: "executionId, sessionId, or workspaceId is required" });
+    }
+    if (workspaceId) {
+      globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
     }
     const runtimeStopped = AgentIntegrationService.stopExecution({ executionId, sessionId, workspaceId });
     let wsStopped = false;
     if (executionId) {
-      wsStopped = globalWorkspaceService.stopExecution(userId, executionId);
+      wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
     }
     if (sessionId) {
       await di.agentSessionService.cancelSession(sessionId, userId, "Execution stopped by user");
@@ -19212,95 +19415,109 @@ router7.post("/workspace/stop", async (req, res) => {
       message: stopped ? "Execution aborted" : "Stop signal processed"
     });
   } catch (err) {
-    console.error("[WorkspaceController] Error stopping execution:", err);
-    res.status(500).json({ error: err.message || "Failed to stop execution" });
+    sendWorkspaceError(res, err, "Failed to stop execution");
   }
 });
 router7.get("/workspace/execution/:id", async (req, res) => {
   try {
+    const userId = await requireAuthenticatedUserId(req);
     const executionId = req.params.id;
-    const summary = globalWorkspaceService.getExecutionSummary(executionId);
-    const events = globalWorkspaceService.getExecutionEvents(executionId);
+    const summary = globalWorkspaceService.getExecutionSummary(userId, executionId);
+    const events = globalWorkspaceService.getExecutionEvents(userId, executionId);
     res.json({
       executionId,
       summary: summary || null,
       events
     });
   } catch (err) {
-    console.error("[WorkspaceController] Error getting execution:", err);
-    res.status(500).json({ error: err.message || "Failed to retrieve execution" });
+    sendWorkspaceError(res, err, "Failed to retrieve execution");
   }
 });
-router7.get("/workspace/events/:id", (req, res) => {
-  const executionId = req.params.id;
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.flushHeaders?.();
-  const pastEvents = globalWorkspaceService.getExecutionEvents(executionId);
-  for (const event of pastEvents) {
-    res.write(`data: ${JSON.stringify(event)}
-
-`);
+router7.get("/workspace/events/:id", async (req, res) => {
+  let userId;
+  try {
+    userId = await requireAuthenticatedUserId(req);
+  } catch (err) {
+    sendWorkspaceError(res, err, "Authentication required");
+    return;
   }
-  const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(executionId, (event) => {
-    res.write(`data: ${JSON.stringify(event)}
+  const executionId = req.params.id;
+  try {
+    const pastEvents = globalWorkspaceService.getExecutionEvents(userId, executionId);
+    const unsubscribe = globalWorkspaceService.subscribeExecutionEvents(userId, executionId, (event) => {
+      res.write(`data: ${JSON.stringify(event)}
 
 `);
-    if (event.type === "execution_completed" || event.type === "execution_failed" || event.type === "execution_aborted") {
-      setTimeout(() => {
-        res.end();
-      }, 500);
+      if (event.type === "execution_completed" || event.type === "execution_failed" || event.type === "execution_aborted") {
+        setTimeout(() => {
+          res.end();
+        }, 500);
+      }
+    });
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+    for (const event of pastEvents) {
+      res.write(`data: ${JSON.stringify(event)}
+
+`);
     }
-  });
-  req.on("close", () => {
-    unsubscribe();
-  });
+    req.on("close", () => {
+      unsubscribe();
+    });
+  } catch (err) {
+    sendWorkspaceError(res, err, "Failed to subscribe to execution events");
+  }
 });
 router7.get("/workspace/audit", async (req, res) => {
   try {
-    const workspaceId = req.query.workspaceId || "default";
+    const userId = await requireAuthenticatedUserId(req);
+    const workspaceId = req.query.workspaceId;
+    if (!workspaceId) {
+      return res.status(400).json({ code: "WORKSPACE_INVALID", error: "workspaceId query parameter is required" });
+    }
     const filePath = req.query.path;
-    const logs = globalWorkspaceService.getFileAuditLog(workspaceId, filePath);
+    const logs = globalWorkspaceService.getFileAuditLog(userId, workspaceId, filePath);
     res.json({ logs });
   } catch (err) {
-    console.error("[WorkspaceController] Error getting audit logs:", err);
-    res.status(500).json({ error: err.message || "Failed to retrieve audit log" });
+    sendWorkspaceError(res, err, "Failed to retrieve audit log");
   }
 });
 router7.get("/workspace/changesets", async (req, res) => {
   try {
+    const userId = await requireAuthenticatedUserId(req);
     const sessionId = req.query.sessionId;
     const workspaceId = req.query.workspaceId;
     let changeSets = [];
     if (sessionId) {
-      changeSets = di.changeSetService.getChangeSetsBySession(sessionId);
+      changeSets = di.changeSetService.getChangeSetsBySession(sessionId, userId);
     } else if (workspaceId) {
-      changeSets = di.changeSetService.getChangeSetsByWorkspace(workspaceId);
+      globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
+      changeSets = di.changeSetService.getChangeSetsByWorkspace(workspaceId, userId);
     }
     res.json({ changeSets });
   } catch (err) {
-    console.error("[WorkspaceController] Error getting changesets:", err);
-    res.status(500).json({ error: err.message || "Failed to retrieve changesets" });
+    sendWorkspaceError(res, err, "Failed to retrieve changesets");
   }
 });
 router7.get("/workspace/changeset/:id", async (req, res) => {
   try {
+    const userId = await requireAuthenticatedUserId(req);
     const changeSetId = req.params.id;
-    const changeSet = di.changeSetService.getChangeSet(changeSetId);
+    const changeSet = di.changeSetService.getChangeSet(changeSetId, userId);
     if (!changeSet) {
-      return res.status(404).json({ error: "ChangeSet not found" });
+      return res.status(404).json({ code: "NOT_FOUND", error: "ChangeSet not found" });
     }
     res.json({ changeSet });
   } catch (err) {
-    console.error("[WorkspaceController] Error getting changeset:", err);
-    res.status(500).json({ error: err.message || "Failed to retrieve changeset" });
+    sendWorkspaceError(res, err, "Failed to retrieve changeset");
   }
 });
 router7.post("/workspace/changeset/:id/apply", async (req, res) => {
   try {
     const changeSetId = req.params.id;
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const { sessionId, workspaceId } = req.body || {};
     const applied = await di.changeSetService.applyChangeSet(changeSetId, {
       userId,
@@ -19310,15 +19527,13 @@ router7.post("/workspace/changeset/:id/apply", async (req, res) => {
     });
     res.json({ success: true, changeSet: applied });
   } catch (err) {
-    console.error("[WorkspaceController] Error applying changeset:", err);
-    const statusCode = err.message?.includes("Conflict") ? 409 : err.message?.includes("mismatch") ? 403 : 400;
-    res.status(statusCode).json({ error: err.message || "Failed to apply changeset" });
+    sendWorkspaceError(res, err, "Failed to apply changeset");
   }
 });
 router7.post("/workspace/changeset/:id/reject", async (req, res) => {
   try {
     const changeSetId = req.params.id;
-    const userId = await resolveUserId(req);
+    const userId = await requireAuthenticatedUserId(req);
     const { sessionId, workspaceId } = req.body || {};
     const rejected = await di.changeSetService.rejectChangeSet(changeSetId, {
       userId,
@@ -19328,9 +19543,7 @@ router7.post("/workspace/changeset/:id/reject", async (req, res) => {
     });
     res.json({ success: true, changeSet: rejected });
   } catch (err) {
-    console.error("[WorkspaceController] Error rejecting changeset:", err);
-    const statusCode = err.message?.includes("mismatch") ? 403 : 400;
-    res.status(statusCode).json({ error: err.message || "Failed to reject changeset" });
+    sendWorkspaceError(res, err, "Failed to reject changeset");
   }
 });
 
@@ -19340,7 +19553,7 @@ init_di();
 init_ConversationMessageService();
 import express8 from "express";
 var router8 = express8.Router();
-async function resolveUserId2(req) {
+async function resolveUserId(req) {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith("Bearer ")) {
     const token = authHeader.split(" ")[1];
@@ -19363,15 +19576,11 @@ async function resolveUserId2(req) {
       if (isAuthConfigError(err)) throw err;
     }
   }
-  const customHeader = req.headers["x-workspace-user-id"] || req.headers["x-session-user-id"];
-  if (typeof customHeader === "string" && customHeader.trim()) {
-    return customHeader.trim();
-  }
   return "default_user";
 }
 router8.get("/agent/session/:id", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const session = await di.agentSessionService.loadSession(sessionId, userId);
     if (!session) {
@@ -19389,7 +19598,7 @@ router8.get("/agent/session/:id", async (req, res) => {
 });
 router8.get("/agent/session/:id/messages", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const interactionType = typeof req.query.interactionType === "string" ? req.query.interactionType : void 0;
     const surface = typeof req.query.surface === "string" ? req.query.surface : void 0;
@@ -19411,7 +19620,7 @@ router8.get("/agent/session/:id/messages", async (req, res) => {
 });
 router8.get("/agent/session/:id/activities", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const activities = await di.agentSessionService.getSessionActivities(sessionId, userId);
     res.json({
@@ -19427,7 +19636,7 @@ router8.get("/agent/session/:id/activities", async (req, res) => {
 });
 router8.post("/agent/session/:id/activities", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const activity = await di.agentSessionService.recordActivity(sessionId, req.body, userId);
     res.json({
@@ -19442,7 +19651,7 @@ router8.post("/agent/session/:id/activities", async (req, res) => {
 });
 router8.get("/agent/session/:id/executions", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const executions = await di.agentSessionService.getSessionExecutions(sessionId, userId);
     res.json({
@@ -19458,7 +19667,7 @@ router8.get("/agent/session/:id/executions", async (req, res) => {
 });
 router8.post("/agent/session/:id/executions", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const execution = await di.agentSessionService.recordExecution(sessionId, req.body, userId);
     res.json({
@@ -19473,7 +19682,7 @@ router8.post("/agent/session/:id/executions", async (req, res) => {
 });
 router8.get("/agent/session/workspace/:workspaceId", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const workspaceId = req.params.workspaceId;
     const session = await di.agentSessionService.findSessionByWorkspace(workspaceId, userId);
     if (!session) {
@@ -19491,7 +19700,7 @@ router8.get("/agent/session/workspace/:workspaceId", async (req, res) => {
 });
 router8.post("/agent/session", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const { sessionId, workspaceId, executionId, goalId, planId, activeModel, metadata } = req.body;
     const targetSessionId = sessionId || `session_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const session = await di.agentSessionService.getOrCreateSession(targetSessionId, userId, {
@@ -19514,7 +19723,7 @@ router8.post("/agent/session", async (req, res) => {
 });
 router8.post("/agent/session/:id/workspace", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const { workspaceId, detach } = req.body;
     let session;
@@ -19535,7 +19744,7 @@ router8.post("/agent/session/:id/workspace", async (req, res) => {
 });
 router8.post("/agent/session/:id/model", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const { modelId, provider, displayName } = req.body;
     if (!modelId) {
@@ -19554,7 +19763,7 @@ router8.post("/agent/session/:id/model", async (req, res) => {
 });
 router8.post("/agent/session/:id/execution", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const { executionId } = req.body;
     const session = await di.agentSessionService.associateExecution(sessionId, executionId, userId);
@@ -19570,7 +19779,7 @@ router8.post("/agent/session/:id/execution", async (req, res) => {
 });
 router8.post("/agent/session/:id/goal-plan", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const { goalId, planId } = req.body;
     const session = await di.agentSessionService.associateGoalAndPlan(sessionId, goalId, planId, userId);
@@ -19618,7 +19827,7 @@ router8.get("/agent/session/:id/events", async (req, res) => {
 });
 router8.post("/agent/session/:id/handoff", async (req, res) => {
   try {
-    const userId = await resolveUserId2(req);
+    const userId = await resolveUserId(req);
     const sessionId = req.params.id;
     const body = req.body || {};
     const handoff = await di.agentSessionService.createContextHandoff({

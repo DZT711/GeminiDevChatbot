@@ -5,3 +5,4 @@ export * from './WorkspaceTypes';
 export * from './WorkspaceProvider';
 export * from './InMemoryWorkspace';
 export * from './InMemoryWorkspaceProvider';
+export * from './SandboxContract';

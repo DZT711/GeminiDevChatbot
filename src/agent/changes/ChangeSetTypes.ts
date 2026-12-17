@@ -47,6 +47,7 @@ export interface FileChange {
 
 export interface ChangeSet {
   changeSetId: string;
+  userId?: string;
   sessionId: string;
   executionId?: string;
   workspaceId: string;
