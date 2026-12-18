@@ -1,5 +1,10 @@
 import express from 'express';
-import { isSandboxExecutionError } from '../../agent/workspace/SandboxContract.js';
+import {
+  type BulkCancellationResult,
+  type CommandCancellationResult,
+  isSandboxExecutionError,
+  type TerminationState,
+} from '../../agent/workspace/SandboxContract.js';
 import { WorkspacePathError } from '../../agent/workspace/WorkspaceTypes.js';
 import { resolveSandboxConfig } from '../config/sandboxConfig.js';
 import { di } from '../di.js';
@@ -448,16 +453,26 @@ router.post('/workspace/command/stream', async (req, res) => {
     }
   } catch (err: any) {
     isCompleted = true;
-    const code = isSandboxExecutionError(err) ? err.code : 'EXECUTION_FAILED';
+    const isSandboxErr = isSandboxExecutionError(err);
+    const code = isSandboxErr ? err.code : 'EXECUTION_FAILED';
     const safeMsg = redactSandboxSecrets(err?.message || 'Command failed');
+    const details = isSandboxErr ? err.details : undefined;
+    const isAborted = code === 'EXECUTION_CANCELLED';
+    const isTimeout = code === 'EXECUTION_TIMEOUT';
     if (!res.writableEnded) {
       res.write(
         `event: exit\ndata: ${JSON.stringify({
-          exitCode: 1,
+          exitCode: isAborted ? 130 : isTimeout ? 124 : 1,
           code,
           stdout: '',
           stderr: safeMsg,
           error: safeMsg,
+          isAborted,
+          isTimeout,
+          localObservationStopped: isAborted || isTimeout,
+          terminationState: details?.terminationState,
+          terminationConfirmed: details?.terminationConfirmed,
+          terminationDetail: details?.terminationDetail,
           durationMs: 0,
         })}\n\n`
       );
@@ -501,8 +516,24 @@ router.post('/workspace/command/abort', async (req, res) => {
       return res.status(400).json({ code: 'BAD_REQUEST', error: 'sessionId is required' });
     }
 
-    const success = await globalWorkspaceService.abortCommand(userId, sessionId, workspaceId, commandId);
-    res.json({ success });
+    const outcome = await globalWorkspaceService.abortCommandWithOutcome(
+      userId,
+      sessionId,
+      workspaceId,
+      commandId
+    );
+    res.json({
+      success: outcome.remoteTerminated,
+      abortRequested: outcome.abortRequested,
+      localWaitCancelled: outcome.localWaitCancelled,
+      remoteTerminated: outcome.remoteTerminated,
+      status: outcome.status,
+      terminationState: outcome.terminationState,
+      retainedUnresolved: outcome.retainedUnresolved,
+      detail: outcome.detail,
+      commandId: outcome.commandId,
+      sessionId: outcome.sessionId,
+    });
   } catch (err) {
     sendWorkspaceError(res, err, 'Failed to abort command');
   }
@@ -580,21 +611,20 @@ router.post('/workspace/stop', async (req, res) => {
       globalWorkspaceService.assertWorkspaceOwnership(userId, workspaceId);
     }
 
-    const runtimeStopped = await AgentIntegrationService.stopExecution({
+    const runtimeOutcome = await AgentIntegrationService.stopExecutionWithOutcome({
       userId,
       executionId,
       sessionId,
       workspaceId,
     });
 
-    let wsStopped = false;
+    let wsOutcome: Awaited<ReturnType<typeof globalWorkspaceService.stopExecutionWithOutcome>> | null = null;
     if (executionId) {
-      if (!runtimeStopped) {
-        wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
+      if (!runtimeOutcome.localStopped) {
+        wsOutcome = await globalWorkspaceService.stopExecutionWithOutcome(userId, executionId);
       } else {
-        // Runtime execution already verified & stopped; also abort any workspace execution if present
         try {
-          wsStopped = await globalWorkspaceService.stopExecution(userId, executionId);
+          wsOutcome = await globalWorkspaceService.stopExecutionWithOutcome(userId, executionId);
         } catch (err) {
           if (!isSandboxExecutionError(err) || err.code !== 'WORKSPACE_ACCESS_DENIED') {
             throw err;
@@ -603,23 +633,97 @@ router.post('/workspace/stop', async (req, res) => {
       }
     }
 
+    let sessionCancelled = false;
     if (sessionId) {
       await di.agentSessionService.cancelSession(sessionId, userId, 'Execution stopped by user');
+      sessionCancelled = true;
     } else if (workspaceId) {
       const activeSession = await di.agentSessionService.findSessionByWorkspace(workspaceId, userId);
       if (activeSession) {
         await di.agentSessionService.cancelSession(activeSession.sessionId, userId, 'Execution stopped by user');
+        sessionCancelled = true;
       }
     }
 
-    const stopped = runtimeStopped || wsStopped;
+    const seenIds = new Set<string>();
+    const combinedResults: CommandCancellationResult[] = [];
+    for (const r of [
+      ...runtimeOutcome.commandCancellation.results,
+      ...(wsOutcome?.commandCancellation.results ?? []),
+    ]) {
+      if (r.commandId) {
+        if (seenIds.has(r.commandId)) continue;
+        seenIds.add(r.commandId);
+      }
+      combinedResults.push(r);
+    }
+
+    let confirmed = 0;
+    let unconfirmed = 0;
+    let unknown = 0;
+    let failed = 0;
+    let alreadyCompleted = 0;
+    for (const r of combinedResults) {
+      if (r.status === 'terminated') confirmed++;
+      else if (r.status === 'unconfirmed') unconfirmed++;
+      else if (r.status === 'unknown') unknown++;
+      else if (r.status === 'failed') failed++;
+      else if (r.status === 'already_completed') alreadyCompleted++;
+    }
+
+    const attempted = combinedResults.length;
+    const localStopped = Boolean(runtimeOutcome.localStopped || wsOutcome?.localStopped || sessionCancelled);
+    const remoteTerminated = confirmed > 0 && unconfirmed === 0 && unknown === 0 && failed === 0;
+    const hasUnresolvedRemote = unconfirmed > 0 || unknown > 0 || failed > 0;
+    const terminationState: TerminationState =
+      attempted === 0
+        ? 'not_applicable'
+        : remoteTerminated
+        ? 'confirmed'
+        : failed > 0
+        ? 'failed'
+        : unconfirmed > 0
+        ? 'unconfirmed'
+        : unknown > 0
+        ? 'unknown'
+        : 'not_applicable';
+
+    const combinedBulk: BulkCancellationResult = {
+      attempted,
+      confirmed,
+      unconfirmed,
+      unknown,
+      failed,
+      alreadyCompleted,
+      remoteTerminated,
+      localStopped,
+      results: combinedResults,
+    };
+
+    const message =
+      failed > 0
+        ? 'Local execution stopped, but remote command termination failed.'
+        : unconfirmed > 0
+        ? 'Local execution stopped, but remote command termination is unconfirmed.'
+        : unknown > 0
+        ? 'Local execution stopped, but remote command termination state is unknown.'
+        : remoteTerminated
+        ? 'Execution stopped and remote command termination confirmed.'
+        : localStopped
+        ? 'Execution stopped locally.'
+        : 'No active execution found to stop.';
+
     res.json({
-      success: true,
-      stopped,
+      success: (localStopped || remoteTerminated) && !hasUnresolvedRemote,
+      stopped: localStopped,
+      localObservationStopped: localStopped,
+      remoteTerminated,
+      terminationState,
+      commandCancellation: combinedBulk,
       executionId,
       sessionId,
       workspaceId,
-      message: stopped ? 'Execution aborted' : 'Stop signal processed',
+      message,
     });
   } catch (err) {
     sendWorkspaceError(res, err, 'Failed to stop execution');

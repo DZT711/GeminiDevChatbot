@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -16,8 +17,10 @@ import {
   clampCommandTimeoutMs,
   isPlaceholderCredential,
   resolveSandboxConfig,
+  sliceUtf8Safe,
   truncateBoundedOutput,
 } from '../config/sandboxConfig.js';
+import { di } from '../di.js';
 import {
   assertValidWorkspaceId,
   redactSandboxSecrets,
@@ -339,7 +342,8 @@ async function runTests() {
     }
   };
 
-  const testSecretRaw = 'p01a02-test-jwt-secret-minimum-32-bytes-012345';
+  const testSecretRaw = crypto.randomBytes(32).toString('hex');
+  const syntheticE2BKey = `e2b_test_${crypto.randomBytes(12).toString('hex')}`;
   const testSecret = new TextEncoder().encode(testSecretRaw);
   const signToken = async (payload: Record<string, any>) =>
     await new jose.SignJWT(payload)
@@ -358,13 +362,13 @@ async function runTests() {
       const cfg = resolveSandboxConfig({
         USE_EXECUTION_TOOLS: 'false',
         SANDBOX_PROVIDER: 'e2b',
-        E2B_API_KEY: 'e2b_valid_synthetic_credential_12345',
+        E2B_API_KEY: syntheticE2BKey,
       });
       assert.equal(cfg.enabled, false);
       assert.equal(cfg.errorCode, 'EXECUTION_DISABLED');
 
       const provider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'false', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'false', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
       });
       await assert.rejects(
         () => provider.createWorkspace({ id: 'ws_disabled_test', ownerUserId: 'user-a' }),
@@ -373,6 +377,8 @@ async function runTests() {
     });
 
     await runCase('Category A2: Missing, empty, or placeholder E2B_API_KEY fails closed with SANDBOX_CONFIGURATION_INVALID', async () => {
+      // Reviewed synthetic placeholder literals kept unobfuscated intentionally so negative config tests verify rejection
+      // (GitGuardian Incident 43439385 reviewed false positive for 'your_e2b_api_key_here').
       assert.equal(isPlaceholderCredential(''), true);
       assert.equal(isPlaceholderCredential('your_e2b_api_key_here'), true);
       assert.equal(isPlaceholderCredential('placeholder-key'), true);
@@ -397,7 +403,7 @@ async function runTests() {
             assertSandboxConfigEnabled({
               USE_EXECUTION_TOOLS: 'true',
               SANDBOX_PROVIDER: badProvider,
-              E2B_API_KEY: 'e2b_valid_synthetic_credential_12345',
+              E2B_API_KEY: syntheticE2BKey,
             }),
           (err: unknown) => isSandboxExecutionError(err) && err.code === 'SANDBOX_PROVIDER_UNSUPPORTED'
         );
@@ -406,9 +412,9 @@ async function runTests() {
 
     await runCase('Category A4: Sandbox creation failure fails closed (503) with zero host fallback', async () => {
       const failingProvider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: async () => {
-          throw new Error('E2B upstream provisioning rejected (e2b_valid_synthetic_credential_12345)');
+          throw new Error(`E2B upstream provisioning rejected (${syntheticE2BKey})`);
         },
       });
       const wsService = new WorkspaceService(failingProvider);
@@ -418,7 +424,7 @@ async function runTests() {
           isSandboxExecutionError(err) &&
           err.code === 'SANDBOX_CREATION_FAILED' &&
           err.statusCode === 503 &&
-          !err.message.includes('e2b_valid_synthetic_credential_12345')
+          !err.message.includes(syntheticE2BKey)
       );
     });
 
@@ -495,7 +501,7 @@ async function runTests() {
       try {
         // When sandbox is disabled, local-looking workspace path still fails closed via sandbox config
         const disabledProvider = new E2BWorkspaceProvider({
-          env: { USE_EXECUTION_TOOLS: 'false', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+          env: { USE_EXECUTION_TOOLS: 'false', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         });
         const disabledWsSvc = new WorkspaceService(disabledProvider);
         const adapterDisabled = new ToolExecutionAdapter({ id: 'user-a', workspaceId: 'ws_b2_disabled' }, () => {}, disabledWsSvc);
@@ -519,7 +525,7 @@ async function runTests() {
 
         const mock = createMockE2BSandbox();
         const enabledProvider = new E2BWorkspaceProvider({
-          env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+          env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
           sandboxFactory: mock.factory,
         });
         const enabledWsSvc = new WorkspaceService(enabledProvider);
@@ -550,7 +556,7 @@ async function runTests() {
     await runCase('Category C2: Cross-user WorkspaceService operations fail closed with WORKSPACE_ACCESS_DENIED (403)', async () => {
       const mock = createMockE2BSandbox({ files: { [`${DEFAULT_SANDBOX_ROOT}/secret.txt`]: 'user-a-only' } });
       const provider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: mock.factory,
       });
       const wsService = new WorkspaceService(provider);
@@ -617,8 +623,8 @@ async function runTests() {
         },
       });
       const ws = new E2BWorkspace('ws_symlink_test', {
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: mock.factory,
       });
 
@@ -679,7 +685,7 @@ async function runTests() {
 
       // Missing sandbox / disabled workspaceService must NOT mark ChangeSet APPLIED
       const disabledProvider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'false', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'false', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
       });
       const disabledWsService = new WorkspaceService(disabledProvider);
       await assert.rejects(
@@ -701,7 +707,7 @@ async function runTests() {
         },
       });
       const provider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: mock.factory,
       });
       const wsService = new WorkspaceService(provider);
@@ -748,7 +754,7 @@ async function runTests() {
     await runCase('Category F1: Full mocked E2B file lifecycle, runCommand, executeCode, ToolExecutionAdapter & PlanExecutionService', async () => {
       const mock = createMockE2BSandbox();
       const provider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: mock.factory,
       });
       const wsService = new WorkspaceService(provider);
@@ -803,8 +809,8 @@ async function runTests() {
     await runCase('Category G1: Command timeout maps to EXECUTION_TIMEOUT (504), abort forwards kill(), and expired sandbox fails with SANDBOX_EXPIRED', async () => {
       const mock = createMockE2BSandbox();
       const ws = new E2BWorkspace('ws_limits_test', {
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: mock.factory,
       });
 
@@ -818,7 +824,7 @@ async function runTests() {
 
       // Abort forwarding through WorkspaceService activeCommandRegistry -> E2B handle kill()
       const abortProvider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: mock.factory,
       });
       const abortWsSvc = new WorkspaceService(abortProvider);
@@ -857,11 +863,17 @@ async function runTests() {
     // Category H: Secret & host env isolation
     // =========================================================================
     await runCase('Category H1: sanitizeSandboxEnv strips host secrets and redactSandboxSecrets scrubs leaked keys', () => {
+      const mockGemini = `AIzaSy${crypto.randomBytes(12).toString('hex')}`;
+      const mockE2B = `e2b_redact_${crypto.randomBytes(10).toString('hex')}`;
+      const mockBearer = `hdr.${crypto.randomBytes(8).toString('hex')}.sig`;
+      const mockJwt = crypto.randomBytes(16).toString('hex');
+      const mockEnc = crypto.randomBytes(16).toString('hex');
+
       const sanitized = sanitizeSandboxEnv({
-        JWT_SECRET: 'super-jwt-secret',
-        GEMINI_API_KEY: 'AIzaSyTestSecretKey1234567890',
-        E2B_API_KEY: 'e2b_secret_abc123456789',
-        ENCRYPTION_MASTER_KEY: 'master-key-value',
+        JWT_SECRET: mockJwt,
+        GEMINI_API_KEY: mockGemini,
+        E2B_API_KEY: mockE2B,
+        ENCRYPTION_MASTER_KEY: mockEnc,
         DATABASE_URL: 'postgres://user:pass@localhost:5432/db',
         LD_PRELOAD: '/tmp/hook.so',
         SAFE_APP_ENV: 'development',
@@ -875,10 +887,10 @@ async function runTests() {
       assert.equal('LD_PRELOAD' in sanitized, false);
       assert.equal(sanitized.SAFE_APP_ENV, 'development');
 
-      const raw = 'Error calling E2B with e2b_secret_abc123456789 and Bearer topsecret.jwt.token';
-      const cleaned = redactSandboxSecrets(raw, ['e2b_secret_abc123456789']);
-      assert.equal(cleaned.includes('e2b_secret_abc123456789'), false);
-      assert.equal(cleaned.includes('topsecret.jwt.token'), false);
+      const raw = `Error calling E2B with ${mockE2B} and Bearer ${mockBearer}`;
+      const cleaned = redactSandboxSecrets(raw, [mockE2B]);
+      assert.equal(cleaned.includes(mockE2B), false);
+      assert.equal(cleaned.includes(mockBearer), false);
       assert.ok(cleaned.includes('[REDACTED_SECRET]'));
     });
 
@@ -889,7 +901,7 @@ async function runTests() {
       process.env.JWT_SECRET = testSecretRaw;
       process.env.USE_EXECUTION_TOOLS = 'false';
       process.env.SANDBOX_PROVIDER = 'e2b';
-      process.env.E2B_API_KEY = 'e2b_valid_synthetic_credential_12345';
+      process.env.E2B_API_KEY = syntheticE2BKey;
 
       await withHttpServer(async (baseUrl) => {
         // 1. Spoofed x-workspace-user-id without Bearer -> 401
@@ -989,8 +1001,8 @@ async function runTests() {
       // 1. Missing files.getInfo() must fail closed (never claim safe)
       const missingGetInfoMock = createMockE2BSandbox();
       const missingGetInfoWs = new E2BWorkspace('ws_r01_no_getinfo', {
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: async (opts) => {
           const sbx = await missingGetInfoMock.factory(opts);
           delete (sbx.files as any).getInfo;
@@ -1004,8 +1016,8 @@ async function runTests() {
 
       // 2. Indeterminate metadata (undefined type without symlinkTarget) & non-NotFound RPC errors fail closed
       const indeterminateWs = new E2BWorkspace('ws_r01_indeterminate', {
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: async (opts) => {
           const sbx = await createMockE2BSandbox().factory(opts);
           const origGetInfo = sbx.files.getInfo!.bind(sbx.files);
@@ -1036,8 +1048,8 @@ async function runTests() {
         },
       });
       const symWs = new E2BWorkspace('ws_r01_ancestor_sym', {
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: symMock.factory,
       });
 
@@ -1072,8 +1084,8 @@ async function runTests() {
         symlinks: { [`${DEFAULT_SANDBOX_ROOT}/linked_dir`]: '/etc' },
       });
       const initSymWs = new E2BWorkspace('ws_r01_init_sym', {
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         initialFiles: [{ path: 'linked_dir/evil.txt', content: 'boom' }],
         sandboxFactory: initSymMock.factory,
       });
@@ -1085,11 +1097,11 @@ async function runTests() {
       process.env.JWT_SECRET = testSecretRaw;
       process.env.USE_EXECUTION_TOOLS = 'true';
       process.env.SANDBOX_PROVIDER = 'e2b';
-      process.env.E2B_API_KEY = 'e2b_valid_synthetic_credential_12345';
+      process.env.E2B_API_KEY = syntheticE2BKey;
 
       const mock = createMockE2BSandbox();
       const provider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: mock.factory,
       });
       const wsService = new WorkspaceService(provider);
@@ -1268,6 +1280,7 @@ async function runTests() {
         sendStdin: async () => {},
         abort: async () => {
           abortACount++;
+          return true;
         },
       });
       const cmdB = reg.register({
@@ -1280,6 +1293,7 @@ async function runTests() {
         sendStdin: async () => {},
         abort: async () => {
           abortBCount++;
+          return true;
         },
       });
       assert.notEqual(cmdA, cmdB);
@@ -1305,7 +1319,7 @@ async function runTests() {
             command: 'overwrite attempt',
             startedAt: Date.now(),
             supportsStdin: false,
-            abort: async () => {},
+            abort: async () => true,
           }),
         (err: unknown) => isSandboxExecutionError(err) && err.code === 'CONFLICT' && err.statusCode === 409
       );
@@ -1313,7 +1327,7 @@ async function runTests() {
       // 3. Stale finally block cannot remove newer command after replacement
       assert.equal(await reg.abort('shared_sess', 'user-a', 'ws_a'), true);
       assert.equal(abortACount, 1);
-      // Repeated abort is idempotent (returns false after already removed)
+      // Repeated abort is idempotent (returns false after already completed/removed)
       assert.equal(await reg.abort('shared_sess', 'user-a', 'ws_a'), false);
       assert.equal(abortACount, 1);
 
@@ -1324,7 +1338,7 @@ async function runTests() {
         command: 'newer-cmd',
         startedAt: Date.now(),
         supportsStdin: false,
-        abort: async () => {},
+        abort: async () => true,
       });
       assert.equal(reg.removeByCommandId(cmdA, 'user-a'), false);
       assert.ok(reg.get('shared_sess', 'user-a', 'ws_a', cmdA2));
@@ -1338,7 +1352,7 @@ async function runTests() {
       // 4. End-to-end E2BWorkspace.runCommand duplicate rejection does NOT spawn unmanaged cloud command
       const dupMock = createMockE2BSandbox();
       const dupProvider = new E2BWorkspaceProvider({
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: dupMock.factory,
       });
       const dupWsSvc = new WorkspaceService(dupProvider);
@@ -1368,8 +1382,8 @@ async function runTests() {
       const confirmedMock = createMockE2BSandbox();
       const confirmedWs = new E2BWorkspace('ws_r04_confirmed', {
         ownerUserId: 'user-a',
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: confirmedMock.factory,
       });
       confirmedMock.setNextCommandHang(500);
@@ -1385,8 +1399,8 @@ async function runTests() {
       // 2. runCommand timeout with failing/false handle.kill() -> unconfirmed (never falsely claims killed)
       const unconfirmedWs = new E2BWorkspace('ws_r04_unconfirmed', {
         ownerUserId: 'user-a',
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: async (opts) => {
           const base = await createMockE2BSandbox().factory(opts);
           base.commands.run = async () => ({
@@ -1410,8 +1424,8 @@ async function runTests() {
       let lateHandleKilled = false;
       const startupHangWs = new E2BWorkspace('ws_r04_startup_hang', {
         ownerUserId: 'user-a',
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: async (opts) => {
           const base = await createMockE2BSandbox().factory(opts);
           base.commands.run = async () => {
@@ -1441,8 +1455,8 @@ async function runTests() {
       // 4. executeCode timeout & AbortSignal report unknown terminationState honestly (no false claim of kill)
       const hangCodeWs = new E2BWorkspace('ws_r04_runcode', {
         ownerUserId: 'user-a',
-        apiKey: 'e2b_valid_synthetic_credential_12345',
-        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: 'e2b_valid_synthetic_credential_12345' },
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
         sandboxFactory: async (opts) => {
           const base = await createMockE2BSandbox().factory(opts);
           base.runCode = async () => await new Promise(() => {});
@@ -1476,6 +1490,555 @@ async function runTests() {
           err.details?.terminationState === 'unknown' &&
           err.details?.terminationConfirmed === false
       );
+    });
+
+    // =========================================================================
+    // Category K: R05-R08 Second Independent Review Corrections Regressions
+    // =========================================================================
+    await runCase('Category K1 (R05): CI workflow and verification scripts eliminate hardcoded secrets/sentinels while preserving placeholder rejection', async () => {
+      const ciYaml = fs.readFileSync(path.join(ROOT_DIR, '.github/workflows/ci.yml'), 'utf8');
+      const verifyScript = fs.readFileSync(path.join(ROOT_DIR, 'scripts/run-ci-verification.mjs'), 'utf8');
+      const unitTestSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/server/tests/p01a01Unit.test.ts'), 'utf8');
+      const isoTestSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/server/tests/p01a01SecretIsolation.test.ts'), 'utf8');
+
+      for (const content of [ciYaml, verifyScript, unitTestSrc, isoTestSrc]) {
+        assert.equal(content.includes('ci-test-only-'), false);
+        assert.equal(content.includes('CI_SENTINEL_P01_A_01_'), false);
+      }
+
+      assert.ok(ciYaml.includes('::add-mask::'));
+      assert.ok(ciYaml.includes('CI_EPHEMERAL_JWT_SECRET'));
+      assert.ok(verifyScript.includes('crypto.randomBytes'));
+
+      // Explicit placeholder literals remain unobfuscated and strictly rejected
+      assert.equal(isPlaceholderCredential('your_e2b_api_key_here'), true);
+      assert.equal(isPlaceholderCredential('dummy_key'), true);
+      assert.equal(isPlaceholderCredential('placeholder-key'), true);
+      assert.equal(isPlaceholderCredential(syntheticE2BKey), false);
+    });
+
+    await runCase('Category K2 (R06): ActiveCommandRegistry reports explicit vs unconfirmed vs unknown vs failed vs already_completed outcomes & bounds unresolved history', async () => {
+      const reg = new ActiveCommandRegistry({
+        maxUnresolvedEntries: 3,
+        unresolvedTtlMs: 50,
+      });
+
+      // 1. void / undefined return -> 'unknown' (NOT true / terminated)
+      reg.register({
+        sessionId: 'sess_void',
+        userId: 'user-a',
+        workspaceId: 'ws_k2',
+        executionId: 'exec_k2',
+        command: 'void-cmd',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => undefined,
+      });
+      const voidOutcome = await reg.abortWithOutcome('sess_void', 'user-a', 'ws_k2');
+      assert.equal(voidOutcome.found, true);
+      assert.equal(voidOutcome.abortRequested, true);
+      assert.equal(voidOutcome.localWaitCancelled, true);
+      assert.equal(voidOutcome.remoteTerminated, false);
+      assert.equal(voidOutcome.terminationState, 'unknown');
+      assert.equal(voidOutcome.status, 'unknown');
+      assert.equal(voidOutcome.retainedUnresolved, true);
+
+      // 2. false return -> 'unconfirmed'
+      reg.register({
+        sessionId: 'sess_false',
+        userId: 'user-a',
+        workspaceId: 'ws_k2',
+        executionId: 'exec_k2',
+        command: 'false-cmd',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => false,
+      });
+      const falseOutcome = await reg.abortWithOutcome('sess_false', 'user-a', 'ws_k2');
+      assert.equal(falseOutcome.remoteTerminated, false);
+      assert.equal(falseOutcome.terminationState, 'unconfirmed');
+      assert.equal(falseOutcome.status, 'unconfirmed');
+      assert.equal(falseOutcome.retainedUnresolved, true);
+
+      // 3. throw -> 'failed'
+      reg.register({
+        sessionId: 'sess_throw',
+        userId: 'user-a',
+        workspaceId: 'ws_k2',
+        executionId: 'exec_k2',
+        command: 'throw-cmd',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => {
+          throw new Error('RPC timeout during kill');
+        },
+      });
+      const failOutcome = await reg.abortWithOutcome('sess_throw', 'user-a', 'ws_k2');
+      assert.equal(failOutcome.remoteTerminated, false);
+      assert.equal(failOutcome.terminationState, 'failed');
+      assert.equal(failOutcome.status, 'failed');
+      assert.equal(failOutcome.retainedUnresolved, true);
+      assert.ok((failOutcome.detail || '').includes('RPC timeout during kill'));
+
+      // 4. true return -> 'terminated'
+      reg.register({
+        sessionId: 'sess_true',
+        userId: 'user-a',
+        workspaceId: 'ws_k2',
+        executionId: 'exec_k2',
+        command: 'true-cmd',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => true,
+      });
+      const trueOutcome = await reg.abortWithOutcome('sess_true', 'user-a', 'ws_k2');
+      assert.equal(trueOutcome.remoteTerminated, true);
+      assert.equal(trueOutcome.terminationState, 'confirmed');
+      assert.equal(trueOutcome.status, 'terminated');
+      assert.equal(trueOutcome.retainedUnresolved, false);
+
+      // 5. already_completed vs not_found
+      const doneCmdId = reg.register({
+        sessionId: 'sess_done',
+        userId: 'user-a',
+        workspaceId: 'ws_k2',
+        command: 'done-cmd',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => true,
+      });
+      reg.markCompleted(doneCmdId, 'user-a');
+      const alreadyOutcome = await reg.abortWithOutcome('sess_done', 'user-a', 'ws_k2', doneCmdId);
+      assert.equal(alreadyOutcome.status, 'already_completed');
+      assert.equal(alreadyOutcome.remoteTerminated, false);
+      assert.equal(alreadyOutcome.terminationState, 'not_applicable');
+
+      const missingOutcome = await reg.abortWithOutcome('sess_missing', 'user-a', 'ws_k2');
+      assert.equal(missingOutcome.status, 'not_found');
+      assert.equal(missingOutcome.found, false);
+      assert.equal(missingOutcome.remoteTerminated, false);
+
+      // 6. Bulk abortByExecutionOrWorkspace mixed aggregation is truthful
+      const bulkReg = new ActiveCommandRegistry();
+      bulkReg.register({
+        sessionId: 'b1',
+        userId: 'user-a',
+        workspaceId: 'ws_bulk',
+        executionId: 'exec_bulk',
+        command: 'c1',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => true,
+      });
+      bulkReg.register({
+        sessionId: 'b2',
+        userId: 'user-a',
+        workspaceId: 'ws_bulk',
+        executionId: 'exec_bulk',
+        command: 'c2',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => false,
+      });
+      bulkReg.register({
+        sessionId: 'b3',
+        userId: 'user-a',
+        workspaceId: 'ws_bulk',
+        executionId: 'exec_bulk',
+        command: 'c3',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => {
+          throw new Error('kill failed');
+        },
+      });
+      const bulkRes = await bulkReg.abortByExecutionOrWorkspace('user-a', { executionId: 'exec_bulk' });
+      assert.equal(bulkRes.attempted, 3);
+      assert.equal(bulkRes.confirmed, 1);
+      assert.equal(bulkRes.unconfirmed, 1);
+      assert.equal(bulkRes.failed, 1);
+      assert.equal(bulkRes.remoteTerminated, false);
+      assert.equal(bulkRes.localStopped, true);
+
+      // 7. Bounded unresolved retention + reconcileSettlement + TTL eviction
+      assert.equal(reg.countUnresolved(), 3); // void + false + throw capped at 3
+      const extraCmdId = reg.register({
+        sessionId: 'sess_cap_overflow',
+        userId: 'user-a',
+        workspaceId: 'ws_k2',
+        command: 'overflow-cmd',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => false,
+      });
+      await reg.abortWithOutcome('sess_cap_overflow', 'user-a', 'ws_k2', extraCmdId);
+      assert.equal(reg.countUnresolved(), 3); // oldest evicted, size remains <= maxUnresolvedEntries
+      assert.equal(reg.reconcileSettlement(extraCmdId), true);
+      assert.equal(reg.countUnresolved(), 2);
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(reg.countUnresolved(), 0); // expired via TTL
+    });
+
+    await runCase('Category K3 (R06): WorkspaceService, AgentIntegrationService, and HTTP abort/stop report truthful remote termination & workspace status', async () => {
+      const wsService = new WorkspaceService(
+        new E2BWorkspaceProvider({
+          env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+          sandboxFactory: createMockE2BSandbox().factory,
+        })
+      );
+      await wsService.resolveUserWorkspace('user-a', 'ws_k3');
+      const gWsAny = globalWorkspaceService as any;
+      await globalWorkspaceService.resolveUserWorkspace('user-a', 'ws_k3_http');
+
+      // Register unconfirmed command for WorkspaceService.stopExecutionWithOutcome
+      const wsSvcAny = wsService as any;
+      wsSvcAny.executionOwners.set('exec_k3_unconf', 'user-a');
+      wsSvcAny.executionWorkspaces.set('exec_k3_unconf', 'ws_k3');
+      activeCommandRegistry.register({
+        sessionId: 'sess_k3_unconf',
+        userId: 'user-a',
+        workspaceId: 'ws_k3',
+        executionId: 'exec_k3_unconf',
+        command: 'long-task',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => false,
+      });
+
+      const stopUnconf = await wsService.stopExecutionWithOutcome('user-a', 'exec_k3_unconf');
+      assert.equal(stopUnconf.localStopped, true);
+      assert.equal(stopUnconf.remoteTerminated, false);
+      assert.equal(stopUnconf.terminationState, 'unconfirmed');
+      assert.equal(stopUnconf.workspaceStatus, 'RUNNING');
+      assert.equal((await wsService.getActiveWorkspaceSummary('user-a', 'ws_k3')).status, 'RUNNING');
+      assert.equal(await wsService.stopExecution('user-a', 'exec_k3_unconf'), false);
+      activeCommandRegistry.clearUnresolvedByWorkspace('user-a', 'ws_k3');
+
+      // AgentIntegrationService.stopExecutionWithOutcome emits truthful terminal_exit metadata
+      const session = await di.agentSessionService.getOrCreateSession('sess_k3_agent', 'user-a', { workspaceId: 'ws_k3_agent' });
+      const recordedEvents: any[] = [];
+      const unsub = di.agentSessionService.subscribeSession(session.sessionId, (ev) => recordedEvents.push(ev));
+      const rt = new AgentRuntime();
+      rt.createExecution(session.sessionId, 'exec_k3_agent');
+      AgentIntegrationService.activeExecutions.set('exec_k3_agent', {
+        executionId: 'exec_k3_agent',
+        sessionId: session.sessionId,
+        workspaceId: 'ws_k3_agent',
+        userId: 'user-a',
+        abortController: new AbortController(),
+        cancelled: false,
+        runtime: rt,
+      });
+      activeCommandRegistry.register({
+        sessionId: session.sessionId,
+        userId: 'user-a',
+        workspaceId: 'ws_k3_agent',
+        executionId: 'exec_k3_agent',
+        command: 'agent-hang',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => false,
+      });
+      try {
+        const agentStop = await AgentIntegrationService.stopExecutionWithOutcome({
+          userId: 'user-a',
+          executionId: 'exec_k3_agent',
+        });
+        assert.equal(agentStop.localStopped, true);
+        assert.equal(agentStop.remoteTerminated, false);
+        assert.equal(agentStop.terminationState, 'unconfirmed');
+        const exitEv = recordedEvents.find((ev) => ev.type === 'terminal_event' && ev.data?.type === 'terminal_exit');
+        assert.ok(exitEv);
+        assert.equal(exitEv.data.localObservationStopped, true);
+        assert.equal(exitEv.data.remoteTerminated, false);
+        assert.equal(exitEv.data.terminationState, 'unconfirmed');
+      } finally {
+        unsub();
+        AgentIntegrationService.activeExecutions.delete('exec_k3_agent');
+        activeCommandRegistry.clearUnresolvedByWorkspace('user-a', 'ws_k3_agent');
+      }
+
+      // HTTP /api/workspace/command/abort and /api/workspace/stop report unconfirmed honestly
+      await withHttpServer(async (baseUrl) => {
+        activeCommandRegistry.register({
+          sessionId: 'sess_http_k3_abort',
+          userId: 'user-a',
+          workspaceId: 'ws_k3_http',
+          command: 'sleep 99',
+          startedAt: Date.now(),
+          supportsStdin: false,
+          abort: async () => false,
+        });
+        const abortRes = await fetch(`${baseUrl}/api/workspace/command/abort`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+          body: JSON.stringify({ sessionId: 'sess_http_k3_abort', workspaceId: 'ws_k3_http' }),
+        });
+        assert.equal(abortRes.status, 200);
+        const abortBody: any = await abortRes.json();
+        assert.equal(abortBody.success, false);
+        assert.equal(abortBody.localWaitCancelled, true);
+        assert.equal(abortBody.remoteTerminated, false);
+        assert.equal(abortBody.terminationState, 'unconfirmed');
+        assert.equal(abortBody.retainedUnresolved, true);
+
+        gWsAny.executionOwners.set('exec_http_k3_stop', 'user-a');
+        gWsAny.executionWorkspaces.set('exec_http_k3_stop', 'ws_k3_http');
+        activeCommandRegistry.register({
+          sessionId: 'sess_http_k3_stop',
+          userId: 'user-a',
+          workspaceId: 'ws_k3_http',
+          executionId: 'exec_http_k3_stop',
+          command: 'sleep 88',
+          startedAt: Date.now(),
+          supportsStdin: false,
+          abort: async () => false,
+        });
+        try {
+          const stopRes = await fetch(`${baseUrl}/api/workspace/stop`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+            body: JSON.stringify({ executionId: 'exec_http_k3_stop' }),
+          });
+          assert.equal(stopRes.status, 200);
+          const stopBody: any = await stopRes.json();
+          assert.equal(stopBody.success, false);
+          assert.equal(stopBody.localObservationStopped, true);
+          assert.equal(stopBody.remoteTerminated, false);
+          assert.equal(stopBody.terminationState, 'unconfirmed');
+          assert.equal(stopBody.commandCancellation?.unconfirmed, 1);
+        } finally {
+          gWsAny.executionOwners.delete('exec_http_k3_stop');
+          gWsAny.executionWorkspaces.delete('exec_http_k3_stop');
+          activeCommandRegistry.clearUnresolvedByWorkspace('user-a', 'ws_k3_http');
+        }
+      });
+    });
+
+    await runCase('Category K4 (R07): Unified termination coordination executes handle.kill() at most once, breaks hung handle.wait() on registry abort, and handles late startup handles without clobbering', async () => {
+      // 1. Concurrent registry abort + AbortSignal + timer execute kill() ONCE and reject hung wait() promptly
+      let killCalls = 0;
+      let resolveKillDeferred: (val: boolean) => void = () => {};
+      let resolveWaitLate: (val: { exitCode: number; stdout: string; stderr: string }) => void = () => {};
+      const raceWs = new E2BWorkspace('ws_r07_race', {
+        ownerUserId: 'user-a',
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+        sandboxFactory: async (opts) => {
+          const base = await createMockE2BSandbox().factory(opts);
+          base.commands.run = async () => ({
+            pid: 707,
+            kill: () => {
+              killCalls++;
+              return new Promise<boolean>((resolve) => {
+                resolveKillDeferred = resolve;
+              });
+            },
+            wait: () =>
+              new Promise((resolve) => {
+                resolveWaitLate = resolve;
+              }),
+          });
+          return base;
+        },
+      });
+
+      const raceAbortController = new AbortController();
+      const startedAt = Date.now();
+      const raceCmdPromise = raceWs.runCommand('hung-command', {
+        sessionId: 'sess_r07_race',
+        timeoutMs: 30_000, // large timeout proves registry abort wakes hung wait immediately
+        signal: raceAbortController.signal,
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      // Trigger registry abort AND AbortSignal simultaneously while kill is async deferred
+      const abortReq = activeCommandRegistry.abortWithOutcome('sess_r07_race', 'user-a', 'ws_r07_race');
+      raceAbortController.abort();
+      // While kill is in flight, even if late handle.wait() resolves 0, cancellation MUST win
+      resolveWaitLate({ exitCode: 0, stdout: 'late-ok', stderr: '' });
+      await new Promise((r) => setTimeout(r, 15));
+      resolveKillDeferred(true);
+
+      const abortOutcome = await abortReq;
+      assert.equal(abortOutcome.remoteTerminated, true);
+      assert.equal(abortOutcome.terminationState, 'confirmed');
+
+      await assert.rejects(
+        () => raceCmdPromise,
+        (err: unknown) =>
+          isSandboxExecutionError(err) &&
+          err.code === 'EXECUTION_CANCELLED' &&
+          err.details?.terminationState === 'confirmed'
+      );
+      assert.equal(killCalls, 1);
+      assert.ok(Date.now() - startedAt < 2000);
+      assert.equal(activeCommandRegistry.countActive(), 0);
+
+      // 2. Startup abort before commands.run() resolves -> immediate rejection + late handle killed once & reconciled
+      let startupKillCalls = 0;
+      let resolveStartupHandle: (h: any) => void = () => {};
+      const startupWs = new E2BWorkspace('ws_r07_startup_abort', {
+        ownerUserId: 'user-a',
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+        sandboxFactory: async (opts) => {
+          const base = await createMockE2BSandbox().factory(opts);
+          base.commands.run = () =>
+            new Promise((resolve) => {
+              resolveStartupHandle = resolve;
+            });
+          return base;
+        },
+      });
+
+      const startupPromise = startupWs.runCommand('slow-startup', {
+        sessionId: 'sess_r07_startup',
+        timeoutMs: 30_000,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const preAttachAbort = await activeCommandRegistry.abortWithOutcome('sess_r07_startup', 'user-a', 'ws_r07_startup_abort');
+      assert.equal(preAttachAbort.remoteTerminated, false);
+      assert.equal(preAttachAbort.terminationState, 'unknown');
+      assert.equal(activeCommandRegistry.getUnresolvedCommands('user-a', 'ws_r07_startup_abort').length, 1);
+
+      await assert.rejects(
+        () => startupPromise,
+        (err: unknown) => isSandboxExecutionError(err) && err.code === 'EXECUTION_CANCELLED'
+      );
+
+      // Now startup RPC resolves late -> must kill once and reconcile unresolved count down to 0
+      resolveStartupHandle({
+        pid: 808,
+        kill: async () => {
+          startupKillCalls++;
+          return true;
+        },
+        wait: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(startupKillCalls, 1);
+      assert.equal(activeCommandRegistry.getUnresolvedCommands('user-a', 'ws_r07_startup_abort').length, 0);
+
+      // 3. cleanup() clears any remaining unresolved records after sandbox.kill()
+      activeCommandRegistry.register({
+        sessionId: 'sess_r07_cleanup',
+        userId: 'user-a',
+        workspaceId: 'ws_r07_race',
+        command: 'leftover',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => false,
+      });
+      await activeCommandRegistry.abortWithOutcome('sess_r07_cleanup', 'user-a', 'ws_r07_race');
+      assert.equal(activeCommandRegistry.getUnresolvedCommands('user-a', 'ws_r07_race').length, 1);
+      await raceWs.cleanup();
+      assert.equal(activeCommandRegistry.getUnresolvedCommands('user-a', 'ws_r07_race').length, 0);
+    });
+
+    await runCase('Category K5 (R08): Independent stream bounds, UTF-8 safe slicing, chunk-split secret redaction, and post-settlement late callback gating', async () => {
+      // 1. UTF-8 multi-byte boundary safety in truncateBoundedOutput & sliceUtf8Safe
+      const multiByte = '€'.repeat(6) + '🚀'.repeat(4) + '日本語';
+      for (let maxB = 1; maxB <= Buffer.byteLength(multiByte, 'utf8'); maxB++) {
+        const sliced = sliceUtf8Safe(multiByte, maxB);
+        assert.ok(Buffer.byteLength(sliced.text, 'utf8') <= maxB);
+        assert.equal(sliced.text.includes('\uFFFD'), false);
+      }
+      const multiByteOverflow = '🚀'.repeat(Math.ceil((MAX_OUTPUT_BYTES + 1024) / 4));
+      const bounded = truncateBoundedOutput(multiByteOverflow, MAX_OUTPUT_BYTES);
+      assert.equal(bounded.truncated, true);
+      assert.equal(bounded.text.includes('\uFFFD'), false);
+
+      // 2. runCommand independent stdout/stderr budgets, split-secret redaction, and post-settlement late callbacks
+      const splitSecret = `e2b_synthetic_${crypto.randomBytes(12).toString('hex')}`;
+      const lateStdoutChunks: string[] = [];
+      let triggerLateCallbacks: () => void = () => {};
+      const floodChunk = 'A'.repeat(64 * 1024);
+
+      const streamWs = new E2BWorkspace('ws_r08_stream', {
+        ownerUserId: 'user-a',
+        apiKey: syntheticE2BKey,
+        env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+        sandboxFactory: async (opts) => {
+          const base = await createMockE2BSandbox().factory(opts);
+          base.commands.run = async (_cmd, cmdOpts) => {
+            // Normal streaming split secret across 2 chunks
+            cmdOpts?.onStdout?.(`tok=${splitSecret.slice(0, 12)}`);
+            cmdOpts?.onStdout?.(`${splitSecret.slice(12)}\n`);
+            // Overflow stdout beyond MAX_OUTPUT_BYTES via 6 chunks
+            for (let i = 0; i < 6; i++) {
+              cmdOpts?.onStdout?.(floodChunk);
+            }
+            // Independent stderr remains untruncated
+            cmdOpts?.onStderr?.('stderr-important-line\n');
+
+            triggerLateCallbacks = () => {
+              cmdOpts?.onStdout?.('LATE_AFTER_SETTLEMENT_STDOUT');
+              cmdOpts?.onStderr?.('LATE_AFTER_SETTLEMENT_STDERR');
+            };
+
+            return {
+              pid: 909,
+              kill: async () => true,
+              wait: async () => ({
+                exitCode: 0,
+                stdout: '',
+                stderr: '',
+              }),
+            };
+          };
+          base.runCode = async (_code, codeOpts) => {
+            for (let i = 0; i < 6; i++) {
+              codeOpts?.onStdout?.({ line: '€'.repeat(20_000) });
+            }
+            setTimeout(() => {
+              codeOpts?.onStdout?.({ line: 'LATE_CODE_CALLBACK' });
+            }, 10);
+            return {
+              logs: {
+                stdout: ['fallback-giant-' + 'B'.repeat(MAX_OUTPUT_BYTES + 1024)],
+                stderr: ['small-err'],
+              },
+              error: {
+                name: 'RuntimeError',
+                value: 'boom',
+                traceback: Array.from({ length: 400 }, () => 'Z'.repeat(1024)).join('\n'),
+              },
+            };
+          };
+          return base;
+        },
+      });
+
+      const cmdRes = await streamWs.runCommand('split-and-flood', {
+        onStdout: (chunk) => lateStdoutChunks.push(chunk),
+      });
+      // Late callback after completion must have zero effect
+      triggerLateCallbacks();
+
+      const combinedStreamed = lateStdoutChunks.join('');
+      assert.equal(combinedStreamed.includes(splitSecret), false);
+      assert.equal(cmdRes.stdout.includes(splitSecret), false);
+      assert.ok(cmdRes.stdout.includes('[REDACTED_SECRET]'));
+      assert.equal(cmdRes.stdoutTruncated, true);
+      assert.equal(cmdRes.stderrTruncated, false);
+      assert.equal(cmdRes.truncated, true);
+      assert.ok(Buffer.byteLength(cmdRes.stdout, 'utf8') <= MAX_OUTPUT_BYTES + 256);
+      assert.equal(cmdRes.stderr, 'stderr-important-line\n');
+      assert.equal(combinedStreamed.includes('LATE_AFTER_SETTLEMENT_STDOUT'), false);
+      assert.equal(cmdRes.stdout.includes('LATE_AFTER_SETTLEMENT_STDOUT'), false);
+
+      // 3. executeCode bounded multi-byte stream + bounded error traceback + late callback gate
+      const codeStreamed: string[] = [];
+      const codeRes = await streamWs.executeCode('print("x")', 'python', {
+        onStdout: (c) => codeStreamed.push(c),
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(codeRes.truncated, true);
+      assert.equal(codeRes.stdout.includes('\uFFFD'), false);
+      assert.ok(Buffer.byteLength(codeRes.stdout, 'utf8') <= MAX_OUTPUT_BYTES + 256);
+      assert.equal(codeStreamed.join('').includes('LATE_CODE_CALLBACK'), false);
+      assert.ok(Buffer.byteLength(codeRes.stderr, 'utf8') <= MAX_OUTPUT_BYTES + 256);
     });
   } finally {
     restoreEnv();

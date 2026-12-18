@@ -61,6 +61,9 @@ export interface CommandResult {
   stderr: string;
   durationMs?: number;
   workingDirectory?: string;
+  truncated?: boolean;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
 }
 
 export interface WorkspaceCreateRequest {

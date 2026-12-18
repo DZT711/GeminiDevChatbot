@@ -166,13 +166,13 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
     return () => window.removeEventListener('chat:new-session', handleResetChatSession);
   }, []);
 
-  const showNotification = (type: 'success' | 'error', message: string) => {
+  const showNotification = (type: 'success' | 'error' | 'info', message: string) => {
     window.dispatchEvent(
       new CustomEvent('app:notify', {
         detail: {
           message,
           type,
-          title: type === 'success' ? 'WORKSPACE' : 'WORKSPACE ERROR',
+          title: type === 'success' ? 'WORKSPACE' : type === 'info' ? 'WORKSPACE NOTICE' : 'WORKSPACE ERROR',
           duration: type === 'success' ? 3500 : 5000,
         },
       })
@@ -665,9 +665,18 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
 
   const handleStopExecution = async (executionId: string) => {
     try {
-      await workspaceService.stopExecution(executionId);
+      const res = await workspaceService.stopExecution(executionId);
       setIsExecuting(false);
-      showNotification('success', 'Execution aborted by user.');
+      const hasUnresolvedRemote =
+        (res.commandCancellation?.unconfirmed || 0) > 0 ||
+        (res.commandCancellation?.unknown || 0) > 0 ||
+        (res.commandCancellation?.failed || 0) > 0;
+      if (hasUnresolvedRemote || res.remoteTerminated === false && (res.commandCancellation?.attempted || 0) > 0) {
+        const level = (res.commandCancellation?.failed || 0) > 0 ? 'error' : 'info';
+        showNotification(level, res.message || 'Local execution stopped, but remote command termination is unconfirmed.');
+      } else {
+        showNotification('success', res.message || 'Execution aborted by user.');
+      }
     } catch (err: any) {
       showNotification('error', `Failed to stop: ${err.message}`);
     }
@@ -980,7 +989,7 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
                   workingDirectory={workspace?.workingDirectory || '/home/user/workspace'}
                   onRunCommand={handleRunCommand}
                   onSendCommandInput={(sessionId, input) => workspaceService.sendCommandInput(sessionId, input)}
-                  onAbortCommand={(sessionId) => workspaceService.abortCommand(sessionId)}
+                  onAbortCommand={(sessionId) => workspaceService.abortCommandWithOutcome(sessionId)}
                   files={entries}
                   theme={theme}
                   isAgentCoding={isExecuting}

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import * as jose from 'jose';
 import {
   extractBearerToken,
@@ -65,7 +66,7 @@ async function main() {
     assert.equal(validateJwtSecretValue('fallback-secret-custom-dev-value-123456').ok, false);
     assert.equal(validateJwtSecretValue('short-secret').ok, false);
 
-    const valid = resolveStrictJwtSecret('unit-test-strong-jwt-secret-minimum-32-bytes');
+    const valid = resolveStrictJwtSecret(crypto.randomBytes(32).toString('hex'));
     assert.equal(valid.ok, true);
   });
 
@@ -78,8 +79,8 @@ async function main() {
   });
 
   await runCase('verifyStrictBearerToken enforces HS256, expiration, signature, and identity claim', async () => {
-    const secret = new TextEncoder().encode('unit-test-strong-jwt-secret-minimum-32-bytes');
-    const wrongSecret = new TextEncoder().encode('wrong-test-strong-jwt-secret-minimum-32-bytes');
+    const secret = new TextEncoder().encode(crypto.randomBytes(32).toString('hex'));
+    const wrongSecret = new TextEncoder().encode(crypto.randomBytes(32).toString('hex'));
 
     const validToken = await new jose.SignJWT({ id: 'u-1', role: 'USER' })
       .setProtectedHeader({ alg: 'HS256' })
@@ -169,7 +170,7 @@ async function main() {
 
   // Sec 14.3: Secret redaction hygiene
   await runCase('redactSecretFromText strips secrets, Bearer tokens, query keys, and bounds errors', () => {
-    const candidate = 'AIzaSySecretUnitKey000111222';
+    const candidate = `AIzaSy${crypto.randomBytes(12).toString('hex')}`;
     const msg = `GET https://generativelanguage.googleapis.com/v1?key=${candidate} Bearer topsecret.jwt.token ${'x'.repeat(500)}`;
     const redacted = redactSecretFromText(msg, candidate);
     assert.equal(redacted.includes(candidate), false);
@@ -318,7 +319,7 @@ async function main() {
       process.env.JWT_SECRET = 'fallback-secret-for-dev-123456';
       assert.throws(() => requireControllerJwtSecret(), AuthConfigUnavailableError);
 
-      const validSecret = 'deterministic-unit-test-jwt-secret-min-32-bytes';
+      const validSecret = crypto.randomBytes(32).toString('hex');
       process.env.JWT_SECRET = validSecret;
       const first = Buffer.from(requireControllerJwtSecret());
       const second = Buffer.from(requireControllerJwtSecret());
@@ -341,9 +342,9 @@ async function main() {
 
   // FINAL-04: Strict credential decryption hygiene
   await runCase('FINAL-04: decryptKeyStrict validates ciphertexts, rejects wrong keys/malformed prefixes, and never returns ciphertext', () => {
-    const masterA = 'unit-test-master-encryption-secret-0123456789';
-    const masterB = 'different-master-encryption-secret-0123456789';
-    const plaintext = 'AIzaSyRealSecretCredentialValue12345';
+    const masterA = crypto.randomBytes(32).toString('hex');
+    const masterB = crypto.randomBytes(32).toString('hex');
+    const plaintext = `AIzaSy${crypto.randomBytes(14).toString('hex')}`;
 
     const encrypted = encryptKey(plaintext, masterA);
     assert.ok(encrypted.startsWith('enc::'));

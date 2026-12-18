@@ -3,8 +3,13 @@ import { storageService } from './storageService.js';
 import type { GoalPlanningResult } from '../../server/services/agentIntegration/planning/GoalPlanningTypes.js';
 import type { PlanExecutionApproval, PlanExecutionSummary } from '../../server/services/agentIntegration/planning/PlanExecutionService.js';
 import type { ChangeSet, FileChange, ChangeSetStatus } from '../../agent/changes/ChangeSetTypes.js';
+import type {
+  BulkCancellationResult,
+  CommandCancellationResult,
+  TerminationState,
+} from '../../agent/workspace/SandboxContract.js';
 
-export type { ChangeSet, FileChange, ChangeSetStatus };
+export type { ChangeSet, FileChange, ChangeSetStatus, BulkCancellationResult, CommandCancellationResult, TerminationState };
 
 export type WorkspaceStatus = 'CREATING' | 'READY' | 'RUNNING' | 'STOPPED' | 'ERROR';
 export type MutationActor = 'USER' | 'AGENT';
@@ -31,6 +36,7 @@ export interface WorkspaceSummary {
   name: string;
   provider: string;
   status: WorkspaceStatus;
+  statusDetail?: string;
   workingDirectory: string;
   activeExecutionId?: string;
   createdAt: number;
@@ -100,6 +106,13 @@ export interface CommandExecutionResult {
   durationMs: number;
   error?: string;
   workingDirectory?: string;
+  truncated?: boolean;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  isAborted?: boolean;
+  localObservationStopped?: boolean;
+  remoteTerminated?: boolean;
+  terminationState?: TerminationState;
 }
 
 export const workspaceService = {
@@ -310,15 +323,57 @@ export const workspaceService = {
     }
   },
 
-  async abortCommand(sessionId: string): Promise<boolean> {
+  async abortCommandWithOutcome(sessionId: string): Promise<CommandCancellationResult> {
     try {
-      const res = await apiClient.post<{ success: boolean }>('/api/workspace/command/abort', {
+      const res = await apiClient.post<{
+        success: boolean;
+        abortRequested?: boolean;
+        localWaitCancelled?: boolean;
+        remoteTerminated?: boolean;
+        status?: CommandCancellationResult['status'];
+        terminationState?: TerminationState;
+        retainedUnresolved?: boolean;
+        detail?: string;
+        commandId?: string;
+        sessionId?: string;
+      }>('/api/workspace/command/abort', {
         sessionId
       });
-      return res.success;
-    } catch {
-      return false;
+      const remoteTerminated = Boolean(res.remoteTerminated ?? res.success);
+      const terminationState: TerminationState =
+        res.terminationState || (remoteTerminated ? 'confirmed' : 'unknown');
+      const status: CommandCancellationResult['status'] =
+        res.status || (remoteTerminated ? 'terminated' : 'unknown');
+      return {
+        commandId: res.commandId,
+        sessionId: res.sessionId || sessionId,
+        found: status !== 'not_found',
+        abortRequested: Boolean(res.abortRequested ?? true),
+        localWaitCancelled: Boolean(res.localWaitCancelled ?? true),
+        remoteTerminated,
+        terminationState,
+        status,
+        retainedUnresolved: Boolean(res.retainedUnresolved),
+        detail: res.detail,
+      };
+    } catch (err: unknown) {
+      return {
+        sessionId,
+        found: false,
+        abortRequested: false,
+        localWaitCancelled: false,
+        remoteTerminated: false,
+        terminationState: 'failed',
+        status: 'failed',
+        retainedUnresolved: false,
+        detail: err instanceof Error ? err.message : 'Abort request failed',
+      };
     }
+  },
+
+  async abortCommand(sessionId: string): Promise<boolean> {
+    const outcome = await this.abortCommandWithOutcome(sessionId);
+    return outcome.remoteTerminated;
   },
 
   async executePlan(
@@ -340,7 +395,15 @@ export const workspaceService = {
     });
   },
 
-  async stopExecution(executionId: string): Promise<{ success: boolean; message: string }> {
+  async stopExecution(executionId: string): Promise<{
+    success: boolean;
+    stopped?: boolean;
+    localObservationStopped?: boolean;
+    remoteTerminated?: boolean;
+    terminationState?: TerminationState;
+    commandCancellation?: BulkCancellationResult;
+    message: string;
+  }> {
     return apiClient.post('/api/workspace/stop', { executionId });
   },
 

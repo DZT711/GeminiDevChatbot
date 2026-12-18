@@ -7,9 +7,11 @@ import type { Workspace } from '../../agent/workspace/Workspace.js';
 import type { WorkspaceFile as DomainWorkspaceFile } from '../../agent/workspace/WorkspaceFile.js';
 import type { WorkspaceState } from '../../agent/workspace/WorkspaceState.js';
 import {
+  type CommandTerminationReport,
   SandboxExecutionError,
   type SandboxCodeExecutionOptions,
   type SandboxHandle,
+  type TerminationTrigger,
 } from '../../agent/workspace/SandboxContract.js';
 import {
   type CommandResult,
@@ -28,10 +30,10 @@ import {
   MAX_OUTPUT_BYTES,
   assertSandboxConfigEnabled,
   clampCommandTimeoutMs,
-  truncateBoundedOutput,
   type ResolvedSandboxConfig,
 } from '../config/sandboxConfig.js';
 import { activeCommandRegistry } from './activeCommandRegistry.js';
+import { BoundedStreamAccumulator } from './boundedOutput.js';
 import {
   assertNoSymlinkEntry,
   assertValidWorkspaceId,
@@ -737,8 +739,10 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
   private async terminateCommandHandle(
     handle: any,
     sandbox: E2BSandboxLike,
-    activePid?: number
-  ): Promise<{ confirmed: boolean; state: 'confirmed' | 'unconfirmed' | 'unknown'; detail: string }> {
+    activePid?: number,
+    trigger?: TerminationTrigger
+  ): Promise<CommandTerminationReport> {
+    const attemptedAt = Date.now();
     const withBoundedTimeout = async <T>(promise: Promise<T>, ms = 2000): Promise<T> => {
       let killTimer: ReturnType<typeof setTimeout> | null = null;
       try {
@@ -762,9 +766,21 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
             confirmed: false,
             state: 'unconfirmed',
             detail: 'Provider handle.kill() returned false (process not found or already exited).',
+            trigger,
+            attemptedAt,
+            settledAt: Date.now(),
+            providerSupported: true,
           };
         }
-        return { confirmed: true, state: 'confirmed', detail: 'Provider handle.kill() succeeded.' };
+        return {
+          confirmed: true,
+          state: 'confirmed',
+          detail: 'Provider handle.kill() succeeded.',
+          trigger,
+          attemptedAt,
+          settledAt: Date.now(),
+          providerSupported: true,
+        };
       }
       if (activePid !== undefined && typeof sandbox.commands.kill === 'function') {
         const res = await withBoundedTimeout(Promise.resolve(sandbox.commands.kill(activePid)));
@@ -773,14 +789,30 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
             confirmed: false,
             state: 'unconfirmed',
             detail: 'Provider commands.kill() returned false.',
+            trigger,
+            attemptedAt,
+            settledAt: Date.now(),
+            providerSupported: true,
           };
         }
-        return { confirmed: true, state: 'confirmed', detail: 'Provider commands.kill(pid) succeeded.' };
+        return {
+          confirmed: true,
+          state: 'confirmed',
+          detail: 'Provider commands.kill(pid) succeeded.',
+          trigger,
+          attemptedAt,
+          settledAt: Date.now(),
+          providerSupported: true,
+        };
       }
       return {
         confirmed: false,
         state: 'unknown',
         detail: 'Provider command handle does not expose kill() termination.',
+        trigger,
+        attemptedAt,
+        settledAt: Date.now(),
+        providerSupported: false,
       };
     } catch (killErr) {
       const safeDetail = redactSandboxSecrets(
@@ -789,10 +821,54 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
       );
       return {
         confirmed: false,
-        state: 'unconfirmed',
+        state: 'failed',
         detail: `Provider kill() failed: ${safeDetail}`,
+        trigger,
+        attemptedAt,
+        settledAt: Date.now(),
+        providerSupported: true,
       };
     }
+  }
+
+  private buildTerminationError(
+    trigger: TerminationTrigger,
+    report: CommandTerminationReport,
+    timeoutMs: number,
+    cause?: unknown
+  ): SandboxExecutionError {
+    if (trigger === 'timeout' || trigger === 'provider_wait_timeout') {
+      const msg = report.confirmed
+        ? `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination confirmed.`
+        : `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination is ${report.state} (${report.detail}).`;
+      return new SandboxExecutionError('EXECUTION_TIMEOUT', msg, {
+        statusCode: 504,
+        cause,
+        details: {
+          timeoutMs,
+          trigger,
+          terminationState: report.state,
+          terminationConfirmed: report.confirmed,
+          terminationDetail: report.detail,
+          providerCancellationSupported: report.providerSupported,
+        },
+      });
+    }
+
+    const msg = report.confirmed
+      ? 'Command execution was cancelled; remote process termination confirmed.'
+      : `Command execution was cancelled; remote process termination is ${report.state} (${report.detail}).`;
+    return new SandboxExecutionError('EXECUTION_CANCELLED', msg, {
+      statusCode: 499,
+      cause,
+      details: {
+        trigger,
+        terminationState: report.state,
+        terminationConfirmed: report.confirmed,
+        terminationDetail: report.detail,
+        providerCancellationSupported: report.providerSupported,
+      },
+    });
   }
 
   public async runCommand(
@@ -828,6 +904,9 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
     const effectiveUserId = options?.userId || this.ownerUserId;
 
     let reservedCommandId: string | undefined;
+    let startupAbortRequested = false;
+    let startupAbortCallback: ((trigger: TerminationTrigger) => void) | null = null;
+
     if (sessionId) {
       if (!effectiveUserId || effectiveUserId === 'default_user') {
         throw new SandboxExecutionError(
@@ -844,12 +923,26 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
         executionId: options?.executionId,
         command,
         startedAt: startTime,
+        onAbortRequested: (trigger) => {
+          startupAbortRequested = true;
+          startupAbortCallback?.(trigger);
+        },
       });
     }
 
     let sandbox: E2BSandboxLike;
     try {
       sandbox = await this.getSandbox();
+      if (startupAbortRequested || options?.signal?.aborted) {
+        throw new SandboxExecutionError(
+          'EXECUTION_CANCELLED',
+          'Command execution was cancelled before sandbox launch; termination confirmed.',
+          {
+            statusCode: 499,
+            details: { terminationState: 'confirmed', terminationConfirmed: true },
+          }
+        );
+      }
     } catch (err) {
       if (reservedCommandId) {
         activeCommandRegistry.removeByCommandId(reservedCommandId, effectiveUserId);
@@ -857,50 +950,110 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
       throw err;
     }
 
-    let stdoutAcc = '';
-    let stderrAcc = '';
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let outputTruncated = false;
+    const stdoutStream = new BoundedStreamAccumulator({
+      maxBytes: MAX_OUTPUT_BYTES,
+      extraSecrets: [this.explicitApiKey],
+      onEmit: options?.onStdout,
+    });
+    const stderrStream = new BoundedStreamAccumulator({
+      maxBytes: MAX_OUTPUT_BYTES,
+      extraSecrets: [this.explicitApiKey],
+      onEmit: options?.onStderr,
+    });
 
-    const appendBounded = (isErr: boolean, chunk: string): void => {
-      const safeChunk = redactSandboxSecrets(chunk, [this.explicitApiKey]);
-      const chunkBytes = Buffer.byteLength(safeChunk, 'utf8');
-      if (isErr) {
-        if (stderrBytes < MAX_OUTPUT_BYTES) {
-          const remaining = MAX_OUTPUT_BYTES - stderrBytes;
-          const piece =
-            chunkBytes <= remaining
-              ? safeChunk
-              : Buffer.from(safeChunk, 'utf8').subarray(0, remaining).toString('utf8');
-          stderrAcc += piece;
-          stderrBytes += Buffer.byteLength(piece, 'utf8');
-          if (chunkBytes > remaining) outputTruncated = true;
-        }
-        options?.onStderr?.(safeChunk);
-      } else {
-        if (stdoutBytes < MAX_OUTPUT_BYTES) {
-          const remaining = MAX_OUTPUT_BYTES - stdoutBytes;
-          const piece =
-            chunkBytes <= remaining
-              ? safeChunk
-              : Buffer.from(safeChunk, 'utf8').subarray(0, remaining).toString('utf8');
-          stdoutAcc += piece;
-          stdoutBytes += Buffer.byteLength(piece, 'utf8');
-          if (chunkBytes > remaining) outputTruncated = true;
-        }
-        options?.onStdout?.(safeChunk);
+    let startupTimer: ReturnType<typeof setTimeout> | null = null;
+    let waitTimer: ReturnType<typeof setTimeout> | null = null;
+    let removeStartupSignalListener: (() => void) | null = null;
+    let removeWaitSignalListener: (() => void) | null = null;
+    let attachedHandle: any = null;
+    let activePid: number | undefined;
+    let inFlightTermination: Promise<CommandTerminationReport> | null = null;
+    let firstTerminationTrigger: TerminationTrigger | null = null;
+    let startupAbandoned = false;
+    let startupRejector: ((err: SandboxExecutionError) => void) | null = null;
+    let waitRejector: ((err: SandboxExecutionError) => void) | null = null;
+    let localWaitSettled = false;
+
+    const recordUnresolvedIfNeeded = (report: CommandTerminationReport) => {
+      if (!report.confirmed && reservedCommandId && sessionId && effectiveUserId) {
+        activeCommandRegistry.markUnresolved(reservedCommandId, {
+          userId: effectiveUserId,
+          status:
+            report.state === 'unconfirmed'
+              ? 'unconfirmed'
+              : report.state === 'failed'
+              ? 'failed'
+              : 'unknown',
+          terminationState: report.state,
+          detail: report.detail,
+          sessionId,
+          workspaceId: this.id,
+          executionId: options?.executionId,
+          sandboxId: this.sandboxId,
+          pid: activePid,
+          command,
+        });
       }
     };
 
-    let cancelled = false;
-    let startupTimer: ReturnType<typeof setTimeout> | null = null;
-    let waitTimer: ReturnType<typeof setTimeout> | null = null;
-    let removeSignalListener: (() => void) | null = null;
-    let activePid: number | undefined;
+    // Single shared per-command termination coordinator: guarantees handle.kill() is called at most once
+    // across AbortSignal, registry abort, execution stop, timeout, provider_wait_timeout, and late handle cleanup.
+    const coordinateTermination = async (
+      trigger: TerminationTrigger,
+      cause?: unknown
+    ): Promise<CommandTerminationReport> => {
+      stdoutStream.close();
+      stderrStream.close();
+
+      if (!firstTerminationTrigger) {
+        firstTerminationTrigger = trigger;
+      }
+      const effectiveTrigger = firstTerminationTrigger;
+
+      if (attachedHandle) {
+        if (!inFlightTermination) {
+          inFlightTermination = this.terminateCommandHandle(
+            attachedHandle,
+            sandbox,
+            activePid,
+            effectiveTrigger
+          );
+        }
+        const report = await inFlightTermination;
+        recordUnresolvedIfNeeded(report);
+        const termErr = this.buildTerminationError(effectiveTrigger, report, timeoutMs, cause);
+        if (!localWaitSettled && waitRejector) {
+          waitRejector(termErr);
+        }
+        return report;
+      }
+
+      // Startup phase before handle resolved: reject startup wait immediately and arm late-handle termination
+      startupAbandoned = true;
+      const now = Date.now();
+      const startupReport: CommandTerminationReport = {
+        confirmed: false,
+        state: 'unknown',
+        detail:
+          effectiveTrigger === 'timeout'
+            ? `Command startup exceeded ${timeoutMs}ms timeout limit before handle resolved; remote process state is unknown.`
+            : 'Command execution was cancelled during startup before remote handle resolved; late-handle cleanup armed.',
+        trigger: effectiveTrigger,
+        attemptedAt: now,
+        settledAt: now,
+      };
+      recordUnresolvedIfNeeded(startupReport);
+      if (startupRejector) {
+        startupRejector(this.buildTerminationError(effectiveTrigger, startupReport, timeoutMs, cause));
+      }
+      return startupReport;
+    };
+
+    startupAbortCallback = (trigger: TerminationTrigger) => {
+      void coordinateTermination(trigger);
+    };
 
     try {
-      let startupAbandoned = false;
       const runPromise = Promise.resolve(
         sandbox.commands.run(command, {
           cwd: targetCwd,
@@ -908,86 +1061,106 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
           timeoutMs,
           background: true,
           stdin: Boolean(sessionId),
-          onStdout: (data: string) => appendBounded(false, data),
-          onStderr: (data: string) => appendBounded(true, data),
+          onStdout: (data: string) => stdoutStream.push(data),
+          onStderr: (data: string) => stderrStream.push(data),
         })
       );
 
-      // Guard against late handle resolution after startup timeout or abort
+      // Guard against late handle resolution after startup timeout or abort using the SAME coordinator
       runPromise
         .then(async (lateHandle) => {
           if (startupAbandoned && lateHandle) {
-            const latePid = typeof lateHandle.pid === 'number' ? lateHandle.pid : undefined;
-            await this.terminateCommandHandle(lateHandle, sandbox, latePid);
+            attachedHandle = lateHandle;
+            activePid = typeof lateHandle.pid === 'number' ? lateHandle.pid : undefined;
+            if (!inFlightTermination) {
+              inFlightTermination = this.terminateCommandHandle(
+                lateHandle,
+                sandbox,
+                activePid,
+                firstTerminationTrigger ?? 'startup_abort'
+              );
+            }
+            const lateReport = await inFlightTermination;
+            if (reservedCommandId && lateReport.confirmed) {
+              activeCommandRegistry.reconcileSettlement(reservedCommandId);
+            }
+            if (typeof lateHandle.wait === 'function') {
+              Promise.resolve(lateHandle.wait())
+                .catch(() => {})
+                .finally(() => {
+                  if (reservedCommandId) {
+                    activeCommandRegistry.reconcileSettlement(reservedCommandId);
+                  }
+                });
+            }
           }
         })
         .catch(() => {});
 
       const handle = await new Promise<any>((resolve, reject) => {
-        const onStartAbort = () => {
-          startupAbandoned = true;
-          cancelled = true;
-          reject(
-            new SandboxExecutionError(
-              'EXECUTION_CANCELLED',
-              'Command execution was cancelled during startup; remote termination attempted.',
-              {
-                statusCode: 499,
-                details: { terminationState: 'unknown', terminationConfirmed: false },
-              }
-            )
-          );
+        let settledStartup = false;
+        const rejectStartup = (err: unknown) => {
+          if (settledStartup) return;
+          settledStartup = true;
+          if (startupTimer) {
+            clearTimeout(startupTimer);
+            startupTimer = null;
+          }
+          if (removeStartupSignalListener) {
+            removeStartupSignalListener();
+            removeStartupSignalListener = null;
+          }
+          reject(err);
+        };
+        const resolveStartup = (h: any) => {
+          if (settledStartup || startupAbandoned || firstTerminationTrigger !== null) return;
+          settledStartup = true;
+          if (startupTimer) {
+            clearTimeout(startupTimer);
+            startupTimer = null;
+          }
+          if (removeStartupSignalListener) {
+            removeStartupSignalListener();
+            removeStartupSignalListener = null;
+          }
+          resolve(h);
+        };
+
+        startupRejector = (err) => rejectStartup(err);
+
+        if (startupAbortRequested) {
+          void coordinateTermination('startup_abort');
+          return;
+        }
+
+        const onStartSignalAbort = () => {
+          void coordinateTermination('abort_signal');
         };
 
         if (options?.signal) {
           if (options.signal.aborted) {
-            onStartAbort();
+            onStartSignalAbort();
             return;
           }
-          options.signal.addEventListener('abort', onStartAbort, { once: true });
+          options.signal.addEventListener('abort', onStartSignalAbort, { once: true });
+          removeStartupSignalListener = () =>
+            options.signal?.removeEventListener('abort', onStartSignalAbort);
         }
 
         startupTimer = setTimeout(() => {
-          startupAbandoned = true;
-          reject(
-            new SandboxExecutionError(
-              'EXECUTION_TIMEOUT',
-              `Command startup exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process state is unknown.`,
-              {
-                statusCode: 504,
-                details: { timeoutMs, terminationState: 'unknown', terminationConfirmed: false },
-              }
-            )
-          );
+          void coordinateTermination('timeout');
         }, timeoutMs);
 
         runPromise
-          .then((h) => {
-            if (startupTimer) {
-              clearTimeout(startupTimer);
-              startupTimer = null;
-            }
-            if (options?.signal) {
-              options.signal.removeEventListener('abort', onStartAbort);
-            }
-            resolve(h);
-          })
-          .catch((err) => {
-            if (startupTimer) {
-              clearTimeout(startupTimer);
-              startupTimer = null;
-            }
-            if (options?.signal) {
-              options.signal.removeEventListener('abort', onStartAbort);
-            }
-            reject(err);
-          });
+          .then(resolveStartup)
+          .catch((err) => rejectStartup(err));
       });
+
+      attachedHandle = handle;
 
       // Handle both E2B v2 CommandHandle (background: true -> handle.wait()) and simpler mock synchronous results
       if (handle && typeof handle.wait === 'function') {
         activePid = typeof handle.pid === 'number' ? handle.pid : undefined;
-        let lastTermState: { confirmed: boolean; state: 'confirmed' | 'unconfirmed' | 'unknown'; detail: string } | undefined;
 
         if (reservedCommandId && sessionId && effectiveUserId) {
           const { abortRequested } = activeCommandRegistry.attachHandle(reservedCommandId, {
@@ -1007,31 +1180,12 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
                 );
               }
             },
-            abort: async () => {
-              cancelled = true;
-              const term = await this.terminateCommandHandle(handle, sandbox, activePid);
-              lastTermState = term;
-              return term.confirmed;
-            },
+            abort: async (trigger) => coordinateTermination(trigger ?? 'registry_abort'),
           });
 
           if (abortRequested) {
-            cancelled = true;
-            const term = await this.terminateCommandHandle(handle, sandbox, activePid);
-            throw new SandboxExecutionError(
-              'EXECUTION_CANCELLED',
-              term.confirmed
-                ? 'Command execution was cancelled; remote process termination confirmed.'
-                : `Command execution was cancelled; remote process termination is ${term.state} (${term.detail}).`,
-              {
-                statusCode: 499,
-                details: {
-                  terminationState: term.state,
-                  terminationConfirmed: term.confirmed,
-                  terminationDetail: term.detail,
-                },
-              }
-            );
+            const report = await coordinateTermination(firstTerminationTrigger ?? 'startup_abort');
+            throw this.buildTerminationError(firstTerminationTrigger ?? 'startup_abort', report, timeoutMs);
           }
 
           if (options?.input) {
@@ -1045,157 +1199,137 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
           }
         }
 
+        const waitPromise = Promise.resolve(handle.wait());
+        waitPromise
+          .catch(() => {})
+          .finally(() => {
+            if (reservedCommandId) {
+              activeCommandRegistry.reconcileSettlement(reservedCommandId);
+            }
+          });
+
         const waitResult = await new Promise<any>((resolve, reject) => {
-          let settled = false;
-          let terminationStarted = false;
           const finishReject = (err: unknown) => {
-            if (settled) return;
-            settled = true;
+            if (localWaitSettled) return;
+            localWaitSettled = true;
             reject(err);
           };
           const finishResolve = (val: unknown) => {
-            if (settled || terminationStarted) return;
-            settled = true;
+            if (localWaitSettled || firstTerminationTrigger !== null || inFlightTermination !== null) {
+              return;
+            }
+            localWaitSettled = true;
             resolve(val);
           };
 
-          const onSignalAbort = async () => {
-            if (settled || terminationStarted) return;
-            terminationStarted = true;
-            cancelled = true;
-            const term = await this.terminateCommandHandle(handle, sandbox, activePid);
-            lastTermState = term;
-            finishReject(
-              new SandboxExecutionError(
-                'EXECUTION_CANCELLED',
-                term.confirmed
-                  ? 'Command execution was cancelled; remote process termination confirmed.'
-                  : `Command execution was cancelled; remote process termination is ${term.state} (${term.detail}).`,
-                {
-                  statusCode: 499,
-                  details: {
-                    terminationState: term.state,
-                    terminationConfirmed: term.confirmed,
-                    terminationDetail: term.detail,
-                  },
-                }
-              )
-            );
+          waitRejector = (err) => finishReject(err);
+
+          const onSignalAbort = () => {
+            void coordinateTermination('abort_signal');
           };
 
           if (options?.signal) {
             if (options.signal.aborted) {
-              void onSignalAbort();
+              onSignalAbort();
               return;
             }
             options.signal.addEventListener('abort', onSignalAbort, { once: true });
-            removeSignalListener = () => options.signal?.removeEventListener('abort', onSignalAbort);
+            removeWaitSignalListener = () => options.signal?.removeEventListener('abort', onSignalAbort);
           }
 
-          waitTimer = setTimeout(async () => {
-            if (settled || terminationStarted) return;
-            terminationStarted = true;
-            const term = await this.terminateCommandHandle(handle, sandbox, activePid);
-            lastTermState = term;
-            const message = term.confirmed
-              ? `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination confirmed.`
-              : `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination is ${term.state} (${term.detail}).`;
-            finishReject(
-              new SandboxExecutionError('EXECUTION_TIMEOUT', message, {
-                statusCode: 504,
-                details: {
-                  timeoutMs,
-                  terminationState: term.state,
-                  terminationConfirmed: term.confirmed,
-                  terminationDetail: term.detail,
-                },
-              })
-            );
+          waitTimer = setTimeout(() => {
+            void coordinateTermination('timeout');
           }, timeoutMs);
 
-          Promise.resolve(handle.wait())
+          waitPromise
             .then(finishResolve)
-            .catch(async (waitErr) => {
-              if (settled || terminationStarted) return;
+            .catch((waitErr) => {
+              if (localWaitSettled || firstTerminationTrigger !== null || inFlightTermination !== null) {
+                return;
+              }
               const msg = String(waitErr instanceof Error ? waitErr.message : waitErr || '').toLowerCase();
               if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('deadline')) {
-                terminationStarted = true;
-                const term = await this.terminateCommandHandle(handle, sandbox, activePid);
-                lastTermState = term;
-                finishReject(
-                  new SandboxExecutionError(
-                    'EXECUTION_TIMEOUT',
-                    term.confirmed
-                      ? `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination confirmed.`
-                      : `Command exceeded ${timeoutMs}ms timeout limit in cloud sandbox; remote process termination is ${term.state} (${term.detail}).`,
-                    {
-                      statusCode: 504,
-                      cause: waitErr,
-                      details: {
-                        timeoutMs,
-                        terminationState: term.state,
-                        terminationConfirmed: term.confirmed,
-                        terminationDetail: term.detail,
-                      },
-                    }
-                  )
-                );
+                void coordinateTermination('provider_wait_timeout', waitErr);
                 return;
               }
               finishReject(waitErr);
             });
         });
 
-        if (cancelled) {
-          throw new SandboxExecutionError(
-            'EXECUTION_CANCELLED',
-            lastTermState?.confirmed
-              ? 'Command execution was cancelled; remote process termination confirmed.'
-              : `Command execution was cancelled; remote process termination is ${lastTermState?.state ?? 'unknown'}.`,
-            {
-              statusCode: 499,
-              details: {
-                terminationState: lastTermState?.state ?? 'unknown',
-                terminationConfirmed: lastTermState?.confirmed ?? false,
-                terminationDetail: lastTermState?.detail,
-              },
-            }
-          );
+        // Double-check cancellation did not race in the settlement microtask
+        if (firstTerminationTrigger !== null || inFlightTermination !== null) {
+          const report = inFlightTermination
+            ? await inFlightTermination
+            : await coordinateTermination(firstTerminationTrigger ?? 'registry_abort');
+          throw this.buildTerminationError(firstTerminationTrigger ?? 'registry_abort', report, timeoutMs);
         }
 
-        const finalStdout = stdoutAcc || redactSandboxSecrets(waitResult?.stdout || '', [this.explicitApiKey]);
-        const finalStderr = stderrAcc || redactSandboxSecrets(waitResult?.stderr || '', [this.explicitApiKey]);
-        const boundedOut = truncateBoundedOutput(finalStdout, MAX_OUTPUT_BYTES);
-        const boundedErr = truncateBoundedOutput(finalStderr, MAX_OUTPUT_BYTES);
+        stdoutStream.flush();
+        stderrStream.flush();
+        if (!stdoutStream.hasContent() && waitResult?.stdout) {
+          stdoutStream.pushFallback(String(waitResult.stdout));
+        }
+        if (!stderrStream.hasContent() && waitResult?.stderr) {
+          stderrStream.pushFallback(String(waitResult.stderr));
+        }
+        stdoutStream.close();
+        stderrStream.close();
+        if (reservedCommandId) {
+          activeCommandRegistry.markCompleted(reservedCommandId, effectiveUserId);
+        }
+
+        const outFinal = stdoutStream.finalize();
+        const errFinal = stderrStream.finalize();
 
         return {
           exitCode: typeof waitResult?.exitCode === 'number' ? waitResult.exitCode : 0,
-          stdout: boundedOut.text + (outputTruncated && !boundedOut.truncated ? '\n...[output truncated]' : ''),
-          stderr: boundedErr.text,
+          stdout: outFinal.text,
+          stderr: errFinal.text,
           durationMs: Date.now() - startTime,
           workingDirectory: targetCwd,
+          truncated: outFinal.truncated || errFinal.truncated,
+          stdoutTruncated: outFinal.truncated,
+          stderrTruncated: errFinal.truncated,
         };
       }
 
       // Synchronous result object
-      const finalStdout = stdoutAcc || redactSandboxSecrets(handle?.stdout || '', [this.explicitApiKey]);
-      const finalStderr = stderrAcc || redactSandboxSecrets(handle?.stderr || '', [this.explicitApiKey]);
-      const boundedOut = truncateBoundedOutput(finalStdout, MAX_OUTPUT_BYTES);
-      const boundedErr = truncateBoundedOutput(finalStderr, MAX_OUTPUT_BYTES);
+      stdoutStream.flush();
+      stderrStream.flush();
+      if (!stdoutStream.hasContent() && handle?.stdout) {
+        stdoutStream.pushFallback(String(handle.stdout));
+      }
+      if (!stderrStream.hasContent() && handle?.stderr) {
+        stderrStream.pushFallback(String(handle.stderr));
+      }
+      stdoutStream.close();
+      stderrStream.close();
+      if (reservedCommandId) {
+        activeCommandRegistry.markCompleted(reservedCommandId, effectiveUserId);
+      }
+
+      const outFinal = stdoutStream.finalize();
+      const errFinal = stderrStream.finalize();
 
       return {
         exitCode: typeof handle?.exitCode === 'number' ? handle.exitCode : 0,
-        stdout: boundedOut.text,
-        stderr: boundedErr.text,
+        stdout: outFinal.text,
+        stderr: errFinal.text,
         durationMs: Date.now() - startTime,
         workingDirectory: targetCwd,
+        truncated: outFinal.truncated || errFinal.truncated,
+        stdoutTruncated: outFinal.truncated,
+        stderrTruncated: errFinal.truncated,
       };
     } catch (err) {
+      stdoutStream.close();
+      stderrStream.close();
       this.mapSandboxFailure(err, 'runCommand');
     } finally {
       if (startupTimer) clearTimeout(startupTimer);
       if (waitTimer) clearTimeout(waitTimer);
-      if (removeSignalListener) removeSignalListener();
+      if (removeStartupSignalListener) removeStartupSignalListener();
+      if (removeWaitSignalListener) removeWaitSignalListener();
       if (reservedCommandId) {
         activeCommandRegistry.removeByCommandId(reservedCommandId, effectiveUserId);
       }
@@ -1238,7 +1372,9 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
     const effectiveUserId = options?.userId || this.ownerUserId;
 
     let reservedCommandId: string | undefined;
-    let triggerRegistryAbort: (() => void) | null = null;
+    let startupAbortRequested = false;
+    let startupAbortCallback: ((trigger: TerminationTrigger) => void) | null = null;
+
     if (sessionId) {
       if (!effectiveUserId || effectiveUserId === 'default_user') {
         throw new SandboxExecutionError(
@@ -1254,12 +1390,26 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
         executionId: options?.executionId,
         command: `[code:${mappedLang}]`,
         startedAt: startTime,
+        onAbortRequested: (trigger) => {
+          startupAbortRequested = true;
+          startupAbortCallback?.(trigger);
+        },
       });
     }
 
     let sandbox: E2BSandboxLike;
     try {
       sandbox = await this.getSandbox();
+      if (startupAbortRequested || options?.signal?.aborted) {
+        throw new SandboxExecutionError(
+          'EXECUTION_CANCELLED',
+          'Code execution was cancelled before starting; termination confirmed.',
+          {
+            statusCode: 499,
+            details: { terminationState: 'confirmed', terminationConfirmed: true },
+          }
+        );
+      }
     } catch (err) {
       if (reservedCommandId) {
         activeCommandRegistry.removeByCommandId(reservedCommandId, effectiveUserId);
@@ -1278,10 +1428,86 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
       );
     }
 
-    let stdoutLines = '';
-    let stderrLines = '';
+    const stdoutStream = new BoundedStreamAccumulator({
+      maxBytes: MAX_OUTPUT_BYTES,
+      extraSecrets: [this.explicitApiKey],
+      onEmit: options?.onStdout,
+    });
+    const stderrStream = new BoundedStreamAccumulator({
+      maxBytes: MAX_OUTPUT_BYTES,
+      extraSecrets: [this.explicitApiKey],
+      onEmit: options?.onStderr,
+    });
+
     let timer: ReturnType<typeof setTimeout> | null = null;
     let removeSignalListener: (() => void) | null = null;
+    let firstTerminationTrigger: TerminationTrigger | null = null;
+    let codeWaitSettled = false;
+    let codeRejector: ((err: SandboxExecutionError) => void) | null = null;
+
+    const coordinateCodeTermination = async (
+      trigger: TerminationTrigger
+    ): Promise<CommandTerminationReport> => {
+      stdoutStream.close();
+      stderrStream.close();
+
+      if (!firstTerminationTrigger) {
+        firstTerminationTrigger = trigger;
+      }
+      const effectiveTrigger = firstTerminationTrigger;
+      const now = Date.now();
+      const report: CommandTerminationReport = {
+        confirmed: false,
+        state: 'unknown',
+        providerSupported: false,
+        trigger: effectiveTrigger,
+        attemptedAt: now,
+        settledAt: now,
+        detail:
+          effectiveTrigger === 'timeout'
+            ? `Code execution timed out after ${timeoutMs}ms in cloud sandbox; remote execution termination state is unknown because provider runCode() does not confirm kernel cancellation.`
+            : 'Code execution was cancelled; remote execution termination state is unknown because provider runCode() does not support confirmed per-execution cancellation.',
+      };
+
+      if (reservedCommandId && sessionId && effectiveUserId) {
+        activeCommandRegistry.markUnresolved(reservedCommandId, {
+          userId: effectiveUserId,
+          status: 'unknown',
+          terminationState: 'unknown',
+          detail: report.detail,
+          sessionId,
+          workspaceId: this.id,
+          executionId: options?.executionId,
+          sandboxId: this.sandboxId,
+          command: `[code:${mappedLang}]`,
+        });
+      }
+
+      if (!codeWaitSettled && codeRejector) {
+        codeRejector(
+          new SandboxExecutionError(
+            effectiveTrigger === 'timeout' ? 'EXECUTION_TIMEOUT' : 'EXECUTION_CANCELLED',
+            report.detail,
+            {
+              statusCode: effectiveTrigger === 'timeout' ? 504 : 499,
+              details: {
+                ...(effectiveTrigger === 'timeout' ? { timeoutMs } : {}),
+                trigger: effectiveTrigger,
+                terminationState: 'unknown',
+                terminationConfirmed: false,
+                providerCancellationSupported: false,
+              },
+            }
+          )
+        );
+      }
+
+      return report;
+    };
+
+    startupAbortCallback = (trigger: TerminationTrigger) => {
+      void coordinateCodeTermination(trigger);
+    };
 
     try {
       const executionPromise = Promise.resolve(
@@ -1290,133 +1516,134 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
           timeoutMs,
           envs,
           onStdout: (msg) => {
-            const line = typeof msg === 'string' ? msg : msg?.line ?? '';
-            const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
-            stdoutLines += safe.endsWith('\n') ? safe : `${safe}\n`;
-            options?.onStdout?.(safe);
+            const raw = typeof msg === 'string' ? msg : msg?.line ?? '';
+            const normalized = raw ? (raw.endsWith('\n') ? raw : `${raw}\n`) : '';
+            stdoutStream.push(normalized);
           },
           onStderr: (msg) => {
-            const line = typeof msg === 'string' ? msg : msg?.line ?? '';
-            const safe = redactSandboxSecrets(line, [this.explicitApiKey]);
-            stderrLines += safe.endsWith('\n') ? safe : `${safe}\n`;
-            options?.onStderr?.(safe);
+            const raw = typeof msg === 'string' ? msg : msg?.line ?? '';
+            const normalized = raw ? (raw.endsWith('\n') ? raw : `${raw}\n`) : '';
+            stderrStream.push(normalized);
           },
         })
       );
-      executionPromise.catch(() => {});
+      executionPromise
+        .catch(() => {})
+        .finally(() => {
+          if (reservedCommandId) {
+            activeCommandRegistry.reconcileSettlement(reservedCommandId);
+          }
+        });
 
       const execution = await new Promise<Awaited<ReturnType<NonNullable<E2BSandboxLike['runCode']>>>>(
         (resolve, reject) => {
-          let settled = false;
           const finishReject = (err: unknown) => {
-            if (settled) return;
-            settled = true;
+            if (codeWaitSettled) return;
+            codeWaitSettled = true;
             reject(err);
           };
           const finishResolve = (val: Awaited<ReturnType<NonNullable<E2BSandboxLike['runCode']>>>) => {
-            if (settled) return;
-            settled = true;
+            if (codeWaitSettled || firstTerminationTrigger !== null) return;
+            codeWaitSettled = true;
             resolve(val);
           };
 
-          const cancelUnknownState = () => {
-            finishReject(
-              new SandboxExecutionError(
-                'EXECUTION_CANCELLED',
-                'Code execution was cancelled; remote execution termination state is unknown because provider runCode() does not support confirmed per-execution cancellation.',
-                {
-                  statusCode: 499,
-                  details: {
-                    terminationState: 'unknown',
-                    terminationConfirmed: false,
-                    providerCancellationSupported: false,
-                  },
-                }
-              )
-            );
-          };
-          triggerRegistryAbort = cancelUnknownState;
+          codeRejector = (err) => finishReject(err);
 
           if (reservedCommandId) {
             const { abortRequested } = activeCommandRegistry.attachHandle(reservedCommandId, {
               sandboxId: this.sandboxId,
               supportsStdin: false,
-              abort: async () => {
-                cancelUnknownState();
-                return false;
-              },
+              abort: async (trigger) => coordinateCodeTermination(trigger ?? 'registry_abort'),
             });
             if (abortRequested) {
-              cancelUnknownState();
+              void coordinateCodeTermination(firstTerminationTrigger ?? 'startup_abort');
               return;
             }
           }
 
           if (options?.signal) {
+            const onCodeSignalAbort = () => {
+              void coordinateCodeTermination('abort_signal');
+            };
             if (options.signal.aborted) {
-              cancelUnknownState();
+              onCodeSignalAbort();
               return;
             }
-            options.signal.addEventListener('abort', cancelUnknownState, { once: true });
-            removeSignalListener = () => options.signal?.removeEventListener('abort', cancelUnknownState);
+            options.signal.addEventListener('abort', onCodeSignalAbort, { once: true });
+            removeSignalListener = () => options.signal?.removeEventListener('abort', onCodeSignalAbort);
           }
 
           timer = setTimeout(() => {
-            finishReject(
-              new SandboxExecutionError(
-                'EXECUTION_TIMEOUT',
-                `Code execution timed out after ${timeoutMs}ms in cloud sandbox; remote execution termination state is unknown because provider runCode() does not confirm kernel cancellation.`,
-                {
-                  statusCode: 504,
-                  details: {
-                    timeoutMs,
-                    terminationState: 'unknown',
-                    terminationConfirmed: false,
-                    providerCancellationSupported: false,
-                  },
-                }
-              )
-            );
+            void coordinateCodeTermination('timeout');
           }, timeoutMs);
 
           executionPromise.then(finishResolve).catch(finishReject);
         }
       );
 
-      // Avoid unused warning while documenting reference
-      void triggerRegistryAbort;
+      if (firstTerminationTrigger !== null) {
+        const report = await coordinateCodeTermination(firstTerminationTrigger);
+        throw this.buildTerminationError(firstTerminationTrigger, report, timeoutMs);
+      }
 
-      const logsStdout = Array.isArray(execution?.logs?.stdout) ? execution.logs!.stdout!.join('\n') : '';
-      const logsStderr = Array.isArray(execution?.logs?.stderr) ? execution.logs!.stderr!.join('\n') : '';
-      const mainText =
-        execution?.text ||
-        (Array.isArray(execution?.results)
-          ? execution.results!.map((r) => r.text).filter(Boolean).join('\n')
-          : '');
+      stdoutStream.flush();
+      stderrStream.flush();
 
-      const combinedOutRaw = stdoutLines || [logsStdout, mainText].filter(Boolean).join('\n');
-      const errorTraceback = execution?.error
-        ? `${execution.error.name || 'ExecutionError'}: ${execution.error.value || ''}\n${execution.error.traceback || ''}`.trim()
-        : '';
-      const combinedErrRaw = stderrLines || [logsStderr, errorTraceback].filter(Boolean).join('\n');
+      if (!stdoutStream.hasContent()) {
+        if (Array.isArray(execution?.logs?.stdout)) {
+          for (let i = 0; i < execution.logs!.stdout!.length && !stdoutStream.isTruncated(); i++) {
+            const line = String(execution.logs!.stdout![i] ?? '');
+            stdoutStream.pushFallback(i > 0 ? `\n${line}` : line);
+          }
+        }
+        const mainText =
+          execution?.text ||
+          (Array.isArray(execution?.results)
+            ? execution.results!.map((r) => r.text).filter(Boolean).join('\n')
+            : '');
+        if (mainText && !stdoutStream.isTruncated()) {
+          stdoutStream.pushFallback(stdoutStream.hasContent() ? `\n${mainText}` : mainText);
+        }
+      }
 
-      const boundedOut = truncateBoundedOutput(
-        redactSandboxSecrets(combinedOutRaw, [this.explicitApiKey]),
-        MAX_OUTPUT_BYTES
-      );
-      const boundedErr = truncateBoundedOutput(
-        redactSandboxSecrets(combinedErrRaw, [this.explicitApiKey]),
-        MAX_OUTPUT_BYTES
-      );
+      if (!stderrStream.hasContent()) {
+        if (Array.isArray(execution?.logs?.stderr)) {
+          for (let i = 0; i < execution.logs!.stderr!.length && !stderrStream.isTruncated(); i++) {
+            const line = String(execution.logs!.stderr![i] ?? '');
+            stderrStream.pushFallback(i > 0 ? `\n${line}` : line);
+          }
+        }
+        const errorTraceback = execution?.error
+          ? `${execution.error.name || 'ExecutionError'}: ${execution.error.value || ''}\n${execution.error.traceback || ''}`.trim()
+          : '';
+        if (errorTraceback && !stderrStream.isTruncated()) {
+          stderrStream.pushFallback(stderrStream.hasContent() ? `\n${errorTraceback}` : errorTraceback);
+        }
+      }
+
+      stdoutStream.close();
+      stderrStream.close();
+      if (reservedCommandId) {
+        activeCommandRegistry.markCompleted(reservedCommandId, effectiveUserId);
+      }
+
+      const outFinal = stdoutStream.finalize();
+      const errFinal = stderrStream.finalize();
 
       return {
         exitCode: execution?.error ? 1 : 0,
-        stdout: boundedOut.text,
-        stderr: boundedErr.text,
+        stdout: outFinal.text,
+        stderr: errFinal.text,
         durationMs: Date.now() - startTime,
         workingDirectory: this.workingDirectory,
+        truncated: outFinal.truncated || errFinal.truncated,
+        stdoutTruncated: outFinal.truncated,
+        stderrTruncated: errFinal.truncated,
       };
     } catch (err) {
+      stdoutStream.close();
+      stderrStream.close();
       this.mapSandboxFailure(err, 'executeCode');
     } finally {
       if (timer) clearTimeout(timer);
@@ -1462,8 +1689,11 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
     if (sb && typeof sb.kill === 'function') {
       try {
         await sb.kill({ requestTimeoutMs: 5000 });
+        if (this.ownerUserId) {
+          activeCommandRegistry.clearUnresolvedByWorkspace(this.ownerUserId, this.id);
+        }
       } catch {
-        // Best effort termination
+        // Best effort termination; unresolved commands stay retained until TTL if kill failed
       }
     }
   }

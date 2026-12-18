@@ -50,6 +50,62 @@ export interface SandboxHealthStatus {
   checkedAt: number;
 }
 
+export type TerminationState = 'confirmed' | 'unconfirmed' | 'unknown' | 'failed' | 'not_applicable';
+
+export type TerminationTrigger =
+  | 'registry_abort'
+  | 'abort_signal'
+  | 'timeout'
+  | 'provider_wait_timeout'
+  | 'startup_abort'
+  | 'workspace_cleanup'
+  | 'execution_stop';
+
+export interface CommandTerminationReport {
+  confirmed: boolean;
+  state: TerminationState;
+  detail: string;
+  trigger?: TerminationTrigger;
+  attemptedAt: number;
+  settledAt: number;
+  providerSupported?: boolean;
+}
+
+export type CancellationStatus =
+  | 'terminated'
+  | 'unconfirmed'
+  | 'unknown'
+  | 'failed'
+  | 'already_completed'
+  | 'not_found';
+
+export interface CommandCancellationResult {
+  commandId?: string;
+  sessionId: string;
+  workspaceId?: string;
+  executionId?: string;
+  found: boolean;
+  abortRequested: boolean;
+  localWaitCancelled: boolean;
+  remoteTerminated: boolean;
+  status: CancellationStatus;
+  terminationState: TerminationState;
+  retainedUnresolved: boolean;
+  detail: string;
+}
+
+export interface BulkCancellationResult {
+  attempted: number;
+  confirmed: number;
+  unconfirmed: number;
+  unknown: number;
+  failed: number;
+  alreadyCompleted: number;
+  remoteTerminated: boolean;
+  localStopped: boolean;
+  results: CommandCancellationResult[];
+}
+
 export interface SandboxCodeExecutionOptions {
   timeoutMs?: number;
   env?: Record<string, string>;

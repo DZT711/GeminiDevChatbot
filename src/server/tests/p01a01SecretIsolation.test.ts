@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
@@ -133,8 +134,9 @@ async function runTests() {
   });
 
   // Shared mock helpers for HTTP integration tests
-  const testSecret = new TextEncoder().encode('test-jwt-secret-for-p01a01-regression-only');
-  const otherSecret = new TextEncoder().encode('wrong-jwt-secret-for-p01a01-regression-only');
+  const testSecretRaw = crypto.randomBytes(32).toString('hex');
+  const testSecret = new TextEncoder().encode(testSecretRaw);
+  const otherSecret = new TextEncoder().encode(crypto.randomBytes(32).toString('hex'));
 
   const signToken = async (
     payload: Record<string, any>,
@@ -847,7 +849,7 @@ async function runTests() {
   // FINAL-02: Express /api/chat fails closed on unsupported provider BEFORE key resolution or LLM init
   await runCase('FINAL-02: POST /api/chat rejects unsupported provider (nvidia/ollama) fail-closed with UNSUPPORTED_PROVIDER', async () => {
     const prevJwt = process.env.JWT_SECRET;
-    process.env.JWT_SECRET = 'test-jwt-secret-for-p01a01-regression-only';
+    process.env.JWT_SECRET = testSecretRaw;
     const app = express();
     app.use(express.json());
     app.use('/api', chatRouter);
@@ -898,8 +900,8 @@ async function runTests() {
         return root;
       };
 
-      const testSentinel = 'CI_SENTINEL_FIXTURE_ONLY_9988776655';
-      const testMasterKey = 'fixture-master-encryption-secret-value-123456';
+      const testSentinel = `CI_SENTINEL_${crypto.randomBytes(12).toString('hex')}`;
+      const testMasterKey = crypto.randomBytes(32).toString('hex');
       const env = {
         CI_SENTINEL_SECRET: testSentinel,
         GEMINI_API_KEY: testSentinel,

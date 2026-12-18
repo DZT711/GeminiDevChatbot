@@ -17,7 +17,13 @@ import {
   Folder,
   Send
 } from 'lucide-react';
-import type { CommandExecutionResult, WorkspaceDirectoryEntry, WorkspaceStatus } from '../../services/workspaceService.js';
+import type {
+  CommandCancellationResult,
+  CommandExecutionResult,
+  TerminationState,
+  WorkspaceDirectoryEntry,
+  WorkspaceStatus
+} from '../../services/workspaceService.js';
 import { agentSessionService } from '../../services/agentSessionService.js';
 import type { AgentSessionEvent, TerminalEventData } from '../../../agent/session/AgentSessionEvents.js';
 
@@ -33,6 +39,10 @@ interface TerminalLogEntry {
   cwd?: string;
   isAborted?: boolean;
   isTimeout?: boolean;
+  remoteTerminated?: boolean;
+  terminationState?: TerminationState;
+  localObservationStopped?: boolean;
+  truncated?: boolean;
   stdinUsed?: string;
   showsInputPrompt?: boolean;
   inputPromptTip?: string;
@@ -51,7 +61,7 @@ interface WorkspaceTerminalProps {
     }
   ) => Promise<CommandExecutionResult>;
   onSendCommandInput?: (sessionId: string, input: string) => Promise<boolean>;
-  onAbortCommand?: (sessionId: string) => Promise<boolean>;
+  onAbortCommand?: (sessionId: string) => Promise<CommandCancellationResult | boolean>;
   files?: Array<{ name: string; path: string; type?: string } | WorkspaceDirectoryEntry>;
   theme?: 'light' | 'dark';
   isAgentCoding?: boolean;
@@ -530,9 +540,8 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
   const handleStopExecution = useCallback((): void => {
     if (!isRunning) return;
     const currentSessionId = activeSessionIdRef.current;
-    if (currentSessionId && onAbortCommand) {
-      onAbortCommand(currentSessionId).catch(() => {});
-    }
+    const abortEntryId = `log_${Date.now()}_aborted`;
+    const baseStderr = liveStderr ? liveStderr + '\n' : '';
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -540,17 +549,79 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
     setLogs((prev) => [
       ...prev,
       {
-        id: `log_${Date.now()}_aborted`,
+        id: abortEntryId,
         command: activeCommand,
         stdout: liveStdout,
-        stderr: (liveStderr ? liveStderr + '\n' : '') + '^C (Aborted by user - SIGINT)',
+        stderr: baseStderr + '^C (Local stream stopped; requesting remote termination...)',
         exitCode: 130,
         durationMs: Math.max(0, Date.now() - (runStartTimeRef.current || Date.now())),
         timestamp: Date.now(),
         cwd: currentCwd,
-        isAborted: true
+        isAborted: true,
+        localObservationStopped: true
       }
     ]);
+
+    if (currentSessionId && onAbortCommand) {
+      onAbortCommand(currentSessionId)
+        .then((rawOutcome) => {
+          const outcome: CommandCancellationResult =
+            typeof rawOutcome === 'boolean'
+              ? {
+                  sessionId: currentSessionId,
+                  found: true,
+                  abortRequested: true,
+                  localWaitCancelled: true,
+                  remoteTerminated: rawOutcome,
+                  terminationState: rawOutcome ? 'confirmed' : 'unknown',
+                  status: rawOutcome ? 'terminated' : 'unknown',
+                  retainedUnresolved: !rawOutcome,
+                  detail: rawOutcome ? 'Remote termination confirmed.' : 'Remote termination state unknown.'
+                }
+              : rawOutcome;
+
+          let abortLine = '^C (Aborted by user - remote termination confirmed)';
+          if (outcome.status === 'already_completed') {
+            abortLine = '^C (Local stream stopped; remote command already completed)';
+          } else if (outcome.status === 'not_found') {
+            abortLine = '^C (Local stream stopped; no active remote command found)';
+          } else if (!outcome.remoteTerminated) {
+            abortLine = `^C (Local stream stopped; remote command termination ${outcome.terminationState}${
+              outcome.detail ? `: ${outcome.detail}` : ' — remote process may still be running'
+            })`;
+          }
+
+          setLogs((prev) =>
+            prev.map((entry) =>
+              entry.id === abortEntryId
+                ? {
+                    ...entry,
+                    stderr: baseStderr + abortLine,
+                    remoteTerminated: outcome.remoteTerminated,
+                    terminationState: outcome.terminationState,
+                    localObservationStopped: true
+                  }
+                : entry
+            )
+          );
+        })
+        .catch(() => {
+          setLogs((prev) =>
+            prev.map((entry) =>
+              entry.id === abortEntryId
+                ? {
+                    ...entry,
+                    stderr: baseStderr + '^C (Local stream stopped; remote termination status unknown)',
+                    remoteTerminated: false,
+                    terminationState: 'unknown',
+                    localObservationStopped: true
+                  }
+                : entry
+            )
+          );
+        });
+    }
+
     activeSessionIdRef.current = '';
     setIsRunning(false);
     setActiveCommand('');
@@ -779,7 +850,7 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
         setCurrentCwd(res.workingDirectory);
       }
 
-      const isAborted = res.exitCode === 130;
+      const isAborted = Boolean(res.isAborted || res.exitCode === 130);
 
       // Check if command failed specifically due to waiting for interactive input without stdin
       // Strictly FALSE if exitCode is 0 or if stdin was already supplied or if aborted
@@ -795,13 +866,18 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
         tip = `echo "value" | ${cmd}`;
       }
 
+      const stderrWithNotice =
+        res.remoteTerminated === false && res.terminationState && res.terminationState !== 'confirmed'
+          ? `${res.stderr ? res.stderr + '\n' : ''}[Remote termination ${res.terminationState}]`
+          : res.stderr;
+
       setLogs((prev) => [
         ...prev,
         {
           id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
           command: cmd,
           stdout: res.stdout,
-          stderr: res.stderr,
+          stderr: stderrWithNotice,
           exitCode: res.exitCode,
           durationMs: res.durationMs,
           timestamp: Date.now(),
@@ -809,7 +885,11 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
           stdinUsed: inputToUse,
           showsInputPrompt: isAwaitingInput,
           inputPromptTip: tip,
-          isAborted
+          isAborted,
+          remoteTerminated: res.remoteTerminated,
+          terminationState: res.terminationState,
+          localObservationStopped: res.localObservationStopped,
+          truncated: res.truncated
         }
       ]);
     } catch (err: unknown) {
@@ -889,6 +969,15 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
             const isTimeout = Boolean(data.isTimeout || data.exitCode === 124);
             const isAborted = Boolean(data.isAborted || data.exitCode === 130);
             const execId = data.executionId || event.executionId;
+            const rawStderr = finalStderr || (data.error ? String(data.error) : '') || (data.reason ? String(data.reason) : '');
+            const stderrDisplay =
+              data.remoteTerminated === false &&
+              data.terminationState &&
+              data.terminationState !== 'confirmed' &&
+              data.terminationState !== 'not_applicable' &&
+              !rawStderr.includes(data.terminationState)
+                ? `${rawStderr ? rawStderr + '\n' : ''}[Local observation stopped; remote termination ${data.terminationState}]`
+                : rawStderr;
 
             setLogs((prev) => {
               if (execId && prev.some((l) => l.executionId === execId || l.id === `agent_cmd_${execId}`)) {
@@ -901,13 +990,17 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
                   executionId: execId,
                   command: data.command || activeCommandRef.current || 'Agent command',
                   stdout: finalStdout,
-                  stderr: finalStderr || (data.error ? String(data.error) : ''),
+                  stderr: stderrDisplay,
                   exitCode: data.exitCode ?? (data.type === 'terminal_error' ? 1 : 0),
                   durationMs: data.durationMs || 0,
                   timestamp: event.timestamp || Date.now(),
                   cwd: data.cwd || currentCwdRef.current,
                   isAborted,
-                  isTimeout
+                  isTimeout,
+                  remoteTerminated: data.remoteTerminated,
+                  terminationState: data.terminationState,
+                  localObservationStopped: data.localObservationStopped,
+                  truncated: data.truncated
                 }
               ];
             });

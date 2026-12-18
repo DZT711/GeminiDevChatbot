@@ -151,16 +151,37 @@ export function clampCommandTimeoutMs(requested?: number): number {
   return Math.min(Math.max(Math.floor(requested), 100), MAX_COMMAND_TIMEOUT_MS);
 }
 
+export function sliceUtf8Safe(
+  text: string,
+  maxBytes: number
+): { text: string; bytes: number; clipped: boolean } {
+  if (!text) return { text: '', bytes: 0, clipped: false };
+  if (maxBytes <= 0) return { text: '', bytes: 0, clipped: true };
+
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.byteLength <= maxBytes) {
+    return { text, bytes: buf.byteLength, clipped: false };
+  }
+
+  let end = maxBytes;
+  // Walk backwards past any UTF-8 continuation bytes (10xxxxxx) and the leading byte of the split character
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end--;
+  }
+
+  const sliced = buf.subarray(0, end).toString('utf8');
+  return { text: sliced, bytes: end, clipped: true };
+}
+
 export function truncateBoundedOutput(
   text: string,
   maxBytes: number = MAX_OUTPUT_BYTES
 ): { text: string; truncated: boolean } {
   if (!text) return { text: '', truncated: false };
-  const buf = Buffer.from(text, 'utf8');
-  if (buf.byteLength <= maxBytes) {
+  const { text: sliced, clipped } = sliceUtf8Safe(text, maxBytes);
+  if (!clipped) {
     return { text, truncated: false };
   }
-  const sliced = buf.subarray(0, maxBytes).toString('utf8');
   return {
     text: `${sliced}\n...[output truncated at ${maxBytes} bytes]`,
     truncated: true,

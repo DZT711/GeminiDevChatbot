@@ -1,4 +1,5 @@
 import cp from 'node:child_process';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -23,9 +24,9 @@ export function runCiVerification() {
   const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
   const nodeCmd = process.execPath;
 
-  const syntheticJwtSecret = 'ci-test-only-jwt-secret-minimum-32-bytes-0123456789';
-  const syntheticEncryptionKey = 'ci-test-only-encryption-master-key-minimum-32-bytes-0123';
-  const syntheticGeminiSentinel = 'CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c';
+  const syntheticJwtSecret = crypto.randomBytes(32).toString('hex');
+  const syntheticEncryptionKey = crypto.randomBytes(32).toString('hex');
+  const syntheticGeminiSentinel = `CI_SENTINEL_${crypto.randomBytes(16).toString('hex')}`;
 
   runStep('TypeScript typecheck', npmCmd, ['run', 'typecheck']);
 

@@ -1,10 +1,13 @@
 import { EventEmitter } from 'events';
 import {
+  type BulkCancellationResult,
+  type CommandCancellationResult,
   type CommandResult,
   type RunCommandOptions,
   SandboxExecutionError,
   type SandboxCodeExecutionOptions,
   type SandboxProvider,
+  type TerminationState,
   type Workspace,
   type WorkspaceDirectoryListing,
   WorkspacePathError,
@@ -43,11 +46,22 @@ export interface FileProvenanceRecord {
   result?: string;
 }
 
+export interface ExecutionStopOutcome {
+  stopped: boolean;
+  localStopped: boolean;
+  remoteTerminated: boolean;
+  terminationState: TerminationState;
+  commandCancellation: BulkCancellationResult;
+  workspaceStatus?: WorkspaceStatus;
+  message: string;
+}
+
 export interface WorkspaceSummary {
   id: string;
   name: string;
   provider: string;
   status: WorkspaceStatus;
+  statusDetail?: string;
   workingDirectory: string;
   activeExecutionId?: string;
   createdAt: number;
@@ -74,6 +88,7 @@ export class WorkspaceService {
   private userActiveWorkspaces: Map<string, string> = new Map(); // userId -> workspaceId
   private workspaceOwners: Map<string, string> = new Map(); // workspaceId -> owner userId
   private workspaceStatuses: Map<string, WorkspaceStatus> = new Map(); // workspaceId -> status
+  private workspaceStatusDetails: Map<string, string> = new Map(); // workspaceId -> status detail
   private workspaceActiveExecution: Map<string, string> = new Map(); // workspaceId -> executionId
   private executionOwners: Map<string, string> = new Map(); // executionId -> userId
   private executionWorkspaces: Map<string, string> = new Map(); // executionId -> workspaceId
@@ -219,6 +234,7 @@ export class WorkspaceService {
     const workspace = await this.resolveUserWorkspace(userId, requestedId);
     const ref = workspace.getRef();
     const status = this.workspaceStatuses.get(workspace.getId()) || 'READY';
+    const statusDetail = this.workspaceStatusDetails.get(workspace.getId());
     const activeExecutionId = this.workspaceActiveExecution.get(workspace.getId());
 
     const listing = await workspace.listDir('.');
@@ -229,6 +245,7 @@ export class WorkspaceService {
       name: ref.name || `Workspace-${ref.id}`,
       provider: (ref.metadata?.provider as string) || 'e2b',
       status,
+      ...(statusDetail ? { statusDetail } : {}),
       workingDirectory: workspace.getWorkingDirectory(),
       activeExecutionId,
       createdAt: ref.createdAt || Date.now(),
@@ -587,17 +604,27 @@ export class WorkspaceService {
     return activeCommandRegistry.sendInput(sessionId, input, authedUser, workspaceId, commandId);
   }
 
+  public async abortCommandWithOutcome(
+    userId: string,
+    sessionId: string,
+    workspaceId?: string,
+    commandId?: string
+  ): Promise<CommandCancellationResult> {
+    const authedUser = this.assertAuthenticatedUser(userId);
+    if (workspaceId) {
+      this.assertWorkspaceOwnership(authedUser, workspaceId);
+    }
+    return activeCommandRegistry.abortWithOutcome(sessionId, authedUser, workspaceId, commandId);
+  }
+
   public async abortCommand(
     userId: string,
     sessionId: string,
     workspaceId?: string,
     commandId?: string
   ): Promise<boolean> {
-    const authedUser = this.assertAuthenticatedUser(userId);
-    if (workspaceId) {
-      this.assertWorkspaceOwnership(authedUser, workspaceId);
-    }
-    return activeCommandRegistry.abort(sessionId, authedUser, workspaceId, commandId);
+    const outcome = await this.abortCommandWithOutcome(userId, sessionId, workspaceId, commandId);
+    return outcome.remoteTerminated;
   }
 
   public async executePlan(
@@ -655,6 +682,7 @@ export class WorkspaceService {
     }
 
     this.workspaceStatuses.set(wsId, 'RUNNING');
+    this.workspaceStatusDetails.delete(wsId);
 
     const handleProgress = (event: PlanExecutionProgressEvent) => {
       this.workspaceActiveExecution.set(wsId, event.executionId);
@@ -730,6 +758,7 @@ export class WorkspaceService {
       this.executionWorkspaces.set(summary.executionId, wsId);
       this.executionSummaries.set(summary.executionId, summary);
       this.workspaceStatuses.set(wsId, summary.success ? 'READY' : 'STOPPED');
+      this.workspaceStatusDetails.delete(wsId);
       this.workspaceActiveExecution.delete(wsId);
 
       if (summary.observation) {
@@ -744,24 +773,96 @@ export class WorkspaceService {
       return summary;
     } catch (err: unknown) {
       this.workspaceStatuses.set(wsId, 'ERROR');
+      this.workspaceStatusDetails.set(wsId, err instanceof Error ? err.message : 'Execution failed');
       this.workspaceActiveExecution.delete(wsId);
       throw err;
     }
   }
 
-  public async stopExecution(userId: string, executionId: string): Promise<boolean> {
+  public async stopExecutionWithOutcome(userId: string, executionId: string): Promise<ExecutionStopOutcome> {
     this.assertExecutionOwnership(userId, executionId);
-    const stopped = this.getPlanExecutionService().stopExecution(executionId);
-    await activeCommandRegistry.abortByExecutionOrWorkspace(userId, { executionId });
-    if (stopped) {
-      for (const [wsId, activeExecId] of this.workspaceActiveExecution.entries()) {
-        if (activeExecId === executionId) {
-          this.workspaceStatuses.set(wsId, 'STOPPED');
-          this.workspaceActiveExecution.delete(wsId);
-        }
+    const planLocalStopped = this.getPlanExecutionService().stopExecution(executionId);
+    const bulk = await activeCommandRegistry.abortByExecutionOrWorkspace(userId, { executionId });
+    const localStopped = Boolean(planLocalStopped || bulk.localStopped);
+
+    let terminationState: TerminationState = 'not_applicable';
+    if (bulk.attempted > 0) {
+      if (bulk.remoteTerminated) {
+        terminationState = 'confirmed';
+      } else if (bulk.failed > 0) {
+        terminationState = 'failed';
+      } else if (bulk.unconfirmed > 0) {
+        terminationState = 'unconfirmed';
+      } else if (bulk.unknown > 0) {
+        terminationState = 'unknown';
       }
     }
-    return stopped;
+
+    const remoteTerminated = bulk.remoteTerminated;
+    const hasUnresolvedRemote = bulk.unconfirmed > 0 || bulk.unknown > 0 || bulk.failed > 0;
+    let updatedStatus: WorkspaceStatus | undefined;
+
+    const candidateWorkspaces = new Set<string>();
+    const mappedWs = this.executionWorkspaces.get(executionId);
+    if (mappedWs) {
+      candidateWorkspaces.add(mappedWs);
+    }
+    for (const [wsId, activeExecId] of this.workspaceActiveExecution.entries()) {
+      if (activeExecId === executionId) {
+        this.workspaceActiveExecution.delete(wsId);
+        candidateWorkspaces.add(wsId);
+      }
+    }
+
+    for (const wsId of candidateWorkspaces) {
+      if (bulk.failed > 0) {
+        updatedStatus = 'ERROR';
+        this.workspaceStatusDetails.set(
+          wsId,
+          'Execution stop requested; remote command termination failed.'
+        );
+      } else if (bulk.unconfirmed > 0 || bulk.unknown > 0) {
+        updatedStatus = 'RUNNING';
+        this.workspaceStatusDetails.set(
+          wsId,
+          `Local execution stopped; remote command termination is ${terminationState}.`
+        );
+      } else if (localStopped || remoteTerminated) {
+        updatedStatus = 'STOPPED';
+        this.workspaceStatusDetails.delete(wsId);
+      }
+      if (updatedStatus) {
+        this.workspaceStatuses.set(wsId, updatedStatus);
+      }
+    }
+
+    const message =
+      bulk.failed > 0
+        ? 'Local execution stopped, but remote command termination failed.'
+        : bulk.unconfirmed > 0
+        ? 'Local execution stopped, but remote command termination is unconfirmed.'
+        : bulk.unknown > 0
+        ? 'Local execution stopped, but remote command termination state is unknown.'
+        : remoteTerminated
+        ? 'Execution stopped and remote command termination confirmed.'
+        : localStopped
+        ? 'Local execution stopped.'
+        : 'No active execution found to stop.';
+
+    return {
+      stopped: localStopped && !hasUnresolvedRemote,
+      localStopped,
+      remoteTerminated,
+      terminationState,
+      commandCancellation: bulk,
+      workspaceStatus: updatedStatus,
+      message,
+    };
+  }
+
+  public async stopExecution(userId: string, executionId: string): Promise<boolean> {
+    const outcome = await this.stopExecutionWithOutcome(userId, executionId);
+    return outcome.stopped;
   }
 
   public getExecutionSummary(userId: string, executionId: string): PlanExecutionSummary | undefined {

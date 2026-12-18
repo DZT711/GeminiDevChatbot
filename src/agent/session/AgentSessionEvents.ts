@@ -4,6 +4,7 @@
  */
 
 import type { ChangeSet, ChangeSetStatus, FileChangeOperation } from '../changes/ChangeSetTypes.js';
+import type { TerminationState } from '../workspace/SandboxContract.js';
 
 export type AgentSessionEventType =
   | 'session_created'
@@ -100,6 +101,13 @@ export interface TerminalEventData {
   executionId?: string;
   isAborted?: boolean;
   isTimeout?: boolean;
+  localObservationStopped?: boolean;
+  remoteTerminated?: boolean;
+  terminationState?: TerminationState;
+  reason?: string;
+  truncated?: boolean;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
 }
 
 export type AgentSessionEventHandler = (event: AgentSessionEvent) => void;

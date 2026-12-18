@@ -15,7 +15,12 @@ import { AgentRuntime } from '../../../agent/runtime/AgentRuntime.js';
 import { activeCommandRegistry } from '../../workspace/activeCommandRegistry.js';
 import { UnsupportedProviderError, isSupportedServerProvider } from '../llmService.js';
 import { formatAgentError } from '../../utils/agentErrorFormatter.js';
-import { SandboxExecutionError } from '../../../agent/workspace/SandboxContract.js';
+import {
+    type BulkCancellationResult,
+    type CommandCancellationResult,
+    SandboxExecutionError,
+    type TerminationState,
+} from '../../../agent/workspace/SandboxContract.js';
 
 export interface ActiveAgentExecution {
     executionId: string;
@@ -151,16 +156,18 @@ export function sanitizeAllToolTurnsToText(contents: any[]): any[] {
 export class AgentIntegrationService {
     public static activeExecutions: Map<string, ActiveAgentExecution> = new Map();
 
-    /**
-     * Authoritatively stops/cancels an active agent execution by executionId, sessionId, or workspaceId,
-     * failing closed when the execution belongs to another user or caller identity is missing.
-     */
-    public static async stopExecution(identifier: {
+    public static async stopExecutionWithOutcome(identifier: {
         userId: string;
         executionId?: string;
         sessionId?: string;
         workspaceId?: string;
-    }): Promise<boolean> {
+    }): Promise<{
+        stopped: boolean;
+        localStopped: boolean;
+        remoteTerminated: boolean;
+        terminationState: TerminationState;
+        commandCancellation: BulkCancellationResult;
+    }> {
         const authedUser = identifier.userId;
         if (!authedUser || typeof authedUser !== 'string' || authedUser === 'default_user') {
             throw new SandboxExecutionError(
@@ -187,24 +194,75 @@ export class AgentIntegrationService {
             matchedKeys.push([key, active]);
         }
 
-        let stopped = false;
+        let localStopped = false;
+        const seenCommandIds = new Set<string>();
+        const allResults: CommandCancellationResult[] = [];
+
+        const recordCmdResult = (item: CommandCancellationResult) => {
+            if (item.commandId) {
+                if (seenCommandIds.has(item.commandId)) return;
+                seenCommandIds.add(item.commandId);
+            }
+            allResults.push(item);
+        };
+
         for (const [key, active] of matchedKeys) {
             active.cancelled = true;
             active.abortController.abort();
             active.runtime.cancelExecution(active.executionId, 'Execution stopped by user').catch(() => {});
 
-            // Authoritatively abort any terminal command bound to this owner + execution/workspace/session
-            await activeCommandRegistry
-                .abortByExecutionOrWorkspace(active.userId, {
+            const perExecResults: CommandCancellationResult[] = [];
+            try {
+                const bulk = await activeCommandRegistry.abortByExecutionOrWorkspace(active.userId, {
                     executionId: active.executionId,
                     workspaceId: active.workspaceId,
-                })
-                .catch(() => {});
-            if (active.sessionId) {
-                await activeCommandRegistry
-                    .abort(active.sessionId, active.userId, active.workspaceId)
-                    .catch(() => {});
+                });
+                for (const item of bulk.results) {
+                    perExecResults.push(item);
+                    recordCmdResult(item);
+                }
+            } catch {
+                // Best effort
             }
+
+            if (active.sessionId) {
+                try {
+                    const sessionOutcome = await activeCommandRegistry.abortWithOutcome(
+                        active.sessionId,
+                        active.userId,
+                        active.workspaceId
+                    );
+                    if (sessionOutcome.found) {
+                        const alreadyIncluded = Boolean(
+                            sessionOutcome.commandId && seenCommandIds.has(sessionOutcome.commandId)
+                        );
+                        if (!alreadyIncluded) {
+                            perExecResults.push(sessionOutcome);
+                            recordCmdResult(sessionOutcome);
+                        }
+                    }
+                } catch {
+                    // Best effort
+                }
+            }
+
+            const execHasFailed = perExecResults.some((r) => r.status === 'failed');
+            const execHasUnconfirmed = perExecResults.some((r) => r.status === 'unconfirmed');
+            const execHasUnknown = perExecResults.some((r) => r.status === 'unknown');
+            const execRemoteConfirmed =
+                perExecResults.some((r) => r.remoteTerminated) && !execHasFailed && !execHasUnconfirmed && !execHasUnknown;
+            const execTermState: TerminationState =
+                perExecResults.length === 0
+                    ? 'not_applicable'
+                    : execRemoteConfirmed
+                    ? 'confirmed'
+                    : execHasFailed
+                    ? 'failed'
+                    : execHasUnconfirmed
+                    ? 'unconfirmed'
+                    : execHasUnknown
+                    ? 'unknown'
+                    : 'not_applicable';
 
             if (active.sessionId) {
                 di.agentSessionService.setStatus(active.sessionId, 'PAUSED', active.userId).catch(() => {});
@@ -216,7 +274,10 @@ export class AgentIntegrationService {
                     data: {
                         previousStatus: 'BUSY',
                         newStatus: 'PAUSED',
-                        reason: 'User stopped execution'
+                        reason:
+                            perExecResults.length > 0 && !execRemoteConfirmed
+                                ? `Local execution stopped; remote command termination is ${execTermState}`
+                                : 'User stopped execution'
                     }
                 });
                 di.agentSessionService.emitSessionEvent({
@@ -231,14 +292,79 @@ export class AgentIntegrationService {
                         executionId: active.executionId,
                         exitCode: 130,
                         isAborted: true,
-                        reason: 'User stopped execution'
+                        localObservationStopped: true,
+                        remoteTerminated: execRemoteConfirmed,
+                        terminationState: execTermState,
+                        reason:
+                            perExecResults.length > 0 && !execRemoteConfirmed
+                                ? `Local execution stopped; remote command termination is ${execTermState}`
+                                : 'User stopped execution'
                     }
                 });
             }
             AgentIntegrationService.activeExecutions.delete(key);
-            stopped = true;
+            localStopped = true;
         }
-        return stopped;
+
+        let confirmed = 0;
+        let unconfirmed = 0;
+        let unknown = 0;
+        let failed = 0;
+        let alreadyCompleted = 0;
+        for (const r of allResults) {
+            if (r.status === 'terminated') confirmed++;
+            else if (r.status === 'unconfirmed') unconfirmed++;
+            else if (r.status === 'unknown') unknown++;
+            else if (r.status === 'failed') failed++;
+            else if (r.status === 'already_completed') alreadyCompleted++;
+        }
+        const attempted = allResults.length;
+        const remoteTerminated = confirmed > 0 && unconfirmed === 0 && unknown === 0 && failed === 0;
+        const terminationState: TerminationState =
+            attempted === 0
+                ? 'not_applicable'
+                : remoteTerminated
+                ? 'confirmed'
+                : failed > 0
+                ? 'failed'
+                : unconfirmed > 0
+                ? 'unconfirmed'
+                : unknown > 0
+                ? 'unknown'
+                : 'not_applicable';
+
+        const hasUnresolvedRemote = unconfirmed > 0 || unknown > 0 || failed > 0;
+        return {
+            stopped: localStopped && !hasUnresolvedRemote,
+            localStopped,
+            remoteTerminated,
+            terminationState,
+            commandCancellation: {
+                attempted,
+                confirmed,
+                unconfirmed,
+                unknown,
+                failed,
+                alreadyCompleted,
+                remoteTerminated,
+                localStopped,
+                results: allResults,
+            },
+        };
+    }
+
+    /**
+     * Authoritatively stops/cancels an active agent execution by executionId, sessionId, or workspaceId,
+     * failing closed when the execution belongs to another user or caller identity is missing.
+     */
+    public static async stopExecution(identifier: {
+        userId: string;
+        executionId?: string;
+        sessionId?: string;
+        workspaceId?: string;
+    }): Promise<boolean> {
+        const outcome = await AgentIntegrationService.stopExecutionWithOutcome(identifier);
+        return outcome.stopped;
     }
 
     /**

@@ -43,30 +43,52 @@ jobs:
           echo "Ref: $CI_REF | Event: $CI_EVENT_NAME"
           echo "Node.js: $(node -v) | npm: $(npm -v)"
 
+      - name: Generate ephemeral per-run CI test secrets & sentinel
+        run: |
+          set +x
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const jwt = crypto.randomBytes(32).toString("hex");
+            const enc = crypto.randomBytes(32).toString("hex");
+            const sentinel = "CI_SENTINEL_" + crypto.randomBytes(16).toString("hex");
+            for (const value of [jwt, enc, sentinel]) {
+              process.stdout.write("::add-mask::" + value + "\n");
+            }
+            fs.appendFileSync(
+              process.env.GITHUB_ENV,
+              [
+                "CI_EPHEMERAL_JWT_SECRET=" + jwt,
+                "CI_EPHEMERAL_ENCRYPTION_KEY=" + enc,
+                "CI_EPHEMERAL_SENTINEL=" + sentinel,
+              ].join("\n") + "\n"
+            );
+          '
+
       - name: TypeScript typecheck
         run: npm run typecheck
 
       - name: Run unit verification suite
         env:
           NODE_ENV: test
-          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
-          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
         run: npm run test:unit
 
       - name: Run security isolation regression suite
         env:
           NODE_ENV: test
-          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
-          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
         run: npm run test:security
 
       - name: Run sandbox execution isolation suite (SEC-02)
         env:
           NODE_ENV: test
-          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
-          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:sandbox-security
@@ -74,18 +96,18 @@ jobs:
       - name: Clean and run production build with synthetic sentinel
         env:
           NODE_ENV: production
-          GEMINI_API_KEY: CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c
-          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
-          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
+          GEMINI_API_KEY: ${{ env.CI_EPHEMERAL_SENTINEL }}
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
         run: npm run clean && npm run build
 
       - name: Verify public/server artifact separation and secret isolation
         env:
           CI_REQUIRE_SENTINELS: 'true'
-          CI_SENTINEL_SECRET: CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c
-          GEMINI_API_KEY: CI_SENTINEL_P01_A_01_DO_NOT_BUNDLE_9f8e7d6c
-          JWT_SECRET: ci-test-only-jwt-secret-minimum-32-bytes-0123456789
-          ENCRYPTION_MASTER_KEY: ci-test-only-encryption-master-key-minimum-32-bytes-0123
+          CI_SENTINEL_SECRET: ${{ env.CI_EPHEMERAL_SENTINEL }}
+          GEMINI_API_KEY: ${{ env.CI_EPHEMERAL_SENTINEL }}
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
         run: npm run test:build-security -- --require-sentinels
 
       - name: Measure browser and server artifact bundle sizes
