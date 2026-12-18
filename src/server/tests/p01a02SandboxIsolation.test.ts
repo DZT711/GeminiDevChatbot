@@ -22,12 +22,26 @@ import {
 } from '../config/sandboxConfig.js';
 import { di } from '../di.js';
 import {
+  MAX_CONTIGUOUS_SECRET_LENGTH,
+  MAX_TRACKED_SECRET_LENGTH,
+  MIN_TRACKED_SECRET_LENGTH,
   assertValidWorkspaceId,
+  collectSandboxSecrets,
   redactSandboxSecrets,
   resolveSandboxWorkspacePath,
   sanitizeSandboxEnv,
 } from '../workspace/workspacePolicy.js';
-import { E2BWorkspace, type E2BSandboxFactory, type E2BSandboxLike } from '../workspace/E2BWorkspace.js';
+import {
+  BoundedStreamAccumulator,
+  MAX_TAIL_HOLDBACK_CHARS,
+} from '../workspace/boundedOutput.js';
+import {
+  E2BWorkspace,
+  classifyProviderKillResult,
+  didRemoteProcessActuallyExitOnWaitError,
+  type E2BSandboxFactory,
+  type E2BSandboxLike,
+} from '../workspace/E2BWorkspace.js';
 import { E2BWorkspaceProvider } from '../workspace/E2BWorkspaceProvider.js';
 import { ActiveCommandRegistry, activeCommandRegistry } from '../workspace/activeCommandRegistry.js';
 import { WorkspaceService, globalWorkspaceService } from '../services/workspace/WorkspaceService.js';
@@ -353,6 +367,8 @@ async function runTests() {
 
   const tokenUserA = await signToken({ id: 'user-a', role: 'USER' });
   const tokenUserB = await signToken({ id: 'user-b', role: 'USER' });
+
+  let parameterizedSubcases = 0;
 
   try {
     // =========================================================================
@@ -2040,6 +2056,618 @@ async function runTests() {
       assert.equal(codeStreamed.join('').includes('LATE_CODE_CALLBACK'), false);
       assert.ok(Buffer.byteLength(codeRes.stderr, 'utf8') <= MAX_OUTPUT_BYTES + 256);
     });
+
+    await runCase('Category L1 (R06.1): Strict termination confirmation, non-optimistic wait reconciliation, cleanup timeout/void contracts, and full-chain unknown propagation', async () => {
+      // 1. Parameterized direct classification matrix matching E2B SDK Promise<boolean> vs Promise<void> contracts
+      const commandKillMatrix: Array<{
+        input: unknown;
+        expectedConfirmed: boolean;
+        expectedState: string;
+        expectedSupported: boolean;
+      }> = [
+        { input: true, expectedConfirmed: true, expectedState: 'confirmed', expectedSupported: true },
+        { input: false, expectedConfirmed: false, expectedState: 'unconfirmed', expectedSupported: true },
+        { input: undefined, expectedConfirmed: false, expectedState: 'unknown', expectedSupported: false },
+        { input: null, expectedConfirmed: false, expectedState: 'unknown', expectedSupported: false },
+        { input: 'killed', expectedConfirmed: false, expectedState: 'unknown', expectedSupported: false },
+        { input: 1, expectedConfirmed: false, expectedState: 'unknown', expectedSupported: false },
+        { input: 0, expectedConfirmed: false, expectedState: 'unknown', expectedSupported: false },
+        { input: {}, expectedConfirmed: false, expectedState: 'unknown', expectedSupported: false },
+      ];
+
+      for (const method of ['handle.kill', 'commands.kill'] as const) {
+        for (const row of commandKillMatrix) {
+          parameterizedSubcases++;
+          const rep = classifyProviderKillResult(method, row.input, 'registry_abort');
+          assert.equal(rep.confirmed, row.expectedConfirmed, `${method}(${String(row.input)}) confirmed`);
+          assert.equal(rep.state, row.expectedState, `${method}(${String(row.input)}) state`);
+          assert.equal(rep.providerSupported, row.expectedSupported, `${method}(${String(row.input)}) supported`);
+        }
+      }
+
+      const sandboxKillMatrix: Array<{
+        input: unknown;
+        expectedConfirmed: boolean;
+        expectedState: string;
+      }> = [
+        { input: undefined, expectedConfirmed: true, expectedState: 'confirmed' },
+        { input: true, expectedConfirmed: true, expectedState: 'confirmed' },
+        { input: false, expectedConfirmed: false, expectedState: 'unconfirmed' },
+        { input: null, expectedConfirmed: false, expectedState: 'unknown' },
+        { input: 'ok', expectedConfirmed: false, expectedState: 'unknown' },
+        { input: 200, expectedConfirmed: false, expectedState: 'unknown' },
+        { input: {}, expectedConfirmed: false, expectedState: 'unknown' },
+      ];
+      for (const row of sandboxKillMatrix) {
+        parameterizedSubcases++;
+        const rep = classifyProviderKillResult('sandbox.kill', row.input, 'workspace_cleanup');
+        assert.equal(rep.confirmed, row.expectedConfirmed, `sandbox.kill(${String(row.input)}) confirmed`);
+        assert.equal(rep.state, row.expectedState, `sandbox.kill(${String(row.input)}) state`);
+      }
+
+      // 2. didRemoteProcessActuallyExitOnWaitError distinguishes CommandExitError from transport failures
+      assert.equal(didRemoteProcessActuallyExitOnWaitError({ name: 'CommandExitError', result: { exitCode: 137 } }), true);
+      assert.equal(didRemoteProcessActuallyExitOnWaitError({ exitCode: 1 }), true);
+      assert.equal(didRemoteProcessActuallyExitOnWaitError(new Error('socket hang up')), false);
+      assert.equal(didRemoteProcessActuallyExitOnWaitError(new Error('RPC timeout')), false);
+      assert.equal(didRemoteProcessActuallyExitOnWaitError(null), false);
+      parameterizedSubcases += 5;
+
+      // 3. Parameterized behavioral execution matrix for BOTH handle.kill() and sandbox.commands.kill(pid)
+      const runtimeKillVariants: Array<{
+        label: string;
+        usePidFallbackOnly: boolean;
+        mode: 'true' | 'false' | 'undefined' | 'null' | 'string' | 'throw' | 'timeout';
+        expectedRemoteTerminated: boolean;
+        expectedStatus: string;
+        expectedState: string;
+        expectedRetained: boolean;
+        waitExitMode: 'transport_reject' | 'exit_error' | 'never';
+        expectedRetainedAfterWait: boolean;
+      }> = [
+        {
+          label: 'handle.kill -> true',
+          usePidFallbackOnly: false,
+          mode: 'true',
+          expectedRemoteTerminated: true,
+          expectedStatus: 'terminated',
+          expectedState: 'confirmed',
+          expectedRetained: false,
+          waitExitMode: 'never',
+          expectedRetainedAfterWait: false,
+        },
+        {
+          label: 'handle.kill -> false',
+          usePidFallbackOnly: false,
+          mode: 'false',
+          expectedRemoteTerminated: false,
+          expectedStatus: 'unconfirmed',
+          expectedState: 'unconfirmed',
+          expectedRetained: true,
+          waitExitMode: 'transport_reject',
+          expectedRetainedAfterWait: true,
+        },
+        {
+          label: 'handle.kill -> undefined (must NOT confirm)',
+          usePidFallbackOnly: false,
+          mode: 'undefined',
+          expectedRemoteTerminated: false,
+          expectedStatus: 'unknown',
+          expectedState: 'unknown',
+          expectedRetained: true,
+          waitExitMode: 'transport_reject',
+          expectedRetainedAfterWait: true,
+        },
+        {
+          label: 'handle.kill -> null (must NOT confirm)',
+          usePidFallbackOnly: false,
+          mode: 'null',
+          expectedRemoteTerminated: false,
+          expectedStatus: 'unknown',
+          expectedState: 'unknown',
+          expectedRetained: true,
+          waitExitMode: 'exit_error',
+          expectedRetainedAfterWait: false,
+        },
+        {
+          label: 'handle.kill -> string (malformed must NOT confirm)',
+          usePidFallbackOnly: false,
+          mode: 'string',
+          expectedRemoteTerminated: false,
+          expectedStatus: 'unknown',
+          expectedState: 'unknown',
+          expectedRetained: true,
+          waitExitMode: 'never',
+          expectedRetainedAfterWait: true,
+        },
+        {
+          label: 'handle.kill -> throw',
+          usePidFallbackOnly: false,
+          mode: 'throw',
+          expectedRemoteTerminated: false,
+          expectedStatus: 'failed',
+          expectedState: 'failed',
+          expectedRetained: true,
+          waitExitMode: 'transport_reject',
+          expectedRetainedAfterWait: true,
+        },
+        {
+          label: 'commands.kill(pid) -> undefined (must NOT confirm)',
+          usePidFallbackOnly: true,
+          mode: 'undefined',
+          expectedRemoteTerminated: false,
+          expectedStatus: 'unknown',
+          expectedState: 'unknown',
+          expectedRetained: true,
+          waitExitMode: 'transport_reject',
+          expectedRetainedAfterWait: true,
+        },
+        {
+          label: 'commands.kill(pid) -> null (must NOT confirm)',
+          usePidFallbackOnly: true,
+          mode: 'null',
+          expectedRemoteTerminated: false,
+          expectedStatus: 'unknown',
+          expectedState: 'unknown',
+          expectedRetained: true,
+          waitExitMode: 'never',
+          expectedRetainedAfterWait: true,
+        },
+        {
+          label: 'commands.kill(pid) -> true',
+          usePidFallbackOnly: true,
+          mode: 'true',
+          expectedRemoteTerminated: true,
+          expectedStatus: 'terminated',
+          expectedState: 'confirmed',
+          expectedRetained: false,
+          waitExitMode: 'never',
+          expectedRetainedAfterWait: false,
+        },
+      ];
+
+      for (let i = 0; i < runtimeKillVariants.length; i++) {
+        const v = runtimeKillVariants[i];
+        parameterizedSubcases++;
+        const wsId = `ws_r061_${i}`;
+        const sessId = `sess_r061_${i}`;
+        let rejectWait: (err: unknown) => void = () => {};
+
+        const makeKillFn = () => async () => {
+          if (v.mode === 'true') return true;
+          if (v.mode === 'false') return false;
+          if (v.mode === 'undefined') return undefined;
+          if (v.mode === 'null') return null;
+          if (v.mode === 'string') return 'done';
+          if (v.mode === 'throw') throw new Error(`kill_rpc_err with ${syntheticE2BKey}`);
+          return new Promise<boolean>(() => {});
+        };
+
+        const ws = new E2BWorkspace(wsId, {
+          ownerUserId: 'user-a',
+          apiKey: syntheticE2BKey,
+          env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+          sandboxFactory: async (opts) => {
+            const base = await createMockE2BSandbox().factory(opts);
+            if (v.usePidFallbackOnly) {
+              base.commands.kill = makeKillFn() as any;
+            }
+            base.commands.run = async () => {
+              const handle: any = {
+                pid: 4100 + i,
+                wait: () =>
+                  new Promise((_, reject) => {
+                    rejectWait = reject;
+                  }),
+              };
+              if (!v.usePidFallbackOnly) {
+                handle.kill = makeKillFn();
+              }
+              return handle;
+            };
+            return base;
+          },
+        });
+
+        const cmdPromise = ws.runCommand('sleep 120', { sessionId: sessId, timeoutMs: 30_000 });
+        await new Promise((r) => setTimeout(r, 15));
+
+        const outcome = await activeCommandRegistry.abortWithOutcome(sessId, 'user-a', wsId);
+        assert.equal(outcome.remoteTerminated, v.expectedRemoteTerminated, `${v.label} remoteTerminated`);
+        assert.equal(outcome.status, v.expectedStatus, `${v.label} status`);
+        assert.equal(outcome.terminationState, v.expectedState, `${v.label} state`);
+        assert.equal(outcome.retainedUnresolved, v.expectedRetained, `${v.label} retained`);
+        assert.equal(outcome.detail.includes(syntheticE2BKey), false, `${v.label} secret leak in detail`);
+
+        await assert.rejects(
+          () => cmdPromise,
+          (err: unknown) =>
+            isSandboxExecutionError(err) &&
+            err.code === 'EXECUTION_CANCELLED' &&
+            err.details?.terminationConfirmed === v.expectedRemoteTerminated &&
+            err.details?.terminationState === v.expectedState
+        );
+
+        // Wait settles with transport drop vs real CommandExitError
+        if (v.waitExitMode === 'transport_reject') {
+          rejectWait(new Error('socket hang up'));
+          await new Promise((r) => setTimeout(r, 15));
+        } else if (v.waitExitMode === 'exit_error') {
+          rejectWait({ name: 'CommandExitError', result: { exitCode: 137 } });
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        const unresolvedAfterWait = activeCommandRegistry.getUnresolvedCommands('user-a', wsId).length > 0;
+        assert.equal(unresolvedAfterWait, v.expectedRetainedAfterWait, `${v.label} unresolved after wait`);
+        activeCommandRegistry.clearUnresolvedByWorkspace('user-a', wsId);
+      }
+
+      // 4. Provider kill timeout (>2s) returns 'failed' with confirmed=false without hanging
+      {
+        parameterizedSubcases++;
+        const wsTimeout = new E2BWorkspace('ws_r061_kill_timeout', {
+          ownerUserId: 'user-a',
+          apiKey: syntheticE2BKey,
+          env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+          sandboxFactory: async (opts) => {
+            const base = await createMockE2BSandbox().factory(opts);
+            base.commands.run = async () => ({
+              pid: 4999,
+              kill: () => new Promise<boolean>(() => {}),
+              wait: () => new Promise(() => {}),
+            });
+            return base;
+          },
+        });
+        const cmdPromise = wsTimeout.runCommand('hung-kill', { sessionId: 'sess_r061_to', timeoutMs: 30_000 });
+        await new Promise((r) => setTimeout(r, 15));
+        const res = await activeCommandRegistry.abortWithOutcome('sess_r061_to', 'user-a', 'ws_r061_kill_timeout');
+        assert.equal(res.remoteTerminated, false);
+        assert.equal(res.terminationState, 'failed');
+        assert.equal(res.retainedUnresolved, true);
+        await assert.rejects(() => cmdPromise, (err: unknown) => isSandboxExecutionError(err) && err.code === 'EXECUTION_CANCELLED');
+        activeCommandRegistry.clearUnresolvedByWorkspace('user-a', 'ws_r061_kill_timeout');
+      }
+
+      // 5. cleanup() only clears unresolved commands when sandbox.kill() confirms per documented void/true contract
+      const cleanupCases: Array<{ kind: 'void' | 'false' | 'null' | 'throw'; expectCleared: boolean }> = [
+        { kind: 'void', expectCleared: true },
+        { kind: 'false', expectCleared: false },
+        { kind: 'null', expectCleared: false },
+        { kind: 'throw', expectCleared: false },
+      ];
+      for (let i = 0; i < cleanupCases.length; i++) {
+        const c = cleanupCases[i];
+        parameterizedSubcases++;
+        const wsId = `ws_r061_clean_${i}`;
+        const wsClean = new E2BWorkspace(wsId, {
+          ownerUserId: 'user-a',
+          apiKey: syntheticE2BKey,
+          env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+          sandboxFactory: async (opts) => {
+            const base = await createMockE2BSandbox().factory(opts);
+            base.commands.run = async () => ({
+              pid: 5200 + i,
+              kill: async () => undefined as any,
+              wait: () => new Promise(() => {}),
+            });
+            base.kill = (async () => {
+              if (c.kind === 'void') return undefined;
+              if (c.kind === 'false') return false;
+              if (c.kind === 'null') return null;
+              throw new Error('sandbox kill failed');
+            }) as any;
+            return base;
+          },
+        });
+        const p = wsClean.runCommand('stay-alive', { sessionId: `sess_clean_${i}`, timeoutMs: 30_000 });
+        await new Promise((r) => setTimeout(r, 15));
+        const aborted = await activeCommandRegistry.abortWithOutcome(`sess_clean_${i}`, 'user-a', wsId);
+        assert.equal(aborted.terminationState, 'unknown');
+        await assert.rejects(() => p);
+        assert.equal(activeCommandRegistry.getUnresolvedCommands('user-a', wsId).length, 1);
+
+        await wsClean.cleanup();
+        const remaining = activeCommandRegistry.getUnresolvedCommands('user-a', wsId).length;
+        assert.equal(remaining === 0, c.expectCleared, `cleanup(${c.kind}) cleared=${remaining === 0}`);
+        activeCommandRegistry.clearUnresolvedByWorkspace('user-a', wsId);
+      }
+
+      // 6. Full-chain propagation of 'unknown' termination state (Registry -> Services -> HTTP -> Client helper)
+      parameterizedSubcases++;
+      const wsService = new WorkspaceService(
+        new E2BWorkspaceProvider({
+          env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+          sandboxFactory: createMockE2BSandbox().factory,
+        })
+      );
+      await wsService.resolveUserWorkspace('user-a', 'ws_r061_chain');
+      const wsSvcAny = wsService as any;
+      wsSvcAny.executionOwners.set('exec_r061_chain', 'user-a');
+      wsSvcAny.executionWorkspaces.set('exec_r061_chain', 'ws_r061_chain');
+      activeCommandRegistry.register({
+        sessionId: 'sess_r061_chain',
+        userId: 'user-a',
+        workspaceId: 'ws_r061_chain',
+        executionId: 'exec_r061_chain',
+        command: 'mystery-kill',
+        startedAt: Date.now(),
+        supportsStdin: false,
+        abort: async () => classifyProviderKillResult('handle.kill', undefined, 'execution_stop'),
+      });
+      const wsStopOutcome = await wsService.stopExecutionWithOutcome('user-a', 'exec_r061_chain');
+      assert.equal(wsStopOutcome.localStopped, true);
+      assert.equal(wsStopOutcome.remoteTerminated, false);
+      assert.equal(wsStopOutcome.terminationState, 'unknown');
+      assert.equal(wsStopOutcome.workspaceStatus, 'RUNNING');
+      activeCommandRegistry.clearUnresolvedByWorkspace('user-a', 'ws_r061_chain');
+
+      await withHttpServer(async (baseUrl) => {
+        activeCommandRegistry.register({
+          sessionId: 'sess_r061_http',
+          userId: 'user-a',
+          workspaceId: 'ws_r061_http',
+          command: 'sleep 42',
+          startedAt: Date.now(),
+          supportsStdin: false,
+          abort: async () => classifyProviderKillResult('handle.kill', null, 'registry_abort'),
+        });
+        const origFetch = globalThis.fetch;
+        (globalThis as any).fetch = async (input: any, init: any) => {
+          const url = typeof input === 'string' && input.startsWith('/') ? `${baseUrl}${input}` : input;
+          const headers = new Headers(init?.headers || {});
+          headers.set('Authorization', `Bearer ${tokenUserA}`);
+          return origFetch(url, {
+            ...init,
+            headers,
+          });
+        };
+        try {
+          const clientRes = await clientWorkspaceService.abortCommandWithOutcome('sess_r061_http');
+          assert.equal(clientRes.remoteTerminated, false);
+          assert.equal(clientRes.terminationState, 'unknown');
+          assert.equal(clientRes.status, 'unknown');
+          assert.equal(clientRes.retainedUnresolved, true);
+        } finally {
+          (globalThis as any).fetch = origFetch;
+          activeCommandRegistry.clearUnresolvedByWorkspace('user-a', 'ws_r061_http');
+        }
+      });
+    });
+
+    await runCase('Category L2 (R08.1): Complete streaming secret redaction across splits 1..L-1, env secrets, all generic patterns, overlaps, boundaries, and fallback truncation', async () => {
+      // 1. Opaque runtime secrets across EVERY split position k = 1 .. L - 1 (both explicit and env-derived)
+      const opaqueSecrets = [
+        `t_${crypto.randomBytes(3).toString('hex')}`, // exact MIN_TRACKED_SECRET_LENGTH = 8 chars
+        `tok_${crypto.randomBytes(12).toString('hex')}`, // 28 chars
+        `opaque_${crypto.randomBytes(18).toString('hex')}`, // 43 chars
+      ];
+      assert.equal(opaqueSecrets[0].length, MIN_TRACKED_SECRET_LENGTH);
+
+      for (const secret of opaqueSecrets) {
+        for (let k = 1; k < secret.length; k++) {
+          parameterizedSubcases++;
+          const emitted: string[] = [];
+          const acc = new BoundedStreamAccumulator({
+            extraSecrets: [secret],
+            onEmit: (c) => emitted.push(c),
+          });
+          acc.push(`prefix=${secret.slice(0, k)}`);
+          acc.push(`${secret.slice(k)} suffix`);
+          const finalized = acc.finalize();
+          assert.equal(finalized.text.includes(secret), false, `retained text leaked at split ${k}/${secret.length}`);
+          assert.equal(emitted.join('').includes(secret), false, `emitted chunks leaked at split ${k}/${secret.length}`);
+          assert.ok(finalized.text.includes('[REDACTED_SECRET]'), `missing redaction marker at split ${k}`);
+          assert.equal(emitted.join(''), finalized.text);
+        }
+      }
+
+      // 2. Host env-derived secrets (process.env.JWT_SECRET & GEMINI_API_KEY) split at k=1,2,half,L-1 & 1-char-at-a-time
+      const prevJwt = process.env.JWT_SECRET;
+      const prevGem = process.env.GEMINI_API_KEY;
+      const runtimeJwt = `jwt_host_${crypto.randomBytes(12).toString('hex')}`;
+      const runtimeGem = `AIza${crypto.randomBytes(14).toString('hex')}`;
+      process.env.JWT_SECRET = runtimeJwt;
+      process.env.GEMINI_API_KEY = runtimeGem;
+      try {
+        const envCollected = collectSandboxSecrets();
+        assert.ok(envCollected.includes(runtimeJwt));
+        assert.ok(envCollected.includes(runtimeGem));
+
+        for (const splitAt of [1, 2, Math.floor(runtimeJwt.length / 2), runtimeJwt.length - 1]) {
+          parameterizedSubcases++;
+          const emitted: string[] = [];
+          const acc = new BoundedStreamAccumulator({ onEmit: (c) => emitted.push(c) });
+          acc.push(`env:${runtimeJwt.slice(0, splitAt)}`);
+          acc.push(`${runtimeJwt.slice(splitAt)}!`);
+          const fin = acc.finalize();
+          assert.equal(fin.text.includes(runtimeJwt), false);
+          assert.equal(emitted.join('').includes(runtimeJwt), false);
+          assert.equal(fin.text, 'env:[REDACTED_SECRET]!');
+          assert.equal(emitted.join(''), fin.text);
+        }
+
+        // 1-char-at-a-time E2BWorkspace streaming with host env JWT_SECRET
+        parameterizedSubcases++;
+        const wsEnvStream = new E2BWorkspace('ws_r081_env', {
+          ownerUserId: 'user-a',
+          apiKey: syntheticE2BKey,
+          env: { USE_EXECUTION_TOOLS: 'true', SANDBOX_PROVIDER: 'e2b', E2B_API_KEY: syntheticE2BKey },
+          sandboxFactory: async (opts) => {
+            const base = await createMockE2BSandbox().factory(opts);
+            base.commands.run = async (_cmd, cmdOpts) => {
+              const outPayload = `jwt=${runtimeJwt}\n`;
+              for (const ch of outPayload) cmdOpts?.onStdout?.(ch);
+              const errPayload = `gem=${runtimeGem}\n`;
+              for (const ch of errPayload) cmdOpts?.onStderr?.(ch);
+              return { pid: 6101, kill: async () => true, wait: async () => ({ exitCode: 0, stdout: '', stderr: '' }) };
+            };
+            return base;
+          },
+        });
+        const wsOutChunks: string[] = [];
+        const wsErrChunks: string[] = [];
+        const wsRes = await wsEnvStream.runCommand('print-env-char-by-char', {
+          onStdout: (c) => wsOutChunks.push(c),
+          onStderr: (c) => wsErrChunks.push(c),
+        });
+        assert.equal(wsRes.stdout, 'jwt=[REDACTED_SECRET]\n');
+        assert.equal(wsRes.stderr, 'gem=[REDACTED_SECRET]\n');
+        assert.equal(wsOutChunks.join(''), wsRes.stdout);
+        assert.equal(wsErrChunks.join(''), wsRes.stderr);
+      } finally {
+        if (prevJwt === undefined) delete process.env.JWT_SECRET;
+        else process.env.JWT_SECRET = prevJwt;
+        if (prevGem === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevGem;
+      }
+
+      // 3. Every generic credential family split at EVERY position k = 1 .. L - 1 + 1-char-at-a-time
+      const genericTokens = [
+        `AIza${crypto.randomBytes(14).toString('hex')}`,
+        `e2b_${crypto.randomBytes(10).toString('hex')}`,
+        `sk-${crypto.randomBytes(12).toString('hex')}`,
+        `ghp_${crypto.randomBytes(12).toString('hex')}`,
+        `ghs_${crypto.randomBytes(12).toString('hex')}`,
+        `ntn_${crypto.randomBytes(12).toString('hex')}`,
+        `Bearer ${crypto.randomBytes(12).toString('hex')}`,
+        `postgres://usr:${crypto.randomBytes(6).toString('hex')}@host:5432/db`,
+        `postgresql://usr:${crypto.randomBytes(6).toString('hex')}@host:5432/db`,
+      ];
+
+      for (const tok of genericTokens) {
+        // Test critical split positions 1..8 and L-3..L-1 (and full 1..L-1 for first half via step 1)
+        const splitsToCheck = new Set<number>();
+        for (let k = 1; k < tok.length; k++) splitsToCheck.add(k);
+        for (const k of splitsToCheck) {
+          parameterizedSubcases++;
+          const emitted: string[] = [];
+          const acc = new BoundedStreamAccumulator({ onEmit: (c) => emitted.push(c) });
+          acc.push(`k=${tok.slice(0, k)}`);
+          acc.push(`${tok.slice(k)} ok`);
+          const fin = acc.finalize();
+          assert.equal(fin.text, 'k=[REDACTED_SECRET] ok', `generic split ${k}/${tok.slice(0, 6)}`);
+          assert.equal(emitted.join(''), fin.text);
+        }
+
+        // 1-char-at-a-time delivery
+        parameterizedSubcases++;
+        const emittedChar: string[] = [];
+        const accChar = new BoundedStreamAccumulator({ onEmit: (c) => emittedChar.push(c) });
+        for (const ch of `v=${tok} ok`) accChar.push(ch);
+        const finChar = accChar.finalize();
+        assert.equal(finChar.text, 'v=[REDACTED_SECRET] ok');
+        assert.equal(emittedChar.join(''), finChar.text);
+      }
+
+      // 4. Overlapping secrets & adjacent tokens (trailing 's' inside complete ghp_... must NOT slice ghp_ before redaction)
+      {
+        parameterizedSubcases += 3;
+        const ghTrailingS = `ghp_${'a'.repeat(15)}s`;
+        const emittedOverlap: string[] = [];
+        const accOverlap = new BoundedStreamAccumulator({ onEmit: (c) => emittedOverlap.push(c) });
+        accOverlap.push(`t=${ghTrailingS}`);
+        accOverlap.push('!k-after');
+        const finOverlap = accOverlap.finalize();
+        assert.equal(finOverlap.text.includes('ghp_'), false);
+        assert.equal(finOverlap.text, 't=[REDACTED_SECRET]!k-after');
+        assert.equal(emittedOverlap.join(''), finOverlap.text);
+
+        // Two explicit secrets overlapping ('alpha_secret_99' and '99_beta_secret_x')
+        const secA = 'alpha_secret_99';
+        const secB = '99_beta_secret_x';
+        const emAB: string[] = [];
+        const accAB = new BoundedStreamAccumulator({
+          extraSecrets: [secA, secB],
+          onEmit: (c) => emAB.push(c),
+        });
+        accAB.push(`1:${secA}`);
+        accAB.push(` 2:${secB.slice(0, 4)}`);
+        accAB.push(`${secB.slice(4)}`);
+        const finAB = accAB.finalize();
+        assert.equal(finAB.text.includes(secA), false);
+        assert.equal(finAB.text.includes(secB), false);
+        assert.equal(finAB.text, '1:[REDACTED_SECRET] 2:[REDACTED_SECRET]');
+        assert.equal(emAB.join(''), finAB.text);
+      }
+
+      // 5. Bounded overflow on >MAX_TAIL_HOLDBACK_CHARS generic Bearer token + length boundary checks
+      {
+        parameterizedSubcases += 3;
+        const hugeBearer = `Bearer ${'X'.repeat(MAX_TAIL_HOLDBACK_CHARS + 500)}`;
+        const emHuge: string[] = [];
+        const accHuge = new BoundedStreamAccumulator({ onEmit: (c) => emHuge.push(c) });
+        accHuge.push(`auth=${hugeBearer.slice(0, MAX_TAIL_HOLDBACK_CHARS + 120)}`);
+        accHuge.push(`${hugeBearer.slice(MAX_TAIL_HOLDBACK_CHARS + 120)} done`);
+        const finHuge = accHuge.finalize();
+        assert.equal(finHuge.text.includes('XXXXXX'), false);
+        assert.equal(finHuge.text, 'auth=[REDACTED_SECRET] done');
+        assert.equal(emHuge.join(''), finHuge.text);
+
+        // Explicit secret > MAX_TRACKED_SECRET_LENGTH is excluded from tail buffering but redacted contiguously up to MAX_CONTIGUOUS_SECRET_LENGTH
+        const veryLongExplicit = `long_${'q'.repeat(MAX_TRACKED_SECRET_LENGTH + 50)}`;
+        assert.ok(veryLongExplicit.length <= MAX_CONTIGUOUS_SECRET_LENGTH);
+        assert.equal(
+          collectSandboxSecrets([veryLongExplicit], { maxLength: MAX_TRACKED_SECRET_LENGTH }).includes(veryLongExplicit),
+          false
+        );
+        assert.equal(redactSandboxSecrets(`x=${veryLongExplicit}`, [veryLongExplicit]), 'x=[REDACTED_SECRET]');
+
+        // Too-short (< MIN_TRACKED_SECRET_LENGTH) value does not corrupt ordinary streaming words
+        assert.equal(collectSandboxSecrets(['short']).includes('short'), false);
+      }
+
+      // 6. Ordinary text continues streaming meaningfully without stalling, plus huge-chunk truncation & pushFallback tail trim
+      {
+        parameterizedSubcases += 4;
+        const ordinarySamples = ['sky', 'hello end', 'Bearer the ', 'post ', 'normal progress\n'];
+        for (const sample of ordinarySamples) {
+          const emOrd: string[] = [];
+          const accOrd = new BoundedStreamAccumulator({ onEmit: (c) => emOrd.push(c) });
+          accOrd.push(sample);
+          // Every ordinary completed token with trailing space/non-prefix or short literal streams immediately before finalize()
+          assert.equal(emOrd.join(''), sample, `ordinary text stalled: ${JSON.stringify(sample)}`);
+          assert.equal(accOrd.finalize().text, sample);
+        }
+
+        // Giant chunk with surrogate-pair emojis truncates quickly without U+FFFD
+        const giantEmojiChunk = '🚀'.repeat(80_000);
+        const accGiant = new BoundedStreamAccumulator({ maxBytes: 4096 });
+        accGiant.push(giantEmojiChunk);
+        const finGiant = accGiant.finalize();
+        assert.equal(finGiant.truncated, true);
+        assert.equal(finGiant.text.includes('\uFFFD'), false);
+        assert.ok(finGiant.bytesRecorded <= 4096);
+
+        // pushFallback() cutting an e2b_ secret across inspectBudget fails closed (zero partial token leaked)
+        const budgetPad = 'P'.repeat(200);
+        const tailSecret = `e2b_${crypto.randomBytes(12).toString('hex')}`;
+        const accFb = new BoundedStreamAccumulator({ maxBytes: 128 });
+        // inspectBudget = 128 + MAX_TAIL_HOLDBACK_CHARS (1024) = 1152; place tailSecret spanning across 1152!
+        const splitPos = 1152 - 8;
+        const oversizedFallback = 'P'.repeat(splitPos) + tailSecret + 'END';
+        accFb.pushFallback(oversizedFallback);
+        const finFb = accFb.finalize();
+        assert.equal(finFb.truncated, true);
+        assert.equal(finFb.text.includes(tailSecret.slice(0, 8)), false);
+        assert.ok(budgetPad.length > 0);
+
+        // Close gate drops incomplete pendingTail & ignores late post-close callbacks
+        const emClosed: string[] = [];
+        const accClose = new BoundedStreamAccumulator({
+          extraSecrets: [opaqueSecrets[1]],
+          onEmit: (c) => emClosed.push(c),
+        });
+        accClose.push(`ok=${opaqueSecrets[1].slice(0, 5)}`);
+        accClose.close();
+        accClose.push(opaqueSecrets[1].slice(5));
+        accClose.flush();
+        accClose.pushFallback('ignored');
+        const finClose = accClose.finalize();
+        assert.equal(finClose.text, 'ok=');
+        assert.equal(emClosed.join(''), 'ok=');
+      }
+    });
   } finally {
     restoreEnv();
   }
@@ -2047,6 +2675,7 @@ async function runTests() {
   const passedCount = results.filter((r) => r.passed).length;
   const failedCount = results.filter((r) => !r.passed).length;
   console.log(`\nSEC-02 Sandbox Isolation Summary: total=${results.length}, passed=${passedCount}, failed=${failedCount}`);
+  console.log(`SEC-02 R06.1 & R08.1 Parameterized Regression Matrix Cases Executed: ${parameterizedSubcases}`);
   if (failedCount > 0) {
     process.exit(1);
   }

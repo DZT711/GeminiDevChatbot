@@ -287,7 +287,11 @@ export function sanitizeSandboxEnv(
   return safeEnv;
 }
 
-const KNOWN_SECRET_VALUE_REGEXES = [
+export const MIN_TRACKED_SECRET_LENGTH = 8;
+export const MAX_TRACKED_SECRET_LENGTH = 1024;
+export const MAX_CONTIGUOUS_SECRET_LENGTH = 8192;
+
+export const KNOWN_SECRET_VALUE_REGEXES = [
   /AIza[0-9A-Za-z_-]{20,}/g,
   /e2b_[0-9A-Za-z_-]{12,}/g,
   /sk-[A-Za-z0-9_-]{16,}/g,
@@ -313,6 +317,40 @@ const SERVER_SECRET_ENV_NAMES = [
 ];
 
 /**
+ * Collects unique sanitized secret values from server environment variables and explicit
+ * runtime secrets. Enforces explicit minimum and maximum lengths to prevent corrupting
+ * ordinary short text or causing unbounded lookback/redaction buffers.
+ */
+export function collectSandboxSecrets(
+  extraSecrets: Array<string | undefined> = [],
+  options?: { maxLength?: number }
+): string[] {
+  const maxLen = options?.maxLength ?? MAX_CONTIGUOUS_SECRET_LENGTH;
+  const collected = new Set<string>();
+
+  for (const envName of SERVER_SECRET_ENV_NAMES) {
+    const val = process.env[envName];
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length >= MIN_TRACKED_SECRET_LENGTH && trimmed.length <= maxLen) {
+        collected.add(trimmed);
+      }
+    }
+  }
+
+  for (const raw of extraSecrets) {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length >= MIN_TRACKED_SECRET_LENGTH && trimmed.length <= maxLen) {
+        collected.add(trimmed);
+      }
+    }
+  }
+
+  return Array.from(collected).sort((a, b) => b.length - a.length);
+}
+
+/**
  * Redacts credentials, tokens, DB URLs, and server secrets from sandbox logs and error messages.
  */
 export function redactSandboxSecrets(
@@ -326,18 +364,9 @@ export function redactSandboxSecrets(
     redacted = redacted.replace(regex, '[REDACTED_SECRET]');
   }
 
-  const secretValues: string[] = [];
-  for (const envName of SERVER_SECRET_ENV_NAMES) {
-    const val = process.env[envName];
-    if (val && val.trim().length >= 8) {
-      secretValues.push(val.trim());
-    }
-  }
-  for (const s of extraSecrets) {
-    if (s && s.trim().length >= 8) {
-      secretValues.push(s.trim());
-    }
-  }
+  const secretValues = collectSandboxSecrets(extraSecrets, {
+    maxLength: MAX_CONTIGUOUS_SECRET_LENGTH,
+  });
 
   for (const secret of secretValues) {
     if (redacted.includes(secret)) {

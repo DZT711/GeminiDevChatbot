@@ -131,6 +131,146 @@ async function defaultE2BSandboxFactory(opts: {
   })) as unknown as E2BSandboxLike;
 }
 
+export type ProviderKillMethod = 'handle.kill' | 'commands.kill' | 'sandbox.kill';
+
+/**
+ * Races an async provider lifecycle call against a bounded unref'd timeout.
+ */
+async function withBoundedTimeout<T>(
+  promise: Promise<T>,
+  ms = 2000,
+  label = 'kill()'
+): Promise<T> {
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        killTimer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms`)), ms);
+        if (typeof killTimer.unref === 'function') killTimer.unref();
+      }),
+    ]);
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+  }
+}
+
+/**
+ * Authoritative interpreter of E2B termination responses against the installed SDK contract:
+ * - `handle.kill()` and `commands.kill(pid)` in `e2b@2.24.0` return `Promise<boolean>`
+ *   (`true` = killed, `false` = not found / unconfirmed, throws on error). Neither `undefined`,
+ *   `null`, nor non-boolean values are documented confirmations and must classify as `unknown`.
+ * - `sandbox.kill()` in `e2b@2.24.0` (`@e2b/code-interpreter@2.5.0`) is typed `Promise<void>`:
+ *   resolving `undefined` (or `true`) confirms HTTP termination, `false` is unconfirmed, and
+ *   any unexpected value (`null`, string, number, object) fails closed as `unknown`.
+ */
+export function classifyProviderKillResult(
+  method: ProviderKillMethod,
+  res: unknown,
+  trigger?: TerminationTrigger,
+  attemptedAt: number = Date.now()
+): CommandTerminationReport {
+  const settledAt = Date.now();
+
+  if (method === 'handle.kill' || method === 'commands.kill') {
+    if (res === true) {
+      return {
+        confirmed: true,
+        state: 'confirmed',
+        detail: `Provider ${method}() explicitly returned true.`,
+        trigger,
+        attemptedAt,
+        settledAt,
+        providerSupported: true,
+      };
+    }
+    if (res === false) {
+      return {
+        confirmed: false,
+        state: 'unconfirmed',
+        detail: `Provider ${method}() returned false (process not found or already exited).`,
+        trigger,
+        attemptedAt,
+        settledAt,
+        providerSupported: true,
+      };
+    }
+    const receivedType = res === null ? 'null' : typeof res;
+    return {
+      confirmed: false,
+      state: 'unknown',
+      detail: `Provider ${method}() returned unexpected ${receivedType} without boolean termination confirmation.`,
+      trigger,
+      attemptedAt,
+      settledAt,
+      providerSupported: false,
+    };
+  }
+
+  // method === 'sandbox.kill' (documented Promise<void> resolving undefined on HTTP 2xx/404)
+  if (res === undefined || res === true) {
+    return {
+      confirmed: true,
+      state: 'confirmed',
+      detail:
+        res === undefined
+          ? 'Provider sandbox.kill() resolved void per documented E2B Promise<void> contract.'
+          : 'Provider sandbox.kill() explicitly returned true.',
+      trigger,
+      attemptedAt,
+      settledAt,
+      providerSupported: true,
+    };
+  }
+  if (res === false) {
+    return {
+      confirmed: false,
+      state: 'unconfirmed',
+      detail: 'Provider sandbox.kill() returned false.',
+      trigger,
+      attemptedAt,
+      settledAt,
+      providerSupported: true,
+    };
+  }
+
+  const receivedType = res === null ? 'null' : typeof res;
+  return {
+    confirmed: false,
+    state: 'unknown',
+    detail: `Provider sandbox.kill() returned unexpected ${receivedType} without confirmation.`,
+    trigger,
+    attemptedAt,
+    settledAt,
+    providerSupported: false,
+  };
+}
+
+/**
+ * Returns true ONLY when a `handle.wait()` rejection represents an actual process exit
+ * (`CommandExitError` / numeric `exitCode`), never for network disconnects, RPC failures,
+ * or timeouts where the remote process may still be running.
+ */
+export function didRemoteProcessActuallyExitOnWaitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as {
+    name?: unknown;
+    exitCode?: unknown;
+    result?: { exitCode?: unknown } | null;
+  };
+  if (anyErr.name === 'CommandExitError') return true;
+  if (typeof anyErr.exitCode === 'number' && Number.isFinite(anyErr.exitCode)) return true;
+  if (
+    anyErr.result &&
+    typeof anyErr.result === 'object' &&
+    typeof anyErr.result.exitCode === 'number' &&
+    Number.isFinite(anyErr.result.exitCode)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export class E2BWorkspace implements Workspace, SandboxHandle {
   public readonly id: string;
   public readonly workspaceId: string;
@@ -151,11 +291,15 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
   private envSource?: Record<string, string | undefined>;
   private configResolver?: () => ResolvedSandboxConfig;
   private sandboxFactory: E2BSandboxFactory;
+  private readonly observedUserIds = new Set<string>();
 
   constructor(id: string, options: E2BWorkspaceOptions = {}) {
     this.id = assertValidWorkspaceId(id);
     this.workspaceId = this.id;
     this.ownerUserId = options.ownerUserId;
+    if (options.ownerUserId && options.ownerUserId !== 'default_user') {
+      this.observedUserIds.add(options.ownerUserId);
+    }
     this.createdAt = Date.now();
     this.sandboxIdValue = `pending_${this.id}`;
     this.explicitApiKey = options.apiKey;
@@ -743,67 +887,19 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
     trigger?: TerminationTrigger
   ): Promise<CommandTerminationReport> {
     const attemptedAt = Date.now();
-    const withBoundedTimeout = async <T>(promise: Promise<T>, ms = 2000): Promise<T> => {
-      let killTimer: ReturnType<typeof setTimeout> | null = null;
-      try {
-        return await Promise.race([
-          promise,
-          new Promise<T>((_, reject) => {
-            killTimer = setTimeout(() => reject(new Error(`kill() exceeded ${ms}ms`)), ms);
-            if (typeof killTimer.unref === 'function') killTimer.unref();
-          }),
-        ]);
-      } finally {
-        if (killTimer) clearTimeout(killTimer);
-      }
-    };
 
     try {
       if (handle && typeof handle.kill === 'function') {
-        const res = await withBoundedTimeout(Promise.resolve(handle.kill()));
-        if (res === false) {
-          return {
-            confirmed: false,
-            state: 'unconfirmed',
-            detail: 'Provider handle.kill() returned false (process not found or already exited).',
-            trigger,
-            attemptedAt,
-            settledAt: Date.now(),
-            providerSupported: true,
-          };
-        }
-        return {
-          confirmed: true,
-          state: 'confirmed',
-          detail: 'Provider handle.kill() succeeded.',
-          trigger,
-          attemptedAt,
-          settledAt: Date.now(),
-          providerSupported: true,
-        };
+        const res = await withBoundedTimeout(Promise.resolve(handle.kill()), 2000, 'handle.kill()');
+        return classifyProviderKillResult('handle.kill', res, trigger, attemptedAt);
       }
       if (activePid !== undefined && typeof sandbox.commands.kill === 'function') {
-        const res = await withBoundedTimeout(Promise.resolve(sandbox.commands.kill(activePid)));
-        if (res === false) {
-          return {
-            confirmed: false,
-            state: 'unconfirmed',
-            detail: 'Provider commands.kill() returned false.',
-            trigger,
-            attemptedAt,
-            settledAt: Date.now(),
-            providerSupported: true,
-          };
-        }
-        return {
-          confirmed: true,
-          state: 'confirmed',
-          detail: 'Provider commands.kill(pid) succeeded.',
-          trigger,
-          attemptedAt,
-          settledAt: Date.now(),
-          providerSupported: true,
-        };
+        const res = await withBoundedTimeout(
+          Promise.resolve(sandbox.commands.kill(activePid)),
+          2000,
+          'commands.kill()'
+        );
+        return classifyProviderKillResult('commands.kill', res, trigger, attemptedAt);
       }
       return {
         confirmed: false,
@@ -902,6 +998,9 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
     const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
     const sessionId = options?.sessionId;
     const effectiveUserId = options?.userId || this.ownerUserId;
+    if (effectiveUserId && effectiveUserId !== 'default_user') {
+      this.observedUserIds.add(effectiveUserId);
+    }
 
     let reservedCommandId: string | undefined;
     let startupAbortRequested = false;
@@ -1086,9 +1185,13 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
             }
             if (typeof lateHandle.wait === 'function') {
               Promise.resolve(lateHandle.wait())
-                .catch(() => {})
-                .finally(() => {
+                .then(() => {
                   if (reservedCommandId) {
+                    activeCommandRegistry.reconcileSettlement(reservedCommandId);
+                  }
+                })
+                .catch((waitErr) => {
+                  if (reservedCommandId && didRemoteProcessActuallyExitOnWaitError(waitErr)) {
                     activeCommandRegistry.reconcileSettlement(reservedCommandId);
                   }
                 });
@@ -1201,9 +1304,13 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
 
         const waitPromise = Promise.resolve(handle.wait());
         waitPromise
-          .catch(() => {})
-          .finally(() => {
+          .then(() => {
             if (reservedCommandId) {
+              activeCommandRegistry.reconcileSettlement(reservedCommandId);
+            }
+          })
+          .catch((waitErr) => {
+            if (reservedCommandId && didRemoteProcessActuallyExitOnWaitError(waitErr)) {
               activeCommandRegistry.reconcileSettlement(reservedCommandId);
             }
           });
@@ -1370,6 +1477,9 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
     const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
     const sessionId = options?.sessionId;
     const effectiveUserId = options?.userId || this.ownerUserId;
+    if (effectiveUserId && effectiveUserId !== 'default_user') {
+      this.observedUserIds.add(effectiveUserId);
+    }
 
     let reservedCommandId: string | undefined;
     let startupAbortRequested = false;
@@ -1528,11 +1638,13 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
         })
       );
       executionPromise
-        .catch(() => {})
-        .finally(() => {
+        .then(() => {
           if (reservedCommandId) {
             activeCommandRegistry.reconcileSettlement(reservedCommandId);
           }
+        })
+        .catch(() => {
+          // A rejected runCode() promise (timeout, network error) does not confirm kernel cancellation.
         });
 
       const execution = await new Promise<Awaited<ReturnType<NonNullable<E2BSandboxLike['runCode']>>>>(
@@ -1679,21 +1791,40 @@ export class E2BWorkspace implements Workspace, SandboxHandle {
   public async cleanup(): Promise<void> {
     if (this.isDestroyed) return;
     this.isDestroyed = true;
-    if (this.ownerUserId) {
-      await activeCommandRegistry.abortByExecutionOrWorkspace(this.ownerUserId, {
-        workspaceId: this.id,
-      });
+    const usersToReconcile = new Set<string>(this.observedUserIds);
+    if (this.ownerUserId && this.ownerUserId !== 'default_user') {
+      usersToReconcile.add(this.ownerUserId);
+    }
+    for (const userId of usersToReconcile) {
+      try {
+        await activeCommandRegistry.abortByExecutionOrWorkspace(userId, {
+          workspaceId: this.id,
+        });
+      } catch {
+        // Ignore invalid synthetic user ids during teardown while attempting other scopes
+      }
     }
     const sb = this.sandbox;
     this.sandbox = null;
     if (sb && typeof sb.kill === 'function') {
       try {
-        await sb.kill({ requestTimeoutMs: 5000 });
-        if (this.ownerUserId) {
-          activeCommandRegistry.clearUnresolvedByWorkspace(this.ownerUserId, this.id);
+        const killRes = await withBoundedTimeout(
+          Promise.resolve(sb.kill({ requestTimeoutMs: 5000 })),
+          5000,
+          'sandbox.kill()'
+        );
+        const killReport = classifyProviderKillResult('sandbox.kill', killRes, 'workspace_cleanup');
+        if (killReport.confirmed) {
+          for (const userId of usersToReconcile) {
+            try {
+              activeCommandRegistry.clearUnresolvedByWorkspace(userId, this.id);
+            } catch {
+              // Ignore non-authenticated user id
+            }
+          }
         }
       } catch {
-        // Best effort termination; unresolved commands stay retained until TTL if kill failed
+        // Best effort termination; unresolved commands stay retained until TTL if kill failed or timed out
       }
     }
   }

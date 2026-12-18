@@ -1767,24 +1767,37 @@ function sanitizeSandboxEnv(requestedEnv, workspaceRoot = DEFAULT_SANDBOX_ROOT) 
   }
   return safeEnv;
 }
+function collectSandboxSecrets(extraSecrets = [], options) {
+  const maxLen = options?.maxLength ?? MAX_CONTIGUOUS_SECRET_LENGTH;
+  const collected = /* @__PURE__ */ new Set();
+  for (const envName of SERVER_SECRET_ENV_NAMES) {
+    const val = process.env[envName];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.length >= MIN_TRACKED_SECRET_LENGTH && trimmed.length <= maxLen) {
+        collected.add(trimmed);
+      }
+    }
+  }
+  for (const raw of extraSecrets) {
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed.length >= MIN_TRACKED_SECRET_LENGTH && trimmed.length <= maxLen) {
+        collected.add(trimmed);
+      }
+    }
+  }
+  return Array.from(collected).sort((a, b) => b.length - a.length);
+}
 function redactSandboxSecrets(text2, extraSecrets = []) {
   if (!text2) return text2;
   let redacted = text2;
   for (const regex of KNOWN_SECRET_VALUE_REGEXES) {
     redacted = redacted.replace(regex, "[REDACTED_SECRET]");
   }
-  const secretValues = [];
-  for (const envName of SERVER_SECRET_ENV_NAMES) {
-    const val = process.env[envName];
-    if (val && val.trim().length >= 8) {
-      secretValues.push(val.trim());
-    }
-  }
-  for (const s of extraSecrets) {
-    if (s && s.trim().length >= 8) {
-      secretValues.push(s.trim());
-    }
-  }
+  const secretValues = collectSandboxSecrets(extraSecrets, {
+    maxLength: MAX_CONTIGUOUS_SECRET_LENGTH
+  });
   for (const secret of secretValues) {
     if (redacted.includes(secret)) {
       redacted = redacted.split(secret).join("[REDACTED_SECRET]");
@@ -1792,7 +1805,7 @@ function redactSandboxSecrets(text2, extraSecrets = []) {
   }
   return redacted;
 }
-var FORBIDDEN_WORKSPACE_ID_VALUES, URL_ENCODED_TRAVERSAL_REGEX, WINDOWS_DRIVE_OR_UNC_REGEX, BLOCKED_SANDBOX_ENV_KEYS, SENSITIVE_ENV_NAME_PATTERN, SAFE_USER_ENV_KEY_PATTERN, KNOWN_SECRET_VALUE_REGEXES, SERVER_SECRET_ENV_NAMES;
+var FORBIDDEN_WORKSPACE_ID_VALUES, URL_ENCODED_TRAVERSAL_REGEX, WINDOWS_DRIVE_OR_UNC_REGEX, BLOCKED_SANDBOX_ENV_KEYS, SENSITIVE_ENV_NAME_PATTERN, SAFE_USER_ENV_KEY_PATTERN, MIN_TRACKED_SECRET_LENGTH, MAX_TRACKED_SECRET_LENGTH, MAX_CONTIGUOUS_SECRET_LENGTH, KNOWN_SECRET_VALUE_REGEXES, SERVER_SECRET_ENV_NAMES;
 var init_workspacePolicy = __esm({
   "src/server/workspace/workspacePolicy.ts"() {
     init_SandboxContract();
@@ -1826,6 +1839,9 @@ var init_workspacePolicy = __esm({
     ]);
     SENSITIVE_ENV_NAME_PATTERN = /(secret|token|password|passwd|private_key|api_key|apikey|credential|auth_key|database_url|master_key)/i;
     SAFE_USER_ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]{0,63}$/;
+    MIN_TRACKED_SECRET_LENGTH = 8;
+    MAX_TRACKED_SECRET_LENGTH = 1024;
+    MAX_CONTIGUOUS_SECRET_LENGTH = 8192;
     KNOWN_SECRET_VALUE_REGEXES = [
       /AIza[0-9A-Za-z_-]{20,}/g,
       /e2b_[0-9A-Za-z_-]{12,}/g,
@@ -2522,44 +2538,126 @@ var init_activeCommandRegistry = __esm({
 });
 
 // src/server/workspace/boundedOutput.ts
-function findTrailingSecretPrefixStart(text2, extraSecrets) {
-  if (!text2) return -1;
+function findTrailingSecretPrefixStart(text2, trackedSecrets) {
+  if (!text2) {
+    return { index: -1, continuationRegex: null };
+  }
   let earliest = -1;
-  for (const rawSecret of extraSecrets) {
-    if (!rawSecret || rawSecret.length < 4) continue;
-    const maxPrefixLen = Math.min(text2.length, rawSecret.length - 1);
-    for (let len = maxPrefixLen; len >= 3; len--) {
+  let earliestContinuation = null;
+  for (const secret of trackedSecrets) {
+    const maxPrefixLen = Math.min(text2.length, secret.length - 1);
+    for (let len = maxPrefixLen; len >= 1; len--) {
       const candidateTail = text2.slice(text2.length - len);
-      if (rawSecret.startsWith(candidateTail)) {
+      if (secret.startsWith(candidateTail)) {
         const idx = text2.length - len;
         if (earliest === -1 || idx < earliest) {
           earliest = idx;
+          earliestContinuation = null;
         }
         break;
       }
     }
   }
-  const genericTailMatch = text2.match(
-    /(?:^|[\s=:,"'\/`])(AIza[0-9A-Za-z_-]*|AIz|e2b_[0-9A-Za-z_-]*|e2b_|e2b|sk-(?:proj-)?[0-9A-Za-z_-]*|Bearer\s+[^\s]*|Bearer\s?)$/i
-  );
-  if (genericTailMatch && typeof genericTailMatch.index === "number") {
-    const tokenText = genericTailMatch[1];
-    const tokenStart = text2.length - tokenText.length;
-    if (earliest === -1 || tokenStart < earliest) {
-      earliest = tokenStart;
+  const windowStart = Math.max(0, text2.length - MAX_TAIL_HOLDBACK_CHARS * 2);
+  const tailWindow = windowStart > 0 ? text2.slice(windowStart) : text2;
+  for (const rule of GENERIC_TAIL_RULES) {
+    const match = tailWindow.match(rule.tailRegex);
+    if (match && typeof match.index === "number") {
+      const tokenStart = windowStart + match.index;
+      if (earliest === -1 || tokenStart < earliest) {
+        earliest = tokenStart;
+        earliestContinuation = rule.continuationRegex;
+      }
     }
   }
-  if (earliest !== -1 && text2.length - earliest > MAX_TAIL_HOLDBACK_CHARS) {
-    return -1;
-  }
-  return earliest;
+  return { index: earliest, continuationRegex: earliestContinuation };
 }
-var MAX_TAIL_HOLDBACK_CHARS, BoundedStreamAccumulator;
+function findProtectedHoldbackIndex(text2, trackedSecrets) {
+  const initial = findTrailingSecretPrefixStart(text2, trackedSecrets);
+  if (initial.index < 0) {
+    return initial;
+  }
+  let cut = initial.index;
+  let continuationRegex = initial.continuationRegex;
+  let changed = true;
+  while (changed && cut > 0) {
+    changed = false;
+    for (const secret of trackedSecrets) {
+      const lastStart = text2.lastIndexOf(secret, cut - 1);
+      if (lastStart !== -1 && lastStart + secret.length > cut) {
+        cut = lastStart;
+        continuationRegex = null;
+        changed = true;
+      }
+    }
+    const searchFrom = Math.max(0, cut - MAX_TAIL_HOLDBACK_CHARS);
+    const segment = searchFrom > 0 ? text2.slice(searchFrom) : text2;
+    for (const regex of KNOWN_SECRET_VALUE_REGEXES) {
+      const localRe = new RegExp(regex.source, regex.flags);
+      let m;
+      while ((m = localRe.exec(segment)) !== null) {
+        const absStart = searchFrom + m.index;
+        const absEnd = absStart + m[0].length;
+        if (absStart < cut && absEnd > cut) {
+          cut = absStart;
+          continuationRegex = null;
+          changed = true;
+        }
+        if (m[0].length === 0) {
+          localRe.lastIndex++;
+        }
+      }
+    }
+  }
+  return { index: cut, continuationRegex };
+}
+function sliceChunkEndSafely(text2, start, maxChars) {
+  let end = Math.min(text2.length, start + maxChars);
+  if (end < text2.length) {
+    const code = text2.charCodeAt(end - 1);
+    if (code >= 55296 && code <= 56319) {
+      end = end > start + 1 ? end - 1 : Math.min(text2.length, end + 1);
+    }
+  }
+  return end;
+}
+var MAX_TAIL_HOLDBACK_CHARS, PUSH_SUBCHUNK_CHARS, GENERIC_TAIL_RULES, BoundedStreamAccumulator;
 var init_boundedOutput = __esm({
   "src/server/workspace/boundedOutput.ts"() {
     init_sandboxConfig();
     init_workspacePolicy();
-    MAX_TAIL_HOLDBACK_CHARS = 512;
+    MAX_TAIL_HOLDBACK_CHARS = MAX_TRACKED_SECRET_LENGTH;
+    PUSH_SUBCHUNK_CHARS = 32768;
+    GENERIC_TAIL_RULES = [
+      {
+        tailRegex: /(?:AIza[0-9A-Za-z_-]*|AIz|AI|A)$/,
+        continuationRegex: /^[0-9A-Za-z_-]+/
+      },
+      {
+        tailRegex: /(?:e2b_[0-9A-Za-z_-]*|e2b|e2|e)$/,
+        continuationRegex: /^[0-9A-Za-z_-]+/
+      },
+      {
+        tailRegex: /(?:sk-[A-Za-z0-9_-]*|sk|s)$/,
+        continuationRegex: /^[A-Za-z0-9_-]+/
+      },
+      {
+        tailRegex: /(?:gh[pousr]_[A-Za-z0-9]*|gh[pousr]|gh|g)$/,
+        continuationRegex: /^[A-Za-z0-9]+/
+      },
+      {
+        tailRegex: /(?:ntn_[A-Za-z0-9]*|ntn|nt|n)$/,
+        continuationRegex: /^[A-Za-z0-9]+/
+      },
+      {
+        tailRegex: /(?:Bearer(?:\s+[A-Za-z0-9._-]*)?|Beare|Bear|Bea|Be|B)$/i,
+        continuationRegex: /^[A-Za-z0-9._-]+/
+      },
+      {
+        tailRegex: /(?:postgres(?:ql)?:(?:\/\/[^\s'"]*|\/)?|postgresql|postgresq|postgres|postgre|postgr|postg|post|pos|po|p)$/i,
+        continuationRegex: /^[^\s'"]+/
+      }
+    ];
     BoundedStreamAccumulator = class {
       constructor(options) {
         this.closed = false;
@@ -2568,11 +2666,13 @@ var init_boundedOutput = __esm({
         this.truncated = false;
         this.emittedTruncationNotice = false;
         this.pendingTail = "";
+        this.activeContinuationPattern = null;
         this.parts = [];
         this.maxBytes = Math.max(1, options?.maxBytes ?? MAX_OUTPUT_BYTES);
-        this.extraSecrets = (options?.extraSecrets ?? []).filter(
-          (s) => typeof s === "string" && s.length > 0
-        );
+        this.rawExtraSecrets = options?.extraSecrets ?? [];
+        this.trackedSecrets = collectSandboxSecrets(this.rawExtraSecrets, {
+          maxLength: MAX_TRACKED_SECRET_LENGTH
+        });
         this.onEmit = options?.onEmit;
       }
       isClosed() {
@@ -2621,27 +2721,87 @@ var init_boundedOutput = __esm({
 ...[output truncated at ${this.maxBytes} bytes]`);
         }
       }
-      push(chunk) {
-        if (this.closed || !chunk) return;
-        if (this.truncated) {
-          this.pendingTail = "";
-          this.totalInputBytes += Buffer.byteLength(chunk, "utf8");
-          return;
+      processSubChunk(subChunk) {
+        if (this.closed || !subChunk) return;
+        let remainingInput = subChunk;
+        if (this.activeContinuationPattern) {
+          const contMatch = remainingInput.match(this.activeContinuationPattern);
+          if (contMatch) {
+            const consumed = contMatch[0];
+            this.totalInputBytes += Buffer.byteLength(consumed, "utf8");
+            remainingInput = remainingInput.slice(consumed.length);
+            if (!remainingInput) {
+              return;
+            }
+          }
+          this.activeContinuationPattern = null;
         }
-        const combined = this.pendingTail + chunk;
-        const holdbackIdx = findTrailingSecretPrefixStart(combined, this.extraSecrets);
+        const combined = this.pendingTail + remainingInput;
+        const { index: holdbackIdx, continuationRegex } = findProtectedHoldbackIndex(
+          combined,
+          this.trackedSecrets
+        );
         if (holdbackIdx >= 0) {
+          const tailLen = combined.length - holdbackIdx;
+          if (tailLen <= MAX_TAIL_HOLDBACK_CHARS) {
+            const prefixSegment2 = combined.slice(0, holdbackIdx);
+            this.pendingTail = combined.slice(holdbackIdx);
+            if (prefixSegment2) {
+              const redactedPrefix = redactSandboxSecrets(prefixSegment2, this.rawExtraSecrets);
+              this.appendSafe(redactedPrefix, true);
+            }
+            return;
+          }
           const prefixSegment = combined.slice(0, holdbackIdx);
-          this.pendingTail = combined.slice(holdbackIdx);
+          const longTail = combined.slice(holdbackIdx);
+          this.pendingTail = "";
           if (prefixSegment) {
-            const redactedPrefix = redactSandboxSecrets(prefixSegment, this.extraSecrets);
-            this.appendSafe(redactedPrefix, true);
+            this.appendSafe(redactSandboxSecrets(prefixSegment, this.rawExtraSecrets), true);
+          }
+          const redactedTail = redactSandboxSecrets(longTail, this.rawExtraSecrets);
+          const residual = findProtectedHoldbackIndex(redactedTail, this.trackedSecrets);
+          if (residual.index >= 0 && redactedTail.length - residual.index <= MAX_TAIL_HOLDBACK_CHARS) {
+            const beforeResidual = redactedTail.slice(0, residual.index);
+            this.pendingTail = redactedTail.slice(residual.index);
+            if (beforeResidual) {
+              this.appendSafe(beforeResidual, true);
+            }
+          } else {
+            this.appendSafe(redactedTail, true);
+            if (continuationRegex) {
+              this.activeContinuationPattern = continuationRegex;
+            }
           }
           return;
         }
         this.pendingTail = "";
-        const redacted = redactSandboxSecrets(combined, this.extraSecrets);
+        const redacted = redactSandboxSecrets(combined, this.rawExtraSecrets);
         this.appendSafe(redacted, true);
+      }
+      push(chunk) {
+        if (this.closed || !chunk) return;
+        if (this.truncated) {
+          this.pendingTail = "";
+          this.activeContinuationPattern = null;
+          this.totalInputBytes += Buffer.byteLength(chunk, "utf8");
+          return;
+        }
+        if (chunk.length <= PUSH_SUBCHUNK_CHARS) {
+          this.processSubChunk(chunk);
+          return;
+        }
+        let offset = 0;
+        while (offset < chunk.length) {
+          if (this.truncated) {
+            this.pendingTail = "";
+            this.activeContinuationPattern = null;
+            this.totalInputBytes += Buffer.byteLength(chunk.slice(offset), "utf8");
+            break;
+          }
+          const end = sliceChunkEndSafely(chunk, offset, PUSH_SUBCHUNK_CHARS);
+          this.processSubChunk(chunk.slice(offset, end));
+          offset = end;
+        }
       }
       pushFallback(text2) {
         if (this.closed || !text2) return;
@@ -2649,17 +2809,29 @@ var init_boundedOutput = __esm({
           this.totalInputBytes += Buffer.byteLength(text2, "utf8");
           return;
         }
-        const inspectBudget = this.maxBytes - this.acceptedBytes + MAX_TAIL_HOLDBACK_CHARS;
-        const candidate = Buffer.byteLength(text2, "utf8") > inspectBudget ? sliceUtf8Safe(text2, inspectBudget).text : text2;
-        const redacted = redactSandboxSecrets(candidate, this.extraSecrets);
+        const inspectBudget = Math.max(1, this.maxBytes - this.acceptedBytes + MAX_TAIL_HOLDBACK_CHARS);
+        const isOversized = Buffer.byteLength(text2, "utf8") > inspectBudget;
+        let candidate = isOversized ? sliceUtf8Safe(text2, inspectBudget).text : text2;
+        if (isOversized && candidate) {
+          const { index: trailingSecretStart } = findProtectedHoldbackIndex(
+            candidate,
+            this.trackedSecrets
+          );
+          if (trailingSecretStart > 0) {
+            candidate = candidate.slice(0, trailingSecretStart);
+          } else if (trailingSecretStart === 0) {
+            candidate = "[REDACTED_SECRET]";
+          }
+        }
+        const redacted = redactSandboxSecrets(candidate, this.rawExtraSecrets);
         this.appendSafe(redacted, false);
-        if (candidate.length < text2.length) {
+        if (isOversized || candidate.length < text2.length) {
           this.truncated = true;
         }
       }
       flush() {
         if (this.closed || !this.pendingTail) return;
-        const redactedTail = redactSandboxSecrets(this.pendingTail, this.extraSecrets);
+        const redactedTail = redactSandboxSecrets(this.pendingTail, this.rawExtraSecrets);
         this.pendingTail = "";
         if (redactedTail) {
           this.appendSafe(redactedTail, true);
@@ -2668,6 +2840,7 @@ var init_boundedOutput = __esm({
       close() {
         this.closed = true;
         this.pendingTail = "";
+        this.activeContinuationPattern = null;
       }
       finalize() {
         if (!this.closed && this.pendingTail) {
@@ -2696,6 +2869,99 @@ async function defaultE2BSandboxFactory(opts) {
     timeoutMs: opts.timeoutMs
   });
 }
+async function withBoundedTimeout(promise, ms = 2e3, label = "kill()") {
+  let killTimer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        killTimer = setTimeout(() => reject(new Error(`${label} exceeded ${ms}ms`)), ms);
+        if (typeof killTimer.unref === "function") killTimer.unref();
+      })
+    ]);
+  } finally {
+    if (killTimer) clearTimeout(killTimer);
+  }
+}
+function classifyProviderKillResult(method, res, trigger, attemptedAt = Date.now()) {
+  const settledAt = Date.now();
+  if (method === "handle.kill" || method === "commands.kill") {
+    if (res === true) {
+      return {
+        confirmed: true,
+        state: "confirmed",
+        detail: `Provider ${method}() explicitly returned true.`,
+        trigger,
+        attemptedAt,
+        settledAt,
+        providerSupported: true
+      };
+    }
+    if (res === false) {
+      return {
+        confirmed: false,
+        state: "unconfirmed",
+        detail: `Provider ${method}() returned false (process not found or already exited).`,
+        trigger,
+        attemptedAt,
+        settledAt,
+        providerSupported: true
+      };
+    }
+    const receivedType2 = res === null ? "null" : typeof res;
+    return {
+      confirmed: false,
+      state: "unknown",
+      detail: `Provider ${method}() returned unexpected ${receivedType2} without boolean termination confirmation.`,
+      trigger,
+      attemptedAt,
+      settledAt,
+      providerSupported: false
+    };
+  }
+  if (res === void 0 || res === true) {
+    return {
+      confirmed: true,
+      state: "confirmed",
+      detail: res === void 0 ? "Provider sandbox.kill() resolved void per documented E2B Promise<void> contract." : "Provider sandbox.kill() explicitly returned true.",
+      trigger,
+      attemptedAt,
+      settledAt,
+      providerSupported: true
+    };
+  }
+  if (res === false) {
+    return {
+      confirmed: false,
+      state: "unconfirmed",
+      detail: "Provider sandbox.kill() returned false.",
+      trigger,
+      attemptedAt,
+      settledAt,
+      providerSupported: true
+    };
+  }
+  const receivedType = res === null ? "null" : typeof res;
+  return {
+    confirmed: false,
+    state: "unknown",
+    detail: `Provider sandbox.kill() returned unexpected ${receivedType} without confirmation.`,
+    trigger,
+    attemptedAt,
+    settledAt,
+    providerSupported: false
+  };
+}
+function didRemoteProcessActuallyExitOnWaitError(err) {
+  if (!err || typeof err !== "object") return false;
+  const anyErr = err;
+  if (anyErr.name === "CommandExitError") return true;
+  if (typeof anyErr.exitCode === "number" && Number.isFinite(anyErr.exitCode)) return true;
+  if (anyErr.result && typeof anyErr.result === "object" && typeof anyErr.result.exitCode === "number" && Number.isFinite(anyErr.result.exitCode)) {
+    return true;
+  }
+  return false;
+}
 var SUPPORTED_CODE_LANGUAGES, E2BWorkspace;
 var init_E2BWorkspace = __esm({
   "src/server/workspace/E2BWorkspace.ts"() {
@@ -2722,9 +2988,13 @@ var init_E2BWorkspace = __esm({
         this.initialFilesApplied = false;
         this.isDestroyed = false;
         this.sandboxConnectPromise = null;
+        this.observedUserIds = /* @__PURE__ */ new Set();
         this.id = assertValidWorkspaceId(id);
         this.workspaceId = this.id;
         this.ownerUserId = options.ownerUserId;
+        if (options.ownerUserId && options.ownerUserId !== "default_user") {
+          this.observedUserIds.add(options.ownerUserId);
+        }
         this.createdAt = Date.now();
         this.sandboxIdValue = `pending_${this.id}`;
         this.explicitApiKey = options.apiKey;
@@ -3246,66 +3516,18 @@ var init_E2BWorkspace = __esm({
       }
       async terminateCommandHandle(handle, sandbox, activePid, trigger) {
         const attemptedAt = Date.now();
-        const withBoundedTimeout = async (promise, ms = 2e3) => {
-          let killTimer = null;
-          try {
-            return await Promise.race([
-              promise,
-              new Promise((_, reject) => {
-                killTimer = setTimeout(() => reject(new Error(`kill() exceeded ${ms}ms`)), ms);
-                if (typeof killTimer.unref === "function") killTimer.unref();
-              })
-            ]);
-          } finally {
-            if (killTimer) clearTimeout(killTimer);
-          }
-        };
         try {
           if (handle && typeof handle.kill === "function") {
-            const res = await withBoundedTimeout(Promise.resolve(handle.kill()));
-            if (res === false) {
-              return {
-                confirmed: false,
-                state: "unconfirmed",
-                detail: "Provider handle.kill() returned false (process not found or already exited).",
-                trigger,
-                attemptedAt,
-                settledAt: Date.now(),
-                providerSupported: true
-              };
-            }
-            return {
-              confirmed: true,
-              state: "confirmed",
-              detail: "Provider handle.kill() succeeded.",
-              trigger,
-              attemptedAt,
-              settledAt: Date.now(),
-              providerSupported: true
-            };
+            const res = await withBoundedTimeout(Promise.resolve(handle.kill()), 2e3, "handle.kill()");
+            return classifyProviderKillResult("handle.kill", res, trigger, attemptedAt);
           }
           if (activePid !== void 0 && typeof sandbox.commands.kill === "function") {
-            const res = await withBoundedTimeout(Promise.resolve(sandbox.commands.kill(activePid)));
-            if (res === false) {
-              return {
-                confirmed: false,
-                state: "unconfirmed",
-                detail: "Provider commands.kill() returned false.",
-                trigger,
-                attemptedAt,
-                settledAt: Date.now(),
-                providerSupported: true
-              };
-            }
-            return {
-              confirmed: true,
-              state: "confirmed",
-              detail: "Provider commands.kill(pid) succeeded.",
-              trigger,
-              attemptedAt,
-              settledAt: Date.now(),
-              providerSupported: true
-            };
+            const res = await withBoundedTimeout(
+              Promise.resolve(sandbox.commands.kill(activePid)),
+              2e3,
+              "commands.kill()"
+            );
+            return classifyProviderKillResult("commands.kill", res, trigger, attemptedAt);
           }
           return {
             confirmed: false,
@@ -3385,6 +3607,9 @@ var init_E2BWorkspace = __esm({
         const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
         const sessionId = options?.sessionId;
         const effectiveUserId = options?.userId || this.ownerUserId;
+        if (effectiveUserId && effectiveUserId !== "default_user") {
+          this.observedUserIds.add(effectiveUserId);
+        }
         let reservedCommandId;
         let startupAbortRequested = false;
         let startupAbortCallback = null;
@@ -3538,9 +3763,12 @@ var init_E2BWorkspace = __esm({
                 activeCommandRegistry.reconcileSettlement(reservedCommandId);
               }
               if (typeof lateHandle.wait === "function") {
-                Promise.resolve(lateHandle.wait()).catch(() => {
-                }).finally(() => {
+                Promise.resolve(lateHandle.wait()).then(() => {
                   if (reservedCommandId) {
+                    activeCommandRegistry.reconcileSettlement(reservedCommandId);
+                  }
+                }).catch((waitErr) => {
+                  if (reservedCommandId && didRemoteProcessActuallyExitOnWaitError(waitErr)) {
                     activeCommandRegistry.reconcileSettlement(reservedCommandId);
                   }
                 });
@@ -3635,9 +3863,12 @@ var init_E2BWorkspace = __esm({
               }
             }
             const waitPromise = Promise.resolve(handle.wait());
-            waitPromise.catch(() => {
-            }).finally(() => {
+            waitPromise.then(() => {
               if (reservedCommandId) {
+                activeCommandRegistry.reconcileSettlement(reservedCommandId);
+              }
+            }).catch((waitErr) => {
+              if (reservedCommandId && didRemoteProcessActuallyExitOnWaitError(waitErr)) {
                 activeCommandRegistry.reconcileSettlement(reservedCommandId);
               }
             });
@@ -3777,6 +4008,9 @@ var init_E2BWorkspace = __esm({
         const envs = sanitizeSandboxEnv(options?.env, this.workingDirectory);
         const sessionId = options?.sessionId;
         const effectiveUserId = options?.userId || this.ownerUserId;
+        if (effectiveUserId && effectiveUserId !== "default_user") {
+          this.observedUserIds.add(effectiveUserId);
+        }
         let reservedCommandId;
         let startupAbortRequested = false;
         let startupAbortCallback = null;
@@ -3918,11 +4152,11 @@ var init_E2BWorkspace = __esm({
               }
             })
           );
-          executionPromise.catch(() => {
-          }).finally(() => {
+          executionPromise.then(() => {
             if (reservedCommandId) {
               activeCommandRegistry.reconcileSettlement(reservedCommandId);
             }
+          }).catch(() => {
           });
           const execution = await new Promise(
             (resolve, reject) => {
@@ -4051,18 +4285,35 @@ ${errorTraceback}` : errorTraceback);
       async cleanup() {
         if (this.isDestroyed) return;
         this.isDestroyed = true;
-        if (this.ownerUserId) {
-          await activeCommandRegistry.abortByExecutionOrWorkspace(this.ownerUserId, {
-            workspaceId: this.id
-          });
+        const usersToReconcile = new Set(this.observedUserIds);
+        if (this.ownerUserId && this.ownerUserId !== "default_user") {
+          usersToReconcile.add(this.ownerUserId);
+        }
+        for (const userId of usersToReconcile) {
+          try {
+            await activeCommandRegistry.abortByExecutionOrWorkspace(userId, {
+              workspaceId: this.id
+            });
+          } catch {
+          }
         }
         const sb = this.sandbox;
         this.sandbox = null;
         if (sb && typeof sb.kill === "function") {
           try {
-            await sb.kill({ requestTimeoutMs: 5e3 });
-            if (this.ownerUserId) {
-              activeCommandRegistry.clearUnresolvedByWorkspace(this.ownerUserId, this.id);
+            const killRes = await withBoundedTimeout(
+              Promise.resolve(sb.kill({ requestTimeoutMs: 5e3 })),
+              5e3,
+              "sandbox.kill()"
+            );
+            const killReport = classifyProviderKillResult("sandbox.kill", killRes, "workspace_cleanup");
+            if (killReport.confirmed) {
+              for (const userId of usersToReconcile) {
+                try {
+                  activeCommandRegistry.clearUnresolvedByWorkspace(userId, this.id);
+                } catch {
+                }
+              }
             }
           } catch {
           }
