@@ -224,7 +224,21 @@ export function KeysView(props: any) {
     deleteSession,
     handleTogglePinSession,
   } = props;
-  const { apiKeyWarning, setApiKeyWarning } = props;
+  const {
+    apiKeyWarning,
+    setApiKeyWarning,
+    keyLifecycleById = {},
+    isVerifyingKeyId = null,
+    verifyKeyById,
+    markKeyLifecycle,
+    syncUserStateImmediate,
+  } = props;
+  const [isSubmittingKey, setIsSubmittingKey] = React.useState(false);
+  const [isTestingKey, setIsTestingKey] = React.useState(false);
+
+  React.useEffect(() => {
+    setValidationStatus(null);
+  }, [managingKeyId, isAddingKey]);
 
   const {
     knowledgeNodes,
@@ -374,6 +388,7 @@ export function KeysView(props: any) {
                         onChange={(e) => {
                           const provider = e.target.value as Provider;
                           setNewKeyProvider(provider);
+                          setValidationStatus(null);
                           const defaultPrefixes: Record<string, string> = {
                             google: "AIza", // Using AIza as default for Google, but AQ. is also valid
                             anthropic: "sk-ant-",
@@ -447,7 +462,10 @@ export function KeysView(props: any) {
                               : "sk-..."
                         }
                         value={newKeyVal}
-                        onChange={(e) => setNewKeyVal(e.target.value)}
+                        onChange={(e) => {
+                          setNewKeyVal(e.target.value);
+                          if (validationStatus) setValidationStatus(null);
+                        }}
                         className="w-full bg-[#09090c] border border-zinc-800 hover:border-zinc-700 rounded-xl px-4 py-2.5 text-xs outline-none focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/20 text-cyan-100 placeholder:text-zinc-700 font-mono transition-all"
                       />
                     </div>
@@ -503,7 +521,9 @@ export function KeysView(props: any) {
 
                   <div className="flex gap-2.5 pt-1">
                     <button
+                      disabled={isTestingKey || isSubmittingKey}
                       onClick={async () => {
+                        if (isTestingKey || isSubmittingKey) return;
                         if (!newKeyVal.trim()) {
                           setValidationStatus({
                             type: "error",
@@ -525,44 +545,51 @@ export function KeysView(props: any) {
                           return;
                         }
 
-                        setValidationStatus({
-                          type: "info",
-                          message: `TESTING CONNECTION TO ${newKeyProvider.toUpperCase()} GATEWAY WORKSPACE...`,
-                        });
-                        const result = await geminiService.checkKey(
-                          newKeyVal,
-                          newKeyProvider,
-                          newKeyProvider === Provider.CUSTOM
-                            ? newKeyBaseUrl
-                            : undefined,
-                        );
-                        if (result.valid) {
-                          const discovered = result.discoveredModels || result.models || [];
-                          const suggested = result.suggestedModels || [];
-                          setValidationStatus({
-                            type: "success",
-                            message: discovered.length > 0
-                              ? `CONNECTION VALID: ${discovered.length} NODES DISCOVERED`
-                              : `CONNECTION VALID (PROBE): ${suggested.length} SUGGESTED MODELS AVAILABLE`,
-                          });
-                        } else if (result.status === 'UNVERIFIED') {
+                        setIsTestingKey(true);
+                        try {
                           setValidationStatus({
                             type: "info",
-                            message: `UNVERIFIED (${result.reasonCode || 'TEMPORARY'}): ${result.error || 'Could not confirm key due to upstream issue.'}`,
+                            message: `TESTING CONNECTION TO ${newKeyProvider.toUpperCase()} GATEWAY WORKSPACE...`,
                           });
-                        } else {
-                          setValidationStatus({
-                            type: "error",
-                            message: `REJECTED: ${result.error}`,
-                          });
+                          const result = await geminiService.checkKey(
+                            newKeyVal,
+                            newKeyProvider,
+                            newKeyProvider === Provider.CUSTOM
+                              ? newKeyBaseUrl
+                              : undefined,
+                          );
+                          if (result.valid) {
+                            const discovered = result.discoveredModels || result.models || [];
+                            const suggested = result.suggestedModels || [];
+                            setValidationStatus({
+                              type: "success",
+                              message: discovered.length > 0
+                                ? `CONNECTION VALID: ${discovered.length} NODES DISCOVERED`
+                                : `CONNECTION VALID (PROBE): ${suggested.length} SUGGESTED MODELS AVAILABLE`,
+                            });
+                          } else if (result.status === 'UNVERIFIED') {
+                            setValidationStatus({
+                              type: "info",
+                              message: `UNVERIFIED (${result.reasonCode || 'TEMPORARY'}): ${result.error || 'Could not confirm key due to upstream issue.'}`,
+                            });
+                          } else {
+                            setValidationStatus({
+                              type: "error",
+                              message: `REJECTED: ${result.error}`,
+                            });
+                          }
+                        } finally {
+                          setIsTestingKey(false);
                         }
                       }}
-                      className="flex-1 py-3 bg-zinc-800 hover:bg-zinc-700 text-cyan-400 rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all shadow-[0_0_20px_rgba(0,0,0,0.15)] active:scale-[0.98] cursor-pointer"
+                      className="flex-1 py-3 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed text-cyan-400 rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all shadow-[0_0_20px_rgba(0,0,0,0.15)] active:scale-[0.98] cursor-pointer"
                     >
-                      Test Connection
+                      {isTestingKey ? "Testing..." : "Test Connection"}
                     </button>
                     <button
+                      disabled={isSubmittingKey || isTestingKey}
                       onClick={async () => {
+                        if (isSubmittingKey || isTestingKey) return;
                         if (!newKeyVal.trim()) {
                           setValidationStatus({
                             type: "error",
@@ -584,61 +611,108 @@ export function KeysView(props: any) {
                           return;
                         }
 
-                        setValidationStatus({
-                          type: "info",
-                          message: `CONNECTING TO ${newKeyProvider.toUpperCase()} GATEWAY WORKSPACE...`,
-                        });
-                        const result = await geminiService.checkKey(
-                          newKeyVal,
-                          newKeyProvider,
-                          newKeyProvider === Provider.CUSTOM
-                            ? newKeyBaseUrl
-                            : undefined,
-                        );
-                        if (result.valid) {
-                          const discovered = result.discoveredModels || result.models || [];
-                          const modelPool = discovered.length > 0 ? discovered : (result.suggestedModels || []);
-                          setValidationStatus({
-                            type: "success",
-                            message: discovered.length > 0
-                              ? `ESTABLISHED COGNITIVE LINK: ${discovered.length} NODES DISCOVERED`
-                              : `VERIFIED VIA PROBE: ${modelPool.length} SUGGESTED MODELS LOADED`,
-                          });
+                        setIsSubmittingKey(true);
+                        const generatedId = `key-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+                        const keyObj: ApiKey = {
+                          id: generatedId,
+                          name:
+                            newKeyName.trim() ||
+                            PROVIDER_CONFIGS[newKeyProvider].name,
+                          key: newKeyVal.trim(),
+                          provider: newKeyProvider,
+                          baseUrl:
+                            newKeyProvider === Provider.CUSTOM
+                              ? newKeyBaseUrl.trim()
+                              : undefined,
+                          models: [],
+                        };
 
-                          const keyObj: ApiKey = {
-                            id: `key-${Date.now()}`,
-                            name:
-                              newKeyName ||
-                              PROVIDER_CONFIGS[newKeyProvider].name,
-                            key: newKeyVal,
-                            provider: newKeyProvider,
-                            baseUrl:
-                              newKeyProvider === Provider.CUSTOM
-                                ? newKeyBaseUrl
-                                : undefined,
-                            models: modelPool.map((m) => m.id),
-                          };
-                          setApiKeys((prev) => [...prev, keyObj]);
-                          setActiveKeyId(keyObj.id);
-                          setIsAddingKey(false);
-                          setNewKeyName("");
-                          setNewKeyVal("");
-                          setValidationStatus(null);
-                        } else if (result.status === 'UNVERIFIED') {
+                        try {
+                          // 1. Mark SAVING & persist immediately to authoritative server state BEFORE probing by keyId
+                          markKeyLifecycle?.(keyObj.id, { status: "SAVING" });
                           setValidationStatus({
                             type: "info",
-                            message: `TEMPORARILY UNVERIFIED (${result.reasonCode || 'RETRY'}): ${result.error || 'Provider unavailable; credential was not rejected.'}`,
+                            message: `SAVING ${newKeyProvider.toUpperCase()} CREDENTIAL...`,
                           });
-                        } else {
+
+                          const nextKeys = [...apiKeys, keyObj];
+                          const persisted = syncUserStateImmediate
+                            ? await syncUserStateImmediate({ apiKeys: nextKeys, activeKeyId: keyObj.id })
+                            : true;
+
+                          if (!persisted) {
+                            markKeyLifecycle?.(keyObj.id, { status: "ERROR", error: "Failed to persist API key." });
+                            setValidationStatus({
+                              type: "error",
+                              message: "SAVE FAILED: Could not persist credential to server. Please retry.",
+                            });
+                            return;
+                          }
+
+                          setApiKeys(nextKeys);
+                          setActiveKeyId(keyObj.id);
+                          markKeyLifecycle?.(keyObj.id, { status: "SAVED" });
+
+                          // 2. Now verify against server-stored keyId (avoiding raw secret retransmission for Google)
+                          const isGoogle =
+                            keyObj.provider === Provider.GOOGLE ||
+                            String(keyObj.provider || "").toLowerCase() === "google";
                           setValidationStatus({
-                            type: "error",
-                            message: `REJECTED: ${result.error}`,
+                            type: "info",
+                            message: `VERIFYING ${newKeyProvider.toUpperCase()} CREDENTIAL...`,
                           });
+                          const result = verifyKeyById
+                            ? await verifyKeyById(keyObj)
+                            : await geminiService.checkKey(
+                                isGoogle ? "" : keyObj.key,
+                                keyObj.provider,
+                                keyObj.baseUrl,
+                                keyObj.id,
+                              );
+
+                          if (result.valid) {
+                            const discovered = result.discoveredModels || result.models || [];
+                            const modelPool = discovered.length > 0 ? discovered : (result.suggestedModels || []);
+                            const updatedKeys = nextKeys.map((ek) =>
+                              ek.id === keyObj.id ? { ...ek, models: modelPool.map((m: any) => m.id) } : ek
+                            );
+                            setApiKeys(updatedKeys);
+                            if (syncUserStateImmediate) {
+                              await syncUserStateImmediate({ apiKeys: updatedKeys, activeKeyId: keyObj.id });
+                            }
+                            setValidationStatus({
+                              type: "success",
+                              message: discovered.length > 0
+                                ? `SAVED & VALID: ${discovered.length} NODES DISCOVERED`
+                                : `SAVED & VERIFIED: ${modelPool.length} SUGGESTED MODELS LOADED`,
+                            });
+                            setIsAddingKey(false);
+                            setNewKeyName("");
+                            setNewKeyVal("");
+                          } else if (result.status === "UNVERIFIED") {
+                            setValidationStatus({
+                              type: "info",
+                              message: `SAVED — UNVERIFIED (${result.reasonCode || "RETRY"}): ${result.error || "Provider temporarily unavailable."}`,
+                            });
+                            setIsAddingKey(false);
+                            setNewKeyName("");
+                            setNewKeyVal("");
+                          } else {
+                            setValidationStatus({
+                              type: "error",
+                              message: `SAVED — INVALID: ${result.error || "Credential was rejected by provider."}`,
+                            });
+                            setIsAddingKey(false);
+                            setNewKeyName("");
+                            setNewKeyVal("");
+                          }
+                        } finally {
+                          setIsSubmittingKey(false);
                         }
                       }}
-                      className="flex-1 py-3 bg-cyan-500 hover:bg-cyan-400 text-black rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all shadow-[0_0_20px_rgba(6,182,212,0.15)] hover:shadow-[0_0_25px_rgba(6,182,212,0.3)] active:scale-[0.98] cursor-pointer"
+                      className="flex-1 py-3 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-black rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all shadow-[0_0_20px_rgba(6,182,212,0.15)] hover:shadow-[0_0_25px_rgba(6,182,212,0.3)] active:scale-[0.98] cursor-pointer"
                     >
-                      Save Credentials
+                      {isSubmittingKey ? "Saving..." : "Save Credentials"}
                     </button>
                   </div>
                 </div>
@@ -745,18 +819,21 @@ export function KeysView(props: any) {
                               </span>
                             )}
                             <button
+                              disabled={isVerifyingKeyId === k.id}
                               onClick={async () => {
                                 setValidationStatus({
                                   type: "info",
                                   message: `INITIATING NEURAL PROBE: CHECKING ${k.provider.toUpperCase()} CREDENTIAL...`,
                                 });
                                 const isGoogle = k.provider === Provider.GOOGLE || String(k.provider || '').toLowerCase() === 'google';
-                                const result = await geminiService.checkKey(
-                                  isGoogle ? '' : k.key,
-                                  k.provider,
-                                  k.baseUrl,
-                                  k.id,
-                                );
+                                const result = verifyKeyById
+                                  ? await verifyKeyById(k)
+                                  : await geminiService.checkKey(
+                                      isGoogle ? '' : k.key,
+                                      k.provider,
+                                      k.baseUrl,
+                                      k.id,
+                                    );
                                 if (result.valid) {
                                   const discovered = result.discoveredModels || result.models || [];
                                   if (discovered.length > 0) {
@@ -793,13 +870,13 @@ export function KeysView(props: any) {
                                   });
                                 }
                               }}
-                              className="text-[10px] bg-zinc-900 border border-zinc-800 text-zinc-400 px-4 py-2 rounded-lg hover:text-white transition-all uppercase font-bold tracking-tighter flex items-center gap-1.5"
+                              className="text-[10px] bg-zinc-900 border border-zinc-800 text-zinc-400 px-4 py-2 rounded-lg hover:text-white disabled:opacity-50 transition-all uppercase font-bold tracking-tighter flex items-center gap-1.5"
                             >
                               <RefreshCw
                                 size={12}
-                                className={isLoading ? "animate-spin" : ""}
+                                className={isVerifyingKeyId === k.id ? "animate-spin" : ""}
                               />{" "}
-                              Refresh
+                              {isVerifyingKeyId === k.id ? "Verifying..." : "Refresh"}
                             </button>
                             <button
                               onClick={() => {

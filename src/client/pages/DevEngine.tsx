@@ -167,9 +167,21 @@ export default function DevEngine() {
   const { apiKeys, setApiKeys, activeKeyId, setActiveKeyId, globalEnabledModels, setGlobalEnabledModels, theme, setTheme } = useSettings();
   const { sessions, setSessions, customSkills, setCustomSkills, currentSessionId, setCurrentSessionId, messages, setMessages } = useChatContext();
       
+  const {
+    adminLogs, setAdminLogs,
+    adminCliInput, setAdminCliInput,
+    isStateLoaded, setIsStateLoaded,
+  } = useAdmin();
+  const syncUserStateRef = useRef<((override?: any) => Promise<boolean>) | null>(null);
+  const syncUserStateImmediate = useCallback(async (override?: any): Promise<boolean> => {
+    if (syncUserStateRef.current) {
+      return await syncUserStateRef.current(override);
+    }
+    return false;
+  }, []);
+
   // Persistence States
-        
-    const {
+  const {
     globalModelCatalog, setGlobalModelCatalog,
     modelCatalog,
     setModelCatalog,
@@ -195,7 +207,7 @@ export default function DevEngine() {
     isAddingKey, setIsAddingKey,
     visibleKeyIds, setVisibleKeyIds,
     handleSaveKey: rawHandleSaveKey, handleDeleteKey: rawHandleDeleteKey,
-  } = useModelSettings(apiKeys, activeKeyId, globalEnabledModels);
+  } = useModelSettings(apiKeys, activeKeyId, globalEnabledModels, user?.id, isStateLoaded);
   const {
     activeSkillIds,
     setActiveSkillIds,
@@ -269,12 +281,6 @@ export default function DevEngine() {
     editingSessionId, setEditingSessionId,
     editingSessionTitle, setEditingSessionTitle,
   } = useChatInput();
-  const {
-    
-    adminLogs, setAdminLogs,
-    adminCliInput, setAdminCliInput,
-    isStateLoaded, setIsStateLoaded,
-  } = useAdmin();
   const { loadSession: baseLoadSession, createNewSession: baseCreateNewSession, saveCurrentSession, deleteSession, handleTogglePinSession } = useChatSessions({ sessions, setSessions, currentSessionId, setCurrentSessionId, setMessages, setView, setShowHistory });
 
   const createNewSession = useCallback((): void => {
@@ -303,7 +309,14 @@ export default function DevEngine() {
     setActiveWorkspacePlan(null);
     baseLoadSession(session);
   }, [baseLoadSession]);
-  const { apiKeyWarning, setApiKeyWarning } = useValidation(apiKeys);
+  const {
+    apiKeyWarning,
+    setApiKeyWarning,
+    keyLifecycleById,
+    isVerifyingKeyId,
+    verifyKeyById,
+    markKeyLifecycle,
+  } = useValidation(apiKeys, activeKeyId);
 
   const handleContinueInChat = useCallback((e?: any): void => {
     const handoff = e?.detail?.handoff || (e && e.sessionId ? e : null);
@@ -852,7 +865,7 @@ export default function DevEngine() {
     useSearch, repoUrl, setIsRepoModalOpen, setRepoUrl, isEnhancingPrompt, setIsEnhancingPrompt,
     editingSessionId, setEditingSessionId, editingSessionTitle, setEditingSessionTitle,
     user, setSessions, sessions, setCurrentModel, isRepoModalOpen, isAutoCompact,
-    setView
+    setView, syncUserStateImmediate
   });
 
   const handleEditSkill = (skill: Skill) => {
@@ -1255,7 +1268,7 @@ export default function DevEngine() {
     handleStopGeneration: handleStop, autoScroll, setAutoScroll, isAutoCompact, setIsAutoCompact,
     isSidebarCollapsed, createNewSession, activeKey, activeApiKey,
     isModelSelectorOpen, setIsModelSelectorOpen, currentModel, setCurrentModel, ModelId,
-    modelSearch, setModelSearch, activeKeyId, apiKeys, globalEnabledModels, modelQueueManager, modelCatalog,
+    modelSearch, setModelSearch, activeKeyId, apiKeys, globalEnabledModels, modelQueueManager, modelCatalog, isLoadingModels,
     setSettingsTab, setShowSettings, removeAttachment, handlePaste, showCommands,
     filteredCommands, executeCommand, handleEnhancePrompt,
     isImageMode, setIsImageMode, isVideoMode, setIsVideoMode,
@@ -1289,6 +1302,7 @@ export default function DevEngine() {
     useSearch, setUseSearch, isEnhancingPrompt, setIsEnhancingPrompt, uploadedFileName, setUploadedFileName, editingSessionId, setEditingSessionId,
     editingSessionTitle, setEditingSessionTitle, adminLogs, setAdminLogs, adminCliInput, setAdminCliInput, isStateLoaded, setIsStateLoaded,
     loadSession, createNewSession, saveCurrentSession, deleteSession, handleTogglePinSession, apiKeyWarning, setApiKeyWarning,
+    keyLifecycleById, isVerifyingKeyId, verifyKeyById, markKeyLifecycle, syncUserStateImmediate,
     knowledgeNodes, kSearchQuery, setKSearchQuery, newProposalContent, setNewProposalContent,
     newProposalReason, setNewProposalReason, fetchKnowledgeData,
     handleApproveProposal: handleApproveProposalAction,
@@ -1319,6 +1333,7 @@ export default function DevEngine() {
     setTheme, setCurrentModel, modelQueueManager, setActiveKeyId,
     setShowSkillSuggestions, setGlobalEnabledModels, setSessions,
     setModelCatalog, theme, showCommands, filteredCommands,
+    syncUserStateRef,
   });
 
   if (!isStateLoaded) {

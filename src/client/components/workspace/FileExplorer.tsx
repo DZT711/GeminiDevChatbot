@@ -35,6 +35,8 @@ interface FileExplorerProps {
   theme?: 'light' | 'dark';
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
+  isWorkspaceReady?: boolean;
+  disabledReason?: string;
 }
 
 interface FlattenedTreeItem {
@@ -60,7 +62,9 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   isLoading = false,
   theme = 'dark',
   isCollapsed = false,
-  onToggleCollapse
+  onToggleCollapse,
+  isWorkspaceReady = true,
+  disabledReason = 'Sandbox workspace is unavailable.'
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(new Set(['/', 'src']));
@@ -193,6 +197,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   }, [entries, searchQuery, expandedFolders]);
 
   const handleStartCreate = (type: 'file' | 'folder', targetDir = '') => {
+    if (!isWorkspaceReady) return;
     setCreationMode({ type, targetDir });
     setCreationName('');
     setError(null);
@@ -236,6 +241,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
 
   const handleStartRename = (item: FlattenedTreeItem, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!isWorkspaceReady) return;
     setRenamingPath(item.path);
     setRenamingValue(item.name);
     setDeletingItem(null);
@@ -329,20 +335,24 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           <button
             type="button"
             onClick={() => handleStartCreate('file')}
-            className={`p-1.5 rounded transition-colors ${
+            disabled={!isWorkspaceReady}
+            aria-disabled={!isWorkspaceReady}
+            className={`p-1.5 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
               isDark ? 'hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200' : 'hover:bg-slate-200 text-slate-600 hover:text-slate-900'
             }`}
-            title="New File at Root"
+            title={isWorkspaceReady ? 'New File at Root' : disabledReason}
           >
             <FilePlus className="w-4 h-4" />
           </button>
           <button
             type="button"
             onClick={() => handleStartCreate('folder')}
-            className={`p-1.5 rounded transition-colors ${
+            disabled={!isWorkspaceReady}
+            aria-disabled={!isWorkspaceReady}
+            className={`p-1.5 rounded transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
               isDark ? 'hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200' : 'hover:bg-slate-200 text-slate-600 hover:text-slate-900'
             }`}
-            title="New Folder at Root"
+            title={isWorkspaceReady ? 'New Folder at Root' : disabledReason}
           >
             <FolderPlus className="w-4 h-4" />
           </button>
@@ -352,7 +362,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
             className={`p-1.5 rounded transition-colors ${
               isDark ? 'hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200' : 'hover:bg-slate-200 text-slate-600 hover:text-slate-900'
             } ${isLoading ? 'animate-spin' : ''}`}
-            title="Refresh Files & Folders"
+            title={isWorkspaceReady ? 'Refresh Files & Folders' : 'Recheck Sandbox Availability'}
           >
             <RefreshCw className="w-4 h-4" />
           </button>
@@ -433,7 +443,11 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
       <div className="flex-1 overflow-y-auto p-1 text-xs space-y-0.5">
         {flattenedItems.length === 0 ? (
           <div className="p-4 text-center text-zinc-500 text-xs">
-            {searchQuery ? 'No matching items' : 'Workspace is empty'}
+            {!isWorkspaceReady
+              ? disabledReason
+              : searchQuery
+              ? 'No matching items'
+              : 'Workspace is empty'}
           </div>
         ) : (
           flattenedItems.map((item) => {
@@ -569,23 +583,27 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                         <>
                           <button
                             type="button"
+                            disabled={!isWorkspaceReady}
+                            aria-disabled={!isWorkspaceReady}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleStartCreate('file', item.path);
                             }}
-                            className="p-1 rounded text-zinc-400 hover:text-sky-300 hover:bg-sky-950/40 transition-colors"
-                            title={`New File inside ${item.name}`}
+                            className="p-1 rounded text-zinc-400 hover:text-sky-300 hover:bg-sky-950/40 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={isWorkspaceReady ? `New File inside ${item.name}` : disabledReason}
                           >
                             <FilePlus className="w-3 h-3" />
                           </button>
                           <button
                             type="button"
+                            disabled={!isWorkspaceReady}
+                            aria-disabled={!isWorkspaceReady}
                             onClick={(e) => {
                               e.stopPropagation();
                               handleStartCreate('folder', item.path);
                             }}
-                            className="p-1 rounded text-zinc-400 hover:text-amber-300 hover:bg-amber-950/40 transition-colors"
-                            title={`New Subfolder inside ${item.name}`}
+                            className="p-1 rounded text-zinc-400 hover:text-amber-300 hover:bg-amber-950/40 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={isWorkspaceReady ? `New Subfolder inside ${item.name}` : disabledReason}
                           >
                             <FolderPlus className="w-3 h-3" />
                           </button>
@@ -596,9 +614,11 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                       {onRenameFile && (
                         <button
                           type="button"
+                          disabled={!isWorkspaceReady}
+                          aria-disabled={!isWorkspaceReady}
                           onClick={(e) => handleStartRename(item, e)}
-                          className="p-1 rounded text-zinc-400 hover:text-indigo-300 hover:bg-indigo-950/40 transition-colors"
-                          title={isFolder ? 'Rename Folder' : 'Rename File'}
+                          className="p-1 rounded text-zinc-400 hover:text-indigo-300 hover:bg-indigo-950/40 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={isWorkspaceReady ? (isFolder ? 'Rename Folder' : 'Rename File') : disabledReason}
                         >
                           <Pencil className="w-3 h-3" />
                         </button>
@@ -607,13 +627,16 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                       {/* Delete Action */}
                       <button
                         type="button"
+                        disabled={!isWorkspaceReady}
+                        aria-disabled={!isWorkspaceReady}
                         onClick={(e) => {
                           e.stopPropagation();
+                          if (!isWorkspaceReady) return;
                           setDeletingItem({ path: item.path, isDirectory: isFolder });
                           setRenamingPath(null);
                         }}
-                        className="p-1 rounded text-zinc-400 hover:text-rose-400 hover:bg-rose-950/40 transition-colors"
-                        title={isFolder ? 'Delete Folder' : 'Delete File'}
+                        className="p-1 rounded text-zinc-400 hover:text-rose-400 hover:bg-rose-950/40 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        title={isWorkspaceReady ? (isFolder ? 'Delete Folder' : 'Delete File') : disabledReason}
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>

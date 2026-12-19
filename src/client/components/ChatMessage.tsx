@@ -104,9 +104,10 @@ interface ChatMessageProps {
   onRate?: (rating: number) => void;
   thinkingContent?: string;
   thoughtDurationSeconds?: number;
+  stopped?: boolean;
 }
 
-export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme = 'midnight', modelName, isFallback, imageUrl, videoUrl, onEdit, onRevert, attachments, history = [], isLatest = false, isLoading = false, userName, userAvatarUrl, id, rating = 0, onRate, thinkingContent, thoughtDurationSeconds }) => {
+export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme = 'midnight', modelName, isFallback, imageUrl, videoUrl, onEdit, onRevert, attachments, history = [], isLatest = false, isLoading = false, userName, userAvatarUrl, id, rating = 0, onRate, thinkingContent, thoughtDurationSeconds, stopped = false }) => {
   const isUser = role === 'user';
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(content);
@@ -379,6 +380,19 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme =
                     FALLBACK
                   </span>
                 )}
+              </span>
+            )}
+            {!isUser && stopped && (
+              <span
+                className={cn(
+                  "text-[8px] px-1.5 py-0.5 rounded border font-mono font-bold uppercase tracking-wider",
+                  theme === 'light'
+                    ? "bg-amber-100 text-amber-800 border-amber-300"
+                    : "bg-zinc-900 text-zinc-400 border-zinc-700"
+                )}
+                data-testid="message-stopped-badge"
+              >
+                STOPPED
               </span>
             )}
           </div>

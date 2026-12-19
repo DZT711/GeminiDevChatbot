@@ -14,8 +14,10 @@
     "test:unit": "tsx src/server/tests/p01a01Unit.test.ts",
     "test:security": "tsx src/server/tests/p01a01SecretIsolation.test.ts",
     "test:sandbox-security": "tsx src/server/tests/p01a02SandboxIsolation.test.ts",
+    "test:regressions": "tsx src/server/tests/p01PostA02Regressions.test.ts",
     "test:build-security": "node scripts/verify-build-security.mjs",
     "verify:bundle": "node scripts/verify-bundle-size.mjs",
+    "verify:serverless-smoke": "node scripts/verify-serverless-smoke.mjs",
     "verify:ci": "node scripts/run-ci-verification.mjs"
   },
   "dependencies": {
@@ -51,6 +53,7 @@
     "vite": "^6.2.3"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@supabase/supabase-js": "^2.105.4",
     "@types/bcryptjs": "^2.4.6",
     "@types/express": "^4.17.21",

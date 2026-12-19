@@ -1,3 +1,5 @@
+import { generateSafeCorrelationId, sanitizePublicErrorMessage } from '../../shared/errorSanitizer.ts';
+
 /**
  * Client-side Agent & LLM Error Diagnostic Engine
  * Analyzes execution errors, HTTP responses, and raw LLM error strings to produce
@@ -15,6 +17,8 @@ export type AgentErrorCategory =
   | 'NETWORK_TIMEOUT'
   | 'WORKSPACE_TOOL_ERROR'
   | 'EXECUTION_DISABLED'
+  | 'SANDBOX_CONFIGURATION_INVALID'
+  | 'SANDBOX_PROVIDER_UNSUPPORTED'
   | 'SANDBOX_UNAVAILABLE'
   | 'WORKSPACE_ACCESS_DENIED'
   | 'WORKSPACE_PATH_INVALID'
@@ -30,7 +34,39 @@ export interface AgentErrorDiagnosis {
   description: string;
   suggestion: string;
   isRetryable: boolean;
+  correlationId?: string;
   rawMessage: string;
+}
+
+const NON_RETRYABLE_CATEGORIES = new Set<string>([
+  'UNSUPPORTED_PROVIDER',
+  'EXECUTION_DISABLED',
+  'SANDBOX_CONFIGURATION_INVALID',
+  'SANDBOX_PROVIDER_UNSUPPORTED',
+  'WORKSPACE_ACCESS_DENIED',
+  'WORKSPACE_PATH_INVALID',
+  'WORKSPACE_INVALID',
+  'SANDBOX_CAPABILITY_UNSUPPORTED',
+  'INVALID_API_KEY_400',
+  'QUOTA_EXCEEDED_429',
+  'BAD_REQUEST',
+  'PERMISSION_DENIED_403',
+  'CREDENTIAL_DECRYPT_FAILED',
+]);
+
+export function formatDiagnosticReport(diag: AgentErrorDiagnosis): string {
+  const safeDescription = sanitizePublicErrorMessage(diag.description || diag.rawMessage, diag.title);
+  const safeSuggestion = sanitizePublicErrorMessage(diag.suggestion, '');
+  const parts = [
+    `[${diag.badge || diag.category}] ${diag.title}`,
+    `Code: ${diag.category}`,
+    ...(diag.correlationId ? [`Correlation ID: ${diag.correlationId}`] : []),
+    ...(diag.statusCode ? [`Status: ${diag.statusCode}`] : []),
+    `Retryable: ${diag.isRetryable ? 'Yes' : 'No'}`,
+    `Details: ${safeDescription}`,
+    ...(safeSuggestion ? [`Guidance: ${safeSuggestion}`] : []),
+  ];
+  return parts.join('\n');
 }
 
 /**
@@ -38,39 +74,65 @@ export interface AgentErrorDiagnosis {
  */
 export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
   let rawStr = '';
+  let incomingCorrelationId: string | undefined;
 
   if (typeof err === 'string') {
     rawStr = err;
   } else if (err && typeof err === 'object') {
     const errObj = err as Record<string, unknown>;
+    if (typeof errObj.correlationId === 'string' && errObj.correlationId.trim()) {
+      incomingCorrelationId = errObj.correlationId.trim();
+    }
     // Check if a diagnosis object was already attached by server
     if (errObj.diagnosis && typeof errObj.diagnosis === 'object') {
       const d = errObj.diagnosis as Record<string, unknown>;
+      const codeStr = typeof d.code === 'string' ? d.code : 'GENERAL_AGENT_ERROR';
+      const corrId =
+        typeof d.correlationId === 'string' && d.correlationId.trim()
+          ? d.correlationId.trim()
+          : incomingCorrelationId || generateSafeCorrelationId('diag');
+      const safeMsg = sanitizePublicErrorMessage(
+        (d.message as string) || (errObj.error as string) || (errObj.message as string),
+        'Agent execution encountered an issue.',
+      );
+      const safeRaw = sanitizePublicErrorMessage(
+        (d.raw as string) || (errObj.error as string) || (errObj.message as string),
+        safeMsg,
+      );
+      const isNonRetryable = NON_RETRYABLE_CATEGORIES.has(codeStr) || d.isRetryable === false;
       return {
-        category: (d.code as AgentErrorCategory) || 'GENERAL_AGENT_ERROR',
+        category: (codeStr as AgentErrorCategory) || 'GENERAL_AGENT_ERROR',
         statusCode: typeof d.statusCode === 'number' ? d.statusCode : undefined,
-        badge: d.code === 'UNSUPPORTED_PROVIDER' ? 'UNSUPPORTED PROVIDER' :
-               d.code === 'BAD_REQUEST' ? '400 BAD REQUEST' :
-               d.code === 'MODEL_HIGH_DEMAND_503' ? '503 HIGH DEMAND' :
-               d.code === 'QUOTA_EXCEEDED_429' ? 'QUOTA EXCEEDED' :
-               d.code === 'RATE_LIMIT_EXCEEDED_429' ? 'RATE LIMITED' :
-               d.code === 'INVALID_API_KEY_400' ? 'API KEY INVALID' :
-               d.code === 'PERMISSION_DENIED_403' ? '403 FORBIDDEN' :
-               d.code === 'EXECUTION_DISABLED' ? 'SANDBOX DISABLED' :
-               d.code === 'SANDBOX_UNAVAILABLE' || d.code === 'SANDBOX_CONFIGURATION_INVALID' ? 'SANDBOX UNAVAILABLE' :
-               d.code === 'WORKSPACE_ACCESS_DENIED' ? '403 WORKSPACE DENIED' :
-               d.code === 'WORKSPACE_PATH_INVALID' || d.code === 'WORKSPACE_INVALID' ? 'INVALID PATH' : 'DEFECT',
+        badge: codeStr === 'UNSUPPORTED_PROVIDER' ? 'UNSUPPORTED PROVIDER' :
+               codeStr === 'BAD_REQUEST' ? '400 BAD REQUEST' :
+               codeStr === 'MODEL_HIGH_DEMAND_503' ? '503 HIGH DEMAND' :
+               codeStr === 'QUOTA_EXCEEDED_429' ? 'QUOTA EXCEEDED' :
+               codeStr === 'RATE_LIMIT_EXCEEDED_429' ? 'RATE LIMITED' :
+               codeStr === 'INVALID_API_KEY_400' ? 'API KEY INVALID' :
+               codeStr === 'PERMISSION_DENIED_403' ? '403 FORBIDDEN' :
+               codeStr === 'EXECUTION_DISABLED' ? 'SANDBOX DISABLED' :
+               codeStr === 'SANDBOX_CONFIGURATION_INVALID' ? 'SANDBOX MISCONFIGURED' :
+               codeStr === 'SANDBOX_PROVIDER_UNSUPPORTED' ? 'SANDBOX UNSUPPORTED' :
+               codeStr === 'SANDBOX_UNAVAILABLE' ? 'SANDBOX UNAVAILABLE' :
+               codeStr === 'WORKSPACE_ACCESS_DENIED' ? '403 WORKSPACE DENIED' :
+               codeStr === 'WORKSPACE_PATH_INVALID' || codeStr === 'WORKSPACE_INVALID' ? 'INVALID PATH' : 'DEFECT',
         title: (d.title as string) || 'Execution Error',
-        description: (d.message as string) || 'Agent execution encountered an issue.',
-        suggestion: (d.suggestion as string) || 'Please try again or inspect error logs.',
-        isRetryable: d.isRetryable !== false,
-        rawMessage: (d.raw as string) || String(errObj.error || errObj.message || '')
+        description: safeMsg,
+        suggestion: sanitizePublicErrorMessage(
+          (d.suggestion as string) || 'Please try again or inspect diagnostics.',
+          'Please try again or inspect diagnostics.',
+        ),
+        isRetryable: !isNonRetryable,
+        correlationId: corrId,
+        rawMessage: safeRaw,
       };
     }
     rawStr = (errObj.error as string) || (errObj.message as string) || JSON.stringify(err);
   } else {
     rawStr = String(err || 'Unknown execution error');
   }
+
+  const correlationId = incomingCorrelationId || generateSafeCorrelationId('diag');
 
   // Check if string contains embedded JSON (e.g. from provider SDKs)
   let parsedCode: number | undefined;
@@ -93,6 +155,7 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
     }
   }
 
+  const sanitizedRaw = sanitizePublicErrorMessage(rawStr, 'Unknown execution error');
   const lower = rawStr.toLowerCase();
   const isGoogleMentioned = lower.includes('google') || lower.includes('gemini') || lower.includes('generativelanguage');
 
@@ -107,14 +170,15 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 400,
       badge: 'UNSUPPORTED PROVIDER',
       title: 'Unsupported Server Provider',
-      description: rawStr || 'The selected provider does not have a supported server-side execution adapter.',
+      description: sanitizedRaw || 'The selected provider does not have a supported server-side execution adapter.',
       suggestion: 'Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.',
       isRetryable: false,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
-  // 0b. Sandbox Disabled / Unavailable / Workspace Access & Path Safety
+  // 0b. Sandbox Disabled / Misconfigured / Provider Unsupported (all non-retryable)
   if (
     lower.includes('execution_disabled') ||
     lower.includes('cloud sandbox execution is disabled')
@@ -124,18 +188,45 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 503,
       badge: 'SANDBOX DISABLED',
       title: 'Cloud Sandbox Execution Disabled',
-      description: rawStr || 'Cloud sandbox execution is currently disabled on the server.',
-      suggestion: 'Enable cloud sandbox execution with valid sandbox credentials in the server environment.',
+      description: sanitizedRaw || 'Cloud sandbox execution is currently disabled on the server.',
+      suggestion: 'Continue using chat and code review without live sandbox execution, or enable cloud sandbox tools on the server.',
       isRetryable: false,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
+    };
+  }
+
+  if (lower.includes('sandbox_configuration_invalid')) {
+    return {
+      category: 'SANDBOX_CONFIGURATION_INVALID',
+      statusCode: 503,
+      badge: 'SANDBOX MISCONFIGURED',
+      title: 'Cloud Sandbox Misconfigured',
+      description: sanitizedRaw || 'Cloud sandbox configuration on the server is invalid or incomplete.',
+      suggestion: 'Check server sandbox configuration before enabling workspace execution.',
+      isRetryable: false,
+      correlationId,
+      rawMessage: sanitizedRaw
+    };
+  }
+
+  if (lower.includes('sandbox_provider_unsupported')) {
+    return {
+      category: 'SANDBOX_PROVIDER_UNSUPPORTED',
+      statusCode: 400,
+      badge: 'SANDBOX UNSUPPORTED',
+      title: 'Unsupported Sandbox Provider',
+      description: sanitizedRaw || 'The configured cloud sandbox provider is not supported.',
+      suggestion: 'Configure a supported cloud sandbox provider on the server.',
+      isRetryable: false,
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
   if (
     lower.includes('sandbox_unavailable') ||
-    lower.includes('sandbox_configuration_invalid') ||
     lower.includes('sandbox_creation_failed') ||
-    lower.includes('sandbox_provider_unsupported') ||
     lower.includes('sandbox_expired')
   ) {
     return {
@@ -143,10 +234,11 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 503,
       badge: 'SANDBOX UNAVAILABLE',
       title: 'Cloud Sandbox Unavailable',
-      description: rawStr || 'The isolated cloud sandbox environment is unavailable or misconfigured.',
-      suggestion: 'Verify the server cloud sandbox provider and credentials, then retry.',
+      description: sanitizedRaw || 'The isolated cloud sandbox environment is currently unavailable.',
+      suggestion: 'Retry once the sandbox runtime is reachable.',
       isRetryable: true,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -159,10 +251,11 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 403,
       badge: '403 WORKSPACE DENIED',
       title: 'Workspace Access Denied',
-      description: rawStr || 'You do not have permission to access this workspace or execution.',
+      description: sanitizedRaw || 'You do not have permission to access this workspace or execution.',
       suggestion: 'Switch to a workspace owned by your authenticated account.',
       isRetryable: false,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -177,10 +270,11 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 400,
       badge: 'INVALID PATH',
       title: 'Invalid Workspace Path or ID',
-      description: rawStr || 'The requested path or workspace identifier failed sandbox validation.',
+      description: sanitizedRaw || 'The requested path or workspace identifier failed sandbox validation.',
       suggestion: 'Use a valid workspace ID and relative paths inside the sandbox workspace root.',
       isRetryable: false,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -200,10 +294,11 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 503,
       badge: '503 HIGH DEMAND',
       title: 'AI Model High Demand',
-      description: 'The AI provider is currently experiencing high demand spikes. The system attempted automatic retries and fallback options, but the service is temporarily congested.',
-      suggestion: 'Spikes in demand are temporary. Please click "Retry Execution" in a moment, or switch to a lighter model in Settings.',
+      description: 'The AI provider is currently experiencing high demand spikes. Please try again in a moment or switch to a lighter model.',
+      suggestion: 'Spikes in demand are temporary. Please click Retry in a moment, or switch to a lighter model in Settings.',
       isRetryable: true,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -224,7 +319,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
         ? 'Check your Google AI Studio billing and quota details, or configure a new API key in Key Settings.'
         : 'Check your active provider billing and quota details, or configure a new API key in Key Settings.',
       isRetryable: false,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -247,7 +343,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       description: 'The request frequency or token rate limit for this model has been reached.',
       suggestion: 'Wait 60 seconds before retrying, or switch to a higher throughput model.',
       isRetryable: true,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -261,7 +358,7 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
     lower.includes('key not valid') ||
     lower.includes('incorrect api key') ||
     lower.includes('invalid_api_key') ||
-    lower.includes('gemini_api_key is not configured') ||
+    lower.includes('not configured') ||
     lower.includes('missing authentication') ||
     lower.includes('unauthenticated') ||
     parsedCode === 401 ||
@@ -279,7 +376,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
         ? 'Open Key Settings from the sidebar, verify your Gemini API key, and test connectivity.'
         : 'Open Key Settings from the sidebar, verify the API key for your active provider, and test connectivity.',
       isRetryable: false,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -296,10 +394,11 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       statusCode: 400,
       badge: '400 BAD REQUEST',
       title: 'Invalid Request Parameters (400)',
-      description: rawStr || 'The AI provider rejected the request parameters (HTTP 400).',
+      description: sanitizedRaw || 'The AI provider rejected the request parameters (HTTP 400).',
       suggestion: 'Verify your selected provider, model ID, and request parameters in Settings.',
       isRetryable: false,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -320,7 +419,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       description: 'Access to this model or service region is restricted for your current account credentials.',
       suggestion: 'Verify your active provider account permissions or API key access controls.',
       isRetryable: false,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -340,7 +440,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       description: 'The connection between the client and AI execution server was interrupted.',
       suggestion: 'Check your network connection and click Retry to resume execution.',
       isRetryable: true,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -357,7 +458,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       description: 'Plan execution was manually halted by the user.',
       suggestion: 'You can re-run the plan or select a specific step from the timeline.',
       isRetryable: true,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -373,10 +475,11 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       category: 'WORKSPACE_TOOL_ERROR',
       badge: 'TOOL DEFECT',
       title: 'Workspace Tool Error',
-      description: rawStr || 'A file modification or system command failed during execution.',
+      description: sanitizedRaw || 'A file modification or system command failed during execution.',
       suggestion: 'Check file tree permissions or verify that required paths exist in the workspace.',
       isRetryable: true,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -393,7 +496,8 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       description: 'The agent generated an invalid code payload or tool call syntax.',
       suggestion: 'Consider refining the task goal with more explicit instructions or smaller steps.',
       isRetryable: true,
-      rawMessage: rawStr
+      correlationId,
+      rawMessage: sanitizedRaw
     };
   }
 
@@ -402,9 +506,11 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
     category: 'GENERAL_AGENT_ERROR',
     badge: 'EXECUTION FAILED',
     title: 'Agent Execution Failed',
-    description: rawStr || 'An unexpected defect halted execution.',
-    suggestion: 'Review the execution logs for details or retry the plan execution.',
+    description: sanitizedRaw || 'An unexpected defect halted execution.',
+    suggestion: 'Review the diagnostics or retry the request.',
     isRetryable: true,
-    rawMessage: rawStr
+    correlationId,
+    rawMessage: sanitizedRaw
   };
 }
+

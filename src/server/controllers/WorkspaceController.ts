@@ -13,6 +13,7 @@ import { PlanExecutionApproval } from '../services/agentIntegration/planning/Pla
 import { GoalPlanningResult } from '../services/agentIntegration/planning/GoalPlanningTypes.js';
 import { globalWorkspaceService } from '../services/workspace/WorkspaceService.js';
 import { formatAgentError } from '../utils/agentErrorFormatter.js';
+import { buildPublicErrorResponse, generateSafeCorrelationId, sanitizeServerErrorMessage } from '../utils/publicError.js';
 import { assertValidWorkspaceId, redactSandboxSecrets } from '../workspace/workspacePolicy.js';
 import { isAuthConfigError, verifyControllerJwt } from './utils.js';
 
@@ -74,10 +75,13 @@ function sendWorkspaceError(
   err: unknown,
   fallbackMessage = 'Workspace operation failed'
 ): void {
+  const correlationId = generateSafeCorrelationId('ws');
+
   if (isAuthConfigError(err)) {
     res.status(503).json({
       code: 'AUTH_CONFIG_UNAVAILABLE',
       error: 'Authentication configuration is missing or insecure.',
+      correlationId,
     });
     return;
   }
@@ -85,7 +89,8 @@ function sendWorkspaceError(
   if (err instanceof WorkspaceHttpAuthError) {
     res.status(err.statusCode).json({
       code: err.code,
-      error: err.message,
+      error: sanitizeServerErrorMessage(err.message, 'Authentication error.'),
+      correlationId,
     });
     return;
   }
@@ -94,8 +99,9 @@ function sendWorkspaceError(
     res.status(err.statusCode).json({
       code: err.code,
       category: err.category,
-      error: redactSandboxSecrets(err.message),
+      error: sanitizeServerErrorMessage(err.message, fallbackMessage),
       retryable: err.retryable,
+      correlationId,
     });
     return;
   }
@@ -104,26 +110,33 @@ function sendWorkspaceError(
     res.status(400).json({
       code: 'WORKSPACE_PATH_INVALID',
       category: 'WORKSPACE',
-      error: redactSandboxSecrets(err instanceof Error ? err.message : fallbackMessage),
+      error: sanitizeServerErrorMessage(err instanceof Error ? err.message : fallbackMessage, fallbackMessage),
+      correlationId,
     });
     return;
   }
 
-  const msg = redactSandboxSecrets(err instanceof Error ? err.message : fallbackMessage);
+  const msg = sanitizeServerErrorMessage(err, fallbackMessage);
   if (msg.toLowerCase().includes('conflict')) {
-    res.status(409).json({ code: 'CONFLICT', error: msg });
+    res.status(409).json({ code: 'CONFLICT', error: msg, correlationId });
     return;
   }
   if (msg.toLowerCase().includes('mismatch') || msg.toLowerCase().includes('access denied')) {
-    res.status(403).json({ code: 'WORKSPACE_ACCESS_DENIED', error: msg });
+    res.status(403).json({ code: 'WORKSPACE_ACCESS_DENIED', error: msg, correlationId });
     return;
   }
   if (msg.toLowerCase().includes('not found')) {
-    res.status(404).json({ code: 'NOT_FOUND', error: msg });
+    res.status(404).json({ code: 'NOT_FOUND', error: msg, correlationId });
     return;
   }
 
-  res.status(500).json({ code: 'INTERNAL_ERROR', error: msg || fallbackMessage });
+  const publicErr = buildPublicErrorResponse(err, {
+    correlationId,
+    defaultCode: 'INTERNAL_ERROR',
+    fallbackMessage,
+    statusCode: 500,
+  });
+  res.status(500).json({ code: publicErr.code, error: publicErr.error, correlationId: publicErr.correlationId });
 }
 
 /**
@@ -407,9 +420,11 @@ router.post('/workspace/command/stream', async (req, res) => {
 
   const cfg = resolveSandboxConfig();
   if (!cfg.enabled) {
+    const corrId = generateSafeCorrelationId('ws');
     return res.status(cfg.errorCode === 'SANDBOX_PROVIDER_UNSUPPORTED' ? 400 : 503).json({
       code: cfg.errorCode || 'EXECUTION_DISABLED',
-      error: cfg.reason || 'Sandbox execution is disabled or misconfigured.',
+      error: sanitizeServerErrorMessage(cfg.reason, 'Sandbox execution is disabled or misconfigured.'),
+      correlationId: corrId,
     });
   }
 
@@ -436,12 +451,12 @@ router.post('/workspace/command/stream', async (req, res) => {
       sessionId: effectiveSessionId,
       onStdout: (chunk: string) => {
         if (!res.writableEnded) {
-          res.write(`event: stdout\ndata: ${JSON.stringify({ chunk })}\n\n`);
+          res.write(`event: stdout\ndata: ${JSON.stringify({ chunk: redactSandboxSecrets(chunk) })}\n\n`);
         }
       },
       onStderr: (chunk: string) => {
         if (!res.writableEnded) {
-          res.write(`event: stderr\ndata: ${JSON.stringify({ chunk })}\n\n`);
+          res.write(`event: stderr\ndata: ${JSON.stringify({ chunk: redactSandboxSecrets(chunk) })}\n\n`);
         }
       },
     });
@@ -455,7 +470,8 @@ router.post('/workspace/command/stream', async (req, res) => {
     isCompleted = true;
     const isSandboxErr = isSandboxExecutionError(err);
     const code = isSandboxErr ? err.code : 'EXECUTION_FAILED';
-    const safeMsg = redactSandboxSecrets(err?.message || 'Command failed');
+    const correlationId = generateSafeCorrelationId('cmd');
+    const safeMsg = sanitizeServerErrorMessage(err, 'Command failed');
     const details = isSandboxErr ? err.details : undefined;
     const isAborted = code === 'EXECUTION_CANCELLED';
     const isTimeout = code === 'EXECUTION_TIMEOUT';
@@ -464,6 +480,7 @@ router.post('/workspace/command/stream', async (req, res) => {
         `event: exit\ndata: ${JSON.stringify({
           exitCode: isAborted ? 130 : isTimeout ? 124 : 1,
           code,
+          correlationId,
           stdout: '',
           stderr: safeMsg,
           error: safeMsg,
@@ -472,7 +489,7 @@ router.post('/workspace/command/stream', async (req, res) => {
           localObservationStopped: isAborted || isTimeout,
           terminationState: details?.terminationState,
           terminationConfirmed: details?.terminationConfirmed,
-          terminationDetail: details?.terminationDetail,
+          terminationDetail: details?.terminationDetail ? sanitizeServerErrorMessage(details.terminationDetail, '') : undefined,
           durationMs: 0,
         })}\n\n`
       );
@@ -587,9 +604,10 @@ router.post('/workspace/execute', async (req, res) => {
       return;
     }
     const diag = formatAgentError(err);
-    console.error('[WorkspaceController] Error executing plan:', diag);
+    console.error('[WorkspaceController] Error executing plan:', diag.code, diag.correlationId);
     res.status(diag.statusCode || 500).json({
       code: diag.code,
+      correlationId: diag.correlationId,
       error: `${diag.title}: ${diag.message}`,
       diagnosis: diag,
     });

@@ -278,6 +278,7 @@ class GeminiService {
     provider: Provider = Provider.GOOGLE,
     baseUrl?: string,
     keyId?: string,
+    signal?: AbortSignal,
   ): Promise<{
     valid: boolean;
     status?: 'VALID' | 'INVALID' | 'UNVERIFIED';
@@ -354,6 +355,7 @@ class GeminiService {
             'Authorization': `Bearer ${token}`,
           },
           body: JSON.stringify(payload),
+          signal,
         });
 
         const data = await response.json().catch(() => null);
@@ -396,6 +398,9 @@ class GeminiService {
         return await providerInstance.checkKey(key);
       }
     } catch (error: any) {
+      if (error?.name === 'AbortError' || signal?.aborted) {
+        throw error;
+      }
       return {
         valid: false,
         status: 'UNVERIFIED',
@@ -432,6 +437,7 @@ class GeminiService {
       signal?: AbortSignal;
       attachments?: Attachment[];
       customKey?: string;
+      keyId?: string;
       provider?: Provider;
       customBaseUrl?: string;
       customInstructions?: string | null;
@@ -473,6 +479,7 @@ class GeminiService {
       useSearch: config.useSearch,
       thinkingLevel: config.thinkingLevel,
       customKey: config.customKey,
+      keyId: config.keyId,
       customInstructions: config.customInstructions,
       provider: config.provider,
       customBaseUrl: config.customBaseUrl,
@@ -487,14 +494,23 @@ class GeminiService {
     };
 
     thinkingStore.reset();
-    const response = await fetch('/api/chat', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`
-      },
-      body: JSON.stringify(bodyPayload)
-    });
+    let response: Response;
+    try {
+      response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify(bodyPayload),
+        signal: config.signal
+      });
+    } catch (fetchErr: any) {
+      if (config.signal?.aborted || fetchErr?.name === 'AbortError') {
+        throw new ChatAbortedError('');
+      }
+      throw fetchErr;
+    }
 
     if (!response.ok) {
       const errData = await response.json().catch(() => ({ error: 'Failed to communicate with the secure AI chat routing server.' }));
@@ -510,11 +526,21 @@ class GeminiService {
 
     while (true) {
       if (config.signal?.aborted) {
-        reader.cancel();
-        throw new Error("Operation aborted");
+        reader.cancel().catch(() => {});
+        throw new ChatAbortedError(accumulatedText);
       }
 
-      const { done, value } = await reader.read();
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await reader.read();
+      } catch (readErr: any) {
+        if (config.signal?.aborted || readErr?.name === 'AbortError') {
+          reader.cancel().catch(() => {});
+          throw new ChatAbortedError(accumulatedText);
+        }
+        throw readErr;
+      }
+      const { done, value } = readResult;
       if (done) break;
 
       const chunk = decoder.decode(value, { stream: true });
@@ -700,6 +726,16 @@ class GeminiService {
       customKey: customKey || undefined,
     });
     return data?.enhancedPrompt || prompt;
+  }
+}
+
+export class ChatAbortedError extends Error {
+  public readonly partialText: string;
+
+  constructor(partialText: string = '', message: string = 'Generation stopped by user.') {
+    super(message);
+    this.name = 'AbortError';
+    this.partialText = partialText;
   }
 }
 

@@ -76,6 +76,9 @@ import type {
   AgentContextHandoff
 } from '../../../agent/session/index.js';
 import { useChatContext } from '../../contexts/ChatProvider.js';
+import { useSettings } from '../../contexts/SettingsProvider.js';
+import { isModelCompatibleWithProvider } from '../../services/modelSelectionPolicy.js';
+import { Provider } from '../../services/types.js';
 import type { ChatSession, Message, Attachment } from '../../services/chatSessionManager.js';
 import { useThinkingStore, thinkingStore, type ModelAction } from '../../utils/transparencyLogger.js';
 import { ThinkingProcessDrawer } from '../ThinkingProcessDrawer.js';
@@ -110,6 +113,7 @@ export interface AgentPanelMessage {
   toolCallId?: string;
   parentMessageId?: string;
   modelName?: string;
+  stopped?: boolean;
 }
 
 export interface AgentPanelActivity {
@@ -157,6 +161,9 @@ export interface AgentPanelProps {
   onClearHandoff?: () => void;
   isMaximized?: boolean;
   onToggleMaximize?: () => void;
+  isWorkspaceReady?: boolean;
+  sandboxState?: string;
+  sandboxDisabledReason?: string;
 }
 
 export const AgentPanel: React.FC<AgentPanelProps> = ({
@@ -183,7 +190,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
   onRefreshWorkspace,
   onViewInTerminal,
   isMaximized: propIsMaximized,
-  onToggleMaximize
+  onToggleMaximize,
+  isWorkspaceReady = true,
+  sandboxState,
+  sandboxDisabledReason
 }) => {
   const [internalIsMaximized, setInternalIsMaximized] = useState<boolean>(false);
   const isMaximized = propIsMaximized !== undefined ? propIsMaximized : internalIsMaximized;
@@ -261,6 +271,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
     setMessages: setGlobalChatMessages,
     customSkills
   } = useChatContext();
+  const { apiKeys, activeKeyId } = useSettings();
+  const activeKeyObj = useMemo(
+    () => (activeKeyId ? apiKeys.find((k) => k.id === activeKeyId) : undefined),
+    [apiKeys, activeKeyId]
+  );
+  const activeProvider: Provider = activeKeyObj?.provider || Provider.GOOGLE;
 
   // Real-time Thinking Store hook
   const { text: thinkingText, isThinking } = useThinkingStore();
@@ -721,7 +737,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
           setCurrentSessionId(resolvedSession.sessionId);
         }, 0);
       }
-      if (resolvedSession.activeModel?.modelId) {
+      if (
+        resolvedSession.activeModel?.modelId &&
+        isModelCompatibleWithProvider(
+          resolvedSession.activeModel.modelId,
+          activeProvider,
+          activeKeyObj?.models
+        )
+      ) {
         setActiveModel(resolvedSession.activeModel.modelId);
       }
 
@@ -1980,7 +2003,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
         {
           sessionId: sessionContext?.sessionId,
           workspaceId: workspaceId || sessionContext?.workspaceId,
-          model: activeModel,
+          model: isModelCompatibleWithProvider(activeModel, activeProvider, activeKeyObj?.models)
+            ? activeModel
+            : undefined,
+          provider: activeProvider,
+          keyId: activeKeyObj?.id,
+          customKey: activeKeyObj?.key,
+          customBaseUrl: activeKeyObj?.baseUrl,
           signal: abortCtrl.signal,
           thinkingLevel: thinkingMode !== 'none' ? (thinkingMode as any) : undefined,
           attachments: currentAttachments,
@@ -2061,22 +2090,34 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       syncToChatSession(finalizedMessages);
     } catch (err: unknown) {
       if (abortCtrl.signal.aborted) {
+        const partialFromErr =
+          err && typeof err === 'object' && 'partialText' in err && typeof (err as { partialText?: unknown }).partialText === 'string'
+            ? (err as { partialText: string }).partialText
+            : '';
         let abortedMessages: AgentPanelMessage[] = [];
         setMessages((prev) => {
-          abortedMessages = prev.map((msg) =>
-            msg.id === assistantMessageId
-              ? {
-                  ...msg,
-                  isStreaming: false,
-                  content: msg.content ? `${msg.content}\n\n*[Execution stopped by user]*` : '*[Execution stopped by user]*',
-                  interactionType: 'AGENT',
-                  messageRole: 'ASSISTANT',
-                  messageKind: 'AGENT_RESPONSE',
-                  responseCode: 'AGENT_FINAL',
-                  surface: 'AGENT'
-                }
-              : msg
-          );
+          abortedMessages = prev.reduce<AgentPanelMessage[]>((acc, msg) => {
+            if (msg.id !== assistantMessageId) {
+              acc.push(msg);
+              return acc;
+            }
+            const preservedContent = msg.content || partialFromErr;
+            if (!preservedContent && !msg.thinkingContent) {
+              return acc;
+            }
+            acc.push({
+              ...msg,
+              isStreaming: false,
+              stopped: true,
+              content: preservedContent,
+              interactionType: 'AGENT',
+              messageRole: 'ASSISTANT',
+              messageKind: 'AGENT_RESPONSE',
+              responseCode: 'AGENT_FINAL',
+              surface: 'AGENT'
+            });
+            return acc;
+          }, []);
           return abortedMessages;
         });
         syncToChatSession(abortedMessages);
@@ -2568,6 +2609,18 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             <span className="px-1.5 py-0.5 rounded bg-zinc-800/80 text-zinc-400 font-mono truncate max-w-[100px]" title={activeModel}>
               {activeModel}
             </span>
+          )}
+
+          {!isWorkspaceReady && (
+            <div
+              className="w-full mt-1 px-2 py-1 rounded bg-amber-950/40 border border-amber-700/50 text-amber-200 text-[10px] leading-snug"
+              title={sandboxDisabledReason}
+            >
+              <span className="font-semibold uppercase mr-1">
+                Sandbox {sandboxState || 'Unavailable'}:
+              </span>
+              {sandboxDisabledReason || 'Execution and workspace file tools are disabled. Chat remains available.'}
+            </div>
           )}
 
           {/* Script layout toggle pill */}

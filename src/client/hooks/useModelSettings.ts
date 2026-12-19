@@ -1,8 +1,17 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { apiClient } from "@/services/apiClient";
 import { ModelMetrics } from "@/services/geminiService";
 import { modelQueueManager } from "@/services/modelQueueManager";
 import { Provider } from "@/services/types";
+import {
+  buildModelPreferenceStorageKey,
+  filterModelsForProviderContext,
+  isModelCompatibleWithProvider,
+  normalizeProviderName,
+  pickBestModelForContext,
+  readScopedModelPreference,
+  writeScopedModelPreference,
+} from "@/services/modelSelectionPolicy";
 
 export interface ModelInformation {
   id: string;
@@ -21,7 +30,19 @@ export interface ModelInformation {
   pricing?: any;
 }
 
-export function useModelSettings(apiKeys: any[], activeKeyId: string, globalEnabledModels: string[]) {
+const DEFAULT_GOOGLE_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-3.1-flash-lite",
+  "gemini-3.1-pro-preview",
+];
+
+export function useModelSettings(
+  apiKeys: any[],
+  activeKeyId: string,
+  globalEnabledModels: string[],
+  userId?: string | null,
+  isStateLoaded: boolean = true,
+) {
   const [globalModelCatalog, setGlobalModelCatalog] = useState<any[]>([]);
   const [modelCatalog, setModelCatalog] = useState<ModelInformation[]>([]);
   
@@ -34,38 +55,41 @@ export function useModelSettings(apiKeys: any[], activeKeyId: string, globalEnab
   const [catalogSearch, setCatalogSearch] = useState("");
   const [catalogFilter, setCatalogFilter] = useState("");
   const [catalogPage, setCatalogPage] = useState(1);
+
+  const initialKey = Array.isArray(apiKeys) ? apiKeys.find((k) => k.id === activeKeyId) : undefined;
+  const initialProvider = initialKey ? normalizeProviderName(initialKey.provider) : "google";
+
   const [currentModel, setCurrentModel] = useState<string>(() => {
     try {
-      return localStorage.getItem("devengine_last_model") || "";
+      return readScopedModelPreference(userId, initialProvider, activeKeyId || "system", initialKey?.models);
     } catch {
       return "";
     }
   });
   const [metrics, setMetrics] = useState<Record<string, ModelMetrics>>({});
-
-  // Automatically save last used model to localStorage whenever it changes
-  useEffect(() => {
-    if (currentModel) {
-      try {
-        localStorage.setItem("devengine_last_model", currentModel);
-      } catch (_) {}
-    }
-  }, [currentModel]);
-
   const [isLoadingModels, setIsLoadingModels] = useState(false);
 
+  const catalogSeqRef = useRef(0);
+  const lastScopeRef = useRef<string>("");
+
   const fetchModels = useCallback(async () => {
+    const seq = ++catalogSeqRef.current;
     setIsLoadingModels(true);
     try {
       const data = await apiClient.get<any[]>('/api/models/info');
-      if (Array.isArray(data) && data.length > 0) {
+      if (seq !== catalogSeqRef.current) return;
+      if (Array.isArray(data)) {
         setGlobalModelCatalog(data);
         setModelCatalog(data);
       }
     } catch (err) {
-      console.warn("Failed to fetch model catalog", err);
+      if (seq === catalogSeqRef.current) {
+        console.warn("Failed to fetch model catalog", err);
+      }
     } finally {
-      setIsLoadingModels(false);
+      if (seq === catalogSeqRef.current) {
+        setIsLoadingModels(false);
+      }
     }
   }, []);
 
@@ -74,9 +98,11 @@ export function useModelSettings(apiKeys: any[], activeKeyId: string, globalEnab
   }, [fetchModels]);
 
   const refreshModels = useCallback(async () => {
+    const seq = ++catalogSeqRef.current;
     setIsLoadingModels(true);
     try {
       const refreshed = await apiClient.post<any[]>('/api/models/refresh', {});
+      if (seq !== catalogSeqRef.current) return;
       if (Array.isArray(refreshed) && refreshed.length > 0) {
         setGlobalModelCatalog(refreshed);
         setModelCatalog(refreshed);
@@ -84,54 +110,94 @@ export function useModelSettings(apiKeys: any[], activeKeyId: string, globalEnab
         await fetchModels();
       }
     } catch (err) {
+      if (seq !== catalogSeqRef.current) return;
       console.warn("Failed to refresh models, fallback to fetchModels", err);
       await fetchModels();
     } finally {
-      setIsLoadingModels(false);
+      if (seq === catalogSeqRef.current) {
+        setIsLoadingModels(false);
+      }
     }
   }, [fetchModels]);
 
+  // Persist currentModel strictly under composite (userId, provider, keyId)
+  useEffect(() => {
+    if (!isStateLoaded || !currentModel) return;
+    const activeKey = apiKeys.find((k) => k.id === activeKeyId);
+    const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
+    const keyEnabled = Array.isArray(activeKey?.models) ? activeKey.models : undefined;
+    if (!isModelCompatibleWithProvider(currentModel, activeProvider, keyEnabled, modelCatalog)) {
+      return;
+    }
+    try {
+      writeScopedModelPreference(currentModel, userId, activeProvider, activeKeyId || "system");
+    } catch (_) {}
+  }, [currentModel, activeKeyId, apiKeys, userId, isStateLoaded, modelCatalog]);
+
+  // Synchronize queue and active model when active key, provider, user, or enabled pool changes
   useEffect(() => {
     const activeKey = apiKeys.find((k) => k.id === activeKeyId);
+    const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
+    const scopeKey = buildModelPreferenceStorageKey(userId, activeProvider, activeKeyId || "system");
+    const scopeChanged = lastScopeRef.current !== scopeKey;
+    lastScopeRef.current = scopeKey;
+
     if (activeKey) {
-      if (activeKey.models && activeKey.models.length > 0) {
-        modelQueueManager.setQueue(activeKey.models.filter((m: string) => !m.startsWith("OFF:")));
+      const compatibleKeyModels = filterModelsForProviderContext({
+        provider: activeProvider,
+        activeKey,
+        modelCatalog,
+      }).map((m) => m.id);
+
+      if (compatibleKeyModels.length > 0) {
+        modelQueueManager.setQueue(compatibleKeyModels);
+      } else if (activeProvider === "google") {
+        modelQueueManager.setQueue(DEFAULT_GOOGLE_MODELS);
       } else {
-        const fallbackQueue =
-          activeKey.provider === "google"
-            ? ["gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview"]
-            : ["gpt-4o", "gpt-4o-mini", "claude-3-5-sonnet-20241022"];
-        modelQueueManager.setQueue(fallbackQueue);
+        modelQueueManager.setQueue([]);
       }
     } else {
-      if (globalEnabledModels.length > 0) {
-        modelQueueManager.setQueue(globalEnabledModels.filter((m: string) => !m.startsWith("OFF:")));
+      const compatibleGoogleModels = filterModelsForProviderContext({
+        provider: "google",
+        globalEnabledModels,
+        modelCatalog,
+      }).map((m) => m.id);
+
+      if (compatibleGoogleModels.length > 0) {
+        modelQueueManager.setQueue(compatibleGoogleModels);
       } else {
-        modelQueueManager.resetQueue();
+        modelQueueManager.resetQueue(DEFAULT_GOOGLE_MODELS);
       }
-    }
-    const currentQueue = modelQueueManager.getQueue();
-    let savedModel = currentModel;
-    if (!savedModel) {
-      try {
-        savedModel = localStorage.getItem("devengine_last_model") || "";
-      } catch (_) {}
     }
 
-    if (savedModel && currentQueue.includes(savedModel)) {
-      setCurrentModel(savedModel);
-      modelQueueManager.promoteToCurrent(savedModel);
-    } else if (savedModel) {
-      // Retain custom or non-queue model
-      setCurrentModel(savedModel);
-    } else {
-      const defaultModel = modelQueueManager.getCurrentModel();
-      setCurrentModel(defaultModel);
-      try {
-        localStorage.setItem("devengine_last_model", defaultModel);
-      } catch (_) {}
+    const scopedSavedModel = readScopedModelPreference(
+      userId,
+      activeProvider,
+      activeKeyId || "system",
+      activeKey?.models,
+      modelCatalog,
+    );
+
+    const candidateCurrent = scopeChanged ? scopedSavedModel : (currentModel || scopedSavedModel);
+    const nextModel = pickBestModelForContext({
+      preferredModel: candidateCurrent,
+      provider: activeProvider,
+      activeKey,
+      globalEnabledModels,
+      modelCatalog,
+      defaultGoogleModels: DEFAULT_GOOGLE_MODELS,
+    });
+
+    if (nextModel !== currentModel) {
+      setCurrentModel(nextModel);
     }
-  }, [activeKeyId, apiKeys, globalEnabledModels]);
+    if (nextModel) {
+      modelQueueManager.promoteToCurrent(nextModel);
+      if (isStateLoaded) {
+        writeScopedModelPreference(nextModel, userId, activeProvider, activeKeyId || "system");
+      }
+    }
+  }, [activeKeyId, apiKeys, globalEnabledModels, userId, isStateLoaded, modelCatalog]);
 
 
   const [managingKeyId, setManagingKeyId] = useState<string | null>(null);

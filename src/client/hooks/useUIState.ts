@@ -1,4 +1,5 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { sanitizePublicErrorMessage } from "../../shared/errorSanitizer";
 
 export interface AppNotification {
   id: string;
@@ -31,6 +32,7 @@ export function useUIState() {
   const [githubUrl, setGithubUrl] = useState("");
   const [repoUrl, setRepoUrl] = useState("");
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const recentNotifRef = useRef<Map<string, number>>(new Map());
 
   const addNotification = useCallback((
     message: string,
@@ -38,10 +40,30 @@ export function useUIState() {
     title?: string,
     duration: number = 4500
   ) => {
+    const safeMessage =
+      type === "error" || type === "warning"
+        ? sanitizePublicErrorMessage(message, type === "error" ? "An error occurred." : "Warning")
+        : String(message ?? "").trim();
+    if (!safeMessage) return;
+
+    const dedupeKey = `${type}:${safeMessage}`;
+    const now = Date.now();
+    const lastShown = recentNotifRef.current.get(dedupeKey);
+    if (lastShown !== undefined && now - lastShown < 2500) {
+      return;
+    }
+    recentNotifRef.current.set(dedupeKey, now);
+    // Keep map bounded
+    if (recentNotifRef.current.size > 50) {
+      for (const [k, ts] of recentNotifRef.current.entries()) {
+        if (now - ts > 5000) recentNotifRef.current.delete(k);
+      }
+    }
+
     const id = Date.now().toString() + Math.random().toString(36).substring(7);
     const newNotif: AppNotification = {
       id,
-      message,
+      message: safeMessage,
       type,
       timestamp: new Date(),
       title,

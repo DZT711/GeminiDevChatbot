@@ -5,19 +5,30 @@ export class ModelQueueManager {
   private currentIndex: number = 0;
 
   setQueue(models: string[]) {
-    if (models.length > 0) {
-      this.queue = [...new Set(models)];
-      this.currentIndex = 0;
-    }
+    const cleaned = Array.isArray(models)
+      ? Array.from(
+          new Set(
+            models
+              .filter((m) => typeof m === 'string' && m.trim() && !m.trim().startsWith('OFF:'))
+              .map((m) => m.trim())
+          )
+        )
+      : [];
+    this.queue = cleaned;
+    this.currentIndex = 0;
   }
 
-  resetQueue() {
+  resetQueue(defaultModels?: string[]) {
+    if (Array.isArray(defaultModels)) {
+      this.setQueue(defaultModels);
+      return;
+    }
     this.queue = [ModelId.FLASH, ModelId.PRO, ModelId.LITE];
     this.currentIndex = 0;
   }
 
   getCurrentModel(): string {
-    return this.queue[this.currentIndex];
+    return this.queue[this.currentIndex] || '';
   }
 
   getQueue(): string[] {

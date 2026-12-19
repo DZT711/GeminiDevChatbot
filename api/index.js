@@ -5115,21 +5115,29 @@ function matchesRequestedProvider(storedProvider, requestedProvider) {
   if (!normalizedReq) return true;
   return normalizedStored === normalizedReq;
 }
-async function resolveGoogleApiKey(userId, customKey, provider) {
+async function resolveGoogleApiKey(userId, customKey, provider, keyId) {
   if (customKey) return customKey;
   const normalizedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
+  const normalizedKeyId = typeof keyId === "string" && keyId.trim() ? keyId.trim() : void 0;
   const isGoogleTarget = !normalizedProvider || normalizedProvider === "google";
   try {
     const dbKey = await txWithUser(userId, async (tx) => {
       const { userPreferences: userPreferences6, apiKeys: apiKeys6 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+      const userKeys = await tx.select().from(apiKeys6).where(eq(apiKeys6.userId, userId));
+      if (normalizedKeyId) {
+        const explicitKey = userKeys.find((k) => k.id === normalizedKeyId);
+        if (explicitKey && explicitKey.key && matchesRequestedProvider(explicitKey.provider, normalizedProvider)) {
+          return decryptKeyStrict(explicitKey.key);
+        }
+        return void 0;
+      }
       const [prefs] = await tx.select().from(userPreferences6).where(eq(userPreferences6.userId, userId));
       if (prefs?.activeKeyId) {
-        const [userKey] = await tx.select().from(apiKeys6).where(eq(apiKeys6.id, prefs.activeKeyId));
+        const userKey = userKeys.find((k) => k.id === prefs.activeKeyId);
         if (userKey && userKey.key && matchesRequestedProvider(userKey.provider, normalizedProvider)) {
           return decryptKeyStrict(userKey.key);
         }
       }
-      const userKeys = await tx.select().from(apiKeys6).where(eq(apiKeys6.userId, userId));
       if (normalizedProvider) {
         const matchingKey = userKeys.find((k) => matchesRequestedProvider(k.provider, normalizedProvider));
         if (matchingKey && matchingKey.key) {
@@ -5320,6 +5328,162 @@ var init_utils = __esm({
   }
 });
 
+// src/shared/errorSanitizer.ts
+function generateSafeCorrelationId(prefix = "err") {
+  const rand = Math.random().toString(36).slice(2, 8);
+  const ts = Date.now().toString(36).slice(-5);
+  return `${prefix}_${ts}${rand}`;
+}
+function stripStackTraces(input) {
+  const lines = input.split(/\r?\n/);
+  const kept = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^at\s+(?:async\s+)?(?:[^\s]+\s+\()?.*(?:\(\S+:\d+:\d+\)|:\d+:\d+|node:internal|native code|<anonymous>)/i.test(trimmed)) {
+      continue;
+    }
+    if (/^at\s+/i.test(trimmed) && (trimmed.includes("(") || trimmed.includes(":") || trimmed.includes("/"))) {
+      continue;
+    }
+    if (/^(?:Node\.js\s+v\d+|Caused by:|Suppressed:|\s*params:\s*\[)/i.test(trimmed)) {
+      continue;
+    }
+    if (/^Failed query:\s*(?:select|insert|update|delete)\b/i.test(trimmed)) {
+      kept.push("Database operation failed.");
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n").trim();
+}
+function stripRawSdkOrSqlDumps(input) {
+  let out = input;
+  out = out.replace(/DrizzleQueryError:\s*Failed query:[\s\S]*/i, "Database operation failed.");
+  out = out.replace(/Failed query:\s*(?:select|insert|update|delete)\s+[\s\S]*?(?:params:\s*\[[^\]]*\])?/gi, "Database operation failed.");
+  out = out.replace(/\s*(?:cause|response|headers|request|config|stack)\s*:\s*\{[\s\S]{80,}/i, "");
+  out = out.replace(/\{\s*"error"\s*:\s*\{[\s\S]{100,}\}/g, "");
+  out = out.replace(/\b(?:user_id|userId|ownerUserId|session_id|execution_id)\s*[:=]\s*(['"]?)[A-Za-z0-9_-]{6,}\1/gi, "$&".split(/[:=]/)[0] + "=[REDACTED_ID]");
+  return out;
+}
+function sanitizePublicErrorMessage(raw, fallbackMessage = DEFAULT_FALLBACK_MESSAGE) {
+  let msg = "";
+  if (typeof raw === "string") {
+    msg = raw;
+  } else if (raw instanceof Error) {
+    msg = raw.message || "";
+  } else if (raw && typeof raw === "object") {
+    const rec = raw;
+    if (typeof rec.message === "string") msg = rec.message;
+    else if (typeof rec.error === "string") msg = rec.error;
+  }
+  if (!msg || !msg.trim()) {
+    return fallbackMessage;
+  }
+  let sanitized = stripStackTraces(msg);
+  sanitized = stripRawSdkOrSqlDumps(sanitized);
+  for (const pattern of CREDENTIAL_PATTERNS) {
+    sanitized = sanitized.replace(pattern, (match) => {
+      if (/^(?:x-api-key|authorization|api_key|apiKey|password|secret|token)\s*[:=]/i.test(match)) {
+        const keyPart = match.split(/[:=]/)[0];
+        return `${keyPart}=[REDACTED_SECRET]`;
+      }
+      return "[REDACTED_SECRET]";
+    });
+  }
+  for (const pathPattern of SERVER_PATH_PATTERNS) {
+    sanitized = sanitized.replace(pathPattern, (match) => {
+      const leading = /^\s/.test(match) ? match[0] : "";
+      return `${leading}[REDACTED_PATH]`;
+    });
+  }
+  sanitized = sanitized.replace(/\r?\n{3,}/g, "\n\n").replace(/[ \t]{2,}/g, " ").trim();
+  if (!sanitized || sanitized === "[REDACTED_PATH]" || sanitized === "[REDACTED_SECRET]") {
+    return fallbackMessage;
+  }
+  if (sanitized.length > MAX_PUBLIC_MESSAGE_LENGTH) {
+    sanitized = `${sanitized.slice(0, MAX_PUBLIC_MESSAGE_LENGTH - 3).trimEnd()}...`;
+  }
+  return sanitized;
+}
+function sanitizePublicErrorPayload(err, opts) {
+  const correlationId = opts?.correlationId || generateSafeCorrelationId();
+  let code = opts?.defaultCode;
+  if (err && typeof err === "object") {
+    const rec = err;
+    if (typeof rec.code === "string" && rec.code.trim()) {
+      code = rec.code.trim();
+    } else if (rec.diagnosis && typeof rec.diagnosis === "object" && typeof rec.diagnosis.code === "string") {
+      code = rec.diagnosis.code;
+    }
+  }
+  return {
+    message: sanitizePublicErrorMessage(err, opts?.fallbackMessage),
+    ...code ? { code } : {},
+    correlationId
+  };
+}
+var DEFAULT_FALLBACK_MESSAGE, MAX_PUBLIC_MESSAGE_LENGTH, CREDENTIAL_PATTERNS, SERVER_PATH_PATTERNS;
+var init_errorSanitizer = __esm({
+  "src/shared/errorSanitizer.ts"() {
+    DEFAULT_FALLBACK_MESSAGE = "An unexpected error occurred. Please try again.";
+    MAX_PUBLIC_MESSAGE_LENGTH = 480;
+    CREDENTIAL_PATTERNS = [
+      /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?(?:-----END [^\n]+-----|$)/gi,
+      /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{16,}/g,
+      /(?<![A-Za-z0-9_.-])AQ\.[0-9A-Za-z._-]{12,}/g,
+      /(?<![A-Za-z0-9_-])sk-(?:ant|proj|live|test|or-v1)?-[0-9A-Za-z_-]{12,}/g,
+      /(?<![A-Za-z0-9_-])sk-[0-9A-Za-z]{20,}/g,
+      /(?<![A-Za-z0-9_-])gh[pousr]_[0-9A-Za-z]{16,}/g,
+      /(?<![A-Za-z0-9_-])ntn_[0-9A-Za-z]{16,}/g,
+      /(?<![A-Za-z0-9_-])e2b_[0-9A-Za-z_-]{12,}/gi,
+      /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g,
+      /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi,
+      /\bpostgres(?:ql)?:\/\/[^\s"'`]+/gi,
+      /\b(?:x-api-key|authorization|api_key|apiKey|password|secret|token)\s*[:=]\s*(['"]?)[^\s"',;}]{8,}\1/gi
+    ];
+    SERVER_PATH_PATTERNS = [
+      /file:\/\/\/[^\s"'`),]+/gi,
+      /(?:[A-Za-z]:)?(?:\/|\\)[^\s"'`),]*(?:\/|\\)node_modules(?:\/|\\)[^\s"'`),]+/gi,
+      /(?:^|[\s"'`(])(?:\/app|\/var\/task|\/Users|\/home\/(?!dev\/workspace)|\/opt|\/usr|\/private|\/tmp|\/root|\/srv)(?:\/[^\s"'`),:]+)+(?::\d+(?::\d+)?)?/g,
+      /(?:^|[\s"'`(])[A-Za-z]:\\(?:[^\s"'`),:*?"<>|]+\\)+[^\s"'`),:*?"<>|]*(?::\d+(?::\d+)?)?/g,
+      /(?:\/|\\)?src(?:\/|\\)(?:server|client|agent|shared)(?:\/|\\)[^\s"'`),:]+(?::\d+(?::\d+)?)?/g
+    ];
+  }
+});
+
+// src/server/utils/publicError.ts
+function sanitizeServerErrorMessage(err, fallbackMessage = "An unexpected server error occurred. Please try again.") {
+  const raw = typeof err === "string" ? err : err instanceof Error ? err.message : err && typeof err === "object" && typeof err.error === "string" ? String(err.error) : "";
+  const secretRedacted = redactSandboxSecrets(raw);
+  return sanitizePublicErrorMessage(secretRedacted, fallbackMessage);
+}
+function buildPublicErrorResponse(err, opts) {
+  const rawMessage = typeof err === "string" ? err : err instanceof Error ? err.message : err && typeof err === "object" && typeof err.message === "string" ? String(err.message) : "";
+  const secretRedacted = redactSandboxSecrets(rawMessage);
+  const basePayload = sanitizePublicErrorPayload(err, {
+    correlationId: opts?.correlationId,
+    defaultCode: opts?.defaultCode,
+    fallbackMessage: opts?.fallbackMessage
+  });
+  const cleanMessage = sanitizePublicErrorMessage(
+    secretRedacted || basePayload.message,
+    opts?.fallbackMessage || basePayload.message
+  );
+  return {
+    ...basePayload,
+    message: cleanMessage,
+    error: cleanMessage,
+    ...opts?.statusCode !== void 0 ? { statusCode: opts.statusCode } : {}
+  };
+}
+var init_publicError = __esm({
+  "src/server/utils/publicError.ts"() {
+    init_workspacePolicy();
+    init_errorSanitizer();
+  }
+});
+
 // src/server/services/agentIntegration/execution/ToolExecutionAdapter.ts
 var ToolExecutionAdapter_exports = {};
 __export(ToolExecutionAdapter_exports, {
@@ -5327,9 +5491,8 @@ __export(ToolExecutionAdapter_exports, {
   ToolExecutionAdapter: () => ToolExecutionAdapter
 });
 function buildToolErrorResponse(err, extra = {}) {
-  const safeMsg = redactSandboxSecrets(
-    err instanceof Error ? err.message : String(err || "Workspace tool execution failed")
-  );
+  const correlationId = generateSafeCorrelationId("tool");
+  const safeMsg = sanitizeServerErrorMessage(err, "Workspace tool execution failed");
   if (isSandboxExecutionError(err)) {
     return {
       status: "error",
@@ -5337,6 +5500,7 @@ function buildToolErrorResponse(err, extra = {}) {
       category: err.category,
       statusCode: err.statusCode,
       error: safeMsg,
+      correlationId,
       ...extra
     };
   }
@@ -5347,6 +5511,7 @@ function buildToolErrorResponse(err, extra = {}) {
       category: "WORKSPACE",
       statusCode: 400,
       error: safeMsg,
+      correlationId,
       ...extra
     };
   }
@@ -5354,6 +5519,7 @@ function buildToolErrorResponse(err, extra = {}) {
     status: "error",
     code: "EXECUTION_FAILED",
     error: safeMsg,
+    correlationId,
     ...extra
   };
 }
@@ -5365,7 +5531,7 @@ var init_ToolExecutionAdapter = __esm({
     init_WorkspaceTypes();
     init_utils();
     init_di();
-    init_workspacePolicy();
+    init_publicError();
     init_WorkspaceService();
     BaseToolAdapter = class {
       constructor(descriptor, executor) {
@@ -8016,6 +8182,7 @@ var init_ExecutionIntegrationService = __esm({
     init_InMemoryKnowledgeStore();
     init_NotionBrainDestination();
     init_NotionBrainService();
+    init_publicError();
     ExecutionIntegrationService = class _ExecutionIntegrationService {
       // In-memory store
       constructor(knowledgeStore) {
@@ -8192,7 +8359,12 @@ var init_ExecutionIntegrationService = __esm({
           }
         }
         if (!result.success) {
-          return { status: "error", error: result.error?.message || String(result.error) };
+          return {
+            status: "error",
+            code: result.error?.code,
+            correlationId: generateSafeCorrelationId("tool"),
+            error: sanitizeServerErrorMessage(result.error, "Tool execution failed.")
+          };
         }
         return result.data;
       }
@@ -11750,6 +11922,7 @@ var init_implementation = __esm({
 
 // src/server/utils/agentErrorFormatter.ts
 function formatAgentError(err) {
+  const correlationId = err && typeof err === "object" && typeof err.correlationId === "string" ? String(err.correlationId) : generateSafeCorrelationId("agt");
   const rawStr = err instanceof Error ? err.message : String(err || "");
   let parsedObj = null;
   if (rawStr.includes("{") && rawStr.includes("}")) {
@@ -11770,6 +11943,8 @@ function formatAgentError(err) {
   const rawCode = innerError?.code || err?.status;
   const rawStatus = innerError?.status;
   const rawMessage = innerError?.message || rawStr;
+  const cleanMessage = sanitizeServerErrorMessage(rawMessage, "An unexpected error occurred.");
+  const cleanRaw = sanitizeServerErrorMessage(rawStr, cleanMessage);
   const lowerMsg = (rawMessage || "").toLowerCase();
   const lowerStr = rawStr.toLowerCase();
   if (errCodeStr === "UNSUPPORTED_PROVIDER" || lowerStr.includes("unsupported_provider") || lowerMsg.includes("does not have a supported server-side execution adapter")) {
@@ -11777,10 +11952,11 @@ function formatAgentError(err) {
       code: "UNSUPPORTED_PROVIDER",
       statusCode: 400,
       title: "Unsupported Server Provider",
-      message: rawMessage && rawMessage.length < 240 && !rawMessage.includes("{") ? rawMessage : "The selected provider does not have a supported server-side execution adapter.",
+      message: cleanMessage && cleanMessage.length < 240 && !cleanMessage.includes("{") ? cleanMessage : "The selected provider does not have a supported server-side execution adapter.",
       suggestion: "Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.",
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (errCodeStr === "CREDENTIAL_DECRYPT_FAILED" || lowerStr.includes("credential_decrypt_failed") || lowerMsg.includes("could not be decrypted")) {
@@ -11791,22 +11967,25 @@ function formatAgentError(err) {
       message: "The stored API credential could not be decrypted with the current server encryption key.",
       suggestion: "Re-enter your API key in Settings -> API Keys or restore the server encryption key.",
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (errCodeStr === "EXECUTION_DISABLED" || errCodeStr === "SANDBOX_UNAVAILABLE" || errCodeStr === "SANDBOX_CONFIGURATION_INVALID" || errCodeStr === "SANDBOX_PROVIDER_UNSUPPORTED" || errCodeStr === "SANDBOX_CREATION_FAILED" || errCodeStr === "SANDBOX_EXPIRED" || errCodeStr === "SANDBOX_CAPABILITY_UNSUPPORTED" || errCodeStr === "WORKSPACE_INVALID" || errCodeStr === "WORKSPACE_ACCESS_DENIED" || errCodeStr === "WORKSPACE_PATH_INVALID" || errCodeStr === "EXECUTION_TIMEOUT" || errCodeStr === "EXECUTION_CANCELLED" || errCodeStr === "RESOURCE_LIMIT_EXCEEDED" || err instanceof Error && err.name === "WorkspacePathError") {
     const code = errCodeStr || "WORKSPACE_PATH_INVALID";
     const statusCode = typeof errObj?.statusCode === "number" ? errObj.statusCode : code === "WORKSPACE_ACCESS_DENIED" ? 403 : code === "EXECUTION_TIMEOUT" ? 504 : code === "EXECUTION_DISABLED" || code.startsWith("SANDBOX_") && code !== "SANDBOX_PROVIDER_UNSUPPORTED" && code !== "SANDBOX_CAPABILITY_UNSUPPORTED" ? 503 : 400;
     const isDenied = code === "WORKSPACE_ACCESS_DENIED";
-    const isDisabled = code === "EXECUTION_DISABLED" || code === "SANDBOX_CONFIGURATION_INVALID";
+    const isDisabled = code === "EXECUTION_DISABLED" || code === "SANDBOX_CONFIGURATION_INVALID" || code === "SANDBOX_PROVIDER_UNSUPPORTED";
+    const isRetryable = code === "SANDBOX_UNAVAILABLE" || code === "SANDBOX_EXPIRED" || code === "EXECUTION_TIMEOUT";
     return {
       code,
       statusCode,
       title: isDisabled ? "Cloud Sandbox Disabled or Unconfigured" : isDenied ? "Workspace Access Denied" : code === "WORKSPACE_PATH_INVALID" || code === "WORKSPACE_INVALID" ? "Invalid Workspace Path or Identifier" : "Cloud Sandbox Execution Unavailable",
-      message: rawMessage || "Cloud sandbox execution could not proceed.",
-      suggestion: isDisabled ? "Enable cloud sandbox execution with USE_EXECUTION_TOOLS=true and configure a valid server-side E2B_API_KEY." : isDenied ? "Verify your authenticated session and workspace ownership." : "Check sandbox availability, workspace identifier, and path constraints.",
-      isRetryable: code === "SANDBOX_UNAVAILABLE" || code === "SANDBOX_EXPIRED" || code === "EXECUTION_TIMEOUT",
-      raw: rawStr
+      message: cleanMessage || "Cloud sandbox execution could not proceed.",
+      suggestion: isDisabled ? "Enable cloud sandbox execution on the server with a valid E2B configuration, or continue without sandbox execution." : isDenied ? "Verify your authenticated session and workspace ownership." : "Check sandbox availability, workspace identifier, and path constraints.",
+      isRetryable,
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (rawCode === 503 || rawStatus === "UNAVAILABLE" || lowerMsg.includes("high demand") || lowerMsg.includes("spikes in demand") || lowerMsg.includes("unavailable") || lowerStr.includes("503") || lowerStr.includes("temporarily unavailable")) {
@@ -11814,10 +11993,11 @@ function formatAgentError(err) {
       code: "MODEL_HIGH_DEMAND_503",
       statusCode: 503,
       title: "AI Model High Demand (503)",
-      message: "The AI provider is currently experiencing temporary high demand spikes. devgenie retried with fallback options, but services remain congested.",
-      suggestion: "Please wait a moment and click Retry, or select a lighter model in Settings.",
+      message: "The AI provider is currently experiencing temporary high demand spikes. Please try again shortly or choose another model.",
+      suggestion: "Wait a moment and click Retry, or select a lighter model in Settings.",
       isRetryable: true,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (lowerMsg.includes("quota") || lowerStr.includes("quota") || lowerMsg.includes("insufficient_quota") || lowerMsg.includes("billing")) {
@@ -11826,10 +12006,11 @@ function formatAgentError(err) {
       code: "QUOTA_EXCEEDED_429",
       statusCode: 429,
       title: "Quota Exceeded",
-      message: rawMessage && rawMessage.length < 200 && !rawMessage.includes("{") ? rawMessage : "The API request quota for this project or key has been exceeded.",
+      message: cleanMessage && cleanMessage.length < 200 && !cleanMessage.includes("{") ? cleanMessage : "The API request quota for this project or key has been exceeded.",
       suggestion: isGoogleMentioned ? "Check your Google AI Studio quota and billing details, or configure a new API key in Key Settings." : "Check your active provider billing and quota details, or configure a new API key in Key Settings.",
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (rawCode === 429 || rawStatus === "RESOURCE_EXHAUSTED" || lowerMsg.includes("resource_exhausted") || lowerMsg.includes("rate limit") || lowerMsg.includes("rate_limit") || lowerMsg.includes("too many requests") || lowerStr.includes("429")) {
@@ -11837,10 +12018,11 @@ function formatAgentError(err) {
       code: "RATE_LIMIT_EXCEEDED_429",
       statusCode: 429,
       title: "Rate Limited",
-      message: rawMessage && rawMessage.length < 200 && !rawMessage.includes("{") ? rawMessage : "Too many requests were sent in a short timeframe. Rate limit ceiling reached.",
+      message: cleanMessage && cleanMessage.length < 200 && !cleanMessage.includes("{") ? cleanMessage : "Too many requests were sent in a short timeframe. Rate limit ceiling reached.",
       suggestion: "Please wait 60 seconds before retrying, or configure a custom API key in Key Settings.",
       isRetryable: true,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   const hasExplicitKeyFailure = lowerMsg.includes("api key not valid") || lowerMsg.includes("api_key_invalid") || lowerMsg.includes("invalid api key") || lowerMsg.includes("api key invalid") || lowerMsg.includes("api key is not valid") || lowerMsg.includes("key not valid") || lowerMsg.includes("incorrect api key") || lowerMsg.includes("invalid_api_key") || lowerMsg.includes("gemini_api_key is not configured") || lowerMsg.includes("missing authentication") || lowerMsg.includes("unauthenticated") || lowerStr.includes("api_key_invalid") || lowerStr.includes("invalid api key") || lowerStr.includes("api key invalid") || rawCode === 401;
@@ -11850,10 +12032,11 @@ function formatAgentError(err) {
       code: "INVALID_API_KEY_400",
       statusCode: typeof rawCode === "number" ? rawCode : 400,
       title: "API Key Invalid",
-      message: rawMessage && rawMessage.length < 200 && !rawMessage.includes("{") ? rawMessage : "The AI service rejected the request due to an invalid or missing API key configuration.",
+      message: cleanMessage && cleanMessage.length < 200 && !cleanMessage.includes("{") ? cleanMessage : "The AI service rejected the request due to an invalid or missing API key configuration.",
       suggestion: isGoogleMentioned ? "Please inspect and update your Gemini API key in Key Settings." : "Please inspect and update the API key for your active provider in Key Settings.",
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (rawCode === 400 || rawStatus === "INVALID_ARGUMENT") {
@@ -11861,10 +12044,11 @@ function formatAgentError(err) {
       code: "BAD_REQUEST",
       statusCode: 400,
       title: "Invalid Request Parameters (400)",
-      message: rawMessage && rawMessage.length < 240 && !rawMessage.includes("{") ? rawMessage : "The AI provider rejected the request parameters (HTTP 400).",
+      message: cleanMessage && cleanMessage.length < 240 && !cleanMessage.includes("{") ? cleanMessage : "The AI provider rejected the request parameters (HTTP 400).",
       suggestion: "Verify your selected provider, model identifier, and request inputs in Settings.",
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (rawCode === 403 || rawStatus === "PERMISSION_DENIED" || lowerMsg.includes("permission_denied") || lowerMsg.includes("location not supported") || lowerStr.includes("403")) {
@@ -11875,7 +12059,8 @@ function formatAgentError(err) {
       message: "Access to the requested model or feature is restricted for this credential or region.",
       suggestion: "Check your active provider account permissions or API key restrictions.",
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (lowerStr.includes("timeout") || lowerStr.includes("etimedout") || lowerStr.includes("econnreset") || lowerStr.includes("fetch failed") || lowerStr.includes("network")) {
@@ -11885,30 +12070,34 @@ function formatAgentError(err) {
       message: "Network connection to the AI reasoning engine timed out or was interrupted.",
       suggestion: "Check your internet connection and retry the agent execution.",
       isRetryable: true,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   if (lowerStr.includes("tool execution") || lowerStr.includes("enoent") || lowerStr.includes("eacces") || lowerStr.includes("no such file")) {
     return {
       code: "WORKSPACE_TOOL_ERROR",
       title: "Workspace Tool Defect",
-      message: rawMessage || "A workspace file operation or command failed during execution.",
+      message: cleanMessage || "A workspace file operation or command failed during execution.",
       suggestion: "Check file paths or permissions in the workspace directory.",
       isRetryable: true,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
   return {
     code: "AGENT_EXECUTION_FAILURE",
     title: "Agent Reasoning Defect",
-    message: rawMessage || "An unexpected defect occurred during agent reasoning execution.",
+    message: cleanMessage || "An unexpected defect occurred during agent reasoning execution.",
     suggestion: "Review step details in the execution log or try simplifying the plan step.",
     isRetryable: true,
-    raw: rawStr
+    correlationId,
+    raw: cleanRaw
   };
 }
 var init_agentErrorFormatter = __esm({
   "src/server/utils/agentErrorFormatter.ts"() {
+    init_publicError();
   }
 });
 
@@ -13063,8 +13252,8 @@ var init_PlanExecutionService = __esm({
                   planId: plan.id
                 });
                 const diag = formatAgentError(stepError || errorMessage);
-                if (classification.recommendedAction === "ABORT" || diag.code === "INVALID_API_KEY_400" || diag.code === "QUOTA_EXCEEDED_429") {
-                  await this.runtime.failExecution(executionId, stepError || new Error(errorMessage));
+                if (classification.recommendedAction === "ABORT" || !diag.isRetryable || diag.code === "INVALID_API_KEY_400" || diag.code === "QUOTA_EXCEEDED_429" || diag.code === "EXECUTION_DISABLED" || diag.code === "SANDBOX_CONFIGURATION_INVALID" || diag.code === "SANDBOX_PROVIDER_UNSUPPORTED" || diag.code === "UNSUPPORTED_PROVIDER") {
+                  await this.runtime.failExecution(executionId, stepError || new Error(diag.message || errorMessage));
                   emitProgress({
                     type: "execution_failed",
                     executionId,
@@ -15964,9 +16153,11 @@ init_agent_config2();
 init_di();
 init_llmService();
 init_agentErrorFormatter();
+init_publicError();
 init_utils();
 init_AgentFeatureFlags();
 init_SandboxContract();
+init_sandboxConfig();
 init_WorkspaceService();
 init_workspacePolicy();
 import express from "express";
@@ -16635,6 +16826,7 @@ init_activeCommandRegistry();
 init_llmService();
 init_agentErrorFormatter();
 init_SandboxContract();
+init_sandboxConfig();
 function sanitizeModel(model, provider) {
   const normalizedProvider = typeof provider === "string" ? provider.trim().toLowerCase() : "";
   if (normalizedProvider === "openrouter") {
@@ -16920,6 +17112,16 @@ var AgentIntegrationService = class _AgentIntegrationService {
       if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
         throw new UnsupportedProviderError(requestedProvider);
       }
+      const rawRequestedModel = typeof (request.rawModel || request.model) === "string" ? String(request.rawModel || request.model).trim() : "";
+      if ((!requestedProvider || requestedProvider === "google") && rawRequestedModel.includes("/") && !rawRequestedModel.toLowerCase().startsWith("google/") && !rawRequestedModel.toLowerCase().startsWith("models/")) {
+        const mismatchErr = new Error(
+          `Model '${rawRequestedModel}' is incompatible with provider '${requestedProvider || "google"}'. Select a Google model or switch API keys.`
+        );
+        mismatchErr.code = "MODEL_PROVIDER_MISMATCH";
+        mismatchErr.statusCode = 400;
+        throw mismatchErr;
+      }
+      const sandboxConfig = resolveSandboxConfig();
       const aiInstance = di.llmService.getClient(request.apiKey, request.customBaseUrl, requestedProvider);
       await runtime.startExecution(executionId);
       const baseSystemPrompt = `You are GeminiDevChatbot, an elite AI Software Engineering Assistant explicitly customized for the development, maintenance, and optimization of this repository.
@@ -16932,9 +17134,15 @@ var AgentIntegrationService = class _AgentIntegrationService {
       let cleanPrompt = request.cleanPrompt;
       let sandboxInstructions = "";
       if (request.routingStrategy === "USE_SANDBOX") {
-        sandboxInstructions = `### MANDATORY SANDBOX INSTRUCTION
+        if (sandboxConfig.enabled) {
+          sandboxInstructions = `### MANDATORY SANDBOX INSTRUCTION
 The user has explicitly requested to run code in the sandbox for this query. You MUST use the \`execute_code\` tool to write and execute the code to solve the user's prompt. After receiving the output, present the results clearly to the user.`;
-        cleanPrompt = `Please write and execute the code to solve this, using the execute_code tool. Query: ${cleanPrompt}`;
+          cleanPrompt = `Please write and execute the code to solve this, using the execute_code tool. Query: ${cleanPrompt}`;
+        } else {
+          sandboxInstructions = `### SANDBOX EXECUTION UNAVAILABLE
+${sandboxConfig.reason || "Cloud sandbox execution is disabled by server policy."}
+Do NOT claim to have executed code or shell commands in a sandbox. Inform the user clearly that sandbox execution is currently disabled.`;
+        }
       }
       let retrievedDocs = void 0;
       if (AgentFeatureFlags.USE_AGENT_RETRIEVER && request.routingStrategy === "USE_RAG") {
@@ -17003,10 +17211,15 @@ ${codingCtx.selection}
 ${codingCtx.selection.text}
 \`\`\``;
         }
-        contextNote += `
+        if (sandboxConfig.enabled) {
+          contextNote += `
 You have access to interactive workspace coding tools (view_file, create_file, edit_file, delete_file, list_dir, run_command) to inspect, edit, create, and verify code inside the user's workspace.
 When the user asks to run, test, or execute any shell/terminal command, script, or check version/environment (e.g. "Run npm test", "Ch\u1EA1y npm --version", "node -v", "npm run build", "git status", "ls", etc.), you MUST call the 'run_command' tool with the exact command line.
 DO NOT merely answer with speculative or assumed textual output without running the tool. Running the command via 'run_command' streams the live process output directly into the user's Workspace Terminal in real-time.`;
+        } else {
+          contextNote += `
+Note: Interactive cloud sandbox tools (workspace file operations and terminal command execution) are currently disabled (${sandboxConfig.reason || "disabled by server policy"}). Do NOT attempt to run commands or claim that workspace files or commands were inspected or executed.`;
+        }
         finalSystemPrompt += contextNote;
       }
       if (request.codingContext?.planContext) {
@@ -17089,7 +17302,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               required: ["content", "reason"]
             }
           },
-          {
+          ...sandboxConfig.enabled ? [{
             name: "execute_code",
             description: "Execute code in a secure, ephemeral sandbox. Use this tool when you need to test code logic, execute data-processing algorithms, or verify math formulas. Supports 'python', 'javascript', and 'bash' (shell). Strip all markdown formatting like backticks from the 'code' parameter.",
             parameters: {
@@ -17100,7 +17313,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               },
               required: ["code", "language"]
             }
-          },
+          }] : [],
           {
             name: "read_github_repo",
             description: "Read the file structure and contents of a public GitHub repository. This tool returns the repository file tree. You can optionally request the content of specific files by providing their paths. Use this when the user shares a GitHub link, attaches a repository, or asks you to read or analyze a repository.",
@@ -17119,7 +17332,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           }
         ]
       };
-      if (request.workspaceId || request.codingContext) {
+      if ((request.workspaceId || request.codingContext) && sandboxConfig.enabled) {
         proposeKnowledgeTool.functionDeclarations.push(
           {
             name: "view_file",
@@ -17458,6 +17671,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         }
         if (loopNeedsToolExecution) {
           const toolResponseParts = [];
+          let hitNonRetryableToolFailure = false;
           for (const fc of currentFunctionCalls) {
             if (activeExecution.cancelled || abortController.signal.aborted) {
               sendEvent("status", { message: "Tool execution cancelled by user." });
@@ -17485,6 +17699,9 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
                   sessionId: request.sessionId,
                   userId: request.userId
                 });
+                if (result && typeof result === "object" && result.retryable === false && (result.code === "EXECUTION_DISABLED" || result.code === "SANDBOX_CONFIGURATION_INVALID" || result.code === "SANDBOX_PROVIDER_UNSUPPORTED")) {
+                  hitNonRetryableToolFailure = true;
+                }
                 appendSystemLog("AGENT_TOOL_SUCCESS", `Tool '${fc.name}' completed execution`);
                 sendEvent("system_event", {
                   type: "workspace_file_changed",
@@ -17514,6 +17731,11 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
                 });
               } catch (err) {
                 const errorMessage = err?.message || String(err) || "Tool execution error";
+                if (isSandboxExecutionError(err) && (!err.retryable || err.code === "EXECUTION_DISABLED" || err.code === "SANDBOX_CONFIGURATION_INVALID" || err.code === "SANDBOX_PROVIDER_UNSUPPORTED")) {
+                  hitNonRetryableToolFailure = true;
+                } else if (errorMessage.includes("EXECUTION_DISABLED") || errorMessage.includes("SANDBOX_CONFIGURATION_INVALID") || errorMessage.includes("SANDBOX_PROVIDER_UNSUPPORTED")) {
+                  hitNonRetryableToolFailure = true;
+                }
                 appendSystemLog("AGENT_TOOL_ERROR", `Tool '${fc.name}' failed: ${errorMessage}`);
                 if (request.sessionId) {
                   di.agentSessionService.emitSessionEvent({
@@ -17532,15 +17754,16 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
                 toolResponseParts.push({
                   functionResponse: {
                     name: fc.name,
-                    response: { status: "error", error: errorMessage }
+                    response: { status: "error", error: errorMessage, retryable: !hitNonRetryableToolFailure }
                   }
                 });
               }
             } else {
+              hitNonRetryableToolFailure = true;
               toolResponseParts.push({
                 functionResponse: {
                   name: fc.name,
-                  response: { status: "error", error: "Execution pipeline disabled" }
+                  response: { status: "error", error: "Execution pipeline disabled", retryable: false }
                 }
               });
             }
@@ -17579,6 +17802,9 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               role: "user",
               parts: toolResponseParts
             });
+          }
+          if (hitNonRetryableToolFailure) {
+            break;
           }
           toolLoops++;
         } else {
@@ -17655,7 +17881,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         }
       }
       const diag = formatAgentError(e);
-      const friendlyError = e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER" ? e.message || diag.message : isIncompleteJson ? "The model streaming connection closed prematurely or encountered a network drop. Please retry your request." : diag.message || e?.message || "An unexpected error occurred in backend chat pipeline.";
+      const friendlyError = e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER" || e?.code === "MODEL_PROVIDER_MISMATCH" ? e.message || diag.message : isIncompleteJson ? "The model streaming connection closed prematurely or encountered a network drop. Please retry your request." : diag.message || e?.message || "An unexpected error occurred in backend chat pipeline.";
       if (request.sessionId && !activeExecution.cancelled) {
         try {
           const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
@@ -17719,6 +17945,7 @@ var AgentAdapter = class _AgentAdapter {
       useSearch: reqBody.useSearch || false,
       thinkingLevel: reqBody.thinkingLevel || 0,
       provider: rawProvider,
+      keyId: typeof reqBody.keyId === "string" && reqBody.keyId.trim() ? reqBody.keyId.trim() : void 0,
       userId,
       apiKey,
       customBaseUrl: reqBody.customBaseUrl,
@@ -17845,7 +18072,11 @@ router.post("/summarize-memory", async (req, res) => {
     } else {
       console.error("Compaction failed:", err.message || err);
     }
-    res.status(500).json({ error: err.message });
+    res.status(500).json({
+      code: "COMPACTION_ERROR",
+      error: sanitizeServerErrorMessage(err, "Failed to summarize session memory."),
+      correlationId: generateSafeCorrelationId("chat")
+    });
   }
 });
 router.post("/execute", async (req, res) => {
@@ -17880,24 +18111,35 @@ router.post("/execute", async (req, res) => {
         exitCode: execResult.exitCode
       });
     } catch (err) {
+      const correlationId = generateSafeCorrelationId("exec");
       if (isSandboxExecutionError(err)) {
         return res.status(err.statusCode).json({
           code: err.code,
           category: err.category,
-          error: redactSandboxSecrets(err.message),
-          retryable: err.retryable
+          error: sanitizeServerErrorMessage(err.message, "Sandbox execution failed."),
+          retryable: err.retryable,
+          correlationId
         });
       }
       return res.status(500).json({
         code: "EXECUTION_FAILED",
-        error: redactSandboxSecrets(err instanceof Error ? err.message : "Sandbox execution failed")
+        error: sanitizeServerErrorMessage(err, "Sandbox execution failed."),
+        correlationId
       });
     }
   } catch (e) {
     if (isAuthConfigError(e)) {
-      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: "Authentication configuration is missing or insecure." });
+      return res.status(503).json({
+        code: "AUTH_CONFIG_UNAVAILABLE",
+        error: "Authentication configuration is missing or insecure.",
+        correlationId: generateSafeCorrelationId("exec")
+      });
     }
-    res.status(500).json({ code: "INTERNAL_ERROR", error: redactSandboxSecrets(e.message) });
+    res.status(500).json({
+      code: "INTERNAL_ERROR",
+      error: sanitizeServerErrorMessage(e, "Sandbox execution failed."),
+      correlationId: generateSafeCorrelationId("exec")
+    });
   }
 });
 router.post("/chat", async (req, res) => {
@@ -17919,9 +18161,10 @@ router.post("/chat", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider } = req.body;
+    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider, keyId } = req.body;
     const requestedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
-    console.log("[CHAT_REQ] provider:", requestedProvider || "default", "model:", model, "customKey:", !!customKey);
+    const requestedKeyId = typeof keyId === "string" && keyId.trim() ? keyId.trim() : void 0;
+    console.log("[CHAT_REQ] provider:", requestedProvider || "default", "keyId:", requestedKeyId || "auto", "model:", model, "customKey:", !!customKey);
     if (!prompt) {
       return res.status(400).json({ error: "Prompt is required" });
     }
@@ -17933,10 +18176,19 @@ router.post("/chat", async (req, res) => {
         error: err.message
       });
     }
+    const effectiveRequestedProvider = requestedProvider || "google";
+    if (effectiveRequestedProvider === "google" && typeof model === "string" && model.includes("/") && !model.toLowerCase().startsWith("google/") && !model.toLowerCase().startsWith("models/")) {
+      return res.status(400).json({
+        code: "MODEL_PROVIDER_MISMATCH",
+        provider: effectiveRequestedProvider,
+        model,
+        error: `Model '${model}' is incompatible with provider '${effectiveRequestedProvider}'. Select a Google model or switch API keys.`
+      });
+    }
     const userId = payload.id;
     let apiKey;
     try {
-      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider);
+      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider, requestedKeyId);
     } catch (credErr) {
       if (credErr instanceof CredentialDecryptionError) {
         return res.status(422).json({
@@ -17993,11 +18245,18 @@ router.post("/chat", async (req, res) => {
 4. Repository Context: When the user attaches or links a repository (or asks about a repository/project), use the provided repository details and use the \`read_github_repo\` tool if you need to fetch specific file contents (such as README.md, package.json, or source code) or explore the file tree.
 
 Always provide runnable code blocks/examples with Markdown syntax.`;
+    const sandboxConfig = resolveSandboxConfig();
     let sandboxInstructions = "";
     if (isForcedSandbox) {
-      sandboxInstructions = `### MANDATORY SANDBOX INSTRUCTION
+      if (sandboxConfig.enabled) {
+        sandboxInstructions = `### MANDATORY SANDBOX INSTRUCTION
 The user has explicitly requested to run code in the sandbox for this query. You MUST use the \`execute_code\` tool to write and execute the code to solve the user's prompt. After receiving the output, present the results clearly to the user.`;
-      cleanPrompt = `Please write and execute the code to solve this, using the execute_code tool. Query: ${cleanPrompt}`;
+        cleanPrompt = `Please write and execute the code to solve this, using the execute_code tool. Query: ${cleanPrompt}`;
+      } else {
+        sandboxInstructions = `### SANDBOX EXECUTION UNAVAILABLE
+${sandboxConfig.reason || "Cloud sandbox execution is disabled by server policy."}
+Do NOT claim that code was executed in a sandbox. Inform the user clearly that sandbox execution is disabled.`;
+      }
     }
     let retrievedDocs = void 0;
     let finalSystemPrompt = baseSystemPrompt;
@@ -18135,49 +18394,52 @@ ${customInstructions}`;
     }
     const Type2 = di.llmService.getTypeEnum();
     const aiInstance = di.llmService.getClient(apiKey, customBaseUrl, provider);
-    const proposeKnowledgeTool = {
-      functionDeclarations: [
-        {
-          name: "proposeKnowledge",
-          description: "Propose a new knowledge memory node to be indexed if the user shares important information that needs to be permanently stored and recalled in future conversions.",
-          parameters: {
-            type: Type2.OBJECT,
-            properties: {
-              content: { type: Type2.STRING, description: "The core knowledge content to store." },
-              reason: { type: Type2.STRING, description: "Why this knowledge should be remembered." }
-            },
-            required: ["content", "reason"]
-          }
-        },
-        {
-          name: "execute_code",
-          description: "Execute code in a secure, ephemeral sandbox. Use this tool when you need to test code logic, execute data-processing algorithms, or verify math formulas. Supports 'python', 'javascript', and 'bash' (shell). Strip all markdown formatting like backticks from the 'code' parameter.",
-          parameters: {
-            type: Type2.OBJECT,
-            properties: {
-              code: { type: Type2.STRING, description: "Raw, executable source code." },
-              language: { type: Type2.STRING, description: "The language of the code ('javascript', 'python', or 'bash').", enum: ["javascript", "python", "bash"] }
-            },
-            required: ["code", "language"]
-          }
-        },
-        {
-          name: "read_github_repo",
-          description: "Read the file structure and contents of a public GitHub repository. This tool returns the repository file tree. You can optionally request the content of specific files by providing their paths. Use this when the user shares a GitHub link, attaches a repository, or asks you to read or analyze a repository.",
-          parameters: {
-            type: Type2.OBJECT,
-            properties: {
-              repoUrl: { type: Type2.STRING, description: "The public GitHub repository URL (e.g. https://github.com/owner/repo)" },
-              filesToRead: {
-                type: Type2.ARRAY,
-                items: { type: Type2.STRING },
-                description: "Optional list of file paths (from the repo root) to read their contents. e.g. ['package.json', 'src/index.ts']"
-              }
-            },
-            required: ["repoUrl"]
-          }
+    const toolDeclarations = [
+      {
+        name: "proposeKnowledge",
+        description: "Propose a new knowledge memory node to be indexed if the user shares important information that needs to be permanently stored and recalled in future conversions.",
+        parameters: {
+          type: Type2.OBJECT,
+          properties: {
+            content: { type: Type2.STRING, description: "The core knowledge content to store." },
+            reason: { type: Type2.STRING, description: "Why this knowledge should be remembered." }
+          },
+          required: ["content", "reason"]
         }
-      ]
+      },
+      {
+        name: "read_github_repo",
+        description: "Read the file structure and contents of a public GitHub repository. This tool returns the repository file tree. You can optionally request the content of specific files by providing their paths. Use this when the user shares a GitHub link, attaches a repository, or asks you to read or analyze a repository.",
+        parameters: {
+          type: Type2.OBJECT,
+          properties: {
+            repoUrl: { type: Type2.STRING, description: "The public GitHub repository URL (e.g. https://github.com/owner/repo)" },
+            filesToRead: {
+              type: Type2.ARRAY,
+              items: { type: Type2.STRING },
+              description: "Optional list of file paths (from the repo root) to read their contents. e.g. ['package.json', 'src/index.ts']"
+            }
+          },
+          required: ["repoUrl"]
+        }
+      }
+    ];
+    if (sandboxConfig.enabled) {
+      toolDeclarations.splice(1, 0, {
+        name: "execute_code",
+        description: "Execute code in a secure, ephemeral sandbox. Use this tool when you need to test code logic, execute data-processing algorithms, or verify math formulas. Supports 'python', 'javascript', and 'bash' (shell). Strip all markdown formatting like backticks from the 'code' parameter.",
+        parameters: {
+          type: Type2.OBJECT,
+          properties: {
+            code: { type: Type2.STRING, description: "Raw, executable source code." },
+            language: { type: Type2.STRING, description: "The language of the code ('javascript', 'python', or 'bash').", enum: ["javascript", "python", "bash"] }
+          },
+          required: ["code", "language"]
+        }
+      });
+    }
+    const proposeKnowledgeTool = {
+      functionDeclarations: toolDeclarations
     };
     let toolLoops = 0;
     let lastUsageMetadata = null;
@@ -18191,33 +18453,20 @@ ${customInstructions}`;
       let lastStreamError = null;
       while (!streamSuccess && attemptCount < 4) {
         attemptCount++;
-        let loopProvider = provider;
+        const loopProvider = requestedProvider || "google";
         let finalConfig = {};
         let actualModel = finalModelUsed;
         let loopAiInstance = aiInstance;
         try {
-          if (!loopProvider) {
-            if (finalModelUsed && finalModelUsed.includes("/") && !finalModelUsed.startsWith("models/")) {
-              loopProvider = "openrouter";
-            } else {
-              loopProvider = "google";
-            }
-          }
-          let loopApiKey = apiKey;
-          if (loopProvider !== requestedProvider) {
-            loopApiKey = await resolveGoogleApiKey(userId, customKey, loopProvider);
-            if (!loopApiKey) {
-              throw new Error(`API key not configured for provider '${loopProvider}'.`);
-            }
-          }
+          const loopApiKey = apiKey;
           loopAiInstance = di.llmService.getClient(loopApiKey, customBaseUrl, loopProvider);
           actualModel = finalModelUsed;
-          if ((!loopProvider || loopProvider === "google") && actualModel.startsWith("google/")) {
-            actualModel = actualModel.replace("google/", "");
-            actualModel = actualModel.split(":")[0];
-          }
-          if ((!loopProvider || loopProvider === "google") && actualModel.includes("/")) {
-            actualModel = actualModel.split("/")[1];
+          if (loopProvider === "google") {
+            if (actualModel.startsWith("google/")) {
+              actualModel = actualModel.replace(/^google\//, "").split(":")[0];
+            } else if (actualModel.startsWith("models/")) {
+              actualModel = actualModel.replace(/^models\//, "");
+            }
           }
           const isGemma = actualModel.toLowerCase().includes("gemma");
           if (!isGemma) {
@@ -18695,23 +18944,28 @@ ${autoSave_aiOutputText.substring(0, 4e3)}${autoSave_aiOutputText.length > 4e3 ?
     res.end();
   } catch (e) {
     if (e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER") {
-      const msg = e.message || "Selected provider is not supported for server chat execution.";
+      const correlationId = generateSafeCorrelationId("chat");
+      const msg = sanitizeServerErrorMessage(e, "Selected provider is not supported for server chat execution.");
       if (!res.headersSent) {
-        return res.status(400).json({ code: "UNSUPPORTED_PROVIDER", error: msg });
+        return res.status(400).json({ code: "UNSUPPORTED_PROVIDER", error: msg, correlationId });
       }
-      res.write(`data: ${JSON.stringify({ type: "error", data: msg })}
+      res.write(`data: ${JSON.stringify({ type: "error", data: `${msg} (${correlationId})` })}
 
 `);
       res.write("event: end\ndata: {}\n\n");
       return res.end();
     }
     const diag = formatAgentError(e);
-    console.error("[AI Query Router ERROR]:", e?.message || e);
-    const errMsg = diag.message || e?.message || "An unexpected error occurred in backend chat pipeline.";
+    console.error("[AI Query Router ERROR]:", diag.code, diag.correlationId);
+    const errMsg = sanitizeServerErrorMessage(diag.message || e, "An unexpected error occurred in backend chat pipeline.");
     if (!res.headersSent) {
-      return res.status(diag.statusCode || 500).json({ code: diag.code, error: errMsg });
+      return res.status(diag.statusCode || 500).json({
+        code: diag.code,
+        error: errMsg,
+        correlationId: diag.correlationId
+      });
     }
-    res.write(`data: ${JSON.stringify({ type: "error", data: errMsg })}
+    res.write(`data: ${JSON.stringify({ type: "error", data: diag.correlationId ? `${errMsg} (Ref: ${diag.correlationId})` : errMsg })}
 
 `);
     res.write("event: end\ndata: {}\n\n");
@@ -20905,6 +21159,7 @@ init_di();
 import express7 from "express";
 init_WorkspaceService();
 init_agentErrorFormatter();
+init_publicError();
 init_workspacePolicy();
 init_utils();
 var router7 = express7.Router();
@@ -20949,17 +21204,20 @@ async function requireAuthenticatedUserId(req) {
   }
 }
 function sendWorkspaceError(res, err, fallbackMessage = "Workspace operation failed") {
+  const correlationId = generateSafeCorrelationId("ws");
   if (isAuthConfigError(err)) {
     res.status(503).json({
       code: "AUTH_CONFIG_UNAVAILABLE",
-      error: "Authentication configuration is missing or insecure."
+      error: "Authentication configuration is missing or insecure.",
+      correlationId
     });
     return;
   }
   if (err instanceof WorkspaceHttpAuthError) {
     res.status(err.statusCode).json({
       code: err.code,
-      error: err.message
+      error: sanitizeServerErrorMessage(err.message, "Authentication error."),
+      correlationId
     });
     return;
   }
@@ -20967,8 +21225,9 @@ function sendWorkspaceError(res, err, fallbackMessage = "Workspace operation fai
     res.status(err.statusCode).json({
       code: err.code,
       category: err.category,
-      error: redactSandboxSecrets(err.message),
-      retryable: err.retryable
+      error: sanitizeServerErrorMessage(err.message, fallbackMessage),
+      retryable: err.retryable,
+      correlationId
     });
     return;
   }
@@ -20976,24 +21235,31 @@ function sendWorkspaceError(res, err, fallbackMessage = "Workspace operation fai
     res.status(400).json({
       code: "WORKSPACE_PATH_INVALID",
       category: "WORKSPACE",
-      error: redactSandboxSecrets(err instanceof Error ? err.message : fallbackMessage)
+      error: sanitizeServerErrorMessage(err instanceof Error ? err.message : fallbackMessage, fallbackMessage),
+      correlationId
     });
     return;
   }
-  const msg = redactSandboxSecrets(err instanceof Error ? err.message : fallbackMessage);
+  const msg = sanitizeServerErrorMessage(err, fallbackMessage);
   if (msg.toLowerCase().includes("conflict")) {
-    res.status(409).json({ code: "CONFLICT", error: msg });
+    res.status(409).json({ code: "CONFLICT", error: msg, correlationId });
     return;
   }
   if (msg.toLowerCase().includes("mismatch") || msg.toLowerCase().includes("access denied")) {
-    res.status(403).json({ code: "WORKSPACE_ACCESS_DENIED", error: msg });
+    res.status(403).json({ code: "WORKSPACE_ACCESS_DENIED", error: msg, correlationId });
     return;
   }
   if (msg.toLowerCase().includes("not found")) {
-    res.status(404).json({ code: "NOT_FOUND", error: msg });
+    res.status(404).json({ code: "NOT_FOUND", error: msg, correlationId });
     return;
   }
-  res.status(500).json({ code: "INTERNAL_ERROR", error: msg || fallbackMessage });
+  const publicErr = buildPublicErrorResponse(err, {
+    correlationId,
+    defaultCode: "INTERNAL_ERROR",
+    fallbackMessage,
+    statusCode: 500
+  });
+  res.status(500).json({ code: publicErr.code, error: publicErr.error, correlationId: publicErr.correlationId });
 }
 router7.get("/workspace/capabilities", async (req, res) => {
   try {
@@ -21192,9 +21458,11 @@ router7.post("/workspace/command/stream", async (req, res) => {
   }
   const cfg = resolveSandboxConfig();
   if (!cfg.enabled) {
+    const corrId = generateSafeCorrelationId("ws");
     return res.status(cfg.errorCode === "SANDBOX_PROVIDER_UNSUPPORTED" ? 400 : 503).json({
       code: cfg.errorCode || "EXECUTION_DISABLED",
-      error: cfg.reason || "Sandbox execution is disabled or misconfigured."
+      error: sanitizeServerErrorMessage(cfg.reason, "Sandbox execution is disabled or misconfigured."),
+      correlationId: corrId
     });
   }
   const effectiveSessionId = sessionId || `cmd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -21218,7 +21486,7 @@ router7.post("/workspace/command/stream", async (req, res) => {
       onStdout: (chunk) => {
         if (!res.writableEnded) {
           res.write(`event: stdout
-data: ${JSON.stringify({ chunk })}
+data: ${JSON.stringify({ chunk: redactSandboxSecrets(chunk) })}
 
 `);
         }
@@ -21226,7 +21494,7 @@ data: ${JSON.stringify({ chunk })}
       onStderr: (chunk) => {
         if (!res.writableEnded) {
           res.write(`event: stderr
-data: ${JSON.stringify({ chunk })}
+data: ${JSON.stringify({ chunk: redactSandboxSecrets(chunk) })}
 
 `);
         }
@@ -21244,7 +21512,8 @@ data: ${JSON.stringify(result)}
     isCompleted = true;
     const isSandboxErr = isSandboxExecutionError(err);
     const code = isSandboxErr ? err.code : "EXECUTION_FAILED";
-    const safeMsg = redactSandboxSecrets(err?.message || "Command failed");
+    const correlationId = generateSafeCorrelationId("cmd");
+    const safeMsg = sanitizeServerErrorMessage(err, "Command failed");
     const details = isSandboxErr ? err.details : void 0;
     const isAborted = code === "EXECUTION_CANCELLED";
     const isTimeout = code === "EXECUTION_TIMEOUT";
@@ -21254,6 +21523,7 @@ data: ${JSON.stringify(result)}
 data: ${JSON.stringify({
           exitCode: isAborted ? 130 : isTimeout ? 124 : 1,
           code,
+          correlationId,
           stdout: "",
           stderr: safeMsg,
           error: safeMsg,
@@ -21262,7 +21532,7 @@ data: ${JSON.stringify({
           localObservationStopped: isAborted || isTimeout,
           terminationState: details?.terminationState,
           terminationConfirmed: details?.terminationConfirmed,
-          terminationDetail: details?.terminationDetail,
+          terminationDetail: details?.terminationDetail ? sanitizeServerErrorMessage(details.terminationDetail, "") : void 0,
           durationMs: 0
         })}
 
@@ -21353,9 +21623,10 @@ router7.post("/workspace/execute", async (req, res) => {
       return;
     }
     const diag = formatAgentError(err);
-    console.error("[WorkspaceController] Error executing plan:", diag);
+    console.error("[WorkspaceController] Error executing plan:", diag.code, diag.correlationId);
     res.status(diag.statusCode || 500).json({
       code: diag.code,
+      correlationId: diag.correlationId,
       error: `${diag.title}: ${diag.message}`,
       diagnosis: diag
     });
@@ -21930,6 +22201,7 @@ init_jwtConfig();
 init_encryption();
 init_googleEndpointGuard();
 init_llmService();
+init_errorSanitizer();
 import express9 from "express";
 import { and as and3, eq as eq12 } from "drizzle-orm";
 var SUGGESTED_GOOGLE_MODELS = [
@@ -21966,6 +22238,7 @@ function redactSecretFromText(message, secret) {
   sanitized = sanitized.replace(/AQ\.[A-Za-z0-9._-]{10,}/g, "[REDACTED_KEY]");
   sanitized = sanitized.replace(/sk-(?:ant-)?[A-Za-z0-9_-]{12,}/g, "[REDACTED_KEY]");
   sanitized = sanitized.replace(/enc::[A-Za-z0-9:]+/g, "[REDACTED_CIPHERTEXT]");
+  sanitized = sanitizePublicErrorMessage(sanitized, "Upstream operation failed.");
   if (sanitized.length > MAX_ERROR_MESSAGE_CHARS) {
     sanitized = `${sanitized.slice(0, MAX_ERROR_MESSAGE_CHARS)}...`;
   }
@@ -22608,15 +22881,18 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
         return;
       }
       const classified = classifyValidationError(err);
+      const correlationId = generateSafeCorrelationId("key");
       console.error(
         "[KeyValidation] Unexpected error:",
         classified.reasonCode,
+        correlationId,
         redactSecretFromText(err?.message || "Authentication probe failed", candidateKey)
       );
       return res.status(502).json({
         valid: false,
         status: classified.status,
         reasonCode: classified.reasonCode,
+        correlationId,
         error: classified.message
       });
     } finally {
@@ -22674,6 +22950,7 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR",
+        correlationId: generateSafeCorrelationId("ai"),
         error: redactSecretFromText(err?.message || "Failed to enhance prompt", cred.apiKey)
       });
     } finally {
@@ -22827,6 +23104,7 @@ Do not include quotes or intro phrases.
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR",
+        correlationId: generateSafeCorrelationId("ai"),
         error: redactSecretFromText(err?.message || "Failed to create skill", cred.apiKey)
       });
     } finally {
@@ -22914,6 +23192,7 @@ Do not include quotes or intro phrases.
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR",
+        correlationId: generateSafeCorrelationId("ai"),
         error: redactSecretFromText(err?.message || "Image generation failed", cred.apiKey)
       });
     } finally {

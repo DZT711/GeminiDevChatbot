@@ -34,6 +34,7 @@ export class AgentAdapter {
             useSearch: reqBody.useSearch || false,
             thinkingLevel: reqBody.thinkingLevel || 0,
             provider: rawProvider,
+            keyId: typeof reqBody.keyId === 'string' && reqBody.keyId.trim() ? reqBody.keyId.trim() : undefined,
             userId,
             apiKey,
             customBaseUrl: reqBody.customBaseUrl,

@@ -2,6 +2,11 @@ import React from "react";
 import { Cpu, Search, Check, Sparkles, X, ChevronDown } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "@/lib/utils";
+import {
+  isModelCompatibleWithProvider,
+  isModelDisabledEntry,
+  normalizeProviderName,
+} from "@/services/modelSelectionPolicy";
 
 export function ModelSelector({
   isModelSelectorOpen,
@@ -11,13 +16,50 @@ export function ModelSelector({
   ModelId,
   modelSearch,
   setModelSearch,
-  modelCatalog,
-  apiKeys,
+  modelCatalog = [],
+  apiKeys = [],
   activeKeyId,
-  globalEnabledModels,
+  globalEnabledModels = [],
   modelQueueManager,
+  isLoadingModels = false,
   theme
 }: any) {
+  const activeKey = apiKeys.find((k: any) => k.id === activeKeyId);
+  const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
+  const enabledKeyModels = Array.isArray(activeKey?.models)
+    ? activeKey.models.filter((m: string) => typeof m === "string" && m.trim() && !isModelDisabledEntry(m))
+    : [];
+
+  // Build candidate entries from modelCatalog + any key-enabled custom IDs missing from catalog
+  const catalogList = Array.isArray(modelCatalog) ? modelCatalog : [];
+  const catalogIdSet = new Set(catalogList.map((m: any) => m.id));
+  const extraKeyEntries = enabledKeyModels
+    .filter((id: string) => !catalogIdSet.has(id))
+    .map((id: string) => ({ id, name: id, provider: activeProvider }));
+
+  const providerFilteredModels = [...catalogList, ...extraKeyEntries].filter((modelInfo: any) => {
+    if (!modelInfo?.id) return false;
+    if (activeKey) {
+      const inKeyPool =
+        enabledKeyModels.includes(modelInfo.id) ||
+        (enabledKeyModels.length === 0 && (activeProvider === "openrouter" || activeProvider === "custom"));
+      if (!inKeyPool) return false;
+      return isModelCompatibleWithProvider(modelInfo.id, activeProvider, enabledKeyModels, catalogList);
+    }
+    const inGlobalPool = globalEnabledModels.includes(modelInfo.id);
+    if (!inGlobalPool) return false;
+    return isModelCompatibleWithProvider(modelInfo.id, "google", undefined, catalogList);
+  });
+
+  const searchLower = (modelSearch || "").toLowerCase().trim();
+  const visibleModels = providerFilteredModels.filter((m: any) => {
+    if (!searchLower) return true;
+    return (
+      String(m.name || "").toLowerCase().includes(searchLower) ||
+      String(m.id || "").toLowerCase().includes(searchLower)
+    );
+  });
+
   return (
     <div className="relative">
       <button
@@ -54,7 +96,7 @@ export function ModelSelector({
                   .split("/")
                   .pop()
                   ?.replace("gemini-", "")
-                  .toUpperCase() || "UNKNOWN"}
+                  .toUpperCase() || "SELECT MODEL"}
         </span>
         <ChevronDown
           size={10}
@@ -77,12 +119,12 @@ export function ModelSelector({
               initial={{ opacity: 0, y: 10, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 10, scale: 0.95 }}
-              className="absolute top-full right-0 mt-3 w-48 sm:w-64 bg-[#0d0d0f] border border-zinc-800 rounded-2xl shadow-[0_20px_50px_-12px_rgba(0,0,0,0.8)] z-50 overflow-hidden"
+              className="absolute top-full right-0 mt-3 w-56 sm:w-72 bg-[#0d0d0f] border border-zinc-800 rounded-2xl shadow-[0_20px_50px_-12px_rgba(0,0,0,0.8)] z-50 overflow-hidden"
             >
               <div className="p-3 border-b border-zinc-800 bg-zinc-900/30 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-[9px] font-bold uppercase tracking-widest text-zinc-500">
-                    Neural Compute Unit
+                    {activeKey ? `${activeProvider.toUpperCase()} Models` : "Google System Models"}
                   </span>
                   <button
                     onClick={() => setIsModelSelectorOpen(false)}
@@ -109,7 +151,7 @@ export function ModelSelector({
               </div>
 
               <div className="max-h-64 overflow-y-auto custom-scrollbar p-2 space-y-1">
-                {modelCatalog.length === 0 ? (
+                {isLoadingModels && catalogList.length === 0 ? (
                   <div className="space-y-1.5 p-1">
                     {[1, 2, 3, 4].map((i) => (
                       <div
@@ -124,40 +166,28 @@ export function ModelSelector({
                       Loading neural models...
                     </div>
                   </div>
+                ) : visibleModels.length === 0 ? (
+                  <div className="text-center py-4 px-2 space-y-1">
+                    <div className="text-[10px] font-mono font-bold text-zinc-400">
+                      {searchLower
+                        ? "No matching models"
+                        : activeKey
+                        ? `No models enabled for ${activeProvider.toUpperCase()}`
+                        : "No models enabled"}
+                    </div>
+                    <div className="text-[9px] font-mono text-zinc-600">
+                      {searchLower
+                        ? "Try clearing your search filter."
+                        : "Enable compatible models in Model Catalog or Manage API Keys."}
+                    </div>
+                  </div>
                 ) : (
-                  [
-                    ...modelCatalog.filter(
-                      (m: any) =>
-                        modelSearch === "" ||
-                        m.name
-                          .toLowerCase()
-                          .includes(modelSearch.toLowerCase()) ||
-                        m.id
-                          .toLowerCase()
-                          .includes(modelSearch.toLowerCase()),
-                    ),
-                  ].map((modelInfo: any) => {
-                  const activeKey = apiKeys.find(
-                    (k: any) => k.id === activeKeyId,
-                  );
-                  const isAvailable = activeKey
-                    ? activeKey.models?.includes(modelInfo.id) ||
-                      globalEnabledModels.includes(modelInfo.id) ||
-                      modelInfo.provider === activeKey.provider ||
-                      activeKey.provider === 'openrouter' ||
-                      activeKey.provider === 'custom'
-                    : globalEnabledModels.includes(modelInfo.id);
-
-                  if (!isAvailable) return null;
-
-                  return (
+                  visibleModels.map((modelInfo: any) => (
                     <button
                       key={modelInfo.id}
                       onClick={() => {
                         setCurrentModel(modelInfo.id);
-                        modelQueueManager.promoteToCurrent(
-                          modelInfo.id,
-                        );
+                        modelQueueManager.promoteToCurrent(modelInfo.id);
                         setIsModelSelectorOpen(false);
                       }}
                       className={cn(
@@ -169,7 +199,7 @@ export function ModelSelector({
                     >
                       <div className="flex flex-col gap-0.5">
                         <span className="font-bold flex items-center gap-1.5">
-                          {modelInfo.name}
+                          {modelInfo.name || modelInfo.id}
                           {currentModel === modelInfo.id && (
                             <Sparkles
                               size={10}
@@ -177,7 +207,7 @@ export function ModelSelector({
                             />
                           )}
                         </span>
-                        <span className="text-[9px] text-zinc-600 truncate max-w-[150px]">
+                        <span className="text-[9px] text-zinc-600 truncate max-w-[175px]">
                           {modelInfo.id}
                         </span>
                       </div>
@@ -185,8 +215,8 @@ export function ModelSelector({
                         <Check size={14} className="text-cyan-500" />
                       )}
                     </button>
-                  );
-                }))}
+                  ))
+                )}
               </div>
             </motion.div>
           </>

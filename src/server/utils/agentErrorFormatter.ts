@@ -1,3 +1,5 @@
+import { generateSafeCorrelationId, sanitizeServerErrorMessage } from './publicError.js';
+
 /**
  * Shared server-side utility to normalize, parse, and format errors
  * from Gemini / LLM calls, tools, and execution strategies.
@@ -10,13 +12,21 @@ export interface FormattedAgentError {
   message: string;
   suggestion: string;
   isRetryable: boolean;
+  correlationId?: string;
   raw?: string;
 }
 
 /**
  * Extracts clean error details from raw Gemini SDK exceptions, JSON strings, or Error objects.
+ * All public-facing message and raw fields are sanitized to prevent leaking paths, stack traces,
+ * SQL dumps, or credentials.
  */
 export function formatAgentError(err: unknown): FormattedAgentError {
+  const correlationId =
+    err && typeof err === 'object' && typeof (err as Record<string, unknown>).correlationId === 'string'
+      ? String((err as Record<string, unknown>).correlationId)
+      : generateSafeCorrelationId('agt');
+
   const rawStr = err instanceof Error ? err.message : String(err || '');
   let parsedObj: Record<string, unknown> | null = null;
 
@@ -43,6 +53,9 @@ export function formatAgentError(err: unknown): FormattedAgentError {
   const rawStatus = innerError?.status as string | undefined;
   const rawMessage = (innerError?.message as string | undefined) || rawStr;
 
+  const cleanMessage = sanitizeServerErrorMessage(rawMessage, 'An unexpected error occurred.');
+  const cleanRaw = sanitizeServerErrorMessage(rawStr, cleanMessage);
+
   const lowerMsg = (rawMessage || '').toLowerCase();
   const lowerStr = rawStr.toLowerCase();
 
@@ -56,12 +69,13 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       code: 'UNSUPPORTED_PROVIDER',
       statusCode: 400,
       title: 'Unsupported Server Provider',
-      message: (rawMessage && rawMessage.length < 240 && !rawMessage.includes('{'))
-        ? rawMessage
+      message: (cleanMessage && cleanMessage.length < 240 && !cleanMessage.includes('{'))
+        ? cleanMessage
         : 'The selected provider does not have a supported server-side execution adapter.',
       suggestion: 'Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.',
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -78,7 +92,8 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       message: 'The stored API credential could not be decrypted with the current server encryption key.',
       suggestion: 'Re-enter your API key in Settings -> API Keys or restore the server encryption key.',
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -107,11 +122,15 @@ export function formatAgentError(err: unknown): FormattedAgentError {
           ? 403
           : code === 'EXECUTION_TIMEOUT'
             ? 504
-            : code === 'EXECUTION_DISABLED' || code.startsWith('SANDBOX_') && code !== 'SANDBOX_PROVIDER_UNSUPPORTED' && code !== 'SANDBOX_CAPABILITY_UNSUPPORTED'
+            : code === 'EXECUTION_DISABLED' || (code.startsWith('SANDBOX_') && code !== 'SANDBOX_PROVIDER_UNSUPPORTED' && code !== 'SANDBOX_CAPABILITY_UNSUPPORTED')
               ? 503
               : 400;
     const isDenied = code === 'WORKSPACE_ACCESS_DENIED';
-    const isDisabled = code === 'EXECUTION_DISABLED' || code === 'SANDBOX_CONFIGURATION_INVALID';
+    const isDisabled =
+      code === 'EXECUTION_DISABLED' ||
+      code === 'SANDBOX_CONFIGURATION_INVALID' ||
+      code === 'SANDBOX_PROVIDER_UNSUPPORTED';
+    const isRetryable = code === 'SANDBOX_UNAVAILABLE' || code === 'SANDBOX_EXPIRED' || code === 'EXECUTION_TIMEOUT';
     return {
       code,
       statusCode,
@@ -122,14 +141,15 @@ export function formatAgentError(err: unknown): FormattedAgentError {
           : code === 'WORKSPACE_PATH_INVALID' || code === 'WORKSPACE_INVALID'
             ? 'Invalid Workspace Path or Identifier'
             : 'Cloud Sandbox Execution Unavailable',
-      message: rawMessage || 'Cloud sandbox execution could not proceed.',
+      message: cleanMessage || 'Cloud sandbox execution could not proceed.',
       suggestion: isDisabled
-        ? 'Enable cloud sandbox execution with USE_EXECUTION_TOOLS=true and configure a valid server-side E2B_API_KEY.'
+        ? 'Enable cloud sandbox execution on the server with a valid E2B configuration, or continue without sandbox execution.'
         : isDenied
           ? 'Verify your authenticated session and workspace ownership.'
           : 'Check sandbox availability, workspace identifier, and path constraints.',
-      isRetryable: code === 'SANDBOX_UNAVAILABLE' || code === 'SANDBOX_EXPIRED' || code === 'EXECUTION_TIMEOUT',
-      raw: rawStr
+      isRetryable,
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -147,10 +167,11 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       code: 'MODEL_HIGH_DEMAND_503',
       statusCode: 503,
       title: 'AI Model High Demand (503)',
-      message: 'The AI provider is currently experiencing temporary high demand spikes. devgenie retried with fallback options, but services remain congested.',
-      suggestion: 'Please wait a moment and click Retry, or select a lighter model in Settings.',
+      message: 'The AI provider is currently experiencing temporary high demand spikes. Please try again shortly or choose another model.',
+      suggestion: 'Wait a moment and click Retry, or select a lighter model in Settings.',
       isRetryable: true,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -166,14 +187,15 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       code: 'QUOTA_EXCEEDED_429',
       statusCode: 429,
       title: 'Quota Exceeded',
-      message: (rawMessage && rawMessage.length < 200 && !rawMessage.includes('{'))
-        ? rawMessage
+      message: (cleanMessage && cleanMessage.length < 200 && !cleanMessage.includes('{'))
+        ? cleanMessage
         : 'The API request quota for this project or key has been exceeded.',
       suggestion: isGoogleMentioned
         ? 'Check your Google AI Studio quota and billing details, or configure a new API key in Key Settings.'
         : 'Check your active provider billing and quota details, or configure a new API key in Key Settings.',
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -191,12 +213,13 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       code: 'RATE_LIMIT_EXCEEDED_429',
       statusCode: 429,
       title: 'Rate Limited',
-      message: (rawMessage && rawMessage.length < 200 && !rawMessage.includes('{'))
-        ? rawMessage
+      message: (cleanMessage && cleanMessage.length < 200 && !cleanMessage.includes('{'))
+        ? cleanMessage
         : 'Too many requests were sent in a short timeframe. Rate limit ceiling reached.',
       suggestion: 'Please wait 60 seconds before retrying, or configure a custom API key in Key Settings.',
       isRetryable: true,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -224,14 +247,15 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       code: 'INVALID_API_KEY_400',
       statusCode: typeof rawCode === 'number' ? rawCode : 400,
       title: 'API Key Invalid',
-      message: (rawMessage && rawMessage.length < 200 && !rawMessage.includes('{'))
-        ? rawMessage
+      message: (cleanMessage && cleanMessage.length < 200 && !cleanMessage.includes('{'))
+        ? cleanMessage
         : 'The AI service rejected the request due to an invalid or missing API key configuration.',
       suggestion: isGoogleMentioned
         ? 'Please inspect and update your Gemini API key in Key Settings.'
         : 'Please inspect and update the API key for your active provider in Key Settings.',
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -241,12 +265,13 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       code: 'BAD_REQUEST',
       statusCode: 400,
       title: 'Invalid Request Parameters (400)',
-      message: (rawMessage && rawMessage.length < 240 && !rawMessage.includes('{'))
-        ? rawMessage
+      message: (cleanMessage && cleanMessage.length < 240 && !cleanMessage.includes('{'))
+        ? cleanMessage
         : 'The AI provider rejected the request parameters (HTTP 400).',
       suggestion: 'Verify your selected provider, model identifier, and request inputs in Settings.',
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -265,7 +290,8 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       message: 'Access to the requested model or feature is restricted for this credential or region.',
       suggestion: 'Check your active provider account permissions or API key restrictions.',
       isRetryable: false,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -283,7 +309,8 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       message: 'Network connection to the AI reasoning engine timed out or was interrupted.',
       suggestion: 'Check your internet connection and retry the agent execution.',
       isRetryable: true,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -297,10 +324,11 @@ export function formatAgentError(err: unknown): FormattedAgentError {
     return {
       code: 'WORKSPACE_TOOL_ERROR',
       title: 'Workspace Tool Defect',
-      message: rawMessage || 'A workspace file operation or command failed during execution.',
+      message: cleanMessage || 'A workspace file operation or command failed during execution.',
       suggestion: 'Check file paths or permissions in the workspace directory.',
       isRetryable: true,
-      raw: rawStr
+      correlationId,
+      raw: cleanRaw
     };
   }
 
@@ -308,9 +336,11 @@ export function formatAgentError(err: unknown): FormattedAgentError {
   return {
     code: 'AGENT_EXECUTION_FAILURE',
     title: 'Agent Reasoning Defect',
-    message: rawMessage || 'An unexpected defect occurred during agent reasoning execution.',
+    message: cleanMessage || 'An unexpected defect occurred during agent reasoning execution.',
     suggestion: 'Review step details in the execution log or try simplifying the plan step.',
     isRetryable: true,
-    raw: rawStr
+    correlationId,
+    raw: cleanRaw
   };
 }
+

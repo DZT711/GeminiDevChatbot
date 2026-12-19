@@ -7,22 +7,28 @@ interface WorkspaceConnectingScreenProps {
   theme?: 'light' | 'dark';
   isLoaded?: boolean;
   onSkip?: () => void;
+  provider?: string;
+  workingDirectory?: string;
+  statusLabel?: string;
 }
 
 export function WorkspaceConnectingScreen({
   theme = 'dark',
   isLoaded = false,
   onSkip,
+  provider,
+  workingDirectory,
+  statusLabel,
 }: WorkspaceConnectingScreenProps): React.JSX.Element {
   const [activeStep, setActiveStep] = useState<number>(0);
   const [showSkipFallback, setShowSkipFallback] = useState<boolean>(false);
 
   const steps: string[] = [
-    'Establishing secure connection to sandbox container...',
-    'Mounting /workspace virtual filesystem & volumes...',
-    'Scanning directory hierarchy & file audit records...',
-    'Attaching interactive Bash 5.2 shell & language runtimes...',
-    'Workspace initialized and ready.'
+    statusLabel || 'Checking sandbox capabilities and connection status...',
+    'Preparing workspace metadata & file explorer...',
+    'Verifying directory hierarchy & file audit records...',
+    'Attaching workspace session & available runtimes...',
+    'Workspace check complete.'
   ];
 
   useEffect(() => {
@@ -233,7 +239,7 @@ export function WorkspaceConnectingScreen({
                 Connecting to Workspace Sandbox
               </h2>
               <p className={cn('text-xs font-mono max-w-md', isLight ? 'text-slate-600' : 'text-zinc-400')}>
-                Initializing isolated container environment, mounting filesystem volumes, and attaching interactive shell...
+                {statusLabel || 'Checking server-reported sandbox availability and workspace configuration...'}
               </p>
             </div>
 
@@ -292,10 +298,10 @@ export function WorkspaceConnectingScreen({
             {/* Sandbox Architecture Spec Cards */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 w-full mt-1">
               {[
-                { title: 'Container', val: 'Ubuntu 24.04', icon: Cpu },
-                { title: 'Shell', val: 'Bash 5.2', icon: Terminal },
-                { title: 'Volume', val: '/workspace', icon: HardDrive },
-                { title: 'Security', val: 'Isolated Sandboxed', icon: ShieldCheck },
+                { title: 'Provider', val: provider || 'Checking...', icon: Cpu },
+                { title: 'Shell', val: 'Remote Shell', icon: Terminal },
+                { title: 'Volume', val: workingDirectory || 'Unmounted', icon: HardDrive },
+                { title: 'Security', val: 'Isolated Policy', icon: ShieldCheck },
               ].map((spec, sIdx: number) => {
                 const IconComponent = spec.icon;
                 return (
@@ -337,7 +343,7 @@ export function WorkspaceConnectingScreen({
                 <div className="w-2.5 h-2.5 rounded-full bg-amber-500/70" />
                 <div className="w-2.5 h-2.5 rounded-full bg-emerald-500/70" />
                 <span className={cn('text-[10px] font-mono ml-2', isLight ? 'text-slate-500' : 'text-zinc-500')}>
-                  bash — 80x24
+                  terminal — disconnected
                 </span>
               </div>
               <div

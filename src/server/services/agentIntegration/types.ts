@@ -31,6 +31,7 @@ export interface AgentRequest {
     useSearch: boolean;
     thinkingLevel: number;
     provider: string;
+    keyId?: string;
     userId: string;
     apiKey: string;
     customBaseUrl?: string;

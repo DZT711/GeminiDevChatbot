@@ -32,6 +32,13 @@ import { motion, AnimatePresence } from "motion/react";
 import { ModelsSkeleton } from "./ModelsSkeleton";
 import { ModelDetailModal } from "./ModelDetailModal";
 import { extractModelSpecs, getToolCallingStatus } from "./modelUtils";
+import {
+  getPricingClassification,
+  getPromptCostPerMillion,
+  isModelCompatibleWithProvider,
+  normalizeProviderName,
+  writeScopedModelPreference,
+} from "@/services/modelSelectionPolicy";
 
 export function ModelsView(props: any) {
   const {
@@ -221,8 +228,12 @@ export function ModelsView(props: any) {
         if (ctx < 128000) return false;
       }
       if (capabilityFilter === "low_cost") {
-        const promptCost = Number(m.pricing?.prompt || 0) * 1000000;
-        if (promptCost > 1.0) return false;
+        const classification = getPricingClassification(m.pricing);
+        if (classification === "unknown") return false;
+        if (classification === "paid") {
+          const promptCost = getPromptCostPerMillion(m.pricing);
+          if (promptCost === null || promptCost > 1.0) return false;
+        }
       }
 
       return true;
@@ -915,10 +926,19 @@ export function ModelsView(props: any) {
           onToggleActive={() => handleToggleModelActive(selectedDetailModel.id)}
           isPrimaryModel={currentModel === selectedDetailModel.id}
           onSetPrimary={() => {
+            const activeKey = apiKeys?.find((k: any) => k.id === activeKeyId);
+            const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
+            if (!isModelCompatibleWithProvider(selectedDetailModel.id, activeProvider, activeKey?.models, modelCatalog)) {
+              return;
+            }
             setCurrentModel(selectedDetailModel.id);
-            try {
-              localStorage.setItem("devengine_last_model", selectedDetailModel.id);
-            } catch (_) {}
+            modelQueueManager.promoteToCurrent(selectedDetailModel.id);
+            writeScopedModelPreference(
+              selectedDetailModel.id,
+              props.user?.id,
+              activeProvider,
+              activeKeyId || "system",
+            );
           }}
           theme={theme}
         />

@@ -8,6 +8,7 @@ import { TerminalEventData } from '../../../../agent/session/AgentSessionEvents.
 import { txWithUser } from '../../../controllers/utils.js';
 import { di } from '../../../di.js';
 import { redactSandboxSecrets } from '../../../workspace/workspacePolicy.js';
+import { generateSafeCorrelationId, sanitizeServerErrorMessage } from '../../../utils/publicError.js';
 import { WorkspaceService, globalWorkspaceService } from '../../workspace/WorkspaceService.js';
 
 export class BaseToolAdapter implements Tool {
@@ -29,9 +30,8 @@ export class BaseToolAdapter implements Tool {
 }
 
 function buildToolErrorResponse(err: unknown, extra: Record<string, unknown> = {}) {
-  const safeMsg = redactSandboxSecrets(
-    err instanceof Error ? err.message : String(err || 'Workspace tool execution failed')
-  );
+  const correlationId = generateSafeCorrelationId('tool');
+  const safeMsg = sanitizeServerErrorMessage(err, 'Workspace tool execution failed');
   if (isSandboxExecutionError(err)) {
     return {
       status: 'error',
@@ -39,6 +39,7 @@ function buildToolErrorResponse(err: unknown, extra: Record<string, unknown> = {
       category: err.category,
       statusCode: err.statusCode,
       error: safeMsg,
+      correlationId,
       ...extra,
     };
   }
@@ -49,6 +50,7 @@ function buildToolErrorResponse(err: unknown, extra: Record<string, unknown> = {
       category: 'WORKSPACE',
       statusCode: 400,
       error: safeMsg,
+      correlationId,
       ...extra,
     };
   }
@@ -56,6 +58,7 @@ function buildToolErrorResponse(err: unknown, extra: Record<string, unknown> = {
     status: 'error',
     code: 'EXECUTION_FAILED',
     error: safeMsg,
+    correlationId,
     ...extra,
   };
 }

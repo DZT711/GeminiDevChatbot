@@ -40,3 +40,17 @@ type:: [[type/task]]
   - [x] Implement `P01-A-02` Fail-Closed Cloud Sandbox Execution & Host FS Isolation + `R01`–`R08` + targeted `R06.1` & `R08.1` independent review corrections locally (`28/28` `SEC-02` + `414` parameterized subcases, `11/11` unit, `17/17` `P01-A-01` security, `verify:ci` PASS) & reconcile 7 owner-approved future roadmap amendments into Master Plan & Local Brain.
   - [ ] Push corrected `P01-A-02` (`R06.1` & `R08.1`) to GitHub, run `DevGenie Security & Build CI` on `main`/PR, & pass independent source re-review before authorizing `P01-A-03`.
   - [ ] Configure dedicated test PostgreSQL `DATABASE_URL` (+ `JWT_SECRET`/`ENCRYPTION_MASTER_KEY`/`APP_URL`) before `P01-A-04`/`P01-B` live verification, and `E2B_API_KEY` if live `RES-04` POC smoke check is desired.
+
+
+---
+
+## Post-P01-A-02 Regression Task (`R09–R38`) — 2026-12-18
+
+- [x] Group A (`R09–R14`): Composite model preferences, strict provider/model filtering, neutral unknown pricing, immutable request snapshots, `AgentPanel` model/keyId wiring.
+- [x] Group B (`R15–R21`): Explicit credential lifecycle, save-before-verify ordering, `AbortController`/sequence guards, `activeKeyId`-scoped warnings, plaintext `devengine_api_keys` scrubbed from `localStorage`.
+- [x] Group C (`R22–R33`, `R37`): `useSandboxCapabilities`, backend tool gating & non-retryable loop exit, toast dedup, removed fake shell emulation & hardcoded container specs, honest disabled UI with local previews intact.
+- [x] Group D (`R34`, `R35`, `R38`): Shared/server error sanitization + correlation IDs, offline serverless smoke verification.
+- [x] Group E (`R36`): `ChatAbortedError` partial text preservation, `stopped: true` badge, immediate turn persistence + `pagehide`/`beforeunload` `keepalive: true` flush.
+- [x] Regression unit suite (`npm run test:regressions`) & Playwright E2E (`e2e/postA02Regressions.spec.ts`).
+- [ ] Independent source review & hosted GitHub Actions verification (pending).
+- [ ] `P01-A-03`–`P12` remain paused pending owner authorization.

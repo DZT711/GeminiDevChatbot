@@ -384,7 +384,7 @@ export const workspaceService = {
     model?: string,
     sessionId?: string
   ): Promise<{ success: boolean; summary: PlanExecutionSummary; diagnosis?: unknown }> {
-    const activeModel = model || storageService.getItem("devengine_last_model") || undefined;
+    const activeModel = (typeof model === 'string' && model.trim()) ? model.trim() : undefined;
     return apiClient.post('/api/workspace/execute', {
       planningResult,
       approval,

@@ -40,3 +40,14 @@ type:: [[type/adr]]
     - Verified code and behavioral test evidence (never confuse `Proposed` with `Verified`).
     - Explicit module boundary definitions.
     - Conformance to non-negotiable architecture invariants.
+
+
+---
+
+## Post-P01-A-02 Decisions (`R09–R38`, 2026-12-18)
+
+- **Composite Model Preference Scope**: Scope persisted model selection by `(userId, provider, keyId)` and perform one-time compatible-only migration from legacy global `devengine_last_model`, clearing the legacy key afterward.
+- **Neutral Unknown Pricing**: Classify missing/null/malformed pricing as `'unknown'` rather than `'paid'` or `'free'`, ranking `free < unknown < paid`.
+- **Truthful Sandbox Decoupling**: Decouple Workspace/sandbox availability (`GET /api/workspace/capabilities`) from Agent/Model state. When disabled or unconfigured, omit sandbox/fs tools from LLM declarations and prompt claims, disable unavailable Workspace/Editor/Terminal/Run controls, never emulate shell commands client-side, and keep local previews active.
+- **Identifier-Bounded Build Security Checks**: Match `ENV_REF:*` markers in `scripts/verify-build-security.mjs` on identifier boundaries so distinct error codes (e.g., `SANDBOX_PROVIDER_UNSUPPORTED`) are not misclassified as env var references while keeping `SANDBOX_PROVIDER` env references blocked.
+- **Non-Destructive Abort Semantics**: Treat Stop Generation as a preserved turn (`stopped: true` with `STOPPED` badge) rather than deleting partial assistant text/thinking or appending noisy cancellation text.

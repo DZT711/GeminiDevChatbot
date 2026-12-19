@@ -1,3 +1,11 @@
+import {
+  getPricingClassification,
+  getPromptCostPerMillion,
+  type PricingClassification,
+} from '@/services/modelSelectionPolicy';
+
+export type { PricingClassification };
+
 export interface ExtractedModelSpecs {
   toolCall: "Yes" | "No" | "null";
   parameters: string | "null";
@@ -157,11 +165,19 @@ export function formatContextLength(contextLength: any): string | "null" {
   return num.toLocaleString();
 }
 
+export function isFreeModel(model: any): boolean {
+  return getPricingClassification(model?.pricing) === "free";
+}
+
+export function getModelPricingClassification(model: any): PricingClassification {
+  return getPricingClassification(model?.pricing);
+}
+
 /**
  * Formats pricing per 1M tokens or returns "null"
  */
 export function formatPricingPer1M(val: any): string | "null" {
-  if (val === undefined || val === null) return "null";
+  if (val === undefined || val === null || val === "" || typeof val === "boolean") return "null";
   const num = Number(val);
   if (isNaN(num) || num < 0) return "null";
   const cost = num * 1000000;
@@ -169,6 +185,22 @@ export function formatPricingPer1M(val: any): string | "null" {
   if (cost === 0) return "$0.00 / 1M";
   if (cost < 0.01) return `$${cost.toFixed(4)} / 1M`;
   return `$${cost.toFixed(2)} / 1M`;
+}
+
+export function getPricingDisplay(model: any): { label: string; isFree: boolean; classification: PricingClassification } {
+  const classification = getPricingClassification(model?.pricing);
+  if (classification === "free") {
+    return { label: "FREE", isFree: true, classification };
+  }
+  const promptCost = getPromptCostPerMillion(model?.pricing);
+  if (promptCost !== null) {
+    return {
+      label: promptCost < 0.01 ? `$${promptCost.toFixed(4)}/M` : `$${promptCost.toFixed(2)}/M`,
+      isFree: false,
+      classification,
+    };
+  }
+  return { label: "Unlisted", isFree: false, classification: "unknown" };
 }
 
 /**

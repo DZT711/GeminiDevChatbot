@@ -45,3 +45,16 @@ last-updated:: 2026-12-18
   - **`src/server/tests/agentActivityPersistence.test.ts`**: **100% untouched** (`PARTIAL FAIL` — Tests 1–6 pass; Test 7 fails unmasked without `DATABASE_URL`).
   - **Blocked**: Live PostgreSQL verification (`DATABASE_URL` unset) and live E2B sandbox smoke test (`E2B_API_KEY` unset).
 
+
+
+---
+
+## Post-P01-A-02 Production Regression Corrections (`R09–R38`) — 2026-12-18
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT SOURCE REVIEW AND HOSTED CI PENDING`
+- **Accepted Baseline**: `P01-A-02` (`0a7d16862bf51eb4bccecfaf1cc840b8224fe76d`, hosted GitHub Actions `50281544767 — SUCCESS`, owner accepted 2026-12-18)
+- **Scope Preserved**: `P01-A-03`–`P12` remain paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `src/server/tests/agentActivityPersistence.test.ts` untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+- **New Verification Assets**:
+  - `src/server/tests/p01PostA02Regressions.test.ts` (`npm run test:regressions`, wired into `scripts/run-ci-verification.mjs` and `.github/workflows/ci.yml`)
+  - `playwright.config.ts` & `e2e/postA02Regressions.spec.ts` (mocked network Playwright E2E)
+  - `scripts/verify-serverless-smoke.mjs` (`npm run verify:serverless-smoke`)

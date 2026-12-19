@@ -37,25 +37,35 @@ function matchesRequestedProvider(storedProvider: string | null | undefined, req
   return normalizedStored === normalizedReq;
 }
 
-export async function resolveGoogleApiKey(userId: string, customKey?: string, provider?: string): Promise<string | undefined> {
+export async function resolveGoogleApiKey(userId: string, customKey?: string, provider?: string, keyId?: string): Promise<string | undefined> {
   if (customKey) return customKey;
 
   const normalizedProvider = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : undefined;
+  const normalizedKeyId = typeof keyId === 'string' && keyId.trim() ? keyId.trim() : undefined;
   const isGoogleTarget = !normalizedProvider || normalizedProvider === 'google';
 
   // Query database first for configured user-specific keys matching the requested provider
   try {
     const dbKey = await txWithUser(userId, async (tx) => {
       const { userPreferences, apiKeys } = await import('../db/schema.js');
+      const userKeys = await tx.select().from(apiKeys).where(eq(apiKeys.userId, userId));
+
+      if (normalizedKeyId) {
+        const explicitKey = userKeys.find((k) => k.id === normalizedKeyId);
+        if (explicitKey && explicitKey.key && matchesRequestedProvider(explicitKey.provider, normalizedProvider)) {
+          return decryptKeyStrict(explicitKey.key);
+        }
+        return undefined;
+      }
+
       const [prefs] = await tx.select().from(userPreferences).where(eq(userPreferences.userId, userId));
       if (prefs?.activeKeyId) {
-        const [userKey] = await tx.select().from(apiKeys).where(eq(apiKeys.id, prefs.activeKeyId));
+        const userKey = userKeys.find((k) => k.id === prefs.activeKeyId);
         if (userKey && userKey.key && matchesRequestedProvider(userKey.provider, normalizedProvider)) {
           return decryptKeyStrict(userKey.key);
         }
       }
 
-      const userKeys = await tx.select().from(apiKeys).where(eq(apiKeys.userId, userId));
       if (normalizedProvider) {
         const matchingKey = userKeys.find((k) => matchesRequestedProvider(k.provider, normalizedProvider));
         if (matchingKey && matchingKey.key) {

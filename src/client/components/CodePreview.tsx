@@ -1,5 +1,6 @@
 import { apiClient } from '../services/apiClient.js';
 import { storageService } from '../services/storageService.js';
+import { useSandboxCapabilities } from '../hooks/useSandboxCapabilities.js';
 import React, { useState, useEffect, useRef } from 'react';
 import { SandpackProvider, SandpackPreview } from '@codesandbox/sandpack-react';
 import ReactMarkdown from 'react-markdown';
@@ -71,8 +72,18 @@ export const CodePreview: React.FC<CodePreviewProps> = ({ code, language, isLate
 
   const [executionOutput, setExecutionOutput] = useState<string | null>(null);
   const [isExecuting, setIsExecuting] = useState(false);
+  const sandboxCaps = useSandboxCapabilities(isBackendE2B && activeTab === 'preview');
+  const canRunBackend = sandboxCaps.canExecute;
+  const backendDisabledReason =
+    sandboxCaps.state === 'CHECKING'
+      ? 'Checking server sandbox availability...'
+      : sandboxCaps.reason || 'Remote code execution is currently disabled or unavailable.';
 
   const runBackendCode = async () => {
+    if (!canRunBackend) {
+      setExecutionOutput(backendDisabledReason);
+      return;
+    }
     setIsExecuting(true);
     setExecutionOutput(">> Requesting isolated cloud sandbox...\n>> Submitting code execution...");
     try {
@@ -312,18 +323,31 @@ export const CodePreview: React.FC<CodePreviewProps> = ({ code, language, isLate
              })()}
              {isBackendE2B && (
                <div className="w-full flex flex-col p-4 bg-[#0d0d0d] min-h-[300px]">
-                 <div className="flex justify-between items-center mb-3">
-                   <div className="text-zinc-400 text-xs font-mono">Sandbox Execution Environment ({normalizedLang})</div>
-                   <button 
-                     onClick={runBackendCode} 
-                     disabled={isExecuting}
-                     className="px-4 py-1.5 bg-cyan-600/90 hover:bg-cyan-500 text-white text-xs font-bold rounded flex items-center gap-2 transition-colors disabled:opacity-50"
+                 <div className="flex justify-between items-center mb-3 gap-2">
+                   <div className="text-zinc-400 text-xs font-mono">
+                     Remote Sandbox Execution ({normalizedLang})
+                     {!canRunBackend && sandboxCaps.state !== 'CHECKING' && (
+                       <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-amber-950/70 text-amber-300 border border-amber-700/50">
+                         {sandboxCaps.state}
+                       </span>
+                     )}
+                   </div>
+                   <button
+                     type="button"
+                     onClick={runBackendCode}
+                     disabled={isExecuting || !canRunBackend}
+                     aria-disabled={isExecuting || !canRunBackend}
+                     title={canRunBackend ? 'Execute code in remote sandbox' : backendDisabledReason}
+                     className="px-4 py-1.5 bg-cyan-600/90 hover:bg-cyan-500 text-white text-xs font-bold rounded flex items-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                    >
                      {isExecuting ? 'Running...' : 'Run Code'}
                    </button>
                  </div>
                  <div className="flex-1 bg-black rounded p-4 font-mono text-xs overflow-auto custom-scrollbar border border-zinc-800 text-zinc-300 min-h-[250px] max-h-[500px] whitespace-pre-wrap">
-                   {executionOutput || "Click 'Run Code' to execute this snippet securely in a remote Sandbox VM."}
+                   {executionOutput ||
+                     (canRunBackend
+                       ? "Click 'Run Code' to execute this snippet securely in a remote Sandbox VM."
+                       : backendDisabledReason)}
                  </div>
                </div>
              )}

@@ -1,8 +1,14 @@
 import { storageService } from './storageService.ts';
+import { sanitizePublicErrorMessage } from '../../shared/errorSanitizer.ts';
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public code?: string) {
-    super(message);
+  constructor(
+    public status: number,
+    message: string,
+    public code?: string,
+    public correlationId?: string,
+  ) {
+    super(sanitizePublicErrorMessage(message, 'An error occurred while communicating with the server.'));
     this.name = 'ApiError';
   }
 }
@@ -41,6 +47,33 @@ function isTransientFetchError(err: unknown): boolean {
   if (!(err instanceof TypeError)) return false;
   const msg = err.message || '';
   return msg.includes('fetch') || msg.includes('Network') || msg.includes('network');
+}
+
+function parseErrorPayload(
+  text: string,
+  statusText: string,
+  fallback = 'An error occurred while fetching data',
+): { message: string; code?: string; correlationId?: string } {
+  let rawMessage = fallback;
+  let errorCode: string | undefined;
+  let correlationId: string | undefined;
+  try {
+    if (text) {
+      const errorData = JSON.parse(text);
+      rawMessage = errorData.error || errorData.message || rawMessage;
+      errorCode = typeof errorData.code === 'string' ? errorData.code : undefined;
+      correlationId = typeof errorData.correlationId === 'string' ? errorData.correlationId : undefined;
+    } else if (statusText) {
+      rawMessage = statusText;
+    }
+  } catch {
+    rawMessage = text || statusText || fallback;
+  }
+  return {
+    message: sanitizePublicErrorMessage(rawMessage, fallback),
+    code: errorCode,
+    correlationId,
+  };
 }
 
 export const apiClient = {
@@ -96,20 +129,8 @@ export const apiClient = {
     const text = await response.text();
 
     if (!response.ok) {
-      let errorMessage = 'An error occurred while fetching data';
-      let errorCode: string | undefined;
-      try {
-        if (text) {
-          const errorData = JSON.parse(text);
-          errorMessage = errorData.error || errorData.message || errorMessage;
-          errorCode = typeof errorData.code === 'string' ? errorData.code : undefined;
-        } else {
-          errorMessage = response.statusText || errorMessage;
-        }
-      } catch {
-        errorMessage = text || response.statusText || errorMessage;
-      }
-      throw new ApiError(response.status, errorMessage, errorCode);
+      const parsed = parseErrorPayload(text, response.statusText);
+      throw new ApiError(response.status, parsed.message, parsed.code, parsed.correlationId);
     }
 
     if (response.status === 204 || !text || text.trim() === '') {
@@ -187,8 +208,11 @@ export const apiClient = {
 
     const response = await fetch(endpoint, config);
     if (!response.ok) {
-      throw new Error(`API error: ${response.status}`);
+      const text = await response.text().catch(() => '');
+      const parsed = parseErrorPayload(text, response.statusText, `Request failed with HTTP ${response.status}`);
+      throw new ApiError(response.status, parsed.message, parsed.code, parsed.correlationId);
     }
     return response;
   }
 };
+

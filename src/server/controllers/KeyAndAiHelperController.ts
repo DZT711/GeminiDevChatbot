@@ -10,6 +10,7 @@ import {
 import { CredentialDecryptionError, decryptKeyStrict } from '../lib/encryption.js';
 import { validateTrustedGoogleEndpoint } from '../lib/googleEndpointGuard.js';
 import { LLMService } from '../services/llmService.js';
+import { generateSafeCorrelationId, sanitizePublicErrorMessage } from '../../shared/errorSanitizer.js';
 
 export type ValidationStatus = 'VALID' | 'INVALID' | 'UNVERIFIED';
 
@@ -110,6 +111,7 @@ export function redactSecretFromText(message: string, secret?: string): string {
   sanitized = sanitized.replace(/AQ\.[A-Za-z0-9._-]{10,}/g, '[REDACTED_KEY]');
   sanitized = sanitized.replace(/sk-(?:ant-)?[A-Za-z0-9_-]{12,}/g, '[REDACTED_KEY]');
   sanitized = sanitized.replace(/enc::[A-Za-z0-9:]+/g, '[REDACTED_CIPHERTEXT]');
+  sanitized = sanitizePublicErrorMessage(sanitized, 'Upstream operation failed.');
   if (sanitized.length > MAX_ERROR_MESSAGE_CHARS) {
     sanitized = `${sanitized.slice(0, MAX_ERROR_MESSAGE_CHARS)}...`;
   }
@@ -921,15 +923,18 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
         return;
       }
       const classified = classifyValidationError(err);
+      const correlationId = generateSafeCorrelationId('key');
       console.error(
         '[KeyValidation] Unexpected error:',
         classified.reasonCode,
+        correlationId,
         redactSecretFromText(err?.message || 'Authentication probe failed', candidateKey),
       );
       return res.status(502).json({
         valid: false,
         status: classified.status,
         reasonCode: classified.reasonCode,
+        correlationId,
         error: classified.message,
       });
     } finally {
@@ -993,6 +998,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
+        correlationId: generateSafeCorrelationId('ai'),
         error: redactSecretFromText(err?.message || 'Failed to enhance prompt', cred.apiKey),
       });
     } finally {
@@ -1159,6 +1165,7 @@ Do not include quotes or intro phrases.
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
+        correlationId: generateSafeCorrelationId('ai'),
         error: redactSecretFromText(err?.message || 'Failed to create skill', cred.apiKey),
       });
     } finally {
@@ -1254,6 +1261,7 @@ Do not include quotes or intro phrases.
       const status = isTimeoutError(err) ? 504 : 502;
       return res.status(status).json({
         code: status === 504 ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_ERROR',
+        correlationId: generateSafeCorrelationId('ai'),
         error: redactSecretFromText(err?.message || 'Image generation failed', cred.apiKey),
       });
     } finally {

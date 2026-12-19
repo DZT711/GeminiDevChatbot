@@ -26,6 +26,8 @@ interface CodeEditorProps {
   theme?: 'light' | 'dark';
   isAgentCoding?: boolean;
   isRunningCode?: boolean;
+  isWorkspaceReady?: boolean;
+  disabledReason?: string;
 }
 
 export const CodeEditor: React.FC<CodeEditorProps> = ({
@@ -37,7 +39,9 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   onRunCode,
   theme = 'dark',
   isAgentCoding = false,
-  isRunningCode = false
+  isRunningCode = false,
+  isWorkspaceReady = true,
+  disabledReason = 'Sandbox workspace is unavailable.'
 }) => {
   const [content, setContent] = useState<string>('');
   const [initialContent, setInitialContent] = useState<string>('');
@@ -68,7 +72,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   };
 
   const handleSave = async () => {
-    if (!activeFile || isSaving) return;
+    if (!activeFile || isSaving || !isWorkspaceReady) return;
     try {
       setIsSaving(true);
       await onSaveFile(activeFile.path, content);
@@ -82,7 +86,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   };
 
   const handleRun = async () => {
-    if (!activeFile || isAgentCoding || isRunningCode) return;
+    if (!activeFile || isAgentCoding || isRunningCode || !isWorkspaceReady) return;
     if (isDirty) {
       await handleSave();
     }
@@ -104,17 +108,19 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
 
       if ((e.ctrlKey || e.metaKey) && e.key === 's') {
         e.preventDefault();
-        handleSave();
+        if (isWorkspaceReady) {
+          handleSave();
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        if (!isAgentCoding && !isRunningCode) {
+        if (isWorkspaceReady && !isAgentCoding && !isRunningCode) {
           handleRun();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeFile, content, isSaving, isDirty, onRunCode, isAgentCoding, isRunningCode]);
+  }, [activeFile, content, isSaving, isDirty, onRunCode, isAgentCoding, isRunningCode, isWorkspaceReady]);
 
   const handleCopy = async () => {
     if (!content) return;
@@ -143,9 +149,13 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     return (
       <div className={`h-full flex flex-col items-center justify-center p-8 text-center select-none ${isDark ? 'bg-zinc-950 text-zinc-500' : 'bg-slate-50 text-slate-400'}`}>
         <Code className="w-12 h-12 mb-3 opacity-30 text-indigo-400" />
-        <h3 className="text-sm font-medium text-zinc-300 mb-1">No File Selected</h3>
+        <h3 className="text-sm font-medium text-zinc-300 mb-1">
+          {isWorkspaceReady ? 'No File Selected' : 'Editor Unavailable'}
+        </h3>
         <p className="text-xs max-w-sm text-zinc-500">
-          Select a file from the explorer on the left or create a new file to start viewing and editing.
+          {isWorkspaceReady
+            ? 'Select a file from the explorer on the left or create a new file to start viewing and editing.'
+            : disabledReason}
         </p>
       </div>
     );
@@ -267,9 +277,11 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
           <button
             type="button"
             onClick={handleSave}
-            disabled={!isDirty || isSaving}
+            disabled={!isWorkspaceReady || !isDirty || isSaving}
+            aria-disabled={!isWorkspaceReady || !isDirty || isSaving}
+            title={!isWorkspaceReady ? disabledReason : isDirty ? 'Save file (Ctrl+S)' : 'No unsaved changes'}
             className={`px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 shadow-sm transition-all ${
-              isDirty
+              isWorkspaceReady && isDirty
                 ? 'bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer'
                 : 'bg-zinc-800 text-zinc-500 cursor-not-allowed opacity-50'
             }`}
@@ -302,8 +314,14 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
               <button
                 type="button"
                 onClick={handleRun}
-                className="px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 shadow-sm bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer transition-all active:scale-95"
-                title="Run / Execute File (Ctrl+Enter)"
+                disabled={!isWorkspaceReady}
+                aria-disabled={!isWorkspaceReady}
+                className={`px-3 py-1 rounded text-xs font-medium flex items-center gap-1.5 shadow-sm transition-all ${
+                  isWorkspaceReady
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer active:scale-95'
+                    : 'bg-zinc-800 text-zinc-500 border border-zinc-700 cursor-not-allowed opacity-60'
+                }`}
+                title={isWorkspaceReady ? 'Run / Execute File (Ctrl+Enter)' : disabledReason}
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
                 <span>Run (Ctrl+Enter)</span>

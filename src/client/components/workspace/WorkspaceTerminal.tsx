@@ -75,6 +75,7 @@ interface WorkspaceTerminalProps {
   sandboxUnavailableReason?: string | null;
   activeExecutionId?: string | null;
   onClearActiveExecutionId?: () => void;
+  isWorkspaceReady?: boolean;
 }
 
 const STORAGE_KEY_HISTORY = 'devgenie_terminal_history';
@@ -123,7 +124,7 @@ export const LinuxPrompt: React.FC<{
   cwd: string;
   symbol?: string;
   className?: string;
-}> = ({ user = 'dev', host = 'sandbox', cwd, symbol = '$', className = '' }) => (
+}> = ({ user = 'workspace', host = 'remote', cwd, symbol = '$', className = '' }) => (
   <span className={`inline-flex items-center gap-0 select-none font-mono text-xs whitespace-nowrap ${className}`}>
     <span className="text-emerald-400 font-bold">{user}@{host}</span>
     <span className="text-zinc-500">:</span>
@@ -266,8 +267,12 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
   workspaceStatus,
   sandboxUnavailableReason,
   activeExecutionId,
-  onClearActiveExecutionId
+  onClearActiveExecutionId,
+  isWorkspaceReady = true
 }) => {
+  const isTerminalDisabled = !isWorkspaceReady || Boolean(sandboxUnavailableReason) || workspaceStatus === 'ERROR';
+  const terminalDisabledReason =
+    sandboxUnavailableReason || 'Remote sandbox terminal is currently disabled or unavailable.';
   const storageKey = useMemo(() => {
     return `devgenie_terminal_logs_${workspaceId || 'default'}`;
   }, [workspaceId]);
@@ -532,7 +537,6 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
     if (jsFile) list.push(`node ${jsFile.name}`);
 
     list.push('pwd');
-    list.push('help');
     return Array.from(new Set(list));
   }, [files]);
 
@@ -669,138 +673,24 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
     setCurrentInput('');
     setTabSuggestions([]);
 
-    // Fast-path client-side commands
+    // Client-side UI buffer clear only
     if (cmd === 'clear' || cmd === 'cls') {
       setLogs([]);
       setTimeout(focusInput, 50);
       return;
     }
 
-    if (cmd === 'whoami') {
+    // Refuse execution when sandbox workspace is unavailable (never emulate shell output)
+    if (isTerminalDisabled) {
       setLogs((prev) => [
         ...prev,
         {
-          id: `whoami_${Date.now()}`,
-          command: 'whoami',
-          stdout: 'dev\n',
-          stderr: '',
-          exitCode: 0,
-          durationMs: 1,
-          timestamp: Date.now(),
-          cwd: currentCwd
-        }
-      ]);
-      setTimeout(focusInput, 50);
-      return;
-    }
-
-    if (cmd === 'uname' || cmd === 'uname -a') {
-      setLogs((prev) => [
-        ...prev,
-        {
-          id: `uname_${Date.now()}`,
+          id: `unavail_${Date.now()}`,
           command: cmd,
-          stdout: 'Linux devgenie-sandbox 6.6.0-generic #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux\n',
-          stderr: '',
-          exitCode: 0,
-          durationMs: 1,
-          timestamp: Date.now(),
-          cwd: currentCwd
-        }
-      ]);
-      setTimeout(focusInput, 50);
-      return;
-    }
-
-    if (cmd === 'date') {
-      setLogs((prev) => [
-        ...prev,
-        {
-          id: `date_${Date.now()}`,
-          command: 'date',
-          stdout: `${new Date().toUTCString()}\n`,
-          stderr: '',
-          exitCode: 0,
-          durationMs: 1,
-          timestamp: Date.now(),
-          cwd: currentCwd
-        }
-      ]);
-      setTimeout(focusInput, 50);
-      return;
-    }
-
-    if (cmd === 'help') {
-      setLogs((prev) => [
-        ...prev,
-        {
-          id: `help_${Date.now()}`,
-          command: 'help',
-          stdout:
-            'DevGenie Linux Sandbox Shell Help\n' +
-            '─────────────────────────────────────────────────────────────\n' +
-            'Linux Keyboard Shortcuts:\n' +
-            '  • Tab         : Autocomplete commands, files & directories\n' +
-            '  • Up / Down   : History navigation (browse previous commands)\n' +
-            '  • Ctrl + C    : Interrupt / kill running process (SIGINT)\n' +
-            '  • Ctrl + L    : Clear terminal screen\n' +
-            '  • Ctrl + U    : Erase current command line\n' +
-            '  • Escape      : Clear input line or suggestions\n\n' +
-            'Standard Linux Commands:\n' +
-            '  • ls -la      : List directory contents with permissions & sizes\n' +
-            '  • cd <dir>    : Change directory with persistent path tracking\n' +
-            '  • pwd         : Print current working directory\n' +
-            '  • whoami      : Display current shell username (dev)\n' +
-            '  • uname -a    : Display kernel & system architecture\n' +
-            '  • cat <file>  : View file contents\n' +
-            '  • python3 <f> : Execute Python 3 scripts\n' +
-            '  • node <f>    : Execute Node.js scripts\n' +
-            '  • mkdir / rm  : Create or remove workspace directories/files\n' +
-            '  • echo / pipe : echo "data" | python3 script.py\n' +
-            '  • history     : View numbered command history\n' +
-            '  • clear       : Clear terminal window',
-          stderr: '',
-          exitCode: 0,
-          durationMs: 1,
-          timestamp: Date.now(),
-          cwd: currentCwd
-        }
-      ]);
-      setTimeout(focusInput, 50);
-      return;
-    }
-
-    if (cmd === 'history') {
-      const historyList = commandHistory
-        .map((c, i) => `  ${String(i + 1).padStart(3, ' ')}  ${c}`)
-        .join('\n');
-      setLogs((prev) => [
-        ...prev,
-        {
-          id: `hist_${Date.now()}`,
-          command: 'history',
-          stdout: historyList || 'No command history recorded yet.',
-          stderr: '',
-          exitCode: 0,
-          durationMs: 1,
-          timestamp: Date.now(),
-          cwd: currentCwd
-        }
-      ]);
-      setTimeout(focusInput, 50);
-      return;
-    }
-
-    if (cmd === 'pwd') {
-      setLogs((prev) => [
-        ...prev,
-        {
-          id: `pwd_${Date.now()}`,
-          command: 'pwd',
-          stdout: `${currentCwd}\n`,
-          stderr: '',
-          exitCode: 0,
-          durationMs: 1,
+          stdout: '',
+          stderr: terminalDisabledReason,
+          exitCode: 1,
+          durationMs: 0,
           timestamp: Date.now(),
           cwd: currentCwd
         }
@@ -927,9 +817,11 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
     if (externalCommand && externalCommand !== lastHandledExternalRef.current && !isRunning && !isAgentCoding) {
       lastHandledExternalRef.current = externalCommand;
       onClearExternalCommand?.();
-      handleSubmit(externalCommand);
+      if (!isTerminalDisabled) {
+        handleSubmit(externalCommand);
+      }
     }
-  }, [externalCommand, isRunning, isAgentCoding]);
+  }, [externalCommand, isRunning, isAgentCoding, isTerminalDisabled]);
 
   // Synchronize terminal with Agent Session execution events (M06-04)
   // Preserves invariant: "One Agent Session, multiple UI representations"
@@ -1190,23 +1082,23 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-zinc-800 text-xs text-zinc-200 border border-zinc-700/60 shrink-0 select-none">
-            <TerminalIcon className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span className="font-semibold text-xs">bash</span>
+            <TerminalIcon className={`w-3.5 h-3.5 shrink-0 ${isTerminalDisabled ? 'text-zinc-500' : 'text-emerald-400'}`} />
+            <span className="font-semibold text-xs">terminal</span>
           </div>
 
           <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-zinc-800/80 text-[11px] text-zinc-300 truncate border border-zinc-700/40">
             <Folder className="w-3 h-3 text-sky-400 shrink-0" />
-            <span className="truncate font-mono">{formatLinuxPath(currentCwd)}</span>
+            <span className="truncate font-mono">{isTerminalDisabled ? 'unmounted' : formatLinuxPath(currentCwd)}</span>
           </div>
 
           <div className="hidden sm:flex items-center gap-1 text-[10px]">
-            {sandboxUnavailableReason || workspaceStatus === 'ERROR' ? (
+            {isTerminalDisabled ? (
               <span
                 className="flex items-center gap-1 text-rose-300 px-1.5 py-0.5 rounded bg-rose-950/70 border border-rose-700/50"
-                title={sandboxUnavailableReason || 'Cloud sandbox unavailable'}
+                title={terminalDisabledReason}
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
-                Sandbox Unavailable
+                Disconnected
               </span>
             ) : isAgentCoding ? (
               <span className="flex items-center gap-1 text-purple-300 px-1.5 py-0.5 rounded bg-purple-950/80 border border-purple-800/60 animate-pulse font-medium">
@@ -1221,7 +1113,7 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
             ) : (
               <span className="flex items-center gap-1 text-emerald-400 px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                Bash 5.2 (Ready)
+                Connected
               </span>
             )}
           </div>
@@ -1236,8 +1128,10 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
                 key={cmd}
                 type="button"
                 onClick={() => handleSubmit(cmd)}
-                disabled={isRunning}
-                className="px-2 py-0.5 text-[10px] rounded bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors disabled:opacity-50 flex items-center gap-1 border border-zinc-700/50"
+                disabled={isRunning || isTerminalDisabled || isAgentCoding}
+                aria-disabled={isRunning || isTerminalDisabled || isAgentCoding}
+                title={isTerminalDisabled ? terminalDisabledReason : `Run ${cmd}`}
+                className="px-2 py-0.5 text-[10px] rounded bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 border border-zinc-700/50"
               >
                 <span>{cmd}</span>
               </button>
@@ -1335,32 +1229,41 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
       >
         {logs.length === 0 && (
           <div className="space-y-2.5 py-3 select-none text-zinc-400 border border-zinc-800/90 bg-zinc-900/50 rounded-lg p-3.5 font-mono text-xs shadow-inner">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-emerald-400 font-bold">
+            <div className="flex items-center justify-between gap-2">
+              <div className={`flex items-center gap-2 font-bold ${isTerminalDisabled ? 'text-amber-300' : 'text-emerald-400'}`}>
                 <TerminalIcon className="w-4 h-4" />
-                <span>DevGenie Linux Terminal (x86_64-linux-gnu)</span>
+                <span>{isTerminalDisabled ? 'Remote Terminal Disconnected' : 'Remote Workspace Terminal'}</span>
               </div>
-              <span className="text-[10px] text-zinc-500">Ubuntu 24.04 LTS Container</span>
+              <span className="text-[10px] text-zinc-500">
+                {isTerminalDisabled ? 'Execution unavailable' : 'Server-backed shell'}
+              </span>
             </div>
-            <div className="text-[11px] text-zinc-400 space-y-1 pl-1 border-l-2 border-emerald-500/40">
-              <p>• Shell: <span className="text-zinc-200">/bin/bash (5.2)</span> | User: <span className="text-emerald-400 font-semibold">dev</span> | Host: <span className="text-emerald-400 font-semibold">sandbox</span></p>
-              <p>• CWD: <span className="text-sky-400 font-semibold">{currentCwd}</span> (persists across commands with <code className="text-amber-300">cd</code>)</p>
-              <p>• Runtimes: <span className="text-zinc-300">Python 3.11, Node.js 20, git, curl, jq, sed, awk</span></p>
-              <p>• Aliases enabled: <span className="text-zinc-300">ll, la, l, whoami</span></p>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
-              <span className="text-zinc-500 text-[10px]">Quick test:</span>
-              {['ls -la', 'pwd', 'whoami', 'uname -a', 'help'].map((cmd) => (
-                <button
-                  key={cmd}
-                  type="button"
-                  onClick={() => handleSubmit(cmd)}
-                  className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-sky-300 hover:text-white font-mono text-[11px] transition-colors border border-zinc-700/60"
-                >
-                  {cmd}
-                </button>
-              ))}
-            </div>
+            {isTerminalDisabled ? (
+              <p className="text-[11px] text-zinc-400 pl-2 border-l-2 border-amber-500/40">
+                {terminalDisabledReason}
+              </p>
+            ) : (
+              <>
+                <div className="text-[11px] text-zinc-400 space-y-1 pl-2 border-l-2 border-emerald-500/40">
+                  <p>• Commands execute inside the configured remote sandbox workspace.</p>
+                  <p>• Working directory: <span className="text-sky-400 font-semibold">{currentCwd}</span></p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+                  <span className="text-zinc-500 text-[10px]">Quick run:</span>
+                  {['ls -la', 'pwd'].map((cmd) => (
+                    <button
+                      key={cmd}
+                      type="button"
+                      onClick={() => handleSubmit(cmd)}
+                      disabled={isRunning || isAgentCoding}
+                      className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-sky-300 hover:text-white font-mono text-[11px] transition-colors border border-zinc-700/60 disabled:opacity-40"
+                    >
+                      {cmd}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
         )}
 
@@ -1405,9 +1308,10 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
                   <button
                     type="button"
                     onClick={() => handleSubmit(log.command)}
-                    disabled={isRunning}
-                    className="p-1 rounded hover:bg-zinc-800 text-zinc-500 hover:text-zinc-200 transition-colors"
-                    title="Re-run this command"
+                    disabled={isRunning || isTerminalDisabled || isAgentCoding}
+                    aria-disabled={isRunning || isTerminalDisabled || isAgentCoding}
+                    className="p-1 rounded hover:bg-zinc-800 text-zinc-500 hover:text-zinc-200 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={isTerminalDisabled ? terminalDisabledReason : 'Re-run this command'}
                   >
                     <RotateCcw className="w-3 h-3" />
                   </button>
@@ -1688,15 +1592,18 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
               if (tabSuggestions.length > 0) setTabSuggestions([]);
             }}
             onKeyDown={handleKeyDown}
-            disabled={isAgentCoding}
+            disabled={isAgentCoding || isTerminalDisabled}
+            aria-disabled={isAgentCoding || isTerminalDisabled}
             placeholder={
-              isAgentCoding
+              isTerminalDisabled
+                ? terminalDisabledReason
+                : isAgentCoding
                 ? 'Agent is actively coding/executing... Terminal input locked to prevent conflicts'
                 : isRunning
                 ? 'Type input for running process & press Enter (or Ctrl+C to stop)...'
-                : 'Run shell command (e.g. ls -la, python3 main.py, echo "huy" | python3 main.py)...'
+                : 'Run shell command in remote workspace...'
             }
-            className="w-full bg-transparent text-xs text-zinc-100 placeholder-zinc-500 outline-none font-mono disabled:opacity-50"
+            className="w-full bg-transparent text-xs text-zinc-100 placeholder-zinc-500 outline-none font-mono disabled:opacity-50 disabled:cursor-not-allowed"
           />
         </div>
 
@@ -1735,9 +1642,10 @@ export const WorkspaceTerminal: React.FC<WorkspaceTerminalProps> = ({
           <button
             type="button"
             onClick={() => handleSubmit()}
-            disabled={!currentInput.trim()}
-            className="p-1 px-2 rounded bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40 text-xs flex items-center gap-1 transition-colors shrink-0"
-            title="Execute command (Enter)"
+            disabled={!currentInput.trim() || isTerminalDisabled}
+            aria-disabled={!currentInput.trim() || isTerminalDisabled}
+            className="p-1 px-2 rounded bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40 disabled:cursor-not-allowed text-xs flex items-center gap-1 transition-colors shrink-0"
+            title={isTerminalDisabled ? terminalDisabledReason : 'Execute command (Enter)'}
           >
             <CornerDownLeft className="w-3 h-3" />
           </button>

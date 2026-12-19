@@ -25,6 +25,7 @@ import { WorkspaceConnectingScreen } from './workspace/WorkspaceConnectingScreen
 import { AgentPanel } from './workspace/AgentPanel.js';
 import { workspaceService } from '../services/workspaceService.js';
 import { agentSessionService } from '../services/agentSessionService.js';
+import { useSandboxCapabilities } from '../hooks/useSandboxCapabilities.js';
 import type { ChangeSet } from '../../agent/changes/ChangeSetTypes.js';
 import type { 
   WorkspaceSummary, 
@@ -77,6 +78,8 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isInitialConnecting, setIsInitialConnecting] = useState<boolean>(true);
   const [workspaceError, setWorkspaceError] = useState<{ code?: string; title?: string; message: string } | null>(null);
+  const sandboxCaps = useSandboxCapabilities(true);
+  const hasLoadedOnceRef = useRef<boolean>(false);
 
   const activeFilePathRef = useRef<string | null>(null);
   useEffect(() => {
@@ -179,9 +182,39 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
     );
   };
 
-  const loadWorkspaceData = useCallback(async () => {
+  const loadWorkspaceData = useCallback(async (forceRecheckCapabilities = false) => {
     try {
       setIsLoading(true);
+      if (forceRecheckCapabilities) {
+        await sandboxCaps.refreshCapabilities();
+        return;
+      }
+
+      if (sandboxCaps.state === 'CHECKING') {
+        return;
+      }
+
+      if (!sandboxCaps.canExecute) {
+        const disabledMsg =
+          sandboxCaps.reason ||
+          (sandboxCaps.state === 'DISABLED'
+            ? 'Remote sandbox execution is disabled in this environment.'
+            : 'Remote sandbox execution is not configured or currently unavailable.');
+        setWorkspace(null);
+        setEntries([]);
+        setWorkspaceError({
+          code: sandboxCaps.code || `SANDBOX_${sandboxCaps.state}`,
+          title:
+            sandboxCaps.state === 'DISABLED'
+              ? 'Sandbox Execution Disabled'
+              : sandboxCaps.state === 'UNCONFIGURED'
+              ? 'Sandbox Not Configured'
+              : 'Sandbox Unavailable',
+          message: disabledMsg,
+        });
+        return;
+      }
+
       setWorkspaceError(null);
       const wsData = await workspaceService.getActiveWorkspace();
       const activeWs = wsData?.workspace || ((wsData as any)?.id ? (wsData as any) : null);
@@ -239,17 +272,20 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
         title: diag.title,
         message: err?.message || diag.description || 'Failed to initialize cloud sandbox workspace.'
       });
-      showNotification('error', err?.message || 'Failed to load workspace');
+      // Inline banner already reports workspace load failure; avoid duplicate banner + toast noise.
     } finally {
-      setIsLoading(false);
-      setTimeout(() => {
-        setIsInitialConnecting(false);
-      }, 1200);
+      if (sandboxCaps.state !== 'CHECKING') {
+        hasLoadedOnceRef.current = true;
+        setIsLoading(false);
+        setTimeout(() => {
+          setIsInitialConnecting(false);
+        }, 250);
+      }
     }
-  }, []);
+  }, [sandboxCaps.state, sandboxCaps.canExecute, sandboxCaps.code, sandboxCaps.reason, sandboxCaps.refreshCapabilities]);
 
   useEffect(() => {
-    loadWorkspaceData();
+    void loadWorkspaceData(false);
   }, [loadWorkspaceData]);
 
   const loadChangeSets = useCallback(async () => {
@@ -691,12 +727,29 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
       .map((item) => item.path);
   }, [entries]);
 
+  const isWorkspaceReady = Boolean(
+    workspace?.id && sandboxCaps.enabled && sandboxCaps.canExecute && !workspaceError
+  );
+  const sandboxDisabledReason =
+    workspaceError?.message ||
+    sandboxCaps.reason ||
+    'Remote sandbox workspace is currently disabled or unavailable.';
+
   if (isInitialConnecting) {
     return (
       <WorkspaceConnectingScreen
         theme={theme}
-        isLoaded={!isLoading}
+        isLoaded={!isLoading && sandboxCaps.state !== 'CHECKING'}
         onSkip={() => setIsInitialConnecting(false)}
+        provider={sandboxCaps.provider !== 'unknown' ? sandboxCaps.provider : undefined}
+        workingDirectory={workspace?.workingDirectory}
+        statusLabel={
+          sandboxCaps.state === 'CHECKING'
+            ? 'Checking server sandbox availability...'
+            : sandboxCaps.canExecute
+            ? 'Connecting to configured remote workspace...'
+            : sandboxDisabledReason
+        }
       />
     );
   }
@@ -718,7 +771,7 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
             className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wider flex items-center gap-1 ${
               isExecuting || workspace?.status === 'RUNNING'
                 ? 'bg-amber-950/80 text-amber-300 border border-amber-700/60 animate-pulse'
-                : workspaceError || workspace?.status === 'ERROR'
+                : !isWorkspaceReady || workspaceError || workspace?.status === 'ERROR'
                 ? 'bg-rose-950/80 text-rose-300 border border-rose-700/60'
                 : workspace?.status
                 ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-700/60'
@@ -726,19 +779,29 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
             }`}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-current" />
-            {isExecuting ? 'RUNNING' : workspaceError ? 'UNAVAILABLE' : workspace?.status || 'DISCONNECTED'}
+            {isExecuting
+              ? 'RUNNING'
+              : sandboxCaps.state === 'DISABLED'
+              ? 'DISABLED'
+              : sandboxCaps.state === 'UNCONFIGURED'
+              ? 'UNCONFIGURED'
+              : workspaceError
+              ? 'UNAVAILABLE'
+              : workspace?.status || 'DISCONNECTED'}
           </span>
 
           {/* Provider pill */}
           <span className="text-[11px] px-2 py-0.5 rounded bg-zinc-800/80 text-zinc-400 font-mono hidden sm:inline-flex items-center gap-1">
             <Server className="w-3 h-3 text-zinc-500" />
-            {workspace?.provider || (workspaceError ? 'sandbox-offline' : 'sandbox')}
+            {workspace?.provider || (sandboxCaps.provider !== 'unknown' ? sandboxCaps.provider : 'unconfigured')}
           </span>
 
           {/* Working directory */}
-          <span className="text-[11px] text-zinc-500 font-mono hidden md:inline">
-            {workspace?.workingDirectory || '/home/user/workspace'}
-          </span>
+          {workspace?.workingDirectory && (
+            <span className="text-[11px] text-zinc-500 font-mono hidden md:inline">
+              {workspace.workingDirectory}
+            </span>
+          )}
         </div>
 
         {/* Quick actions */}
@@ -796,11 +859,11 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
 
           <button
             type="button"
-            onClick={loadWorkspaceData}
+            onClick={() => void loadWorkspaceData(true)}
             className={`p-1.5 rounded border transition-colors ${
               isDark ? 'border-zinc-700 hover:bg-zinc-800 text-zinc-300' : 'border-slate-300 hover:bg-slate-200 text-slate-700'
             } ${isLoading ? 'animate-spin' : ''}`}
-            title="Refresh Workspace"
+            title="Recheck Sandbox & Refresh Workspace"
           >
             <RefreshCw className="w-4 h-4" />
           </button>
@@ -829,10 +892,10 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
           </div>
           <button
             type="button"
-            onClick={loadWorkspaceData}
+            onClick={() => void loadWorkspaceData(true)}
             className="px-2.5 py-1 rounded text-[11px] font-semibold bg-rose-600/80 hover:bg-rose-500 text-white transition-colors shrink-0"
           >
-            Retry Connection
+            Recheck Availability
           </button>
         </div>
       )}
@@ -850,11 +913,13 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
             onRenameFile={handleRenameFile}
             onDeleteFile={handleDeleteFile}
             onDeleteDirectory={handleDeleteDirectory}
-            onRefresh={loadWorkspaceData}
+            onRefresh={() => void loadWorkspaceData(true)}
             isLoading={isLoading}
             theme={theme}
             isCollapsed={isFileExplorerCollapsed}
             onToggleCollapse={() => setIsFileExplorerCollapsed((prev) => !prev)}
+            isWorkspaceReady={isWorkspaceReady}
+            disabledReason={sandboxDisabledReason}
           />
         </div>
 
@@ -872,6 +937,8 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
               isAgentCoding={isExecuting}
               isRunningCode={isRunningCode}
               theme={theme}
+              isWorkspaceReady={isWorkspaceReady}
+              disabledReason={sandboxDisabledReason}
             />
           </div>
 
@@ -999,8 +1066,9 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
                   onClearExternalCommand={() => setTerminalExternalCmd(null)}
                   sessionId={agentSessionId}
                   workspaceId={workspace?.id}
-                  workspaceStatus={workspaceError ? 'ERROR' : workspace?.status || null}
-                  sandboxUnavailableReason={workspaceError?.message || null}
+                  workspaceStatus={!isWorkspaceReady ? 'ERROR' : workspace?.status || null}
+                  sandboxUnavailableReason={!isWorkspaceReady ? sandboxDisabledReason : null}
+                  isWorkspaceReady={isWorkspaceReady}
                   activeExecutionId={activeTerminalExecutionId}
                   onClearActiveExecutionId={() => setActiveTerminalExecutionId(null)}
                 />
@@ -1074,7 +1142,10 @@ export const WorkspaceTab: React.FC<WorkspaceTabProps> = ({
               onClearPlan();
             }
           }}
-          onRefreshWorkspace={loadWorkspaceData}
+          onRefreshWorkspace={() => void loadWorkspaceData(false)}
+          isWorkspaceReady={isWorkspaceReady}
+          sandboxState={sandboxCaps.state}
+          sandboxDisabledReason={sandboxDisabledReason}
         />
       </div>
     </div>

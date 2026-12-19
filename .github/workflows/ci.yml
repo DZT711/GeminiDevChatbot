@@ -93,6 +93,15 @@ jobs:
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:sandbox-security
 
+      - name: Run post-P01-A-02 regression suite (R09-R38)
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:regressions
+
       - name: Clean and run production build with synthetic sentinel
         env:
           NODE_ENV: production
@@ -113,6 +122,9 @@ jobs:
       - name: Measure browser and server artifact bundle sizes
         run: npm run verify:bundle
 
+      - name: Offline serverless artifact & E2B module smoke check
+        run: npm run verify:serverless-smoke
+
       - name: Lightweight dependency vulnerability baseline (non-blocking historical debt)
         run: node scripts/report-npm-audit.mjs
 
@@ -127,7 +139,7 @@ jobs:
             echo "- Commit: \`$CI_COMMIT_SHA\`"
             echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
             echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
-            echo "- Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`"
+            echo "- Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
             echo "- Database / RLS & Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live PostgreSQL/E2B service in CI; mocked E2B isolation covered by SEC-02)"
           } >> "$GITHUB_STEP_SUMMARY"
 

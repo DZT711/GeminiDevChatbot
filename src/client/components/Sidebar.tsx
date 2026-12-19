@@ -382,19 +382,33 @@ export function Sidebar(props: any) {
                   Neural Sync [{modelCatalog.length}]
                 </span>
               </div>
-              <span className="text-[9px] font-mono text-zinc-700 uppercase">
-                {activeKeyId ? "Custom_Link" : "System_Node"}
+              <span className="text-[9px] font-mono text-zinc-500 uppercase">
+                {(() => {
+                  const activeKeyObj = (apiKeys || []).find((k: any) => k.id === activeKeyId);
+                  if (activeKeyObj) {
+                    return String(activeKeyObj.provider || "custom").toUpperCase();
+                  }
+                  return "GOOGLE";
+                })()}
               </span>
             </div>
 
             {(() => {
-              const activeModelsForSidebar = activeKeyId
-                ? apiKeys.find((k) => k.id === activeKeyId)?.models || []
+              const activeKeyObj = (apiKeys || []).find((k: any) => k.id === activeKeyId);
+              const activeModelsForSidebar = activeKeyObj
+                ? (activeKeyObj.models || []).filter((m: string) => typeof m === "string" && !m.startsWith("OFF:"))
                 : modelQueueManager.getQueue();
-              return activeModelsForSidebar.map((model) => {
+              if (!activeModelsForSidebar || activeModelsForSidebar.length === 0) {
+                return (
+                  <div className="text-[9px] font-mono text-zinc-600 italic">
+                    No active models configured
+                  </div>
+                );
+              }
+              return activeModelsForSidebar.map((model: string) => {
                 const baseModelId = model.split("/").pop() || "";
                 const catalogInfo = modelCatalog.find(
-                  (mc) =>
+                  (mc: any) =>
                     mc.id === model ||
                     (baseModelId && mc.id.endsWith("/" + baseModelId)),
                 );

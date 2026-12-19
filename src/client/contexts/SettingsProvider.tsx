@@ -18,9 +18,8 @@ const SettingsContext = createContext<SettingsContextType | undefined>(undefined
 export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [apiKeys, setApiKeys] = useState<ApiKey[]>(() => {
     try {
-      if (!storageService.getItem("session")) return [];
-      const saved = storageService.getItem("devengine_api_keys");
-      if (saved) return JSON.parse(saved);
+      // Never hydrate or retain plaintext API keys in browser localStorage.
+      storageService.removeItem("devengine_api_keys");
     } catch {}
     return [];
   });
@@ -44,18 +43,18 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   useEffect(() => {
     try {
+      // Always scrub any legacy plaintext key blob if present.
+      storageService.removeItem("devengine_api_keys");
       const hasSession = !!storageService.getItem("session");
       if (hasSession) {
-        storageService.setItem("devengine_api_keys", JSON.stringify(apiKeys));
         storageService.setItem("devengine_active_key_id", activeKeyId);
       } else {
-        storageService.removeItem("devengine_api_keys");
         storageService.removeItem("devengine_active_key_id");
       }
       storageService.setItem("devengine_enabled_models", JSON.stringify(globalEnabledModels));
       storageService.setItem("theme", theme);
     } catch {}
-  }, [apiKeys, activeKeyId, globalEnabledModels, theme]);
+  }, [activeKeyId, globalEnabledModels, theme]);
 
   return (
     <SettingsContext.Provider

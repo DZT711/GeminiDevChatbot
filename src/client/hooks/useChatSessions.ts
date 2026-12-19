@@ -12,6 +12,14 @@ import { storageService } from "@/services/storageService";
 import { ModelId } from "@/services/types";
 import { GoalPlanningService } from "../../server/services/agentIntegration/planning/GoalPlanningService";
 import { diagnoseAgentError } from "../utils/agentErrorDiagnostics";
+import {
+  captureRequestExecutionSnapshot,
+  clearLegacyGlobalModelPreference,
+  normalizeProviderName,
+  pickBestModelForContext,
+  readScopedModelPreference,
+  writeScopedModelPreference,
+} from "@/services/modelSelectionPolicy";
 
 
 
@@ -58,8 +66,8 @@ export function useChatSessions({
     updatedMessages: Message[],
     sessionId?: string,
     forcedTitle?: string,
-  ) => {
-    if (updatedMessages.length === 0 || !updatedMessages[0]) return;
+  ): ChatSession[] | null => {
+    if (updatedMessages.length === 0 || !updatedMessages[0]) return null;
 
     // Deduplicate messages within the session by ID to prevent any duplicate key errors
     const seenMsgIds = new Set<string>();
@@ -68,6 +76,7 @@ export function useChatSessions({
       if (
         m.role === "model" &&
         !m.content?.trim() &&
+        !m.thinkingContent?.trim() &&
         !m.imageUrl &&
         !m.videoUrl &&
         (!m.attachments || m.attachments.length === 0)
@@ -79,22 +88,19 @@ export function useChatSessions({
       return true;
     });
 
-    if (dedupedMessages.length === 0 || !dedupedMessages[0]) return;
+    if (dedupedMessages.length === 0 || !dedupedMessages[0]) return null;
 
     const finalId = sessionId || currentSessionId || `session-${Date.now()}`;
     const defaultTitle =
       dedupedMessages[0].content?.slice(0, 30) +
       (dedupedMessages[0].content?.length > 30 ? "..." : "");
 
-    setSessions((prev) => {
+    const buildNext = (prev: ChatSession[]): ChatSession[] => {
       const idx = prev.findIndex((s) => s.id === finalId);
       const existingSession = idx > -1 ? prev[idx] : null;
-
       const newTitle =
         forcedTitle || (existingSession ? existingSession.title : defaultTitle);
-
       const isPinned = existingSession ? existingSession.pinned : false;
-
       const newSession: ChatSession = {
         id: finalId,
         title: newTitle,
@@ -102,18 +108,21 @@ export function useChatSessions({
         updatedAt: Date.now(),
         pinned: isPinned,
       };
-
       if (idx > -1) {
         const next = [...prev];
         next[idx] = newSession;
         return next.sort((a, b) => b.updatedAt - a.updatedAt);
       }
       return [newSession, ...prev].sort((a, b) => b.updatedAt - a.updatedAt);
-    });
+    };
+
+    const computedNext = buildNext(sessions);
+    setSessions((prev) => buildNext(prev));
 
     if (!currentSessionId && (!sessionId || sessionId === finalId)) {
       setCurrentSessionId(finalId);
     }
+    return computedNext;
   };
 
   const deleteSession = (e: React.MouseEvent, id: string) => {
@@ -178,8 +187,10 @@ export function useChatInteractions(options: any) {
     isRepoModalOpen, setIsRepoModalOpen, repoUrl, setRepoUrl,
     editingSessionId, setEditingSessionId, editingSessionTitle, setEditingSessionTitle,
     setSessions, sessions, isEnhancingPrompt, setIsEnhancingPrompt, thinkingMode, user, setCurrentModel, isAutoCompact,
-    setView
+    setView, syncUserStateImmediate
 } = options;
+
+  const activeStreamRunIdRef = useRef(0);
 
   // Listen for agent execution events and notify chat thread with specific situational reports
   useEffect(() => {
@@ -252,11 +263,12 @@ export function useChatInteractions(options: any) {
   }, [setMessages, saveCurrentSession, addNotification, currentSessionId]);
 
   const handleStop = () => {
+    activeStreamRunIdRef.current += 1;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
-      setIsLoading(false);
     }
+    setIsLoading(false);
   };
 
   const handleEditMessage = async (indexOrId: number | string, newContent: string) => {
@@ -950,8 +962,19 @@ export function useChatInteractions(options: any) {
       setAttachments(currentAttachments.filter((a) => a.type === "repo"));
 
       const processedInput = targetInput;
+      const runId = ++activeStreamRunIdRef.current;
+      const localAbortCtrl = new AbortController();
+      abortControllerRef.current = localAbortCtrl;
 
-      abortControllerRef.current = new AbortController();
+      const snapshot = captureRequestExecutionSnapshot({
+        userId: user?.id,
+        activeKey,
+        model: currentModel,
+        defaultModel:
+          currentModel === ModelId.HYBRID
+            ? modelQueueManager.getCurrentModel()
+            : currentModel,
+      });
 
       // Auto-detect GitHub URL and suggest attachment if repo is mentioned
       let finalAttachments = currentAttachments;
@@ -1017,7 +1040,10 @@ export function useChatInteractions(options: any) {
 
       const newMessages = [...messages, userMessage];
       setMessages(newMessages);
-      saveCurrentSession(newMessages, sessionId);
+      const savedAfterUser = saveCurrentSession(newMessages, sessionId);
+      if (savedAfterUser && syncUserStateImmediate) {
+        void syncUserStateImmediate({ sessions: savedAfterUser });
+      }
 
       // Simple Intent Detection for Image/Video Gen / Goal planning
       let effectivePrompt = processedInput;
@@ -1059,14 +1085,15 @@ export function useChatInteractions(options: any) {
       }
 
       let mainActionId: string | undefined;
+      let activeAssistantMsgId: string | undefined;
       try {
         transparencyLogger.clear();
         mainActionId = transparencyLogger.log(
           "Analysis",
-          `Initializing neural generation process for model: ${currentModel}`,
+          `Initializing neural generation process for model: ${snapshot.model}`,
           {
-            model: currentModel,
-            provider: activeKey?.provider,
+            model: snapshot.model,
+            provider: snapshot.provider,
             useSearch,
             thinkingLevel:
               thinkingMode !== "none"
@@ -1085,9 +1112,9 @@ export function useChatInteractions(options: any) {
         }
 
         const effectiveModel =
-          currentModel === ModelId.HYBRID
+          snapshot.model === ModelId.HYBRID
             ? modelQueueManager.getCurrentModel()
-            : currentModel;
+            : snapshot.model;
         const assistantMessage: Message = {
           id: `msg-${Date.now() + 1}`,
           role: "model",
@@ -1100,6 +1127,7 @@ export function useChatInteractions(options: any) {
           surface: 'CHAT'
         };
 
+        activeAssistantMsgId = assistantMessage.id;
         setMessages((prev) => [...prev, assistantMessage]);
 
         const history = newMessages
@@ -1141,7 +1169,7 @@ export function useChatInteractions(options: any) {
             assistantMessageId: assistantMessage.id,
             interactionType: 'CHAT',
             surface: 'CHAT',
-            model: currentModel,
+            model: snapshot.model,
             useSearch,
             session: sessions.find(s => s.id === (sessionId || currentSessionId)),
             isAutoCompact,
@@ -1149,14 +1177,16 @@ export function useChatInteractions(options: any) {
               thinkingMode !== "none"
                 ? (thinkingMode as any)
                 : undefined,
-            signal: abortControllerRef.current.signal,
+            signal: localAbortCtrl.signal,
             attachments: userMessage.attachments,
-            customKey: activeKey?.key,
-            provider: activeKey?.provider,
-            customBaseUrl: activeKey?.baseUrl,
+            customKey: snapshot.customKey || undefined,
+            keyId: snapshot.keyId || undefined,
+            provider: snapshot.provider as any,
+            customBaseUrl: snapshot.customBaseUrl,
             customInstructions: (user || {}).customInstructions,
             githubToken: (user || {}).githubToken,
             onModelSwitch: (newModel, isFallback) => {
+              if (runId !== activeStreamRunIdRef.current) return;
               try {
                 console.log('[useChatSessions] onModelSwitch to:', newModel, 'isFallback:', isFallback);
                 if (!isFallback) {
@@ -1164,11 +1194,12 @@ export function useChatInteractions(options: any) {
                 }
                 setMessages((prev) => {
                   const last = [...prev];
-                  const msg = { ...last[last.length - 1] };
-                  if (msg && msg.role === "model") {
+                  const msgIdx = last.findIndex((m) => m.id === assistantMessage.id);
+                  if (msgIdx > -1) {
+                    const msg = { ...last[msgIdx] };
                     msg.modelName = `${newModel}${activeKey ? ` (${activeKey.name})` : ""}`;
                     msg.isFallback = isFallback !== false;
-                    last[last.length - 1] = msg;
+                    last[msgIdx] = msg;
                   }
                   return last;
                 });
@@ -1178,56 +1209,88 @@ export function useChatInteractions(options: any) {
             },
           },
           (fullContent) => {
+            if (runId !== activeStreamRunIdRef.current) return;
             setMessages((prev) => {
               const last = [...prev];
-              const msg = { ...last[last.length - 1] };
-              if (msg && msg.role === "model") {
+              const msgIdx = last.findIndex((m) => m.id === assistantMessage.id);
+              if (msgIdx > -1) {
+                const msg = { ...last[msgIdx] };
                 msg.content = fullContent;
                 if (!msg.isFallback) {
                   const currentEffective =
-                    currentModel === ModelId.HYBRID
+                    snapshot.model === ModelId.HYBRID
                       ? modelQueueManager.getCurrentModel()
-                      : currentModel;
+                      : snapshot.model;
                   msg.modelName = `${currentEffective}${activeKey ? ` (${activeKey.name})` : ""}`;
                 }
-                last[last.length - 1] = msg;
+                last[msgIdx] = msg;
               }
               return last;
             });
           },
         );
 
+        if (runId !== activeStreamRunIdRef.current) return;
         const finalThought = thinkingStore.get().text;
         setMessages((prev) => {
           const last = [...prev];
-          const msg = { ...last[last.length - 1] };
-          if (msg && msg.role === "model") {
+          const msgIdx = last.findIndex((m) => m.id === assistantMessage.id);
+          if (msgIdx > -1) {
+            const msg = { ...last[msgIdx] };
             if (finalThought) {
               msg.thinkingContent = finalThought;
             }
-            last[last.length - 1] = msg;
+            last[msgIdx] = msg;
           }
-          setTimeout(() => saveCurrentSession(last, sessionId), 0);
+          setTimeout(() => {
+            const updatedSessions = saveCurrentSession(last, sessionId);
+            if (updatedSessions && syncUserStateImmediate) {
+              void syncUserStateImmediate({ sessions: updatedSessions });
+            }
+          }, 0);
           return last;
         });
-        //
       } catch (error: any) {
         if (mainActionId)
           transparencyLogger.updateAction(mainActionId, { status: "failed" });
-        if (error.message === "Operation aborted") {
+        const isAborted =
+          localAbortCtrl.signal.aborted ||
+          error?.name === "AbortError" ||
+          error?.message === "Operation aborted";
+        if (isAborted) {
+          const partialText = typeof error?.partialText === "string" ? error.partialText : "";
+          const partialThought = thinkingStore.get().text;
           setMessages((prev) => {
-            const updated = [
-              ...prev.slice(0, -1),
-              {
-                id: `err-${Date.now()}`,
-                role: "model" as const,
-                content: `*Generation cancelled by (user || {}).*`,
-              },
-            ];
-            setTimeout(() => saveCurrentSession(updated, sessionId), 0);
-            return updated;
+            const next = [...prev];
+            const idx = activeAssistantMsgId
+              ? next.findIndex((m) => m.id === activeAssistantMsgId)
+              : next.length > 0 && next[next.length - 1].role === "model"
+                ? next.length - 1
+                : -1;
+            if (idx > -1) {
+              const existing = next[idx];
+              const finalContent = existing.content?.trim() ? existing.content : partialText;
+              const finalThinking = existing.thinkingContent?.trim() ? existing.thinkingContent : partialThought;
+              if (finalContent?.trim() || finalThinking?.trim()) {
+                next[idx] = {
+                  ...existing,
+                  content: finalContent,
+                  ...(finalThinking ? { thinkingContent: finalThinking } : {}),
+                  stopped: true,
+                };
+              } else {
+                next.splice(idx, 1);
+              }
+            }
+            setTimeout(() => {
+              const updatedSessions = saveCurrentSession(next, sessionId);
+              if (updatedSessions && syncUserStateImmediate) {
+                void syncUserStateImmediate({ sessions: updatedSessions });
+              }
+            }, 0);
+            return next;
           });
-        } else {
+        } else if (runId === activeStreamRunIdRef.current) {
           const diag = diagnoseAgentError(error);
           setMessages((prev) => {
             const last = prev[prev.length - 1];
@@ -1241,7 +1304,12 @@ export function useChatInteractions(options: any) {
               last && last.role === "model" && (!last.content || !last.content.trim())
                 ? [...prev.slice(0, -1), errorMsg]
                 : [...prev, errorMsg];
-            setTimeout(() => saveCurrentSession(updated, sessionId), 0);
+            setTimeout(() => {
+              const updatedSessions = saveCurrentSession(updated, sessionId);
+              if (updatedSessions && syncUserStateImmediate) {
+                void syncUserStateImmediate({ sessions: updatedSessions });
+              }
+            }, 0);
             return updated;
           });
           if (addNotification) {
@@ -1253,21 +1321,39 @@ export function useChatInteractions(options: any) {
           transparencyLogger.updateAction(mainActionId, {
             status: "completed",
           });
-        setIsLoading(false);
+        if (runId === activeStreamRunIdRef.current) {
+          setIsLoading(false);
+        }
+        if (abortControllerRef.current === localAbortCtrl) {
+          abortControllerRef.current = null;
+        }
       }
     } else {
       // Handle overrideMessages (edit case)
       // Similar logic but don't clear input
       let mainRetryActionId: string | undefined;
       let sessionId = currentSessionId;
+      const runId = ++activeStreamRunIdRef.current;
+      const localAbortCtrl = new AbortController();
+      abortControllerRef.current = localAbortCtrl;
+      const snapshot = captureRequestExecutionSnapshot({
+        userId: user?.id,
+        activeKey,
+        model: currentModel,
+        defaultModel:
+          currentModel === ModelId.HYBRID
+            ? modelQueueManager.getCurrentModel()
+            : currentModel,
+      });
+
+      const assistantMessageId = `msg-${Date.now() + 1}`;
       try {
         mainRetryActionId = transparencyLogger.log(
           "Analysis",
           `Retrying neural generation sequence`,
-          { model: currentModel },
+          { model: snapshot.model, provider: snapshot.provider },
           "active",
         );
-        abortControllerRef.current = new AbortController();
         const processedInput = targetInput;
 
         if (!sessionId) {
@@ -1276,11 +1362,11 @@ export function useChatInteractions(options: any) {
         }
 
         const effectiveModel =
-          currentModel === ModelId.HYBRID
+          snapshot.model === ModelId.HYBRID
             ? modelQueueManager.getCurrentModel()
-            : currentModel;
+            : snapshot.model;
         const assistantMessage: Message = {
-          id: `msg-${Date.now() + 1}`,
+          id: assistantMessageId,
           role: "model",
           content: "",
           modelName: `${effectiveModel}${activeKey ? ` (${activeKey.name})` : ""}`,
@@ -1331,7 +1417,7 @@ export function useChatInteractions(options: any) {
             assistantMessageId: assistantMessage.id,
             interactionType: 'CHAT',
             surface: 'CHAT',
-            model: currentModel,
+            model: snapshot.model,
             useSearch,
             session: sessions.find(s => s.id === (sessionId || currentSessionId)),
             isAutoCompact,
@@ -1339,13 +1425,15 @@ export function useChatInteractions(options: any) {
               thinkingMode !== "none"
                 ? (thinkingMode as any)
                 : undefined,
-            signal: abortControllerRef.current.signal,
-            customKey: activeKey?.key,
-            provider: activeKey?.provider,
-            customBaseUrl: activeKey?.baseUrl,
+            signal: localAbortCtrl.signal,
+            customKey: snapshot.customKey || undefined,
+            keyId: snapshot.keyId || undefined,
+            provider: snapshot.provider as any,
+            customBaseUrl: snapshot.customBaseUrl,
             customInstructions: (user || {}).customInstructions,
             githubToken: (user || {}).githubToken,
             onModelSwitch: (newModel, isFallback) => {
+              if (runId !== activeStreamRunIdRef.current) return;
               try {
                 console.log('[useChatSessions] retry onModelSwitch to:', newModel, 'isFallback:', isFallback);
                 if (!isFallback) {
@@ -1353,11 +1441,12 @@ export function useChatInteractions(options: any) {
                 }
                 setMessages((prev) => {
                   const last = [...prev];
-                  const msg = { ...last[last.length - 1] };
-                  if (msg && msg.role === "model") {
+                  const msgIdx = last.findIndex((m) => m.id === assistantMessageId);
+                  if (msgIdx > -1) {
+                    const msg = { ...last[msgIdx] };
                     msg.modelName = `${newModel}${activeKey ? ` (${activeKey.name})` : ""}`;
                     msg.isFallback = isFallback !== false;
-                    last[last.length - 1] = msg;
+                    last[msgIdx] = msg;
                   }
                   return last;
                 });
@@ -1367,36 +1456,45 @@ export function useChatInteractions(options: any) {
             },
           },
           (fullContent) => {
+            if (runId !== activeStreamRunIdRef.current) return;
             setMessages((prev) => {
               const last = [...prev];
-              const msg = { ...last[last.length - 1] };
-              if (msg && msg.role === "model") {
+              const msgIdx = last.findIndex((m) => m.id === assistantMessageId);
+              if (msgIdx > -1) {
+                const msg = { ...last[msgIdx] };
                 msg.content = fullContent;
                 if (!msg.isFallback) {
                   const currentEffective =
-                    currentModel === ModelId.HYBRID
+                    snapshot.model === ModelId.HYBRID
                       ? modelQueueManager.getCurrentModel()
-                      : currentModel;
+                      : snapshot.model;
                   msg.modelName = `${currentEffective}${activeKey ? ` (${activeKey.name})` : ""}`;
                 }
-                last[last.length - 1] = msg;
+                last[msgIdx] = msg;
               }
               return last;
             });
           },
         );
 
+        if (runId !== activeStreamRunIdRef.current) return;
         const finalThought = thinkingStore.get().text;
         setMessages((prev) => {
           const last = [...prev];
-          const msg = { ...last[last.length - 1] };
-          if (msg && msg.role === "model") {
+          const msgIdx = last.findIndex((m) => m.id === assistantMessageId);
+          if (msgIdx > -1) {
+            const msg = { ...last[msgIdx] };
             if (finalThought) {
               msg.thinkingContent = finalThought;
             }
-            last[last.length - 1] = msg;
+            last[msgIdx] = msg;
           }
-          setTimeout(() => saveCurrentSession(last, sessionId), 0);
+          setTimeout(() => {
+            const updatedSessions = saveCurrentSession(last, sessionId);
+            if (updatedSessions && syncUserStateImmediate) {
+              void syncUserStateImmediate({ sessions: updatedSessions });
+            }
+          }, 0);
           return last;
         });
       } catch (error: any) {
@@ -1404,32 +1502,76 @@ export function useChatInteractions(options: any) {
           transparencyLogger.updateAction(mainRetryActionId, {
             status: "failed",
           });
-        const diag = diagnoseAgentError(error);
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          const errorMsg: Message = {
-            id: last?.id || `err-${Date.now()}`,
-            role: "model",
-            content: `⚠️ **AI Service Notice: ${diag.title}** \`[${diag.badge}]\`\n\n${diag.description}\n\n💡 **Action:** ${diag.suggestion}`,
-            modelName: last?.modelName,
-          };
-          const updated =
-            last && last.role === "model" && (!last.content || !last.content.trim())
-              ? [...prev.slice(0, -1), errorMsg]
-              : [...prev, errorMsg];
-          setTimeout(() => saveCurrentSession(updated, sessionId), 0);
-          return updated;
-        });
-        if (addNotification) {
-          addNotification(`[${diag.badge}] ${diag.title}`, "error");
+        const isAborted =
+          localAbortCtrl.signal.aborted ||
+          error?.name === "AbortError" ||
+          error?.message === "Operation aborted";
+        if (isAborted) {
+          const partialText = typeof error?.partialText === "string" ? error.partialText : "";
+          const partialThought = thinkingStore.get().text;
+          setMessages((prev) => {
+            const next = [...prev];
+            const idx = next.findIndex((m) => m.id === assistantMessageId);
+            if (idx > -1) {
+              const existing = next[idx];
+              const finalContent = existing.content?.trim() ? existing.content : partialText;
+              const finalThinking = existing.thinkingContent?.trim() ? existing.thinkingContent : partialThought;
+              if (finalContent?.trim() || finalThinking?.trim()) {
+                next[idx] = {
+                  ...existing,
+                  content: finalContent,
+                  ...(finalThinking ? { thinkingContent: finalThinking } : {}),
+                  stopped: true,
+                };
+              } else {
+                next.splice(idx, 1);
+              }
+            }
+            setTimeout(() => {
+              const updatedSessions = saveCurrentSession(next, sessionId);
+              if (updatedSessions && syncUserStateImmediate) {
+                void syncUserStateImmediate({ sessions: updatedSessions });
+              }
+            }, 0);
+            return next;
+          });
+        } else if (runId === activeStreamRunIdRef.current) {
+          const diag = diagnoseAgentError(error);
+          setMessages((prev) => {
+            const last = prev[prev.length - 1];
+            const errorMsg: Message = {
+              id: last?.id || `err-${Date.now()}`,
+              role: "model",
+              content: `⚠️ **AI Service Notice: ${diag.title}** \`[${diag.badge}]\`\n\n${diag.description}\n\n💡 **Action:** ${diag.suggestion}`,
+              modelName: last?.modelName,
+            };
+            const updated =
+              last && last.role === "model" && (!last.content || !last.content.trim())
+                ? [...prev.slice(0, -1), errorMsg]
+                : [...prev, errorMsg];
+            setTimeout(() => {
+              const updatedSessions = saveCurrentSession(updated, sessionId);
+              if (updatedSessions && syncUserStateImmediate) {
+                void syncUserStateImmediate({ sessions: updatedSessions });
+              }
+            }, 0);
+            return updated;
+          });
+          if (addNotification) {
+            addNotification(`[${diag.badge}] ${diag.title}`, "error");
+          }
         }
       } finally {
         if (mainRetryActionId)
           transparencyLogger.updateAction(mainRetryActionId, {
             status: "completed",
           });
-        setIsLoading(false);
-        abortControllerRef.current = null;
+        if (runId === activeStreamRunIdRef.current) {
+          setIsLoading(false);
+        }
+        if (abortControllerRef.current === localAbortCtrl) {
+          abortControllerRef.current = null;
+        }
       }
     }
   };
@@ -1468,7 +1610,93 @@ export function useDevEngineEffects(options: any) {
     setTheme, setCurrentModel, modelQueueManager, setActiveKeyId,
     setShowSkillSuggestions, setGlobalEnabledModels, setSessions,
     setModelCatalog, theme, showCommands, filteredCommands,
+    syncUserStateRef,
   } = options;
+
+  const latestSyncPayloadRef = React.useRef({
+    theme,
+    currentModel,
+    activeKeyId,
+    showSkillSuggestions,
+    globalEnabledModels,
+    apiKeys,
+    customSkills,
+    sessions,
+    isStateLoaded,
+  });
+  const pendingSyncRevisionRef = React.useRef(0);
+  const syncedRevisionRef = React.useRef(0);
+
+  useEffect(() => {
+    latestSyncPayloadRef.current = {
+      theme,
+      currentModel,
+      activeKeyId,
+      showSkillSuggestions,
+      globalEnabledModels,
+      apiKeys,
+      customSkills,
+      sessions,
+      isStateLoaded,
+    };
+  }, [
+    theme,
+    currentModel,
+    activeKeyId,
+    showSkillSuggestions,
+    globalEnabledModels,
+    apiKeys,
+    customSkills,
+    sessions,
+    isStateLoaded,
+  ]);
+
+  const flushUserState = React.useCallback(async (override?: Partial<{
+    preferences: Record<string, any>;
+    apiKeys: any[];
+    customSkills: any[];
+    sessions: any[];
+    activeKeyId: string;
+  }>): Promise<boolean> => {
+    const token = storageService.getItem("session");
+    if (!token) return false;
+    const snap = latestSyncPayloadRef.current;
+    const body = {
+      preferences: {
+        theme: snap.theme,
+        currentModel: snap.currentModel,
+        activeKeyId: override?.activeKeyId !== undefined ? override.activeKeyId : snap.activeKeyId,
+        showSkillSuggestions: snap.showSkillSuggestions,
+        enabledModels: snap.globalEnabledModels,
+        ...(override?.preferences || {}),
+      },
+      apiKeys: override?.apiKeys !== undefined ? override.apiKeys : snap.apiKeys,
+      customSkills: override?.customSkills !== undefined ? override.customSkills : snap.customSkills,
+      sessions: override?.sessions !== undefined ? override.sessions : snap.sessions,
+    };
+    const rev = pendingSyncRevisionRef.current;
+    try {
+      await apiClient.put("/api/user/state", body);
+      if (rev > syncedRevisionRef.current) {
+        syncedRevisionRef.current = rev;
+      }
+      return true;
+    } catch (e) {
+      console.warn("Immediate state sync failed:", e);
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (syncUserStateRef) {
+      syncUserStateRef.current = flushUserState;
+      return () => {
+        if (syncUserStateRef.current === flushUserState) {
+          syncUserStateRef.current = null;
+        }
+      };
+    }
+  }, [syncUserStateRef, flushUserState]);
 
   const findSkillSuggestions = (text: string, skills: any[]) => {
     if (!text.trim() || text.length < 3) return [];
@@ -1542,47 +1770,75 @@ useEffect(() => {
 
         // Now fetch state
         const stateData = await apiClient.get<any>("/api/user/state");
-            if (stateData.preferences) {
-              setTheme(stateData.preferences.theme || "midnight");
-              const savedModel = stateData.preferences.currentModel || storageService.getItem("devengine_last_model") || modelQueueManager.getCurrentModel();
-              if (savedModel) {
-                setCurrentModel(savedModel);
-                modelQueueManager.promoteToCurrent(savedModel);
-                storageService.setItem("devengine_last_model", savedModel);
-              }
-              setActiveKeyId(stateData.preferences.activeKeyId || "");
-              setShowSkillSuggestions(
-                stateData.preferences.showSkillSuggestions ?? true,
-              );
-              if (stateData.preferences.enabledModels) {
-                setGlobalEnabledModels(stateData.preferences.enabledModels);
-              }
-            } else {
-              setActiveKeyId("");
-            }
-            setApiKeys(Array.isArray(stateData.apiKeys) ? stateData.apiKeys : []);
-            if (stateData.customSkills) {
-              setCustomSkills(Array.isArray(stateData.customSkills) ? stateData.customSkills : []);
-            }
-            if (stateData.sessions) {
-              const userSessions = Array.isArray(stateData.sessions) ? stateData.sessions : [];
-              setSessions(userSessions.sort((a: any, b: any) => {
-                const tB = new Date(b.updatedAt || 0).getTime();
-                const tA = new Date(a.updatedAt || 0).getTime();
-                return tB - tA;
-              }));
-            }
+        const hydratedKeys = Array.isArray(stateData.apiKeys) ? stateData.apiKeys : [];
+        const hydratedActiveKeyId = stateData.preferences?.activeKeyId || "";
+        const hydratedEnabledModels = Array.isArray(stateData.preferences?.enabledModels)
+          ? stateData.preferences.enabledModels
+          : [];
 
-          // Fetch model catalog
-          try {
-            const modelsData = await apiClient.get<any[]>("/api/models/info");
-            if (Array.isArray(modelsData) && modelsData.length > 0) {
-              setModelCatalog(modelsData);
-              setGlobalModelCatalog(modelsData);
-            }
-          } catch (e) {
-            console.warn("Failed to fetch model catalog", e);
+        // Fetch model catalog before selecting initial model so compatibility checks are exact
+        let hydratedCatalog: any[] = [];
+        try {
+          const modelsData = await apiClient.get<any[]>("/api/models/info");
+          if (Array.isArray(modelsData) && modelsData.length > 0) {
+            hydratedCatalog = modelsData;
+            setModelCatalog(modelsData);
+            setGlobalModelCatalog(modelsData);
           }
+        } catch (e) {
+          console.warn("Failed to fetch model catalog", e);
+        }
+
+        if (stateData.preferences) {
+          setTheme(stateData.preferences.theme || "midnight");
+          setActiveKeyId(hydratedActiveKeyId);
+          setShowSkillSuggestions(
+            stateData.preferences.showSkillSuggestions ?? true,
+          );
+          if (hydratedEnabledModels.length > 0) {
+            setGlobalEnabledModels(hydratedEnabledModels);
+          }
+        } else {
+          setActiveKeyId("");
+        }
+
+        setApiKeys(hydratedKeys);
+        clearLegacyGlobalModelPreference();
+
+        const activeKeyObj = hydratedKeys.find((k: any) => k?.id === hydratedActiveKeyId) || null;
+        const resolvedProvider = activeKeyObj ? normalizeProviderName(activeKeyObj.provider) : "google";
+        const scopedPref = readScopedModelPreference(
+          data?.id,
+          resolvedProvider,
+          hydratedActiveKeyId || "system",
+          activeKeyObj?.models,
+          hydratedCatalog,
+        );
+        const preferredCandidate = stateData.preferences?.currentModel || scopedPref;
+        const resolvedModel = pickBestModelForContext({
+          preferredModel: preferredCandidate,
+          provider: resolvedProvider,
+          activeKey: activeKeyObj,
+          globalEnabledModels: hydratedEnabledModels,
+          modelCatalog: hydratedCatalog,
+        });
+        if (resolvedModel) {
+          setCurrentModel(resolvedModel);
+          modelQueueManager.promoteToCurrent(resolvedModel);
+          writeScopedModelPreference(resolvedModel, data?.id, resolvedProvider, hydratedActiveKeyId || "system");
+        }
+
+        if (stateData.customSkills) {
+          setCustomSkills(Array.isArray(stateData.customSkills) ? stateData.customSkills : []);
+        }
+        if (stateData.sessions) {
+          const userSessions = Array.isArray(stateData.sessions) ? stateData.sessions : [];
+          setSessions(userSessions.sort((a: any, b: any) => {
+            const tB = new Date(b.updatedAt || 0).getTime();
+            const tA = new Date(a.updatedAt || 0).getTime();
+            return tB - tA;
+          }));
+        }
       } catch (e) {
         console.error("Failed to fetch user context", e);
         setUser(null);
@@ -1752,6 +2008,7 @@ useEffect(() => {
     const token = storageService.getItem("session");
     if (!token) return;
 
+    const myRevision = ++pendingSyncRevisionRef.current;
     const timer = setTimeout(async () => {
       try {
         await apiClient.put("/api/user/state", {
@@ -1766,6 +2023,9 @@ useEffect(() => {
             customSkills,
             sessions,
           });
+        if (myRevision > syncedRevisionRef.current) {
+          syncedRevisionRef.current = myRevision;
+        }
       } catch (e) {
         console.warn("Failed to sync state, will retry on next update", e);
       }
@@ -1782,6 +2042,46 @@ useEffect(() => {
     globalEnabledModels,
     isStateLoaded,
   ]);
+
+  useEffect(() => {
+    const flushWithKeepalive = () => {
+      const snap = latestSyncPayloadRef.current;
+      if (!snap.isStateLoaded) return;
+      if (pendingSyncRevisionRef.current <= syncedRevisionRef.current) return;
+      const token = storageService.getItem("session");
+      if (!token) return;
+      try {
+        void fetch("/api/user/state", {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            preferences: {
+              theme: snap.theme,
+              currentModel: snap.currentModel,
+              activeKeyId: snap.activeKeyId,
+              showSkillSuggestions: snap.showSkillSuggestions,
+              enabledModels: snap.globalEnabledModels,
+            },
+            apiKeys: snap.apiKeys,
+            customSkills: snap.customSkills,
+            sessions: snap.sessions,
+          }),
+          keepalive: true,
+        });
+      } catch {
+        // Best-effort unload flush
+      }
+    };
+    window.addEventListener("pagehide", flushWithKeepalive);
+    window.addEventListener("beforeunload", flushWithKeepalive);
+    return () => {
+      window.removeEventListener("pagehide", flushWithKeepalive);
+      window.removeEventListener("beforeunload", flushWithKeepalive);
+    };
+  }, []);
 
   useEffect(() => {
     // Legacy reset handler removed

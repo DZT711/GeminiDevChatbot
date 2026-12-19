@@ -1443,8 +1443,17 @@ export class PlanExecutionService {
 
             const diag = formatAgentError(stepError || errorMessage);
 
-            if (classification.recommendedAction === 'ABORT' || diag.code === 'INVALID_API_KEY_400' || diag.code === 'QUOTA_EXCEEDED_429') {
-              await this.runtime.failExecution(executionId, stepError || new Error(errorMessage));
+            if (
+              classification.recommendedAction === 'ABORT' ||
+              !diag.isRetryable ||
+              diag.code === 'INVALID_API_KEY_400' ||
+              diag.code === 'QUOTA_EXCEEDED_429' ||
+              diag.code === 'EXECUTION_DISABLED' ||
+              diag.code === 'SANDBOX_CONFIGURATION_INVALID' ||
+              diag.code === 'SANDBOX_PROVIDER_UNSUPPORTED' ||
+              diag.code === 'UNSUPPORTED_PROVIDER'
+            ) {
+              await this.runtime.failExecution(executionId, stepError || new Error(diag.message || errorMessage));
               emitProgress({
                 type: 'execution_failed',
                 executionId,

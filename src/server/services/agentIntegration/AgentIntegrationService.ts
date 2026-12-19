@@ -18,9 +18,11 @@ import { formatAgentError } from '../../utils/agentErrorFormatter.js';
 import {
     type BulkCancellationResult,
     type CommandCancellationResult,
+    isSandboxExecutionError,
     SandboxExecutionError,
     type TerminationState,
 } from '../../../agent/workspace/SandboxContract.js';
+import { resolveSandboxConfig } from '../../config/sandboxConfig.js';
 
 export interface ActiveAgentExecution {
     executionId: string;
@@ -405,6 +407,24 @@ export class AgentIntegrationService {
             if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
                 throw new UnsupportedProviderError(requestedProvider);
             }
+            const rawRequestedModel = typeof (request.rawModel || request.model) === 'string'
+                ? String(request.rawModel || request.model).trim()
+                : '';
+            if (
+                (!requestedProvider || requestedProvider === 'google') &&
+                rawRequestedModel.includes('/') &&
+                !rawRequestedModel.toLowerCase().startsWith('google/') &&
+                !rawRequestedModel.toLowerCase().startsWith('models/')
+            ) {
+                const mismatchErr: any = new Error(
+                    `Model '${rawRequestedModel}' is incompatible with provider '${requestedProvider || 'google'}'. Select a Google model or switch API keys.`
+                );
+                mismatchErr.code = 'MODEL_PROVIDER_MISMATCH';
+                mismatchErr.statusCode = 400;
+                throw mismatchErr;
+            }
+
+            const sandboxConfig = resolveSandboxConfig();
             const aiInstance = di.llmService.getClient(request.apiKey, request.customBaseUrl, requestedProvider);
 
             await runtime.startExecution(executionId);
@@ -419,8 +439,12 @@ export class AgentIntegrationService {
             let cleanPrompt = request.cleanPrompt;
             let sandboxInstructions = '';
             if (request.routingStrategy === 'USE_SANDBOX') {
-                sandboxInstructions = `### MANDATORY SANDBOX INSTRUCTION\nThe user has explicitly requested to run code in the sandbox for this query. You MUST use the \`execute_code\` tool to write and execute the code to solve the user's prompt. After receiving the output, present the results clearly to the user.`;
-                cleanPrompt = `Please write and execute the code to solve this, using the execute_code tool. Query: ${cleanPrompt}`;
+                if (sandboxConfig.enabled) {
+                    sandboxInstructions = `### MANDATORY SANDBOX INSTRUCTION\nThe user has explicitly requested to run code in the sandbox for this query. You MUST use the \`execute_code\` tool to write and execute the code to solve the user's prompt. After receiving the output, present the results clearly to the user.`;
+                    cleanPrompt = `Please write and execute the code to solve this, using the execute_code tool. Query: ${cleanPrompt}`;
+                } else {
+                    sandboxInstructions = `### SANDBOX EXECUTION UNAVAILABLE\n${sandboxConfig.reason || 'Cloud sandbox execution is disabled by server policy.'}\nDo NOT claim to have executed code or shell commands in a sandbox. Inform the user clearly that sandbox execution is currently disabled.`;
+                }
             }
 
             // 1. Retrieve Knowledge
@@ -474,9 +498,13 @@ export class AgentIntegrationService {
                 } else if (codingCtx?.selection && typeof codingCtx.selection === 'object' && codingCtx.selection.text) {
                     contextNote += `\n- Current User Selection in Editor (Lines ${codingCtx.selection.startLine ?? '?'}-${codingCtx.selection.endLine ?? '?'}):\n\`\`\`\n${codingCtx.selection.text}\n\`\`\``;
                 }
-                contextNote += `\nYou have access to interactive workspace coding tools (view_file, create_file, edit_file, delete_file, list_dir, run_command) to inspect, edit, create, and verify code inside the user's workspace.
+                if (sandboxConfig.enabled) {
+                    contextNote += `\nYou have access to interactive workspace coding tools (view_file, create_file, edit_file, delete_file, list_dir, run_command) to inspect, edit, create, and verify code inside the user's workspace.
 When the user asks to run, test, or execute any shell/terminal command, script, or check version/environment (e.g. "Run npm test", "Chạy npm --version", "node -v", "npm run build", "git status", "ls", etc.), you MUST call the 'run_command' tool with the exact command line.
 DO NOT merely answer with speculative or assumed textual output without running the tool. Running the command via 'run_command' streams the live process output directly into the user's Workspace Terminal in real-time.`;
+                } else {
+                    contextNote += `\nNote: Interactive cloud sandbox tools (workspace file operations and terminal command execution) are currently disabled (${sandboxConfig.reason || 'disabled by server policy'}). Do NOT attempt to run commands or claim that workspace files or commands were inspected or executed.`;
+                }
                 finalSystemPrompt += contextNote;
             }
 
@@ -571,7 +599,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             required: ['content', 'reason']
                         }
                     },
-                    {
+                    ...(sandboxConfig.enabled ? [{
                         name: "execute_code",
                         description: "Execute code in a secure, ephemeral sandbox. Use this tool when you need to test code logic, execute data-processing algorithms, or verify math formulas. Supports 'python', 'javascript', and 'bash' (shell). Strip all markdown formatting like backticks from the 'code' parameter.",
                         parameters: {
@@ -582,7 +610,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             },
                             required: ["code", "language"]
                         }
-                    },
+                    }] : []),
                     {
                         name: "read_github_repo",
                         description: "Read the file structure and contents of a public GitHub repository. This tool returns the repository file tree. You can optionally request the content of specific files by providing their paths. Use this when the user shares a GitHub link, attaches a repository, or asks you to read or analyze a repository.",
@@ -602,8 +630,8 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 ]
             };
 
-            // Add workspace coding tools if in workspace context
-            if (request.workspaceId || request.codingContext) {
+            // Add workspace coding tools ONLY when in workspace context AND sandbox capability is enabled
+            if ((request.workspaceId || request.codingContext) && sandboxConfig.enabled) {
                 proposeKnowledgeTool.functionDeclarations.push(
                     {
                         name: 'view_file',
@@ -1032,6 +1060,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
 
                 if (loopNeedsToolExecution) {
                     const toolResponseParts: any[] = [];
+                    let hitNonRetryableToolFailure = false;
                     for (const fc of currentFunctionCalls) {
                         if (activeExecution.cancelled || abortController.signal.aborted) {
                             sendEvent('status', { message: 'Tool execution cancelled by user.' });
@@ -1059,6 +1088,16 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                     sessionId: request.sessionId,
                                     userId: request.userId
                                 });
+                                if (
+                                    result &&
+                                    typeof result === 'object' &&
+                                    (result as any).retryable === false &&
+                                    ((result as any).code === 'EXECUTION_DISABLED' ||
+                                      (result as any).code === 'SANDBOX_CONFIGURATION_INVALID' ||
+                                      (result as any).code === 'SANDBOX_PROVIDER_UNSUPPORTED')
+                                ) {
+                                    hitNonRetryableToolFailure = true;
+                                }
                                 appendSystemLog('AGENT_TOOL_SUCCESS', `Tool '${fc.name}' completed execution`);
                                 sendEvent('system_event', {
                                     type: 'workspace_file_changed',
@@ -1088,6 +1127,21 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                 });
                             } catch (err: any) {
                                 const errorMessage = err?.message || String(err) || "Tool execution error";
+                                if (
+                                    isSandboxExecutionError(err) &&
+                                    (!err.retryable ||
+                                      err.code === 'EXECUTION_DISABLED' ||
+                                      err.code === 'SANDBOX_CONFIGURATION_INVALID' ||
+                                      err.code === 'SANDBOX_PROVIDER_UNSUPPORTED')
+                                ) {
+                                    hitNonRetryableToolFailure = true;
+                                } else if (
+                                    errorMessage.includes('EXECUTION_DISABLED') ||
+                                    errorMessage.includes('SANDBOX_CONFIGURATION_INVALID') ||
+                                    errorMessage.includes('SANDBOX_PROVIDER_UNSUPPORTED')
+                                ) {
+                                    hitNonRetryableToolFailure = true;
+                                }
                                 appendSystemLog('AGENT_TOOL_ERROR', `Tool '${fc.name}' failed: ${errorMessage}`);
                                 if (request.sessionId) {
                                     di.agentSessionService.emitSessionEvent({
@@ -1106,15 +1160,16 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                 toolResponseParts.push({
                                     functionResponse: {
                                         name: fc.name,
-                                        response: { status: "error", error: errorMessage }
+                                        response: { status: "error", error: errorMessage, retryable: !hitNonRetryableToolFailure }
                                     }
                                 });
                             }
                         } else {
+                            hitNonRetryableToolFailure = true;
                             toolResponseParts.push({
                                 functionResponse: {
                                     name: fc.name,
-                                    response: { status: "error", error: "Execution pipeline disabled" }
+                                    response: { status: "error", error: "Execution pipeline disabled", retryable: false }
                                 }
                             });
                         }
@@ -1156,6 +1211,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             role: 'user',
                             parts: toolResponseParts
                         });
+                    }
+                    if (hitNonRetryableToolFailure) {
+                        break;
                     }
                     toolLoops++;
                 } else {
@@ -1241,7 +1299,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
             }
             const diag = formatAgentError(e);
             const friendlyError =
-                e instanceof UnsupportedProviderError || e?.code === 'UNSUPPORTED_PROVIDER'
+                e instanceof UnsupportedProviderError ||
+                e?.code === 'UNSUPPORTED_PROVIDER' ||
+                e?.code === 'MODEL_PROVIDER_MISMATCH'
                     ? (e.message || diag.message)
                     : isIncompleteJson
                     ? 'The model streaming connection closed prematurely or encountered a network drop. Please retry your request.'

@@ -309,7 +309,9 @@ export function ChatWindow(props: any) {
                     )}
                   >
                     NEURAL LINK:{" "}
-                    {activeKey ? "ENCRYPTED_CUSTOM" : "SYSTEM_NODE"}
+                    {activeKey
+                      ? `${String(activeKey.provider || "custom").toUpperCase()}`
+                      : "GOOGLE_SYSTEM"}
                   </span>
                   {activeApiKey && (
                     <Shield size={10} className="text-cyan-500 animate-pulse" />
@@ -331,6 +333,7 @@ export function ChatWindow(props: any) {
                   activeKeyId={activeKeyId}
                   globalEnabledModels={globalEnabledModels}
                   modelQueueManager={modelQueueManager}
+                  isLoadingModels={props.isLoadingModels}
                   theme={theme}
                 />
 
@@ -488,6 +491,7 @@ export function ChatWindow(props: any) {
                         onRate={(rating) => handleRateMessage(m.id, rating)}
                         thinkingContent={m.thinkingContent}
                         thoughtDurationSeconds={m.thoughtDurationSeconds}
+                        stopped={m.stopped}
                       />
                     ))
                 )}

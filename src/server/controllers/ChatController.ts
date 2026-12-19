@@ -11,9 +11,11 @@ import { CLASSIFICATION_MODEL, EMBEDDING_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHA
 import { di } from "../di.js";
 import { UnsupportedProviderError, isSupportedServerProvider } from '../services/llmService.js';
 import { formatAgentError } from '../utils/agentErrorFormatter.js';
+import { generateSafeCorrelationId, sanitizeServerErrorMessage } from '../utils/publicError.js';
 import { getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy, verifyControllerJwt, isAuthConfigError } from './utils.js';
 import { AgentFeatureFlags } from '../services/agentIntegration/AgentFeatureFlags.js';
 import { isSandboxExecutionError } from '../../agent/workspace/SandboxContract.js';
+import { resolveSandboxConfig } from '../config/sandboxConfig.js';
 import { globalWorkspaceService } from '../services/workspace/WorkspaceService.js';
 import { redactSandboxSecrets } from '../workspace/workspacePolicy.js';
 import { AgentAdapter } from '../services/agentIntegration/AgentAdapter.js';
@@ -77,7 +79,11 @@ router.post('/summarize-memory', async (req, res) => {
     } else {
       console.error('Compaction failed:', err.message || err);
     }
-    res.status(500).json({ error: err.message });
+    res.status(500).json({
+      code: 'COMPACTION_ERROR',
+      error: sanitizeServerErrorMessage(err, 'Failed to summarize session memory.'),
+      correlationId: generateSafeCorrelationId('chat'),
+    });
   }
 });
 
@@ -123,24 +129,35 @@ router.post('/execute', async (req, res) => {
         exitCode: execResult.exitCode,
       });
     } catch (err: unknown) {
+      const correlationId = generateSafeCorrelationId('exec');
       if (isSandboxExecutionError(err)) {
         return res.status(err.statusCode).json({
           code: err.code,
           category: err.category,
-          error: redactSandboxSecrets(err.message),
+          error: sanitizeServerErrorMessage(err.message, 'Sandbox execution failed.'),
           retryable: err.retryable,
+          correlationId,
         });
       }
       return res.status(500).json({
         code: 'EXECUTION_FAILED',
-        error: redactSandboxSecrets(err instanceof Error ? err.message : 'Sandbox execution failed'),
+        error: sanitizeServerErrorMessage(err, 'Sandbox execution failed.'),
+        correlationId,
       });
     }
   } catch (e: any) {
     if (isAuthConfigError(e)) {
-      return res.status(503).json({ code: 'AUTH_CONFIG_UNAVAILABLE', error: 'Authentication configuration is missing or insecure.' });
+      return res.status(503).json({
+        code: 'AUTH_CONFIG_UNAVAILABLE',
+        error: 'Authentication configuration is missing or insecure.',
+        correlationId: generateSafeCorrelationId('exec'),
+      });
     }
-    res.status(500).json({ code: 'INTERNAL_ERROR', error: redactSandboxSecrets(e.message) });
+    res.status(500).json({
+      code: 'INTERNAL_ERROR',
+      error: sanitizeServerErrorMessage(e, 'Sandbox execution failed.'),
+      correlationId: generateSafeCorrelationId('exec'),
+    });
   }
 });
 
@@ -167,9 +184,10 @@ router.post('/chat', async (req, res) => {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
-    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider } = req.body;
+    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider, keyId } = req.body;
     const requestedProvider = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : undefined;
-    console.log("[CHAT_REQ] provider:", requestedProvider || 'default', "model:", model, "customKey:", !!customKey);
+    const requestedKeyId = typeof keyId === 'string' && keyId.trim() ? keyId.trim() : undefined;
+    console.log("[CHAT_REQ] provider:", requestedProvider || 'default', "keyId:", requestedKeyId || 'auto', "model:", model, "customKey:", !!customKey);
 
     if (!prompt) {
       return res.status(400).json({ error: 'Prompt is required' });
@@ -185,10 +203,26 @@ router.post('/chat', async (req, res) => {
       });
     }
 
+    const effectiveRequestedProvider = requestedProvider || 'google';
+    if (
+      effectiveRequestedProvider === 'google' &&
+      typeof model === 'string' &&
+      model.includes('/') &&
+      !model.toLowerCase().startsWith('google/') &&
+      !model.toLowerCase().startsWith('models/')
+    ) {
+      return res.status(400).json({
+        code: 'MODEL_PROVIDER_MISMATCH',
+        provider: effectiveRequestedProvider,
+        model,
+        error: `Model '${model}' is incompatible with provider '${effectiveRequestedProvider}'. Select a Google model or switch API keys.`,
+      });
+    }
+
     const userId = payload.id as string;
     let apiKey: string | undefined;
     try {
-      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider);
+      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider, requestedKeyId);
     } catch (credErr: any) {
       if (credErr instanceof CredentialDecryptionError) {
         return res.status(422).json({
@@ -257,10 +291,15 @@ router.post('/chat', async (req, res) => {
 
 Always provide runnable code blocks/examples with Markdown syntax.`;
 
+    const sandboxConfig = resolveSandboxConfig();
     let sandboxInstructions = '';
     if (isForcedSandbox) {
-      sandboxInstructions = `### MANDATORY SANDBOX INSTRUCTION\nThe user has explicitly requested to run code in the sandbox for this query. You MUST use the \`execute_code\` tool to write and execute the code to solve the user's prompt. After receiving the output, present the results clearly to the user.`;
-      cleanPrompt = `Please write and execute the code to solve this, using the execute_code tool. Query: ${cleanPrompt}`;
+      if (sandboxConfig.enabled) {
+        sandboxInstructions = `### MANDATORY SANDBOX INSTRUCTION\nThe user has explicitly requested to run code in the sandbox for this query. You MUST use the \`execute_code\` tool to write and execute the code to solve the user's prompt. After receiving the output, present the results clearly to the user.`;
+        cleanPrompt = `Please write and execute the code to solve this, using the execute_code tool. Query: ${cleanPrompt}`;
+      } else {
+        sandboxInstructions = `### SANDBOX EXECUTION UNAVAILABLE\n${sandboxConfig.reason || 'Cloud sandbox execution is disabled by server policy.'}\nDo NOT claim that code was executed in a sandbox. Inform the user clearly that sandbox execution is disabled.`;
+      }
     }
 
     let retrievedDocs: { id: string; content: string }[] | undefined = undefined;
@@ -399,49 +438,54 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
     const Type = di.llmService.getTypeEnum();
     const aiInstance = di.llmService.getClient(apiKey, customBaseUrl, provider);
     
-    const proposeKnowledgeTool = {
-      functionDeclarations: [
-        {
-          name: 'proposeKnowledge',
-          description: 'Propose a new knowledge memory node to be indexed if the user shares important information that needs to be permanently stored and recalled in future conversions.',
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              content: { type: Type.STRING, description: 'The core knowledge content to store.' },
-              reason: { type: Type.STRING, description: 'Why this knowledge should be remembered.' }
-            },
-            required: ['content', 'reason']
-          }
-        },
-        {
-          name: "execute_code",
-          description: "Execute code in a secure, ephemeral sandbox. Use this tool when you need to test code logic, execute data-processing algorithms, or verify math formulas. Supports 'python', 'javascript', and 'bash' (shell). Strip all markdown formatting like backticks from the 'code' parameter.",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              code: { type: Type.STRING, description: "Raw, executable source code." },
-              language: { type: Type.STRING, description: "The language of the code ('javascript', 'python', or 'bash').", enum: ['javascript', 'python', 'bash'] }
-            },
-            required: ["code", "language"]
-          }
-        },
-        {
-          name: "read_github_repo",
-          description: "Read the file structure and contents of a public GitHub repository. This tool returns the repository file tree. You can optionally request the content of specific files by providing their paths. Use this when the user shares a GitHub link, attaches a repository, or asks you to read or analyze a repository.",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              repoUrl: { type: Type.STRING, description: "The public GitHub repository URL (e.g. https://github.com/owner/repo)" },
-              filesToRead: { 
-                type: Type.ARRAY, 
-                items: { type: Type.STRING },
-                description: "Optional list of file paths (from the repo root) to read their contents. e.g. ['package.json', 'src/index.ts']"
-              }
-            },
-            required: ["repoUrl"]
-          }
+    const toolDeclarations: any[] = [
+      {
+        name: 'proposeKnowledge',
+        description: 'Propose a new knowledge memory node to be indexed if the user shares important information that needs to be permanently stored and recalled in future conversions.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            content: { type: Type.STRING, description: 'The core knowledge content to store.' },
+            reason: { type: Type.STRING, description: 'Why this knowledge should be remembered.' }
+          },
+          required: ['content', 'reason']
         }
-      ]
+      },
+      {
+        name: "read_github_repo",
+        description: "Read the file structure and contents of a public GitHub repository. This tool returns the repository file tree. You can optionally request the content of specific files by providing their paths. Use this when the user shares a GitHub link, attaches a repository, or asks you to read or analyze a repository.",
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            repoUrl: { type: Type.STRING, description: "The public GitHub repository URL (e.g. https://github.com/owner/repo)" },
+            filesToRead: { 
+              type: Type.ARRAY, 
+              items: { type: Type.STRING },
+              description: "Optional list of file paths (from the repo root) to read their contents. e.g. ['package.json', 'src/index.ts']"
+            }
+          },
+          required: ["repoUrl"]
+        }
+      }
+    ];
+
+    if (sandboxConfig.enabled) {
+      toolDeclarations.splice(1, 0, {
+        name: "execute_code",
+        description: "Execute code in a secure, ephemeral sandbox. Use this tool when you need to test code logic, execute data-processing algorithms, or verify math formulas. Supports 'python', 'javascript', and 'bash' (shell). Strip all markdown formatting like backticks from the 'code' parameter.",
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            code: { type: Type.STRING, description: "Raw, executable source code." },
+            language: { type: Type.STRING, description: "The language of the code ('javascript', 'python', or 'bash').", enum: ['javascript', 'python', 'bash'] }
+          },
+          required: ["code", "language"]
+        }
+      });
+    }
+
+    const proposeKnowledgeTool = {
+      functionDeclarations: toolDeclarations
     };
 
     let toolLoops = 0;
@@ -460,36 +504,21 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
 
       while (!streamSuccess && attemptCount < 4) {
         attemptCount++;
-        let loopProvider = provider;
+        const loopProvider = requestedProvider || 'google';
         let finalConfig: any = {};
         let actualModel = finalModelUsed;
         let loopAiInstance = aiInstance;
         try {
-          if (!loopProvider) {
-              if (finalModelUsed && finalModelUsed.includes('/') && !finalModelUsed.startsWith('models/')) {
-                  loopProvider = 'openrouter';
-              } else {
-                  loopProvider = 'google';
-              }
-          }
-
-          let loopApiKey = apiKey;
-          if (loopProvider !== requestedProvider) {
-             loopApiKey = await resolveGoogleApiKey(userId, customKey, loopProvider);
-             if (!loopApiKey) {
-               throw new Error(`API key not configured for provider '${loopProvider}'.`);
-             }
-          }
-          
+          const loopApiKey = apiKey;
           loopAiInstance = di.llmService.getClient(loopApiKey, customBaseUrl, loopProvider);
           
           actualModel = finalModelUsed;
-          if ((!loopProvider || loopProvider === 'google') && actualModel.startsWith('google/')) {
-             actualModel = actualModel.replace('google/', '');
-             actualModel = actualModel.split(':')[0];
-          }
-          if ((!loopProvider || loopProvider === 'google') && actualModel.includes('/')) {
-              actualModel = actualModel.split('/')[1];
+          if (loopProvider === 'google') {
+            if (actualModel.startsWith('google/')) {
+              actualModel = actualModel.replace(/^google\//, '').split(':')[0];
+            } else if (actualModel.startsWith('models/')) {
+              actualModel = actualModel.replace(/^models\//, '');
+            }
           }
 
           const isGemma = actualModel.toLowerCase().includes('gemma');
@@ -1029,21 +1058,26 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
     res.end();
   } catch (e: any) {
     if (e instanceof UnsupportedProviderError || e?.code === 'UNSUPPORTED_PROVIDER') {
-      const msg = e.message || 'Selected provider is not supported for server chat execution.';
+      const correlationId = generateSafeCorrelationId('chat');
+      const msg = sanitizeServerErrorMessage(e, 'Selected provider is not supported for server chat execution.');
       if (!res.headersSent) {
-        return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', error: msg });
+        return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', error: msg, correlationId });
       }
-      res.write(`data: ${JSON.stringify({ type: 'error', data: msg })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'error', data: `${msg} (${correlationId})` })}\n\n`);
       res.write('event: end\ndata: {}\n\n');
       return res.end();
     }
     const diag = formatAgentError(e);
-    console.error('[AI Query Router ERROR]:', e?.message || e);
-    const errMsg = diag.message || e?.message || 'An unexpected error occurred in backend chat pipeline.';
+    console.error('[AI Query Router ERROR]:', diag.code, diag.correlationId);
+    const errMsg = sanitizeServerErrorMessage(diag.message || e, 'An unexpected error occurred in backend chat pipeline.');
     if (!res.headersSent) {
-      return res.status(diag.statusCode || 500).json({ code: diag.code, error: errMsg });
+      return res.status(diag.statusCode || 500).json({
+        code: diag.code,
+        error: errMsg,
+        correlationId: diag.correlationId,
+      });
     }
-    res.write(`data: ${JSON.stringify({ type: 'error', data: errMsg })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'error', data: diag.correlationId ? `${errMsg} (Ref: ${diag.correlationId})` : errMsg })}\n\n`);
     res.write('event: end\ndata: {}\n\n');
     res.end();
   }

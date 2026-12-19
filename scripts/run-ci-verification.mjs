@@ -52,6 +52,14 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
+  runStep('Post-P01-A-02 regression suite (R09-R38)', npmCmd, ['run', 'test:regressions'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
   runStep('Clean build artifacts', nodeCmd, ['scripts/clean.mjs']);
 
   runStep('Production build with synthetic secret sentinels', npmCmd, ['run', 'build'], {
@@ -76,6 +84,8 @@ export function runCiVerification() {
   );
 
   runStep('Bundle size budget report', nodeCmd, ['scripts/verify-bundle-size.mjs']);
+
+  runStep('Offline serverless artifact & E2B module smoke check', nodeCmd, ['scripts/verify-serverless-smoke.mjs']);
 
   console.log('\n[CI-VERIFY] ALL LOCAL & SENTINEL CI CHECKS PASSED.');
 }

@@ -207,7 +207,9 @@ export function runBuildSecurityScan(options = {}) {
       }
 
       for (const { id, needle } of browserForbiddenIdentifiers) {
-        const count = countOccurrences(content, needle);
+        const count = id.startsWith('ENV_REF:')
+          ? countRegexMatches(content, new RegExp(`(?<![A-Za-z0-9_])${needle}(?![A-Za-z0-9_])`, 'g'))
+          : countOccurrences(content, needle);
         if (count > 0) {
           recordFinding('BROWSER_PRIVILEGED_MARKER', id, df, count);
         }

@@ -21,6 +21,7 @@ import { InMemoryKnowledgeStore } from '../../../../agent/knowledge/InMemoryKnow
 import { KnowledgeStore } from '../../../../agent/knowledge/KnowledgeStore.js';
 import { NotionBrainDestination } from '../../brain/NotionBrainDestination.js';
 import { NotionBrainService } from '../../brain/NotionBrainService.js';
+import { generateSafeCorrelationId, sanitizeServerErrorMessage } from '../../../utils/publicError.js';
 
 export class ExecutionIntegrationService {
     private pipeline: ExecutionPipeline;
@@ -223,7 +224,12 @@ export class ExecutionIntegrationService {
         }
         
         if (!result.success) {
-            return { status: "error", error: (result.error as any)?.message || String(result.error) };
+            return {
+                status: "error",
+                code: (result.error as any)?.code,
+                correlationId: generateSafeCorrelationId('tool'),
+                error: sanitizeServerErrorMessage(result.error, 'Tool execution failed.'),
+            };
         }
         return result.data;
     }

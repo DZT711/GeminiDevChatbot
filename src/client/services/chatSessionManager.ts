@@ -26,6 +26,7 @@ export interface Message {
   planId?: string;
   toolCallId?: string;
   parentMessageId?: string;
+  stopped?: boolean;
 }
 
 export interface ChatSession {
