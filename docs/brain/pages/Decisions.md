@@ -60,3 +60,12 @@ type:: [[type/adr]]
 - **Immutable Generation Coordination & Non-Truncating Unload Recovery (`R43`)**: Bind every stream to immutable `(runId, sessionId, userMessageId, assistantMessageId, baseMessages)`; finalize idempotently outside React state updaters; never send credentials, skills, preferences, or `thinkingContent` in unload keepalive payloads; return `null` instead of truncating sessions so full-replace `PUT /api/user/state` cannot delete older conversations.
 - **Preserve Split-Boundary Secret Redaction (`R44`)**: Treat trailing-character holdback (`'d'` in `'hello end'` when a secret starts with `'d'`) as a required security invariant, fixing flakiness solely by isolating ambient secret env vars inside unit checks and testing all 16 hex prefixes deterministically.
 - **Owner-Approved Future Frontend Gates (`2026-12-18`, Docs-Only)**: Require `find-skills` / equivalent discovery check before starting `P01-C`, and require design research + owner-reviewed interactive prototype approval + visual regression + accessibility checks before broad `P03-A` chat-first UI redesign.
+
+---
+
+## Targeted Corrections & Workflow Decisions (`R46–R48`, 2026-12-18)
+
+- **Three-State Key Model Authorization (`R46`)**: Never conflate `'unrestricted'` (`models == null` on verified owned key), `'allowlist'` (any array including `[]` or all `OFF:`), and `'unavailable'` (missing DB, lookup failure, missing/non-owned key). Contradictory duplicate entries follow deterministic **deny-wins** (`OFF:` removes enabled duplicates case-insensitively).
+- **Single Shared Strict Pricing Classifier (`R47`)**: Both server (`fallbackEligibility.ts`) and client (`modelSelectionPolicy.ts`) delegate to pure `src/shared/pricingPolicy.ts`, distinguishing `'absent'` vs `'invalid'` vs `'valid'`, scoping checks to operation-relevant dimensions, and returning `'unknown'` (never `'free'`) on any invalid applicable value.
+- **Instruction-Based Pinned Skill Governance (`R48`)**: Vendor only reviewed MIT/Apache-2.0 instruction-only `SKILL.md` files from pinned commit SHAs with local license copies and SHA-256 verification (`npm run verify:skills`). Never execute unreviewed third-party scripts or automatic global installs (`npx skills add ... -g -y`). Preserve `.gitignore` exclusions for `.agents/`, `.gemini/`, and `AGENTS.md` until explicit owner decision.
+

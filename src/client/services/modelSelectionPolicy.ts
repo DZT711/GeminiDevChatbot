@@ -1,13 +1,14 @@
 import { storageService } from './storageService';
+import {
+  classifyVerifiedPricing,
+  parseNumericPrice as parseSharedNumericPrice,
+  type ModelPricingMetadata,
+  type PricingClassification,
+} from '../../shared/pricingPolicy';
 
-export type PricingClassification = 'free' | 'paid' | 'unknown';
+export type { PricingClassification };
 
-export interface ModelPricingLike {
-  prompt?: unknown;
-  completion?: unknown;
-  request?: unknown;
-  image?: unknown;
-}
+export type ModelPricingLike = ModelPricingMetadata;
 
 export interface CatalogModelLike {
   id: string;
@@ -57,62 +58,26 @@ export function normalizeProviderName(provider?: string | null): string {
   return clean || 'google';
 }
 
+export function isModelDisabledEntry(modelId?: string | null): boolean {
+  return typeof modelId === 'string' && /^OFF:/i.test(modelId.trim());
+}
+
 export function normalizeModelIdForComparison(modelId?: string | null): string {
   const clean = typeof modelId === 'string' ? modelId.trim() : '';
   if (!clean) return '';
-  return clean.startsWith('OFF:') ? clean.slice(4).trim() : clean;
-}
-
-export function isModelDisabledEntry(modelId?: string | null): boolean {
-  return typeof modelId === 'string' && modelId.trim().startsWith('OFF:');
+  return clean.replace(/^OFF:/i, '').trim();
 }
 
 export function parseNumericPrice(val: unknown): number | null {
-  if (val === null || val === undefined) return null;
-  if (typeof val === 'boolean') return null;
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (!trimmed) return null;
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-  }
-  if (typeof val === 'number') {
-    return Number.isFinite(val) && val >= 0 ? val : null;
-  }
-  return null;
+  return parseSharedNumericPrice(val);
 }
 
 export function getPricingClassification(pricing?: ModelPricingLike | null): PricingClassification {
-  if (!pricing || typeof pricing !== 'object') {
-    return 'unknown';
-  }
-  const promptPrice = parseNumericPrice(pricing.prompt);
-  const completionPrice = parseNumericPrice(pricing.completion);
-  const requestPrice = parseNumericPrice(pricing.request);
-
-  if (promptPrice === null && completionPrice === null && requestPrice === null) {
-    return 'unknown';
-  }
-
-  const values = [promptPrice, completionPrice, requestPrice].filter((v): v is number => v !== null);
-  if (values.length === 0) {
-    return 'unknown';
-  }
-  if (values.some((v) => v > 0)) {
-    return 'paid';
-  }
-  // Explicitly numeric zero across all provided rate fields
-  if (promptPrice !== null && completionPrice !== null) {
-    return 'free';
-  }
-  if (promptPrice === 0 || completionPrice === 0) {
-    return 'free';
-  }
-  return 'unknown';
+  return classifyVerifiedPricing(pricing, { operation: 'text' });
 }
 
 export function getPromptCostPerMillion(pricing?: ModelPricingLike | null): number | null {
-  if (!pricing || typeof pricing !== 'object') return null;
+  if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) return null;
   const promptPrice = parseNumericPrice(pricing.prompt);
   if (promptPrice === null) return null;
   return promptPrice * 1_000_000;
@@ -131,13 +96,36 @@ export function isModelCompatibleWithProvider(
 
   const normProvider = normalizeProviderName(provider);
   const lower = clean.toLowerCase();
-  const enabledKeyModels = Array.isArray(allowedKeyModels)
-    ? allowedKeyModels.filter((m) => typeof m === 'string' && m.trim() && !isModelDisabledEntry(m)).map((m) => m.trim())
-    : [];
-
-  if (enabledKeyModels.length > 0 && enabledKeyModels.includes(clean)) {
-    return true;
+  const canonical = normalizeModelIdForComparison(clean).replace(/^models\//i, '').toLowerCase();
+  const disabledSet = new Set<string>();
+  const enabledKeyModels: string[] = [];
+  if (Array.isArray(allowedKeyModels)) {
+    for (const raw of allowedKeyModels) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const key = normalizeModelIdForComparison(trimmed).replace(/^models\//i, '').toLowerCase();
+      if (!key) continue;
+      if (isModelDisabledEntry(trimmed)) {
+        disabledSet.add(key);
+      } else {
+        enabledKeyModels.push(trimmed);
+      }
+    }
   }
+  if (Array.isArray(allowedKeyModels)) {
+    const enabledCanonicalSet = new Set(
+      enabledKeyModels
+        .map((m) => normalizeModelIdForComparison(m).replace(/^models\//i, '').toLowerCase())
+        .filter((k) => Boolean(k) && !disabledSet.has(k)),
+    );
+    if (!enabledCanonicalSet.has(canonical)) {
+      return false;
+    }
+  }
+  const filteredEnabled = enabledKeyModels.filter(
+    (m) => !disabledSet.has(normalizeModelIdForComparison(m).replace(/^models\//i, '').toLowerCase()),
+  );
 
   const catalogMatch = Array.isArray(catalog)
     ? catalog.find((m) => m.id === clean || m.id.toLowerCase() === lower)
@@ -170,7 +158,7 @@ export function isModelCompatibleWithProvider(
     if (clean.includes('/')) {
       return true;
     }
-    return enabledKeyModels.includes(clean);
+    return filteredEnabled.includes(clean);
   }
 
   if (catalogMatch?.provider) {
@@ -182,14 +170,14 @@ export function isModelCompatibleWithProvider(
   }
 
   if (normProvider === 'anthropic') {
-    return lower.includes('claude') || enabledKeyModels.includes(clean);
+    return lower.includes('claude') || filteredEnabled.includes(clean);
   }
 
   if (normProvider === 'deepseek') {
-    return lower.includes('deepseek') || enabledKeyModels.includes(clean);
+    return lower.includes('deepseek') || filteredEnabled.includes(clean);
   }
 
-  return !lower.startsWith('gemini-') || enabledKeyModels.includes(clean);
+  return !lower.startsWith('gemini-') || filteredEnabled.includes(clean);
 }
 
 export function buildModelPreferenceStorageKey(
@@ -280,9 +268,17 @@ export function filterModelsForProviderContext(options: {
   const { activeKey, globalEnabledModels = [], modelCatalog = [] } = options;
   const provider = activeKey ? normalizeProviderName(activeKey.provider) : normalizeProviderName(options.provider);
 
-  const keyEnabled = Array.isArray(activeKey?.models)
-    ? activeKey!.models.filter((m) => typeof m === 'string' && m.trim() && !isModelDisabledEntry(m)).map((m) => m.trim())
-    : [];
+  const rawKeyModels = Array.isArray(activeKey?.models) ? activeKey!.models : undefined;
+  const disabledKeySet = new Set(
+    (rawKeyModels || [])
+      .filter((m): m is string => typeof m === 'string' && isModelDisabledEntry(m))
+      .map((m) => normalizeModelIdForComparison(m).replace(/^models\//i, '').toLowerCase())
+      .filter(Boolean),
+  );
+  const keyEnabled = (rawKeyModels || [])
+    .filter((m): m is string => typeof m === 'string' && Boolean(m.trim()) && !isModelDisabledEntry(m))
+    .map((m) => m.trim())
+    .filter((m) => !disabledKeySet.has(normalizeModelIdForComparison(m).replace(/^models\//i, '').toLowerCase()));
 
   if (activeKey) {
     if (keyEnabled.length === 0) {
@@ -292,7 +288,7 @@ export function filterModelsForProviderContext(options: {
     const results: CatalogModelLike[] = [];
     for (const id of keyEnabled) {
       if (seen.has(id)) continue;
-      if (!isModelCompatibleWithProvider(id, provider, keyEnabled, modelCatalog)) continue;
+      if (!isModelCompatibleWithProvider(id, provider, rawKeyModels, modelCatalog)) continue;
       seen.add(id);
       const found = modelCatalog.find((c) => c.id === id);
       results.push(found || { id, name: id, provider });
@@ -333,13 +329,21 @@ export function pickBestModelForContext(options: {
   } = options;
 
   const provider = activeKey ? normalizeProviderName(activeKey.provider) : normalizeProviderName(options.provider);
-  const keyEnabled = Array.isArray(activeKey?.models)
-    ? activeKey!.models.filter((m) => typeof m === 'string' && m.trim() && !isModelDisabledEntry(m)).map((m) => m.trim())
-    : [];
+  const rawKeyModels = Array.isArray(activeKey?.models) ? activeKey!.models : undefined;
+  const disabledKeySet = new Set(
+    (rawKeyModels || [])
+      .filter((m): m is string => typeof m === 'string' && isModelDisabledEntry(m))
+      .map((m) => normalizeModelIdForComparison(m).replace(/^models\//i, '').toLowerCase())
+      .filter(Boolean),
+  );
+  const keyEnabled = (rawKeyModels || [])
+    .filter((m): m is string => typeof m === 'string' && Boolean(m.trim()) && !isModelDisabledEntry(m))
+    .map((m) => m.trim())
+    .filter((m) => !disabledKeySet.has(normalizeModelIdForComparison(m).replace(/^models\//i, '').toLowerCase()));
 
   if (
     preferredModel &&
-    isModelCompatibleWithProvider(preferredModel, provider, keyEnabled, modelCatalog)
+    isModelCompatibleWithProvider(preferredModel, provider, rawKeyModels, modelCatalog)
   ) {
     if (!activeKey || keyEnabled.includes(preferredModel.trim())) {
       return preferredModel.trim();

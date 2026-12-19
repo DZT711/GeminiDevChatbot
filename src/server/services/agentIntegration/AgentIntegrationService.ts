@@ -14,7 +14,11 @@ import { appendSystemLog } from '../../logInterceptor.js';
 import { AgentRuntime } from '../../../agent/runtime/AgentRuntime.js';
 import { activeCommandRegistry } from '../../workspace/activeCommandRegistry.js';
 import { UnsupportedProviderError, isSupportedServerProvider } from '../llmService.js';
-import { resolveEligibleFallbackCandidates } from '../routing/fallbackEligibility.js';
+import {
+  resolveEligibleFallbackCandidates,
+  resolveKeyModelAuthorization,
+  type KeyModelAuthorization,
+} from '../routing/fallbackEligibility.js';
 import { formatAgentError } from '../../utils/agentErrorFormatter.js';
 import {
     type BulkCancellationResult,
@@ -795,10 +799,26 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 const candidateFallbacks = isGoogleProvider
                     ? [FLASH_3_8_CHAT_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL]
                     : [];
+                const requestedKeyId =
+                    typeof (request as any).keyId === 'string' && (request as any).keyId.trim()
+                        ? (request as any).keyId.trim()
+                        : undefined;
+                const providedAllowedModels = (request as any).allowedKeyModels;
+                const keyAuthorization: KeyModelAuthorization = Array.isArray(providedAllowedModels)
+                    ? {
+                        mode: 'allowlist',
+                        models: providedAllowedModels.filter((m: unknown): m is string => typeof m === 'string'),
+                    }
+                    : resolveKeyModelAuthorization({
+                        requestedKeyId,
+                        dbAvailable: false,
+                        ownedKey: null,
+                    });
                 const fallbackResolution = resolveEligibleFallbackCandidates({
                     provider: requestedProvider || 'google',
                     requestedModel: activeModel,
                     candidateModels: candidateFallbacks,
+                    keyAuthorization,
                     costPolicy: typeof (request as any).costPolicy === 'string'
                         ? (request as any).costPolicy
                         : (originalRequestedModel === 'hybrid' ? 'hybrid' : undefined),

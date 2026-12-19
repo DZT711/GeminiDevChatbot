@@ -75,3 +75,19 @@ last-updated:: 2026-12-18
   - Reconciled `package-lock.json` (`R39`), isolated `L2 (R08.1)` hex-prefix test (`R44`), cleaned Playwright artifacts & `.gitignore` (`R45`)
 - **Docs-Only Future Planning Sync**: Recorded owner-approved `2026-12-18` `P01-C` (`find-skills` discovery gate) and `P03-A` (design research, owner-reviewed prototype gate, visual regression, accessibility, chat-first redesign requirements) in `IMPLEMENTATION_PLAN.md` and Local Brain.
 - **Blocked / Not Executed**: Live PostgreSQL (`DATABASE_URL` unset), live E2B sandbox (`E2B_API_KEY` unset), and hosted GitHub Actions CI run (`HAS_DOT_GIT=false` in exported workspace).
+
+---
+
+## Targeted Corrections (`R46–R47`) & Workflow Hardening (`R48`) — 2026-12-18
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW AND NEW HOSTED CI PENDING`
+- **Reviewed Revision**: `5dc9d15f74542ff0b8e456e3a01104a8ef40e2d8` (hosted GitHub Actions **`50460252496 — SUCCESS`**, Playwright `11/11` in `18.6s`; prior failed CI `50457053497` resolved)
+- **Owner-Accepted Baselines**: `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`)
+- **Key Additions**:
+  - `src/shared/pricingPolicy.ts` (`R47` single source of truth shared by server & client)
+  - Explicit `KeyModelAuthorizationMode` + `resolveKeyModelAuthorization()` + deny-wins `OFF:` across `fallbackEligibility.ts`, `ChatController.ts`, `AgentIntegrationService.ts`, and `modelSelectionPolicy.ts` (`R46`)
+  - `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, 9 reviewed MIT/Apache-2.0 `SKILL.md` files (instruction-only, SHA-256 verified), `docs/engineering/AI_STUDIO_WORKFLOW.md`, `scripts/verify-skill-registry.mjs` (`verify:skills`), `src/server/tests/p01ReviewR46R48.test.ts` (`test:review-r46-r48`) (`R48`)
+  - `scripts/verify-build-security.mjs` blocks `.agents/`, `AGENTS.md`, `docs/brain/` in `dist/`
+- **Owner Advisory**: `.gitignore` lines 12, 15, 18 ignore `.agents/`, `.gemini/`, `AGENTS.md` — unchanged pending owner decision.
+- **Unmodified Baseline**: `src/server/tests/agentActivityPersistence.test.ts` (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+

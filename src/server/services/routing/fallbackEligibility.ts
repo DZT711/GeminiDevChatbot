@@ -1,15 +1,16 @@
 import { isSupportedServerProvider } from '../llmService.js';
+import {
+  classifyVerifiedPricing as classifySharedVerifiedPricing,
+  type ModelPricingMetadata,
+  type PricingClassification,
+  type PricingOperation,
+} from '../../../shared/pricingPolicy.js';
 
 export type FallbackPolicyMode = 'strict_free_only' | 'hybrid' | 'allow_paid';
 
-export type CandidatePricingClass = 'free' | 'paid' | 'unknown';
+export type CandidatePricingClass = PricingClassification;
 
-export interface CandidatePricingMetadata {
-  prompt?: unknown;
-  completion?: unknown;
-  request?: unknown;
-  image?: unknown;
-}
+export type CandidatePricingMetadata = ModelPricingMetadata;
 
 export interface FallbackCatalogEntry {
   id: string;
@@ -17,11 +18,19 @@ export interface FallbackCatalogEntry {
   pricing?: CandidatePricingMetadata | null;
 }
 
+export type KeyModelAuthorizationMode = 'unrestricted' | 'allowlist' | 'unavailable';
+
+export interface KeyModelAuthorization {
+  mode: KeyModelAuthorizationMode;
+  models?: readonly string[];
+}
+
 export type FallbackRejectionCode =
   | 'REJECTED_UNSUPPORTED_PROVIDER'
   | 'REJECTED_PROVIDER_MISMATCH'
   | 'REJECTED_MODEL_DISABLED'
   | 'REJECTED_KEY_SCOPE'
+  | 'REJECTED_AUTH_METADATA_UNAVAILABLE'
   | 'REJECTED_UNKNOWN_PRICING'
   | 'REJECTED_PAID_UNDER_FREE_ONLY'
   | 'REJECTED_ALREADY_TRIED'
@@ -45,6 +54,7 @@ export interface FallbackResolutionResult {
   provider: string;
   requestedModel: string;
   strictFreeEnforced: boolean;
+  keyAuthorizationMode: KeyModelAuthorizationMode;
   eligibleCandidates: EligibleFallbackCandidate[];
   rejectedCandidates: RejectedFallbackCandidate[];
   hasEligibleFallback: boolean;
@@ -73,56 +83,117 @@ const NON_GOOGLE_EXPLICIT_IDS = new Set([
   'claude-3-haiku',
 ]);
 
-function parseFiniteNonNegativeNumber(value: unknown): number | null {
-  if (value === null || value === undefined || typeof value === 'boolean') return null;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-  }
-  if (typeof value === 'number') {
-    return Number.isFinite(value) && value >= 0 ? value : null;
-  }
-  return null;
+/**
+ * Re-export shared strict pricing classifier (R47) so server and client share a single policy.
+ */
+export function classifyVerifiedPricing(
+  pricing?: CandidatePricingMetadata | null,
+  options?: { operation?: PricingOperation },
+): CandidatePricingClass {
+  return classifySharedVerifiedPricing(pricing, options);
 }
 
-/**
- * Classifies verified pricing metadata strictly.
- * NEVER infers free eligibility from a model name, `:free` suffix, or provider name.
- */
-export function classifyVerifiedPricing(pricing?: CandidatePricingMetadata | null): CandidatePricingClass {
-  if (!pricing || typeof pricing !== 'object') {
-    return 'unknown';
-  }
-  const prompt = parseFiniteNonNegativeNumber(pricing.prompt);
-  const completion = parseFiniteNonNegativeNumber(pricing.completion);
-  const request = parseFiniteNonNegativeNumber(pricing.request);
-
-  if (prompt === null && completion === null && request === null) {
-    return 'unknown';
-  }
-
-  const present = [prompt, completion, request].filter((n): n is number => n !== null);
-  if (present.some((n) => n > 0)) {
-    return 'paid';
-  }
-
-  // Require BOTH prompt and completion rates to be explicitly numeric zero before declaring zero-cost.
-  if (prompt === 0 && completion === 0 && (request === null || request === 0)) {
-    return 'free';
-  }
-
-  return 'unknown';
+export function isDisabledModelEntry(modelId?: string | null): boolean {
+  return typeof modelId === 'string' && /^OFF:/i.test(modelId.trim());
 }
 
 export function normalizeModelIdForEligibility(modelId?: string | null): string {
   const clean = typeof modelId === 'string' ? modelId.trim() : '';
-  return clean.replace(/^models\//i, '').trim();
+  const withoutOff = clean.replace(/^OFF:/i, '').trim();
+  return withoutOff.replace(/^models\//i, '').trim();
 }
 
-export function isDisabledModelEntry(modelId?: string | null): boolean {
-  return typeof modelId === 'string' && modelId.trim().startsWith('OFF:');
+export function normalizeCanonicalModelKey(modelId?: string | null): string {
+  return normalizeModelIdForEligibility(modelId).toLowerCase();
+}
+
+/**
+ * Maps database key lookup outcomes into an explicit authorization state (R46).
+ * Distinguishes:
+ * - No key requested -> `'unrestricted'` (system default scope; pricing policy still enforced)
+ * - Key requested, DB unavailable / lookup error / key missing or non-owned -> `'unavailable'` (fail closed)
+ * - Key owned, `models` is null/undefined -> `'unrestricted'` (no per-key restriction configured)
+ * - Key owned, `models` is an array (including `[]` or all `OFF:`) -> `'allowlist'` (strictly enforced)
+ */
+export function resolveKeyModelAuthorization(params: {
+  requestedKeyId?: string | null;
+  dbAvailable: boolean;
+  dbLookupFailed?: boolean;
+  ownedKey?: { userId?: string; models?: unknown } | null;
+  callerUserId?: string | null;
+}): KeyModelAuthorization {
+  const keyId = typeof params.requestedKeyId === 'string' ? params.requestedKeyId.trim() : '';
+  if (!keyId) {
+    return { mode: 'unrestricted' };
+  }
+  if (!params.dbAvailable || params.dbLookupFailed) {
+    return { mode: 'unavailable' };
+  }
+  if (!params.ownedKey) {
+    return { mode: 'unavailable' };
+  }
+  if (params.callerUserId && params.ownedKey.userId && params.ownedKey.userId !== params.callerUserId) {
+    return { mode: 'unavailable' };
+  }
+  if (params.ownedKey.models === null || params.ownedKey.models === undefined) {
+    return { mode: 'unrestricted' };
+  }
+  if (Array.isArray(params.ownedKey.models)) {
+    return {
+      mode: 'allowlist',
+      models: params.ownedKey.models.filter((m): m is string => typeof m === 'string'),
+    };
+  }
+  return { mode: 'unavailable' };
+}
+
+interface ParsedAllowlist {
+  readonly mode: KeyModelAuthorizationMode;
+  readonly enabledKeys: Set<string>;
+  readonly disabledKeys: Set<string>;
+}
+
+function parseKeyAuthorization(
+  explicitAuth?: KeyModelAuthorization,
+  legacyAllowedKeyModels?: readonly string[],
+): ParsedAllowlist {
+  let resolved: KeyModelAuthorization;
+  if (explicitAuth) {
+    resolved = explicitAuth;
+  } else if (Array.isArray(legacyAllowedKeyModels)) {
+    // CRITICAL (R46): An explicitly provided array (even [] or all OFF:) is ALWAYS an allowlist restriction.
+    resolved = { mode: 'allowlist', models: legacyAllowedKeyModels };
+  } else {
+    resolved = { mode: 'unrestricted' };
+  }
+
+  const enabledKeys = new Set<string>();
+  const disabledKeys = new Set<string>();
+
+  if (resolved.mode === 'allowlist') {
+    for (const raw of resolved.models || []) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (isDisabledModelEntry(trimmed)) {
+        const key = normalizeCanonicalModelKey(trimmed);
+        if (key) disabledKeys.add(key);
+      } else {
+        const key = normalizeCanonicalModelKey(trimmed);
+        if (key) enabledKeys.add(key);
+      }
+    }
+    // Deterministic deny-wins contradiction rule: if both OFF:<id> and <id> exist, disabled ALWAYS wins.
+    for (const disabledKey of disabledKeys) {
+      enabledKeys.delete(disabledKey);
+    }
+  }
+
+  return {
+    mode: resolved.mode,
+    enabledKeys,
+    disabledKeys,
+  };
 }
 
 export function isCandidateCompatibleWithProvider(
@@ -133,6 +204,7 @@ export function isCandidateCompatibleWithProvider(
 ): boolean {
   const clean = modelId.trim();
   const lower = clean.toLowerCase();
+  const canonical = normalizeCanonicalModelKey(clean);
   const normProvider = provider.trim().toLowerCase() || 'google';
 
   if (normProvider === 'google') {
@@ -159,14 +231,14 @@ export function isCandidateCompatibleWithProvider(
     if (clean.includes('/')) {
       return true;
     }
-    return Boolean(allowedKeyModels && allowedKeyModels.has(clean));
+    return Boolean(allowedKeyModels && (allowedKeyModels.has(clean) || allowedKeyModels.has(canonical)));
   }
 
   if (catalogEntry?.provider) {
     return catalogEntry.provider.trim().toLowerCase() === normProvider;
   }
 
-  return Boolean(allowedKeyModels && allowedKeyModels.has(clean));
+  return Boolean(allowedKeyModels && (allowedKeyModels.has(clean) || allowedKeyModels.has(canonical)));
 }
 
 export function determineFallbackPolicy(options: {
@@ -215,15 +287,26 @@ export interface ResolveFallbackParams {
   candidateModels: string[];
   alreadyTriedModels?: string[];
   catalogEntries?: FallbackCatalogEntry[];
+  /**
+   * Explicit key-level authorization state (preferred, R46).
+   * Distinguishes unrestricted vs allowlist (including empty / all-disabled) vs unavailable metadata.
+   */
+  keyAuthorization?: KeyModelAuthorization;
+  /**
+   * Legacy shorthand for key allowlist. When passed as ANY array (including `[]` or all `OFF:`),
+   * it is treated strictly as an allowlist restriction — NEVER as unrestricted.
+   */
   allowedKeyModels?: string[];
   verifiedFreeQuotaModels?: string[];
   costPolicy?: string;
   strictFreeOnly?: boolean;
+  operation?: PricingOperation;
 }
 
 export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams): FallbackResolutionResult {
   const provider = (params.provider || 'google').trim().toLowerCase() || 'google';
   const requestedModel = (params.requestedModel || '').trim();
+  const operation: PricingOperation = params.operation ?? 'text';
   const { policy, strictFreeEnforced } = determineFallbackPolicy({
     requestedModel,
     provider,
@@ -231,6 +314,7 @@ export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams)
     strictFreeOnly: params.strictFreeOnly,
   });
 
+  const auth = parseKeyAuthorization(params.keyAuthorization, params.allowedKeyModels);
   const eligibleCandidates: EligibleFallbackCandidate[] = [];
   const rejectedCandidates: RejectedFallbackCandidate[] = [];
 
@@ -247,6 +331,7 @@ export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams)
       provider,
       requestedModel,
       strictFreeEnforced,
+      keyAuthorizationMode: auth.mode,
       eligibleCandidates,
       rejectedCandidates,
       hasEligibleFallback: false,
@@ -255,31 +340,22 @@ export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams)
 
   const triedSet = new Set(
     [requestedModel, ...(params.alreadyTriedModels || [])]
-      .map((m) => normalizeModelIdForEligibility(m))
+      .map((m) => normalizeCanonicalModelKey(m))
       .filter(Boolean),
   );
 
-  const catalogById = new Map<string, FallbackCatalogEntry>();
+  const catalogByKey = new Map<string, FallbackCatalogEntry>();
   for (const entry of params.catalogEntries || []) {
     if (entry && typeof entry.id === 'string' && entry.id.trim()) {
-      catalogById.set(normalizeModelIdForEligibility(entry.id), entry);
-      catalogById.set(entry.id.trim(), entry);
+      catalogByKey.set(normalizeCanonicalModelKey(entry.id), entry);
+      catalogByKey.set(entry.id.trim(), entry);
     }
   }
-
-  const allowedKeySet =
-    Array.isArray(params.allowedKeyModels) && params.allowedKeyModels.length > 0
-      ? new Set(
-          params.allowedKeyModels
-            .filter((m) => typeof m === 'string' && m.trim() && !isDisabledModelEntry(m))
-            .map((m) => normalizeModelIdForEligibility(m)),
-        )
-      : undefined;
 
   const verifiedFreeQuotaSet = new Set(
     (params.verifiedFreeQuotaModels || [])
       .filter((m) => typeof m === 'string' && m.trim() && !isDisabledModelEntry(m))
-      .map((m) => normalizeModelIdForEligibility(m)),
+      .map((m) => normalizeCanonicalModelKey(m)),
   );
 
   const seenCandidates = new Set<string>();
@@ -303,11 +379,11 @@ export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams)
       continue;
     }
 
-    const normalized = normalizeModelIdForEligibility(clean);
-    if (seenCandidates.has(normalized)) continue;
-    seenCandidates.add(normalized);
+    const canonical = normalizeCanonicalModelKey(clean);
+    if (seenCandidates.has(canonical)) continue;
+    seenCandidates.add(canonical);
 
-    if (triedSet.has(normalized)) {
+    if (triedSet.has(canonical)) {
       rejectedCandidates.push({
         modelId: clean,
         reasonCode: 'REJECTED_ALREADY_TRIED',
@@ -316,10 +392,37 @@ export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams)
       continue;
     }
 
-    const catalogEntry = catalogById.get(normalized) ?? catalogById.get(clean);
+    // 0. Fail closed if key-level authorization metadata could not be verified (R46)
+    if (auth.mode === 'unavailable') {
+      rejectedCandidates.push({
+        modelId: clean,
+        reasonCode: 'REJECTED_AUTH_METADATA_UNAVAILABLE',
+        detail: 'Key model authorization metadata is unavailable; fallback fails closed.',
+      });
+      continue;
+    }
 
-    // 1. Strict provider scope (never switch providers during fallback)
-    if (!isCandidateCompatibleWithProvider(clean, provider, catalogEntry, allowedKeySet)) {
+    // 1. Explicit disabled-model exclusion (OFF:<id>) ALWAYS wins even if reintroduced by defaults (R46)
+    if (auth.mode === 'allowlist' && auth.disabledKeys.has(canonical)) {
+      rejectedCandidates.push({
+        modelId: clean,
+        reasonCode: 'REJECTED_MODEL_DISABLED',
+        detail: `Candidate '${clean}' is explicitly disabled (OFF:) in the key configuration.`,
+      });
+      continue;
+    }
+
+    const catalogEntry = catalogByKey.get(canonical) ?? catalogByKey.get(clean);
+
+    // 2. Strict provider scope (never switch providers during fallback)
+    if (
+      !isCandidateCompatibleWithProvider(
+        clean,
+        provider,
+        catalogEntry,
+        auth.mode === 'allowlist' ? auth.enabledKeys : undefined,
+      )
+    ) {
       rejectedCandidates.push({
         modelId: clean,
         reasonCode: 'REJECTED_PROVIDER_MISMATCH',
@@ -328,8 +431,8 @@ export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams)
       continue;
     }
 
-    // 2. Strict key scope (if key configures an allowlist, never escape it)
-    if (allowedKeySet && allowedKeySet.size > 0 && !allowedKeySet.has(normalized)) {
+    // 3. Strict key scope — empty or all-disabled allowlist NEVER becomes unrestricted (R46)
+    if (auth.mode === 'allowlist' && !auth.enabledKeys.has(canonical)) {
       rejectedCandidates.push({
         modelId: clean,
         reasonCode: 'REJECTED_KEY_SCOPE',
@@ -338,8 +441,8 @@ export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams)
       continue;
     }
 
-    const pricingClass = classifyVerifiedPricing(catalogEntry?.pricing ?? null);
-    const hasVerifiedFreeQuota = verifiedFreeQuotaSet.has(normalized);
+    const pricingClass = classifyVerifiedPricing(catalogEntry?.pricing ?? null, { operation });
+    const hasVerifiedFreeQuota = verifiedFreeQuotaSet.has(canonical);
 
     if (strictFreeEnforced) {
       if (hasVerifiedFreeQuota) {
@@ -389,6 +492,7 @@ export function resolveEligibleFallbackCandidates(params: ResolveFallbackParams)
     provider,
     requestedModel,
     strictFreeEnforced,
+    keyAuthorizationMode: auth.mode,
     eligibleCandidates,
     rejectedCandidates,
     hasEligibleFallback: eligibleCandidates.length > 0,

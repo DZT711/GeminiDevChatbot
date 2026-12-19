@@ -191,6 +191,9 @@ export function runBuildSecurityScan(options = {}) {
       /server-build/i.test(rel) ||
       /Paste_/i.test(base) ||
       /aistudio/i.test(rel) ||
+      /(^|[\\/])\.agents([\\/]|$)/i.test(rel) ||
+      /^AGENTS\.md$/i.test(base) ||
+      /docs[\\/]brain([\\/]|$)/i.test(rel) ||
       /^\.env/i.test(base)
     ) {
       recordFinding('PUBLIC_ARTIFACT_BOUNDARY', `FORBIDDEN_PUBLIC_FILE:${base}`, df, 1);

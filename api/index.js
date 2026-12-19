@@ -16829,6 +16829,93 @@ init_llmService();
 
 // src/server/services/routing/fallbackEligibility.ts
 init_llmService();
+
+// src/shared/pricingPolicy.ts
+var STRICT_NON_NEGATIVE_DECIMAL_RE = /^[+]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+var OPERATION_DIMENSIONS = {
+  text: {
+    required: ["prompt", "completion"],
+    optional: ["request", "internal_reasoning", "input_cache_read", "input_cache_write", "web_search"]
+  },
+  image: {
+    required: ["image"],
+    optional: ["request", "prompt", "completion"]
+  },
+  video: {
+    required: ["video"],
+    optional: ["request", "prompt", "completion"]
+  },
+  audio: {
+    required: ["audio"],
+    optional: ["request", "prompt", "completion"]
+  }
+};
+function parsePricingField(pricing, key) {
+  if (!Object.prototype.hasOwnProperty.call(pricing, key) || pricing[key] === void 0) {
+    return { state: "absent" };
+  }
+  const value = pricing[key];
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) {
+      return { state: "invalid" };
+    }
+    return { state: "valid", value: value === 0 ? 0 : value };
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || !STRICT_NON_NEGATIVE_DECIMAL_RE.test(trimmed)) {
+      return { state: "invalid" };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      return { state: "invalid" };
+    }
+    return { state: "valid", value: parsed === 0 ? 0 : parsed };
+  }
+  return { state: "invalid" };
+}
+function classifyVerifiedPricing(pricing, options) {
+  if (!pricing || typeof pricing !== "object" || Array.isArray(pricing)) {
+    return "unknown";
+  }
+  const operation = options?.operation ?? "text";
+  const dims = OPERATION_DIMENSIONS[operation] ?? OPERATION_DIMENSIONS.text;
+  const record = pricing;
+  let hasPositive = false;
+  let allRequiredZero = true;
+  for (const key of dims.required) {
+    const parsed = parsePricingField(record, key);
+    if (parsed.state === "invalid") {
+      return "unknown";
+    }
+    if (parsed.state === "absent") {
+      allRequiredZero = false;
+      continue;
+    }
+    if (parsed.value > 0) {
+      hasPositive = true;
+      allRequiredZero = false;
+    }
+  }
+  for (const key of dims.optional) {
+    const parsed = parsePricingField(record, key);
+    if (parsed.state === "invalid") {
+      return "unknown";
+    }
+    if (parsed.state === "valid" && parsed.value > 0) {
+      hasPositive = true;
+    }
+  }
+  if (hasPositive) {
+    return "paid";
+  }
+  if (allRequiredZero) {
+    return "free";
+  }
+  return "unknown";
+}
+
+// src/server/services/routing/fallbackEligibility.ts
 var NON_GOOGLE_EXPLICIT_IDS = /* @__PURE__ */ new Set([
   "gpt-4o",
   "gpt-4o-mini",
@@ -16839,48 +16926,83 @@ var NON_GOOGLE_EXPLICIT_IDS = /* @__PURE__ */ new Set([
   "claude-3-opus",
   "claude-3-haiku"
 ]);
-function parseFiniteNonNegativeNumber(value) {
-  if (value === null || value === void 0 || typeof value === "boolean") return null;
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
-  }
-  if (typeof value === "number") {
-    return Number.isFinite(value) && value >= 0 ? value : null;
-  }
-  return null;
+function classifyVerifiedPricing2(pricing, options) {
+  return classifyVerifiedPricing(pricing, options);
 }
-function classifyVerifiedPricing(pricing) {
-  if (!pricing || typeof pricing !== "object") {
-    return "unknown";
-  }
-  const prompt = parseFiniteNonNegativeNumber(pricing.prompt);
-  const completion = parseFiniteNonNegativeNumber(pricing.completion);
-  const request = parseFiniteNonNegativeNumber(pricing.request);
-  if (prompt === null && completion === null && request === null) {
-    return "unknown";
-  }
-  const present = [prompt, completion, request].filter((n) => n !== null);
-  if (present.some((n) => n > 0)) {
-    return "paid";
-  }
-  if (prompt === 0 && completion === 0 && (request === null || request === 0)) {
-    return "free";
-  }
-  return "unknown";
+function isDisabledModelEntry(modelId) {
+  return typeof modelId === "string" && /^OFF:/i.test(modelId.trim());
 }
 function normalizeModelIdForEligibility(modelId) {
   const clean = typeof modelId === "string" ? modelId.trim() : "";
-  return clean.replace(/^models\//i, "").trim();
+  const withoutOff = clean.replace(/^OFF:/i, "").trim();
+  return withoutOff.replace(/^models\//i, "").trim();
 }
-function isDisabledModelEntry(modelId) {
-  return typeof modelId === "string" && modelId.trim().startsWith("OFF:");
+function normalizeCanonicalModelKey(modelId) {
+  return normalizeModelIdForEligibility(modelId).toLowerCase();
+}
+function resolveKeyModelAuthorization(params) {
+  const keyId = typeof params.requestedKeyId === "string" ? params.requestedKeyId.trim() : "";
+  if (!keyId) {
+    return { mode: "unrestricted" };
+  }
+  if (!params.dbAvailable || params.dbLookupFailed) {
+    return { mode: "unavailable" };
+  }
+  if (!params.ownedKey) {
+    return { mode: "unavailable" };
+  }
+  if (params.callerUserId && params.ownedKey.userId && params.ownedKey.userId !== params.callerUserId) {
+    return { mode: "unavailable" };
+  }
+  if (params.ownedKey.models === null || params.ownedKey.models === void 0) {
+    return { mode: "unrestricted" };
+  }
+  if (Array.isArray(params.ownedKey.models)) {
+    return {
+      mode: "allowlist",
+      models: params.ownedKey.models.filter((m) => typeof m === "string")
+    };
+  }
+  return { mode: "unavailable" };
+}
+function parseKeyAuthorization(explicitAuth, legacyAllowedKeyModels) {
+  let resolved;
+  if (explicitAuth) {
+    resolved = explicitAuth;
+  } else if (Array.isArray(legacyAllowedKeyModels)) {
+    resolved = { mode: "allowlist", models: legacyAllowedKeyModels };
+  } else {
+    resolved = { mode: "unrestricted" };
+  }
+  const enabledKeys = /* @__PURE__ */ new Set();
+  const disabledKeys = /* @__PURE__ */ new Set();
+  if (resolved.mode === "allowlist") {
+    for (const raw of resolved.models || []) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (isDisabledModelEntry(trimmed)) {
+        const key = normalizeCanonicalModelKey(trimmed);
+        if (key) disabledKeys.add(key);
+      } else {
+        const key = normalizeCanonicalModelKey(trimmed);
+        if (key) enabledKeys.add(key);
+      }
+    }
+    for (const disabledKey of disabledKeys) {
+      enabledKeys.delete(disabledKey);
+    }
+  }
+  return {
+    mode: resolved.mode,
+    enabledKeys,
+    disabledKeys
+  };
 }
 function isCandidateCompatibleWithProvider(modelId, provider, catalogEntry, allowedKeyModels) {
   const clean = modelId.trim();
   const lower = clean.toLowerCase();
+  const canonical = normalizeCanonicalModelKey(clean);
   const normProvider = provider.trim().toLowerCase() || "google";
   if (normProvider === "google") {
     if (NON_GOOGLE_EXPLICIT_IDS.has(lower)) return false;
@@ -16899,12 +17021,12 @@ function isCandidateCompatibleWithProvider(modelId, provider, catalogEntry, allo
     if (clean.includes("/")) {
       return true;
     }
-    return Boolean(allowedKeyModels && allowedKeyModels.has(clean));
+    return Boolean(allowedKeyModels && (allowedKeyModels.has(clean) || allowedKeyModels.has(canonical)));
   }
   if (catalogEntry?.provider) {
     return catalogEntry.provider.trim().toLowerCase() === normProvider;
   }
-  return Boolean(allowedKeyModels && allowedKeyModels.has(clean));
+  return Boolean(allowedKeyModels && (allowedKeyModels.has(clean) || allowedKeyModels.has(canonical)));
 }
 function determineFallbackPolicy(options) {
   const rawCostPolicy = typeof options.costPolicy === "string" ? options.costPolicy.trim().toLowerCase() : "";
@@ -16937,12 +17059,14 @@ function determineFallbackPolicy(options) {
 function resolveEligibleFallbackCandidates(params) {
   const provider = (params.provider || "google").trim().toLowerCase() || "google";
   const requestedModel = (params.requestedModel || "").trim();
+  const operation = params.operation ?? "text";
   const { policy, strictFreeEnforced } = determineFallbackPolicy({
     requestedModel,
     provider,
     costPolicy: params.costPolicy,
     strictFreeOnly: params.strictFreeOnly
   });
+  const auth = parseKeyAuthorization(params.keyAuthorization, params.allowedKeyModels);
   const eligibleCandidates = [];
   const rejectedCandidates = [];
   if (!isSupportedServerProvider(provider)) {
@@ -16958,26 +17082,24 @@ function resolveEligibleFallbackCandidates(params) {
       provider,
       requestedModel,
       strictFreeEnforced,
+      keyAuthorizationMode: auth.mode,
       eligibleCandidates,
       rejectedCandidates,
       hasEligibleFallback: false
     };
   }
   const triedSet = new Set(
-    [requestedModel, ...params.alreadyTriedModels || []].map((m) => normalizeModelIdForEligibility(m)).filter(Boolean)
+    [requestedModel, ...params.alreadyTriedModels || []].map((m) => normalizeCanonicalModelKey(m)).filter(Boolean)
   );
-  const catalogById = /* @__PURE__ */ new Map();
+  const catalogByKey = /* @__PURE__ */ new Map();
   for (const entry of params.catalogEntries || []) {
     if (entry && typeof entry.id === "string" && entry.id.trim()) {
-      catalogById.set(normalizeModelIdForEligibility(entry.id), entry);
-      catalogById.set(entry.id.trim(), entry);
+      catalogByKey.set(normalizeCanonicalModelKey(entry.id), entry);
+      catalogByKey.set(entry.id.trim(), entry);
     }
   }
-  const allowedKeySet = Array.isArray(params.allowedKeyModels) && params.allowedKeyModels.length > 0 ? new Set(
-    params.allowedKeyModels.filter((m) => typeof m === "string" && m.trim() && !isDisabledModelEntry(m)).map((m) => normalizeModelIdForEligibility(m))
-  ) : void 0;
   const verifiedFreeQuotaSet = new Set(
-    (params.verifiedFreeQuotaModels || []).filter((m) => typeof m === "string" && m.trim() && !isDisabledModelEntry(m)).map((m) => normalizeModelIdForEligibility(m))
+    (params.verifiedFreeQuotaModels || []).filter((m) => typeof m === "string" && m.trim() && !isDisabledModelEntry(m)).map((m) => normalizeCanonicalModelKey(m))
   );
   const seenCandidates = /* @__PURE__ */ new Set();
   for (const rawCandidate of params.candidateModels || []) {
@@ -16998,10 +17120,10 @@ function resolveEligibleFallbackCandidates(params) {
       });
       continue;
     }
-    const normalized = normalizeModelIdForEligibility(clean);
-    if (seenCandidates.has(normalized)) continue;
-    seenCandidates.add(normalized);
-    if (triedSet.has(normalized)) {
+    const canonical = normalizeCanonicalModelKey(clean);
+    if (seenCandidates.has(canonical)) continue;
+    seenCandidates.add(canonical);
+    if (triedSet.has(canonical)) {
       rejectedCandidates.push({
         modelId: clean,
         reasonCode: "REJECTED_ALREADY_TRIED",
@@ -17009,8 +17131,29 @@ function resolveEligibleFallbackCandidates(params) {
       });
       continue;
     }
-    const catalogEntry = catalogById.get(normalized) ?? catalogById.get(clean);
-    if (!isCandidateCompatibleWithProvider(clean, provider, catalogEntry, allowedKeySet)) {
+    if (auth.mode === "unavailable") {
+      rejectedCandidates.push({
+        modelId: clean,
+        reasonCode: "REJECTED_AUTH_METADATA_UNAVAILABLE",
+        detail: "Key model authorization metadata is unavailable; fallback fails closed."
+      });
+      continue;
+    }
+    if (auth.mode === "allowlist" && auth.disabledKeys.has(canonical)) {
+      rejectedCandidates.push({
+        modelId: clean,
+        reasonCode: "REJECTED_MODEL_DISABLED",
+        detail: `Candidate '${clean}' is explicitly disabled (OFF:) in the key configuration.`
+      });
+      continue;
+    }
+    const catalogEntry = catalogByKey.get(canonical) ?? catalogByKey.get(clean);
+    if (!isCandidateCompatibleWithProvider(
+      clean,
+      provider,
+      catalogEntry,
+      auth.mode === "allowlist" ? auth.enabledKeys : void 0
+    )) {
       rejectedCandidates.push({
         modelId: clean,
         reasonCode: "REJECTED_PROVIDER_MISMATCH",
@@ -17018,7 +17161,7 @@ function resolveEligibleFallbackCandidates(params) {
       });
       continue;
     }
-    if (allowedKeySet && allowedKeySet.size > 0 && !allowedKeySet.has(normalized)) {
+    if (auth.mode === "allowlist" && !auth.enabledKeys.has(canonical)) {
       rejectedCandidates.push({
         modelId: clean,
         reasonCode: "REJECTED_KEY_SCOPE",
@@ -17026,8 +17169,8 @@ function resolveEligibleFallbackCandidates(params) {
       });
       continue;
     }
-    const pricingClass = classifyVerifiedPricing(catalogEntry?.pricing ?? null);
-    const hasVerifiedFreeQuota = verifiedFreeQuotaSet.has(normalized);
+    const pricingClass = classifyVerifiedPricing2(catalogEntry?.pricing ?? null, { operation });
+    const hasVerifiedFreeQuota = verifiedFreeQuotaSet.has(canonical);
     if (strictFreeEnforced) {
       if (hasVerifiedFreeQuota) {
         eligibleCandidates.push({
@@ -17074,6 +17217,7 @@ function resolveEligibleFallbackCandidates(params) {
     provider,
     requestedModel,
     strictFreeEnforced,
+    keyAuthorizationMode: auth.mode,
     eligibleCandidates,
     rejectedCandidates,
     hasEligibleFallback: eligibleCandidates.length > 0
@@ -17750,10 +17894,21 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         }
         const isGoogleProvider = !requestedProvider || requestedProvider === "google";
         const candidateFallbacks = isGoogleProvider ? [FLASH_3_8_CHAT_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL] : [];
+        const requestedKeyId = typeof request.keyId === "string" && request.keyId.trim() ? request.keyId.trim() : void 0;
+        const providedAllowedModels = request.allowedKeyModels;
+        const keyAuthorization = Array.isArray(providedAllowedModels) ? {
+          mode: "allowlist",
+          models: providedAllowedModels.filter((m) => typeof m === "string")
+        } : resolveKeyModelAuthorization({
+          requestedKeyId,
+          dbAvailable: false,
+          ownedKey: null
+        });
         const fallbackResolution = resolveEligibleFallbackCandidates({
           provider: requestedProvider || "google",
           requestedModel: activeModel,
           candidateModels: candidateFallbacks,
+          keyAuthorization,
           costPolicy: typeof request.costPolicy === "string" ? request.costPolicy : originalRequestedModel === "hybrid" ? "hybrid" : void 0,
           strictFreeOnly: request.strictFreeOnly === true
         });
@@ -18722,25 +18877,35 @@ ${customInstructions}`;
     let lastUsageMetadata = null;
     const attemptedModels = [];
     let authorizedKeyModels = [];
+    let keyAuthorization = resolveKeyModelAuthorization({
+      requestedKeyId,
+      dbAvailable: Boolean(process.env.DATABASE_URL),
+      ownedKey: null,
+      callerUserId: userId
+    });
     let catalogEntriesForFallback = [];
     try {
       if (process.env.DATABASE_URL) {
         const dbMeta = await txWithUser(userId, async (tx) => {
-          let keyModels = [];
+          let ownedKey = null;
           if (requestedKeyId) {
-            const [ownedKey] = await tx.select().from(apiKeys).where(eq6(apiKeys.id, requestedKeyId));
-            if (ownedKey && ownedKey.userId === userId && Array.isArray(ownedKey.models)) {
-              keyModels = ownedKey.models.filter((m) => typeof m === "string");
-            }
+            const [row] = await tx.select().from(apiKeys).where(eq6(apiKeys.id, requestedKeyId));
+            ownedKey = row || null;
           }
           const catalogRows = await tx.select({
             id: modelInformation.id,
             provider: modelInformation.provider,
             pricing: modelInformation.pricing
           }).from(modelInformation);
-          return { keyModels, catalogRows };
+          return { ownedKey, catalogRows };
         });
-        authorizedKeyModels = dbMeta.keyModels;
+        keyAuthorization = resolveKeyModelAuthorization({
+          requestedKeyId,
+          dbAvailable: true,
+          ownedKey: dbMeta.ownedKey,
+          callerUserId: userId
+        });
+        authorizedKeyModels = keyAuthorization.mode === "allowlist" && Array.isArray(keyAuthorization.models) ? [...keyAuthorization.models] : [];
         catalogEntriesForFallback = (dbMeta.catalogRows || []).map((row) => ({
           id: String(row.id || ""),
           provider: row.provider ? String(row.provider) : void 0,
@@ -18748,6 +18913,12 @@ ${customInstructions}`;
         }));
       }
     } catch {
+      keyAuthorization = resolveKeyModelAuthorization({
+        requestedKeyId,
+        dbAvailable: Boolean(process.env.DATABASE_URL),
+        dbLookupFailed: true,
+        callerUserId: userId
+      });
       authorizedKeyModels = [];
       catalogEntriesForFallback = [];
     }
@@ -18894,7 +19065,7 @@ ${customInstructions}`;
             candidateModels: rawCandidatePool,
             alreadyTriedModels: attemptedModels,
             catalogEntries: catalogEntriesForFallback,
-            allowedKeyModels: authorizedKeyModels.length > 0 ? authorizedKeyModels : void 0,
+            keyAuthorization,
             costPolicy: typeof costPolicy === "string" ? costPolicy : void 0,
             strictFreeOnly: strictFreeOnly === true
           });

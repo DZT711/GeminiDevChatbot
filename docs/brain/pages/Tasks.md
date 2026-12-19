@@ -68,3 +68,15 @@ type:: [[type/task]]
 - [x] `R45`: Excluded Playwright artifacts/traces/auth state in `.gitignore`, removed `test-results/.last-run.json`, kept `package-lock.json` tracked.
 - [x] Docs sync: Recorded owner-approved `2026-12-18` `P01-C` (`find-skills` gate) and `P03-A` (design research & owner-reviewed prototype gate) in `IMPLEMENTATION_PLAN.md` and Local Brain.
 - [ ] Independent review & new hosted GitHub Actions run (pending).
+
+---
+
+## Targeted Corrections (`R46–R47`) & Workflow Hardening (`R48`) — 2026-12-18
+
+- [x] `R46`: Explicit `KeyModelAuthorizationMode` (`'unrestricted' | 'allowlist' | 'unavailable'`), empty/all-`OFF:` treated as allowlist, deny-wins contradiction rule, fail-closed caller propagation (`ChatController.ts`, `AgentIntegrationService.ts`, `modelSelectionPolicy.ts`).
+- [x] `R47`: Shared strict `src/shared/pricingPolicy.ts` used by server and client; rejects malformed/negative/null/boolean/`NaN`/`Infinity`/empty/object values as `'unknown'`; evaluates operation-relevant dimensions only.
+- [x] `R48`: `AGENTS.md` (12-point verification policy + historical CI refs `50457053497` & `50460252496`), `.agents/skill-registry.json`, `.agents/skill-routing.md`, 9 reviewed MIT/Apache-2.0 vendored `SKILL.md` files (SHA-256 verified, zero unreviewed scripts), `docs/engineering/AI_STUDIO_WORKFLOW.md`, `scripts/verify-skill-registry.mjs` (`verify:skills`), `dist/` dev-artifact exclusions.
+- [x] Regression tests: `src/server/tests/p01ReviewR46R48.test.ts` (`npm run test:review-r46-r48`) wired into `run-ci-verification.mjs` and `.github/workflows/ci.yml`.
+- [ ] Owner decision on `.gitignore` exclusions for `.agents/` and `AGENTS.md` (keep `.gemini/` ignored).
+- [ ] Independent review & new hosted GitHub Actions run (pending).
+

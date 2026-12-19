@@ -28,7 +28,9 @@ import { ExecutionIntegrationService } from '../services/agentIntegration/execut
 import {
   buildNoEligibleFallbackOutcome,
   resolveEligibleFallbackCandidates,
+  resolveKeyModelAuthorization,
   type FallbackCatalogEntry,
+  type KeyModelAuthorization,
 } from '../services/routing/fallbackEligibility.js';
 
 export const router = express.Router();
@@ -497,18 +499,22 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
     let lastUsageMetadata: any = null;
     const attemptedModels: string[] = [];
 
-    // Load authoritative key allowlist & model pricing catalog for server-side fallback eligibility (R42)
+    // Load authoritative key allowlist & model pricing catalog for server-side fallback eligibility (R42/R46)
     let authorizedKeyModels: string[] = [];
+    let keyAuthorization: KeyModelAuthorization = resolveKeyModelAuthorization({
+      requestedKeyId,
+      dbAvailable: Boolean(process.env.DATABASE_URL),
+      ownedKey: null,
+      callerUserId: userId,
+    });
     let catalogEntriesForFallback: FallbackCatalogEntry[] = [];
     try {
       if (process.env.DATABASE_URL) {
         const dbMeta = await txWithUser(userId, async (tx) => {
-          let keyModels: string[] = [];
+          let ownedKey: { userId?: string; models?: unknown } | null = null;
           if (requestedKeyId) {
-            const [ownedKey] = await tx.select().from(apiKeys).where(eq(apiKeys.id, requestedKeyId));
-            if (ownedKey && ownedKey.userId === userId && Array.isArray(ownedKey.models)) {
-              keyModels = ownedKey.models.filter((m: unknown): m is string => typeof m === 'string');
-            }
+            const [row] = await tx.select().from(apiKeys).where(eq(apiKeys.id, requestedKeyId));
+            ownedKey = row || null;
           }
           const catalogRows = await tx
             .select({
@@ -517,9 +523,18 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
               pricing: modelInformation.pricing,
             })
             .from(modelInformation);
-          return { keyModels, catalogRows };
+          return { ownedKey, catalogRows };
         });
-        authorizedKeyModels = dbMeta.keyModels;
+        keyAuthorization = resolveKeyModelAuthorization({
+          requestedKeyId,
+          dbAvailable: true,
+          ownedKey: dbMeta.ownedKey,
+          callerUserId: userId,
+        });
+        authorizedKeyModels =
+          keyAuthorization.mode === 'allowlist' && Array.isArray(keyAuthorization.models)
+            ? [...keyAuthorization.models]
+            : [];
         catalogEntriesForFallback = (dbMeta.catalogRows || []).map((row: any) => ({
           id: String(row.id || ''),
           provider: row.provider ? String(row.provider) : undefined,
@@ -527,7 +542,13 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
         }));
       }
     } catch {
-      // Fail closed: empty verified catalog means strict free-only rejects unverified fallbacks.
+      // Fail closed (R46): DB error never broadens a key-scoped request to unrestricted eligibility.
+      keyAuthorization = resolveKeyModelAuthorization({
+        requestedKeyId,
+        dbAvailable: Boolean(process.env.DATABASE_URL),
+        dbLookupFailed: true,
+        callerUserId: userId,
+      });
       authorizedKeyModels = [];
       catalogEntriesForFallback = [];
     }
@@ -737,7 +758,7 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
             candidateModels: rawCandidatePool,
             alreadyTriedModels: attemptedModels,
             catalogEntries: catalogEntriesForFallback,
-            allowedKeyModels: authorizedKeyModels.length > 0 ? authorizedKeyModels : undefined,
+            keyAuthorization,
             costPolicy: typeof costPolicy === 'string' ? costPolicy : undefined,
             strictFreeOnly: strictFreeOnly === true,
           });

@@ -44,7 +44,12 @@ export function ModelSelector({
         enabledKeyModels.includes(modelInfo.id) ||
         (enabledKeyModels.length === 0 && (activeProvider === "openrouter" || activeProvider === "custom"));
       if (!inKeyPool) return false;
-      return isModelCompatibleWithProvider(modelInfo.id, activeProvider, enabledKeyModels, catalogList);
+      return isModelCompatibleWithProvider(
+        modelInfo.id,
+        activeProvider,
+        Array.isArray(activeKey.models) ? activeKey.models : undefined,
+        catalogList,
+      );
     }
     const inGlobalPool = globalEnabledModels.includes(modelInfo.id);
     if (!inGlobalPool) return false;
