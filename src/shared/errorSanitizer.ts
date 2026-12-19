@@ -32,6 +32,7 @@ const CREDENTIAL_PATTERNS: RegExp[] = [
 const SERVER_PATH_PATTERNS: RegExp[] = [
   /file:\/\/\/[^\s"'`),]+/gi,
   /(?:[A-Za-z]:)?(?:\/|\\)[^\s"'`),]*(?:\/|\\)node_modules(?:\/|\\)[^\s"'`),]+/gi,
+  /(?:^|[\s"'`(])node_modules(?:\/|\\)[^\s"'`),]+/gi,
   /(?:^|[\s"'`(])(?:\/app|\/var\/task|\/Users|\/home\/(?!dev\/workspace)|\/opt|\/usr|\/private|\/tmp|\/root|\/srv)(?:\/[^\s"'`),:]+)+(?::\d+(?::\d+)?)?/g,
   /(?:^|[\s"'`(])[A-Za-z]:\\(?:[^\s"'`),:*?"<>|]+\\)+[^\s"'`),:*?"<>|]*(?::\d+(?::\d+)?)?/g,
   /(?:\/|\\)?src(?:\/|\\)(?:server|client|agent|shared)(?:\/|\\)[^\s"'`),:]+(?::\d+(?::\d+)?)?/g,
@@ -71,8 +72,9 @@ function stripStackTraces(input: string): string {
 function stripRawSdkOrSqlDumps(input: string): string {
   let out = input;
 
-  // Replace raw Drizzle / SQL query dumps
+  // Replace raw Drizzle / SQL query dumps and bare ORM error class identifiers
   out = out.replace(/DrizzleQueryError:\s*Failed query:[\s\S]*/i, 'Database operation failed.');
+  out = out.replace(/\bDrizzleQueryError\b[\s\S]*/i, 'Database operation failed.');
   out = out.replace(/Failed query:\s*(?:select|insert|update|delete)\s+[\s\S]*?(?:params:\s*\[[^\]]*\])?/gi, 'Database operation failed.');
 
   // Replace verbose raw JSON / HTTP response object dumps appended to errors

@@ -459,7 +459,7 @@ class GeminiService {
         planContext?: any;
       };
       isAutoCompact?: boolean;
-      onModelSwitch?: (model: string, isFallback?: boolean) => void;
+      onModelSwitch?: (model: string, isFallback?: boolean, meta?: { provider?: string; reason?: string; policy?: string; previousModel?: string }) => void;
       onTokenUpdate?: (tokens: number) => void;
       onEvent?: (event: any) => void;
       onMessageSaved?: (message: any) => void;
@@ -601,7 +601,12 @@ class GeminiService {
             } else if (parsed.type === 'model_switch') {
               console.log('[geminiService] RECEIVED MODEL SWITCH', parsed.data?.model, 'isFallback:', parsed.data?.isFallback);
               if (config.onModelSwitch) {
-                config.onModelSwitch(parsed.data?.model, parsed.data?.isFallback !== false);
+                config.onModelSwitch(parsed.data?.model, parsed.data?.isFallback !== false, {
+                  provider: parsed.data?.provider,
+                  reason: parsed.data?.reason,
+                  policy: parsed.data?.policy,
+                  previousModel: parsed.data?.previousModel,
+                });
               }
             } else if (parsed.type === 'message_saved') {
               if (config.onMessageSaved) {

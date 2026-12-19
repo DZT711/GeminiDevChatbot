@@ -178,7 +178,7 @@ All **56 recovered items** from `M01–M20`, `TECHNICAL_DEBT.md`, `FEATURE_INVEN
 
 ### `P01` — Engineering Foundation (`P01-A` Security, `P01-B` Reliability, `P01-C` Frontend Foundation) *(`[ACTIVE — P01-A-01 Accepted (d0a43874 / CI 49842962887); P01-A-02 Implemented Locally Pending Source Review & Hosted CI; P01-A-03+ Paused]`)*
 - **User Value**: Safe multi-tenant foundation — zero leaked keys, zero host RCE, zero client XSS, zero session wipes on reload, canonical frontend state/API transport, and `< 400 KB` gz fast startup.
-- **Deliverables**: `P01-A-01` (`ACCEPTED`), `P01-A-02` (`Implemented Locally`), `P01-A-03..06`, `P01-B-01..02` *(expanded for deterministic persistence, explicit states, cancellation & interruption recovery)*, `P01-C-01..04` *(unified API transport & canonical frontend provider/model/session state)* (see Section 12). Future **Advanced Agent Security** controls (prompt injection defenses, tool-output sanitization, egress/sandbox security policy hardening) extend `P01-A` through `P06` and `P08` `[APPROVED FUTURE ROADMAP REQUIREMENT — NOT YET IMPLEMENTED]`.
+- **Deliverables**: `P01-A-01` (`ACCEPTED`), `P01-A-02` (`ACCEPTED` 2026-12-18 @ `0a7d1686` / CI `50281544767`), `P01-A-03..06`, `P01-B-01..02` *(expanded for deterministic persistence, explicit states, cancellation & interruption recovery)*, `P01-C-01..04` *(unified API transport & canonical frontend provider/model/session state; **mandatory `find-skills` / equivalent discovery check before frontend foundation starts** `[APPROVED 2026-12-18 — DOCS-ONLY PLANNING]`)* (see Section 12). Future **Advanced Agent Security** controls (prompt injection defenses, tool-output sanitization, egress/sandbox security policy hardening) extend `P01-A` through `P06` and `P08` `[APPROVED FUTURE ROADMAP REQUIREMENT — NOT YET IMPLEMENTED]`.
 - **Predecessors**: `P00` Approval Gate.
 - **Non-Goals**: Visual redesign (`P03-A`), Streamdown/Shiki Worker swap (`P03-B`), or `pgmq` worker fleet (`P04`).
 - **Security & Perf**: Zero secrets in `dist/`, zero host `child_process`/`os.tmpdir()`, strict RLS (`txWithUser`), fail-closed CSP/DOMPurify/KaTeX/Mermaid, initial entry JS `<= 400 KB` gz.
@@ -195,7 +195,7 @@ All **56 recovered items** from `M01–M20`, `TECHNICAL_DEBT.md`, `FEATURE_INVEN
 ### `P03` — Functional Agent MVP & Chat-First Product Experience (`P03-A/B/C`)
 - **User Value**: Daily-driver Universal Personal Cloud AI Agent in a responsive Chat-First UI with rich safe blocks, file uploads, inline approvals, and downloadable artifacts.
 - **Predecessors**: `P02` Completion Gate.
-- **Deliverables**: `P03-A` (Chat-First Shell + Lazy Inspector Drawer hiding `WorkspaceTab`/`WorkspaceTerminal` by default + WCAG AA), `P03-B` (Typed `ContentBlock` Unified Renderer + Shiki Worker + Virtualized Timeline + Isolated Artifact Preview Sandbox Origin), `P03-C` (Inline Approvals, Attachments, Python Sandbox Document/Data Processing, `Supabase Storage` Signed Artifacts, Cited Research, Chat Coding, Basic Persistent Context).
+- **Deliverables**: `P03-A` (Chat-First Shell + Lazy Inspector Drawer hiding `WorkspaceTab`/`WorkspaceTerminal` by default + **mandatory design research, owner-reviewed interactive prototype gate prior to broad redesign, visual regression checks, and WCAG AA accessibility** `[APPROVED 2026-12-18 — DOCS-ONLY PLANNING]`), `P03-B` (Typed `ContentBlock` Unified Renderer + Shiki Worker + Virtualized Timeline + Isolated Artifact Preview Sandbox Origin), `P03-C` (Inline Approvals, Attachments, Python Sandbox Document/Data Processing, `Supabase Storage` Signed Artifacts, Cited Research, Chat Coding, Basic Persistent Context).
 - **Acceptance**: Playwright E2E `FE-E2E-01` passes across desktop/mobile; sandboxed HTML/SVG preview passes cross-origin XSS penetration checks; E2E cited research & file/artifact workflow passes cleanly.
 
 ### `P04` — Durable Background Execution & Persistent Workspace Foundation (`M16` + `M18`)
@@ -763,7 +763,10 @@ P00 (Audit & Approval Gate)
 - **Measurable Bundle & Performance Discipline (`Sec 7.5`)**:
   - Track **total initial startup JS** (entry + transitive imports for `/chat` default route), initial CSS, raw & gzip sizes, lazy chunk sizes, TTI, TTFT, streaming render commit latency (`< 16ms` budget, `<= 30` commits/sec), long-conversation FPS, and heap growth.
   - Never mask startup bloat by splitting eager chunks that still load synchronously on `/chat`.
-- **Technology Discipline (`Sec 7.6`)**: Adopt `dompurify`, `zustand`, selective `shadcn/Radix`; POC-gate `React Virtuoso`, `Streamdown`, and `Shiki Worker`; defer `TanStack Query` (`DEF-06`); introduce `Playwright` by `P03` after lighter `P01-C` unit/stream security tests.
+- **Technology Discipline (`Sec 7.6`)**: Adopt `dompurify`, `zustand`, selective `shadcn/Radix`; POC-gate `React Virtuoso`, `Streamdown`, and `Shiki Worker`; defer `TanStack Query` (`DEF-06`); locked `Playwright` behavioral regression suite integrated into CI ahead of `P03`.
+- **Owner-Approved Future Frontend Gates (`2026-12-18` — Docs-Only Planning, Not Implemented)**:
+  - **`P01-C` Skill Discovery Gate**: Before starting `P01-C` frontend foundation work, run mandatory `find-skills` / equivalent discovery check to evaluate relevant frontend, security, performance, and accessibility skills.
+  - **`P03-A` Design & Prototype Gate**: Before executing broad chat-first UI redesign, complete design research, deliver an owner-reviewed prototype for explicit approval, define visual regression baselines, and verify WCAG AA accessibility across desktop/mobile chat-first flows.
 
 ---
 
@@ -873,4 +876,21 @@ On **`2026-12-16`**, the user formally **approved**:
   - Exported snapshot lacks Git metadata (`HAS_DOT_GIT=false` → corrected `P01-A-02` hosted CI **`PENDING PUSH / NOT EXECUTED`**);
   - Zero local Notion mutations performed.
 - **Next Gated Action (Awaiting Push, Hosted CI Evidence, `P01-A-02` Re-Review & Explicit Authorization)**: Push targeted `P01-A-02` (`R06.1` & `R08.1`) corrections for independent re-review & new hosted CI verification; do **NOT** start **`P01-A-03`**, JWT/RBAC/SSRF refactors, or future roadmap amendments (`P02–P08`) until authorized.
+
+---
+
+## 27. Post-P01-A-02 Independent Review Corrections (`R39–R45`, `2026-12-18`)
+
+- **Owner-Accepted Baselines**: `P01-A-01` (`d0a438743092be044285e7a4cf44dbfbd112279f` / CI `49842962887`) and `P01-A-02` (`0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`, owner accepted `2026-12-18`).
+- **Reviewed Baseline for `R39–R45`**: `6f8d752c3ef23456503bfa77e4b2a3bd4ab0d6ac` (hosted GitHub Actions `50457053497 — FAILED`, job `155687882002`).
+- **Scope Preserved**: `P01-A-03`–`P12` remain paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `src/server/tests/agentActivityPersistence.test.ts` preserved untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+- **Implemented Corrections (`IMPLEMENTED LOCALLY — INDEPENDENT REVIEW AND NEW HOSTED CI PENDING`)**:
+  - **`R39` (Lockfile & Reproducible CI)**: Reconciled `package-lock.json` via `npm install --package-lock-only --no-audit --no-fund` adding only `@playwright/test@1.66.1`, `playwright@1.66.1`, and `playwright-core@1.66.1` with zero unrelated upgrades; validated clean isolated `npm ci`.
+  - **`R40` (Mandatory Behavioral Playwright Suite)**: Rewrote `e2e/postA02Regressions.spec.ts` with stateful mocked backend and incremental SSE stream controller covering Scenarios A–G separately from legacy fixture hydration checks.
+  - **`R41` (Hosted CI Playwright Integration)**: Updated `.github/workflows/ci.yml` and `playwright.config.ts` to run locked Playwright Chromium against built `vite preview` with bounded timeouts (`5m` install, `5m` run, `20m` job), sanitized `if: failure()` artifact uploads, and separated CI summary lines.
+  - **`R42` (Strict Server-Side Fallback Eligibility)**: Added `src/server/services/routing/fallbackEligibility.ts`; wired into `ChatController.ts` and `AgentIntegrationService.ts` removing hardcoded paid OpenRouter cascades and `:free`-suffix guesses, enforcing strict free-only fail-closed defaults, provider/key allowlist scope, Hybrid opt-in, structured `NO_ELIGIBLE_FALLBACK` (`503`), and safe `model_switch` reason/policy metadata.
+  - **`R43` (Session-Safe Stop & Unload Persistence)**: Added `src/client/services/chatGenerationCoordinator.ts`; refactored `src/client/hooks/useChatSessions.ts` to bind every generation immutably, finalize idempotently without `setTimeout(..., 0)` inside React state updaters, gate late cross-session events, guard unload flushes with monotonic revision, and send bounded sessions-only keepalive payloads (refusing truncated replacements against full-replace `PUT /api/user/state`).
+  - **`R44` (Deterministic Secret Redaction Tests)**: Reproduced `TD-SEC02-HEX-FLAKINESS` (ambient `JWT_SECRET`/`ENCRYPTION_MASTER_KEY` starting with `'d'` legitimately holds trailing `'d'` of `'hello end'` during 1-char split-boundary redaction). Isolated ambient secret env vars in `p01a02SandboxIsolation.test.ts` Category `L2 (R08.1)` and added deterministic checks across all 16 hex prefixes (`0..f`) without weakening `boundedOutput.ts` or `workspacePolicy.ts`.
+  - **`R45` (Repository Hygiene)**: Excluded `test-results/`, `playwright-report/`, `blob-report/`, local auth state, traces, and temp screenshots in `.gitignore`; deleted `test-results/.last-run.json`; retained tracked `package-lock.json`. *(Since `HAS_DOT_GIT=false` in this exported workspace, confirm git index exclusion with `git rm --cached test-results/.last-run.json` when committing.)*
+
 

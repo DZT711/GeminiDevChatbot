@@ -20,6 +20,12 @@ import {
   readScopedModelPreference,
   writeScopedModelPreference,
 } from "@/services/modelSelectionPolicy";
+import {
+  ChatGenerationCoordinator,
+  buildKeepaliveSessionsPayload,
+  deduplicateSessionMessages,
+  mergeMessagesIntoSessionList,
+} from "@/services/chatGenerationCoordinator";
 
 
 
@@ -69,57 +75,21 @@ export function useChatSessions({
   ): ChatSession[] | null => {
     if (updatedMessages.length === 0 || !updatedMessages[0]) return null;
 
-    // Deduplicate messages within the session by ID to prevent any duplicate key errors
-    const seenMsgIds = new Set<string>();
-    const dedupedMessages = updatedMessages.filter((m) => {
-      if (!m || !m.id) return false;
-      if (
-        m.role === "model" &&
-        !m.content?.trim() &&
-        !m.thinkingContent?.trim() &&
-        !m.imageUrl &&
-        !m.videoUrl &&
-        (!m.attachments || m.attachments.length === 0)
-      ) {
-        return false;
-      }
-      if (seenMsgIds.has(m.id)) return false;
-      seenMsgIds.add(m.id);
-      return true;
-    });
-
+    const dedupedMessages = deduplicateSessionMessages(updatedMessages);
     if (dedupedMessages.length === 0 || !dedupedMessages[0]) return null;
 
     const finalId = sessionId || currentSessionId || `session-${Date.now()}`;
-    const defaultTitle =
-      dedupedMessages[0].content?.slice(0, 30) +
-      (dedupedMessages[0].content?.length > 30 ? "..." : "");
+    const computedNext = mergeMessagesIntoSessionList(
+      sessions,
+      finalId,
+      dedupedMessages,
+      forcedTitle,
+    );
+    setSessions((prev) =>
+      mergeMessagesIntoSessionList(prev, finalId, dedupedMessages, forcedTitle),
+    );
 
-    const buildNext = (prev: ChatSession[]): ChatSession[] => {
-      const idx = prev.findIndex((s) => s.id === finalId);
-      const existingSession = idx > -1 ? prev[idx] : null;
-      const newTitle =
-        forcedTitle || (existingSession ? existingSession.title : defaultTitle);
-      const isPinned = existingSession ? existingSession.pinned : false;
-      const newSession: ChatSession = {
-        id: finalId,
-        title: newTitle,
-        messages: dedupedMessages,
-        updatedAt: Date.now(),
-        pinned: isPinned,
-      };
-      if (idx > -1) {
-        const next = [...prev];
-        next[idx] = newSession;
-        return next.sort((a, b) => b.updatedAt - a.updatedAt);
-      }
-      return [newSession, ...prev].sort((a, b) => b.updatedAt - a.updatedAt);
-    };
-
-    const computedNext = buildNext(sessions);
-    setSessions((prev) => buildNext(prev));
-
-    if (!currentSessionId && (!sessionId || sessionId === finalId)) {
+    if (!currentSessionId && !sessionId) {
       setCurrentSessionId(finalId);
     }
     return computedNext;
@@ -191,6 +161,61 @@ export function useChatInteractions(options: any) {
 } = options;
 
   const activeStreamRunIdRef = useRef(0);
+  const coordinatorRef = useRef<ChatGenerationCoordinator>(new ChatGenerationCoordinator());
+  const currentSessionIdRef = useRef<string | null>(currentSessionId);
+  const sessionsRef = useRef<ChatSession[]>(sessions || []);
+  currentSessionIdRef.current = currentSessionId;
+  sessionsRef.current = sessions || [];
+  useEffect(() => {
+    const activeBinding = coordinatorRef.current.getBinding(activeStreamRunIdRef.current);
+    if (activeBinding && currentSessionId !== activeBinding.sessionId) {
+      setIsLoading(false);
+    }
+  }, [currentSessionId, setIsLoading]);
+
+  const persistSessionSnapshot = (targetSessionId: string, msgs: Message[], forcedTitle?: string) => {
+    const nextSessions = mergeMessagesIntoSessionList(
+      sessionsRef.current,
+      targetSessionId,
+      msgs,
+      forcedTitle,
+    );
+    sessionsRef.current = nextSessions;
+    setSessions((prev: ChatSession[]) =>
+      mergeMessagesIntoSessionList(prev, targetSessionId, msgs, forcedTitle),
+    );
+    if (syncUserStateImmediate) {
+      void syncUserStateImmediate({ sessions: nextSessions });
+    }
+    return nextSessions;
+  };
+
+  const finalizeGenerationRun = (
+    runId: number,
+    outcome: 'completed' | 'stopped' | 'error',
+    override?: {
+      content?: string;
+      thinkingContent?: string;
+      errorMessage?: Message;
+      modelName?: string;
+    },
+  ) => {
+    const result = coordinatorRef.current.finalize(runId, outcome, override);
+    if (!result || result.alreadyFinalized) {
+      return result;
+    }
+    const { binding } = result;
+    // Update visible message thread ONLY when the user is still viewing the originating session
+    if (currentSessionIdRef.current === binding.sessionId) {
+      setMessages(result.messages);
+    }
+    // Always persist the originating session cleanly without touching another session's view
+    if (result.shouldPersist) {
+      persistSessionSnapshot(binding.sessionId, result.messages);
+    }
+    coordinatorRef.current.pruneRetainedIds();
+    return result;
+  };
 
   // Listen for agent execution events and notify chat thread with specific situational reports
   useEffect(() => {
@@ -263,12 +288,18 @@ export function useChatInteractions(options: any) {
   }, [setMessages, saveCurrentSession, addNotification, currentSessionId]);
 
   const handleStop = () => {
+    const stoppingRunId = activeStreamRunIdRef.current;
     activeStreamRunIdRef.current += 1;
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
     setIsLoading(false);
+    // Finalize immediately & idempotently using coordinator snapshot (never relies on setTimeout(0))
+    const partialThought = thinkingStore.get().text;
+    finalizeGenerationRun(stoppingRunId, 'stopped', {
+      thinkingContent: partialThought || undefined,
+    });
   };
 
   const handleEditMessage = async (indexOrId: number | string, newContent: string) => {
@@ -1085,7 +1116,33 @@ export function useChatInteractions(options: any) {
       }
 
       let mainActionId: string | undefined;
-      let activeAssistantMsgId: string | undefined;
+      const effectiveModel =
+        snapshot.model === ModelId.HYBRID
+          ? modelQueueManager.getCurrentModel()
+          : snapshot.model;
+      const initialModelLabel = `${effectiveModel}${activeKey ? ` (${activeKey.name})` : ""}`;
+      const assistantMessage: Message = {
+        id: `msg-${Date.now() + 1}`,
+        role: "model",
+        content: "",
+        modelName: initialModelLabel,
+        interactionType: 'CHAT',
+        messageRole: 'ASSISTANT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        surface: 'CHAT'
+      };
+      const binding = coordinatorRef.current.start({
+        sessionId,
+        userMessageId: userMessage.id,
+        assistantMessageId: assistantMessage.id,
+        baseMessages: newMessages,
+        modelName: initialModelLabel,
+      });
+      // Align ref and currentSessionIdRef synchronously for immediate Stop/navigation safety
+      activeStreamRunIdRef.current = binding.runId;
+      currentSessionIdRef.current = sessionId;
+
       try {
         transparencyLogger.clear();
         mainActionId = transparencyLogger.log(
@@ -1111,24 +1168,7 @@ export function useChatInteractions(options: any) {
           );
         }
 
-        const effectiveModel =
-          snapshot.model === ModelId.HYBRID
-            ? modelQueueManager.getCurrentModel()
-            : snapshot.model;
-        const assistantMessage: Message = {
-          id: `msg-${Date.now() + 1}`,
-          role: "model",
-          content: "",
-          modelName: `${effectiveModel}${activeKey ? ` (${activeKey.name})` : ""}`,
-          interactionType: 'CHAT',
-          messageRole: 'ASSISTANT',
-          messageKind: 'CHAT_RESPONSE',
-          responseCode: 'CHAT_FINAL',
-          surface: 'CHAT'
-        };
-
-        activeAssistantMsgId = assistantMessage.id;
-        setMessages((prev) => [...prev, assistantMessage]);
+        setMessages((prev) => [...prev.filter((m) => m.id !== assistantMessage.id), assistantMessage]);
 
         const history = newMessages
           .filter((m) => m && m.role && m.content)
@@ -1141,7 +1181,6 @@ export function useChatInteractions(options: any) {
                 parts.push(geminiService.attachmentToPart(a));
               }
             }
-            // Inject persistent repo sync into the current API interaction if not already attached
             if (index === newMessages.length - 1 && m.role === "user") {
               const repoAttachments = finalAttachments.filter(
                 (a) => a.type === "repo" && !existingAttachmentNames.has(a.name),
@@ -1164,14 +1203,14 @@ export function useChatInteractions(options: any) {
           customSkills,
           history,
           {
-            sessionId: sessionId || currentSessionId,
-            userMessageId: userMessage.id,
-            assistantMessageId: assistantMessage.id,
+            sessionId: binding.sessionId,
+            userMessageId: binding.userMessageId,
+            assistantMessageId: binding.assistantMessageId,
             interactionType: 'CHAT',
             surface: 'CHAT',
             model: snapshot.model,
             useSearch,
-            session: sessions.find(s => s.id === (sessionId || currentSessionId)),
+            session: sessionsRef.current.find((s) => s.id === binding.sessionId),
             isAutoCompact,
             thinkingLevel:
               thinkingMode !== "none"
@@ -1186,69 +1225,64 @@ export function useChatInteractions(options: any) {
             customInstructions: (user || {}).customInstructions,
             githubToken: (user || {}).githubToken,
             onModelSwitch: (newModel, isFallback) => {
-              if (runId !== activeStreamRunIdRef.current) return;
+              if (!coordinatorRef.current.isActive(binding.runId)) return;
               try {
                 console.log('[useChatSessions] onModelSwitch to:', newModel, 'isFallback:', isFallback);
                 if (!isFallback) {
                   setCurrentModel(newModel);
                 }
-                setMessages((prev) => {
-                  const last = [...prev];
-                  const msgIdx = last.findIndex((m) => m.id === assistantMessage.id);
-                  if (msgIdx > -1) {
-                    const msg = { ...last[msgIdx] };
-                    msg.modelName = `${newModel}${activeKey ? ` (${activeKey.name})` : ""}`;
-                    msg.isFallback = isFallback !== false;
-                    last[msgIdx] = msg;
-                  }
-                  return last;
-                });
+                const switchedLabel = `${newModel}${activeKey ? ` (${activeKey.name})` : ""}`;
+                coordinatorRef.current.recordModelSwitch(binding.runId, switchedLabel, isFallback !== false);
+                if (currentSessionIdRef.current === binding.sessionId) {
+                  setMessages((prev) => {
+                    const last = [...prev];
+                    const msgIdx = last.findIndex((m) => m.id === binding.assistantMessageId);
+                    if (msgIdx > -1) {
+                      last[msgIdx] = {
+                        ...last[msgIdx],
+                        modelName: switchedLabel,
+                        isFallback: isFallback !== false,
+                      };
+                    }
+                    return last;
+                  });
+                }
               } catch (e) {
                 console.error("Model switch handling failed", e);
               }
             },
           },
           (fullContent) => {
-            if (runId !== activeStreamRunIdRef.current) return;
-            setMessages((prev) => {
-              const last = [...prev];
-              const msgIdx = last.findIndex((m) => m.id === assistantMessage.id);
-              if (msgIdx > -1) {
-                const msg = { ...last[msgIdx] };
-                msg.content = fullContent;
-                if (!msg.isFallback) {
-                  const currentEffective =
-                    snapshot.model === ModelId.HYBRID
-                      ? modelQueueManager.getCurrentModel()
-                      : snapshot.model;
-                  msg.modelName = `${currentEffective}${activeKey ? ` (${activeKey.name})` : ""}`;
+            if (!coordinatorRef.current.isActive(binding.runId)) return;
+            const currentEffective =
+              snapshot.model === ModelId.HYBRID
+                ? modelQueueManager.getCurrentModel()
+                : snapshot.model;
+            const label = `${currentEffective}${activeKey ? ` (${activeKey.name})` : ""}`;
+            const currentThought = thinkingStore.get().text;
+            coordinatorRef.current.recordChunk(binding.runId, fullContent, currentThought, label);
+            if (currentSessionIdRef.current === binding.sessionId) {
+              setMessages((prev) => {
+                const last = [...prev];
+                const msgIdx = last.findIndex((m) => m.id === binding.assistantMessageId);
+                if (msgIdx > -1) {
+                  const msg = { ...last[msgIdx] };
+                  msg.content = fullContent;
+                  if (!msg.isFallback) {
+                    msg.modelName = label;
+                  }
+                  last[msgIdx] = msg;
                 }
-                last[msgIdx] = msg;
-              }
-              return last;
-            });
+                return last;
+              });
+            }
           },
         );
 
-        if (runId !== activeStreamRunIdRef.current) return;
+        if (!coordinatorRef.current.isActive(binding.runId)) return;
         const finalThought = thinkingStore.get().text;
-        setMessages((prev) => {
-          const last = [...prev];
-          const msgIdx = last.findIndex((m) => m.id === assistantMessage.id);
-          if (msgIdx > -1) {
-            const msg = { ...last[msgIdx] };
-            if (finalThought) {
-              msg.thinkingContent = finalThought;
-            }
-            last[msgIdx] = msg;
-          }
-          setTimeout(() => {
-            const updatedSessions = saveCurrentSession(last, sessionId);
-            if (updatedSessions && syncUserStateImmediate) {
-              void syncUserStateImmediate({ sessions: updatedSessions });
-            }
-          }, 0);
-          return last;
+        finalizeGenerationRun(binding.runId, 'completed', {
+          thinkingContent: finalThought || undefined,
         });
       } catch (error: any) {
         if (mainActionId)
@@ -1260,58 +1294,24 @@ export function useChatInteractions(options: any) {
         if (isAborted) {
           const partialText = typeof error?.partialText === "string" ? error.partialText : "";
           const partialThought = thinkingStore.get().text;
-          setMessages((prev) => {
-            const next = [...prev];
-            const idx = activeAssistantMsgId
-              ? next.findIndex((m) => m.id === activeAssistantMsgId)
-              : next.length > 0 && next[next.length - 1].role === "model"
-                ? next.length - 1
-                : -1;
-            if (idx > -1) {
-              const existing = next[idx];
-              const finalContent = existing.content?.trim() ? existing.content : partialText;
-              const finalThinking = existing.thinkingContent?.trim() ? existing.thinkingContent : partialThought;
-              if (finalContent?.trim() || finalThinking?.trim()) {
-                next[idx] = {
-                  ...existing,
-                  content: finalContent,
-                  ...(finalThinking ? { thinkingContent: finalThinking } : {}),
-                  stopped: true,
-                };
-              } else {
-                next.splice(idx, 1);
-              }
-            }
-            setTimeout(() => {
-              const updatedSessions = saveCurrentSession(next, sessionId);
-              if (updatedSessions && syncUserStateImmediate) {
-                void syncUserStateImmediate({ sessions: updatedSessions });
-              }
-            }, 0);
-            return next;
+          finalizeGenerationRun(binding.runId, 'stopped', {
+            content: partialText || undefined,
+            thinkingContent: partialThought || undefined,
           });
-        } else if (runId === activeStreamRunIdRef.current) {
+        } else if (!coordinatorRef.current.isFinalized(binding.runId) && binding.runId === activeStreamRunIdRef.current) {
           const diag = diagnoseAgentError(error);
-          setMessages((prev) => {
-            const last = prev[prev.length - 1];
-            const errorMsg: Message = {
-              id: last?.id || `err-${Date.now()}`,
-              role: "model",
-              content: `⚠️ **AI Service Notice: ${diag.title}** \`[${diag.badge}]\`\n\n${diag.description}\n\n💡 **Action:** ${diag.suggestion}`,
-              modelName: last?.modelName,
-            };
-            const updated =
-              last && last.role === "model" && (!last.content || !last.content.trim())
-                ? [...prev.slice(0, -1), errorMsg]
-                : [...prev, errorMsg];
-            setTimeout(() => {
-              const updatedSessions = saveCurrentSession(updated, sessionId);
-              if (updatedSessions && syncUserStateImmediate) {
-                void syncUserStateImmediate({ sessions: updatedSessions });
-              }
-            }, 0);
-            return updated;
-          });
+          const errorMsg: Message = {
+            id: binding.assistantMessageId,
+            role: "model",
+            content: `⚠️ **AI Service Notice: ${diag.title}** \`[${diag.badge}]\`\n\n${diag.description}\n\n💡 **Action:** ${diag.suggestion}`,
+            modelName: coordinatorRef.current.getProgress(binding.runId)?.modelName || initialModelLabel,
+            interactionType: 'CHAT',
+            messageRole: 'ASSISTANT',
+            messageKind: 'CHAT_RESPONSE',
+            responseCode: 'CHAT_ERROR',
+            surface: 'CHAT',
+          };
+          finalizeGenerationRun(binding.runId, 'error', { errorMessage: errorMsg });
           if (addNotification) {
             addNotification(`[${diag.badge}] ${diag.title}`, "error");
           }
@@ -1321,7 +1321,7 @@ export function useChatInteractions(options: any) {
           transparencyLogger.updateAction(mainActionId, {
             status: "completed",
           });
-        if (runId === activeStreamRunIdRef.current) {
+        if (binding.runId === activeStreamRunIdRef.current) {
           setIsLoading(false);
         }
         if (abortControllerRef.current === localAbortCtrl) {
@@ -1347,6 +1347,37 @@ export function useChatInteractions(options: any) {
       });
 
       const assistantMessageId = `msg-${Date.now() + 1}`;
+      if (!sessionId) {
+        sessionId = `session-${Date.now()}`;
+        setCurrentSessionId(sessionId);
+      }
+      const targetUserMsg = overrideMessages[overrideMessages.length - 1];
+      const effectiveModel =
+        snapshot.model === ModelId.HYBRID
+          ? modelQueueManager.getCurrentModel()
+          : snapshot.model;
+      const initialModelLabel = `${effectiveModel}${activeKey ? ` (${activeKey.name})` : ""}`;
+      const assistantMessage: Message = {
+        id: assistantMessageId,
+        role: "model",
+        content: "",
+        modelName: initialModelLabel,
+        interactionType: 'CHAT',
+        messageRole: 'ASSISTANT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        surface: 'CHAT'
+      };
+      const retryBinding = coordinatorRef.current.start({
+        sessionId,
+        userMessageId: targetUserMsg?.id || `retry-user-${Date.now()}`,
+        assistantMessageId,
+        baseMessages: overrideMessages,
+        modelName: initialModelLabel,
+      });
+      activeStreamRunIdRef.current = retryBinding.runId;
+      currentSessionIdRef.current = sessionId;
+
       try {
         mainRetryActionId = transparencyLogger.log(
           "Analysis",
@@ -1356,31 +1387,7 @@ export function useChatInteractions(options: any) {
         );
         const processedInput = targetInput;
 
-        if (!sessionId) {
-          sessionId = `session-${Date.now()}`;
-          setCurrentSessionId(sessionId);
-        }
-
-        const effectiveModel =
-          snapshot.model === ModelId.HYBRID
-            ? modelQueueManager.getCurrentModel()
-            : snapshot.model;
-        const assistantMessage: Message = {
-          id: assistantMessageId,
-          role: "model",
-          content: "",
-          modelName: `${effectiveModel}${activeKey ? ` (${activeKey.name})` : ""}`,
-          interactionType: 'CHAT',
-          messageRole: 'ASSISTANT',
-          messageKind: 'CHAT_RESPONSE',
-          responseCode: 'CHAT_FINAL',
-          surface: 'CHAT'
-        };
-
-        setMessages((prev) => [
-          ...prev.slice(0, overrideMessages.length),
-          assistantMessage,
-        ]);
+        setMessages([...deduplicateSessionMessages(overrideMessages), assistantMessage]);
 
         const history = overrideMessages
           .filter((m) => m && m.role && m.content)
@@ -1391,7 +1398,6 @@ export function useChatInteractions(options: any) {
                 ...m.attachments.map((a) => geminiService.attachmentToPart(a)),
               );
             }
-            // Inject persistent repo sync into the current API interaction
             if (index === overrideMessages.length - 1 && m.role === "user") {
               const repoAttachments = attachments.filter(
                 (a) => a.type === "repo",
@@ -1405,21 +1411,20 @@ export function useChatInteractions(options: any) {
             return { role: m.role, parts: parts };
           });
 
-        const targetUserMsg = overrideMessages[overrideMessages.length - 1];
         await geminiService.generateResponse(
           processedInput,
           activeSkillIds,
           customSkills,
           history,
           {
-            sessionId: sessionId || currentSessionId,
-            userMessageId: targetUserMsg?.id,
-            assistantMessageId: assistantMessage.id,
+            sessionId: retryBinding.sessionId,
+            userMessageId: retryBinding.userMessageId,
+            assistantMessageId: retryBinding.assistantMessageId,
             interactionType: 'CHAT',
             surface: 'CHAT',
             model: snapshot.model,
             useSearch,
-            session: sessions.find(s => s.id === (sessionId || currentSessionId)),
+            session: sessionsRef.current.find((s) => s.id === retryBinding.sessionId),
             isAutoCompact,
             thinkingLevel:
               thinkingMode !== "none"
@@ -1433,69 +1438,64 @@ export function useChatInteractions(options: any) {
             customInstructions: (user || {}).customInstructions,
             githubToken: (user || {}).githubToken,
             onModelSwitch: (newModel, isFallback) => {
-              if (runId !== activeStreamRunIdRef.current) return;
+              if (!coordinatorRef.current.isActive(retryBinding.runId)) return;
               try {
                 console.log('[useChatSessions] retry onModelSwitch to:', newModel, 'isFallback:', isFallback);
                 if (!isFallback) {
                   setCurrentModel(newModel);
                 }
-                setMessages((prev) => {
-                  const last = [...prev];
-                  const msgIdx = last.findIndex((m) => m.id === assistantMessageId);
-                  if (msgIdx > -1) {
-                    const msg = { ...last[msgIdx] };
-                    msg.modelName = `${newModel}${activeKey ? ` (${activeKey.name})` : ""}`;
-                    msg.isFallback = isFallback !== false;
-                    last[msgIdx] = msg;
-                  }
-                  return last;
-                });
+                const switchedLabel = `${newModel}${activeKey ? ` (${activeKey.name})` : ""}`;
+                coordinatorRef.current.recordModelSwitch(retryBinding.runId, switchedLabel, isFallback !== false);
+                if (currentSessionIdRef.current === retryBinding.sessionId) {
+                  setMessages((prev) => {
+                    const last = [...prev];
+                    const msgIdx = last.findIndex((m) => m.id === retryBinding.assistantMessageId);
+                    if (msgIdx > -1) {
+                      last[msgIdx] = {
+                        ...last[msgIdx],
+                        modelName: switchedLabel,
+                        isFallback: isFallback !== false,
+                      };
+                    }
+                    return last;
+                  });
+                }
               } catch (e) {
                 console.error("Model switch handling failed", e);
               }
             },
           },
           (fullContent) => {
-            if (runId !== activeStreamRunIdRef.current) return;
-            setMessages((prev) => {
-              const last = [...prev];
-              const msgIdx = last.findIndex((m) => m.id === assistantMessageId);
-              if (msgIdx > -1) {
-                const msg = { ...last[msgIdx] };
-                msg.content = fullContent;
-                if (!msg.isFallback) {
-                  const currentEffective =
-                    snapshot.model === ModelId.HYBRID
-                      ? modelQueueManager.getCurrentModel()
-                      : snapshot.model;
-                  msg.modelName = `${currentEffective}${activeKey ? ` (${activeKey.name})` : ""}`;
+            if (!coordinatorRef.current.isActive(retryBinding.runId)) return;
+            const currentEffective =
+              snapshot.model === ModelId.HYBRID
+                ? modelQueueManager.getCurrentModel()
+                : snapshot.model;
+            const label = `${currentEffective}${activeKey ? ` (${activeKey.name})` : ""}`;
+            const currentThought = thinkingStore.get().text;
+            coordinatorRef.current.recordChunk(retryBinding.runId, fullContent, currentThought, label);
+            if (currentSessionIdRef.current === retryBinding.sessionId) {
+              setMessages((prev) => {
+                const last = [...prev];
+                const msgIdx = last.findIndex((m) => m.id === retryBinding.assistantMessageId);
+                if (msgIdx > -1) {
+                  const msg = { ...last[msgIdx] };
+                  msg.content = fullContent;
+                  if (!msg.isFallback) {
+                    msg.modelName = label;
+                  }
+                  last[msgIdx] = msg;
                 }
-                last[msgIdx] = msg;
-              }
-              return last;
-            });
+                return last;
+              });
+            }
           },
         );
 
-        if (runId !== activeStreamRunIdRef.current) return;
+        if (!coordinatorRef.current.isActive(retryBinding.runId)) return;
         const finalThought = thinkingStore.get().text;
-        setMessages((prev) => {
-          const last = [...prev];
-          const msgIdx = last.findIndex((m) => m.id === assistantMessageId);
-          if (msgIdx > -1) {
-            const msg = { ...last[msgIdx] };
-            if (finalThought) {
-              msg.thinkingContent = finalThought;
-            }
-            last[msgIdx] = msg;
-          }
-          setTimeout(() => {
-            const updatedSessions = saveCurrentSession(last, sessionId);
-            if (updatedSessions && syncUserStateImmediate) {
-              void syncUserStateImmediate({ sessions: updatedSessions });
-            }
-          }, 0);
-          return last;
+        finalizeGenerationRun(retryBinding.runId, 'completed', {
+          thinkingContent: finalThought || undefined,
         });
       } catch (error: any) {
         if (mainRetryActionId)
@@ -1509,54 +1509,24 @@ export function useChatInteractions(options: any) {
         if (isAborted) {
           const partialText = typeof error?.partialText === "string" ? error.partialText : "";
           const partialThought = thinkingStore.get().text;
-          setMessages((prev) => {
-            const next = [...prev];
-            const idx = next.findIndex((m) => m.id === assistantMessageId);
-            if (idx > -1) {
-              const existing = next[idx];
-              const finalContent = existing.content?.trim() ? existing.content : partialText;
-              const finalThinking = existing.thinkingContent?.trim() ? existing.thinkingContent : partialThought;
-              if (finalContent?.trim() || finalThinking?.trim()) {
-                next[idx] = {
-                  ...existing,
-                  content: finalContent,
-                  ...(finalThinking ? { thinkingContent: finalThinking } : {}),
-                  stopped: true,
-                };
-              } else {
-                next.splice(idx, 1);
-              }
-            }
-            setTimeout(() => {
-              const updatedSessions = saveCurrentSession(next, sessionId);
-              if (updatedSessions && syncUserStateImmediate) {
-                void syncUserStateImmediate({ sessions: updatedSessions });
-              }
-            }, 0);
-            return next;
+          finalizeGenerationRun(retryBinding.runId, 'stopped', {
+            content: partialText || undefined,
+            thinkingContent: partialThought || undefined,
           });
-        } else if (runId === activeStreamRunIdRef.current) {
+        } else if (!coordinatorRef.current.isFinalized(retryBinding.runId) && retryBinding.runId === activeStreamRunIdRef.current) {
           const diag = diagnoseAgentError(error);
-          setMessages((prev) => {
-            const last = prev[prev.length - 1];
-            const errorMsg: Message = {
-              id: last?.id || `err-${Date.now()}`,
-              role: "model",
-              content: `⚠️ **AI Service Notice: ${diag.title}** \`[${diag.badge}]\`\n\n${diag.description}\n\n💡 **Action:** ${diag.suggestion}`,
-              modelName: last?.modelName,
-            };
-            const updated =
-              last && last.role === "model" && (!last.content || !last.content.trim())
-                ? [...prev.slice(0, -1), errorMsg]
-                : [...prev, errorMsg];
-            setTimeout(() => {
-              const updatedSessions = saveCurrentSession(updated, sessionId);
-              if (updatedSessions && syncUserStateImmediate) {
-                void syncUserStateImmediate({ sessions: updatedSessions });
-              }
-            }, 0);
-            return updated;
-          });
+          const errorMsg: Message = {
+            id: retryBinding.assistantMessageId,
+            role: "model",
+            content: `⚠️ **AI Service Notice: ${diag.title}** \`[${diag.badge}]\`\n\n${diag.description}\n\n💡 **Action:** ${diag.suggestion}`,
+            modelName: coordinatorRef.current.getProgress(retryBinding.runId)?.modelName || initialModelLabel,
+            interactionType: 'CHAT',
+            messageRole: 'ASSISTANT',
+            messageKind: 'CHAT_RESPONSE',
+            responseCode: 'CHAT_ERROR',
+            surface: 'CHAT',
+          };
+          finalizeGenerationRun(retryBinding.runId, 'error', { errorMessage: errorMsg });
           if (addNotification) {
             addNotification(`[${diag.badge}] ${diag.title}`, "error");
           }
@@ -1566,7 +1536,7 @@ export function useChatInteractions(options: any) {
           transparencyLogger.updateAction(mainRetryActionId, {
             status: "completed",
           });
-        if (runId === activeStreamRunIdRef.current) {
+        if (retryBinding.runId === activeStreamRunIdRef.current) {
           setIsLoading(false);
         }
         if (abortControllerRef.current === localAbortCtrl) {
@@ -1651,6 +1621,8 @@ export function useDevEngineEffects(options: any) {
     isStateLoaded,
   ]);
 
+  const lastKeepaliveRevisionRef = React.useRef(-1);
+
   const flushUserState = React.useCallback(async (override?: Partial<{
     preferences: Record<string, any>;
     apiKeys: any[];
@@ -1661,6 +1633,7 @@ export function useDevEngineEffects(options: any) {
     const token = storageService.getItem("session");
     if (!token) return false;
     const snap = latestSyncPayloadRef.current;
+    const myRevision = ++pendingSyncRevisionRef.current;
     const body = {
       preferences: {
         theme: snap.theme,
@@ -1674,11 +1647,10 @@ export function useDevEngineEffects(options: any) {
       customSkills: override?.customSkills !== undefined ? override.customSkills : snap.customSkills,
       sessions: override?.sessions !== undefined ? override.sessions : snap.sessions,
     };
-    const rev = pendingSyncRevisionRef.current;
     try {
       await apiClient.put("/api/user/state", body);
-      if (rev > syncedRevisionRef.current) {
-        syncedRevisionRef.current = rev;
+      if (myRevision > syncedRevisionRef.current) {
+        syncedRevisionRef.current = myRevision;
       }
       return true;
     } catch (e) {
@@ -2047,9 +2019,16 @@ useEffect(() => {
     const flushWithKeepalive = () => {
       const snap = latestSyncPayloadRef.current;
       if (!snap.isStateLoaded) return;
-      if (pendingSyncRevisionRef.current <= syncedRevisionRef.current) return;
+      const rev = pendingSyncRevisionRef.current;
+      if (rev <= syncedRevisionRef.current) return;
+      if (rev <= lastKeepaliveRevisionRef.current) return;
       const token = storageService.getItem("session");
       if (!token) return;
+      // Supplementary unload recovery: send sessions ONLY (never credentials/skills/preferences)
+      // and skip if payload exceeds safe keepalive ceiling to prevent partial-replace data loss.
+      const payload = buildKeepaliveSessionsPayload(snap.sessions);
+      if (!payload) return;
+      lastKeepaliveRevisionRef.current = rev;
       try {
         void fetch("/api/user/state", {
           method: "PUT",
@@ -2057,22 +2036,11 @@ useEffect(() => {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({
-            preferences: {
-              theme: snap.theme,
-              currentModel: snap.currentModel,
-              activeKeyId: snap.activeKeyId,
-              showSkillSuggestions: snap.showSkillSuggestions,
-              enabledModels: snap.globalEnabledModels,
-            },
-            apiKeys: snap.apiKeys,
-            customSkills: snap.customSkills,
-            sessions: snap.sessions,
-          }),
+          body: payload.body,
           keepalive: true,
         });
       } catch {
-        // Best-effort unload flush
+        // Supplementary best-effort unload flush
       }
     };
     window.addEventListener("pagehide", flushWithKeepalive);

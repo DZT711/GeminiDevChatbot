@@ -2620,14 +2620,71 @@ async function runTests() {
       // 6. Ordinary text continues streaming meaningfully without stalling, plus huge-chunk truncation & pushFallback tail trim
       {
         parameterizedSubcases += 4;
-        const ordinarySamples = ['sky', 'hello end', 'Bearer the ', 'post ', 'normal progress\n'];
-        for (const sample of ordinarySamples) {
-          const emOrd: string[] = [];
-          const accOrd = new BoundedStreamAccumulator({ onEmit: (c) => emOrd.push(c) });
-          accOrd.push(sample);
-          // Every ordinary completed token with trailing space/non-prefix or short literal streams immediately before finalize()
-          assert.equal(emOrd.join(''), sample, `ordinary text stalled: ${JSON.stringify(sample)}`);
-          assert.equal(accOrd.finalize().text, sample);
+        const secretEnvKeys = [
+          'GEMINI_API_KEY',
+          'E2B_API_KEY',
+          'JWT_SECRET',
+          'ENCRYPTION_MASTER_KEY',
+          'ENCRYPTION_KEY',
+          'DATABASE_URL',
+          'OPENROUTER_API_KEY',
+          'OPENAI_API_KEY',
+          'ANTHROPIC_API_KEY',
+          'NOTION_PAT',
+          'GITHUB_CLIENT_SECRET',
+          'GOOGLE_CLIENT_SECRET',
+        ];
+        const savedSecretEnv: Record<string, string | undefined> = {};
+        for (const key of secretEnvKeys) {
+          savedSecretEnv[key] = process.env[key];
+          delete process.env[key];
+        }
+        try {
+          // 6a. With no ambient secret matching the trailing char, ordinary text streams immediately before finalize()
+          const ordinarySamples = ['sky', 'hello end', 'Bearer the ', 'post ', 'normal progress\n'];
+          for (const sample of ordinarySamples) {
+            const emOrd: string[] = [];
+            const accOrd = new BoundedStreamAccumulator({ onEmit: (c) => emOrd.push(c) });
+            accOrd.push(sample);
+            assert.equal(emOrd.join(''), sample, `ordinary text stalled: ${JSON.stringify(sample)}`);
+            assert.equal(accOrd.finalize().text, sample);
+          }
+
+          // 6b. Deterministic matrix across all 16 hex starting characters (0..f):
+          // Trailing 1-char prefix of a tracked secret MUST be held back until disambiguated or finalized
+          // (preserving 1-char split-boundary redaction), then released intact when not a secret.
+          const hexChars = '0123456789abcdef';
+          for (const hexCh of hexChars) {
+            parameterizedSubcases++;
+            const hexSecret = `${hexCh}a1b2c3d4e5f60718293a4b5c6d7e8f90`;
+            process.env.JWT_SECRET = hexSecret;
+
+            const emittedPrefix: string[] = [];
+            const accHex = new BoundedStreamAccumulator({ onEmit: (c) => emittedPrefix.push(c) });
+            accHex.push('hello end');
+            if (hexCh === 'd') {
+              assert.equal(emittedPrefix.join(''), 'hello en', 'trailing secret start char must be held back');
+              accHex.push('!');
+              assert.equal(emittedPrefix.join(''), 'hello end!', 'disambiguated char must emit immediately');
+              assert.equal(accHex.finalize().text, 'hello end!');
+            } else {
+              assert.equal(emittedPrefix.join(''), 'hello end', `non-matching prefix ${hexCh} must not stall 'hello end'`);
+              assert.equal(accHex.finalize().text, 'hello end');
+            }
+
+            // Full 1-char-at-a-time redaction for this exact hex-prefixed secret
+            const emittedLeakCheck: string[] = [];
+            const accLeak = new BoundedStreamAccumulator({ onEmit: (c) => emittedLeakCheck.push(c) });
+            for (const ch of `v=${hexSecret}\n`) accLeak.push(ch);
+            const finLeak = accLeak.finalize();
+            assert.equal(finLeak.text, 'v=[REDACTED_SECRET]\n', `hex secret ${hexCh} must redact cleanly`);
+            assert.equal(emittedLeakCheck.join(''), 'v=[REDACTED_SECRET]\n');
+          }
+        } finally {
+          for (const key of secretEnvKeys) {
+            if (savedSecretEnv[key] === undefined) delete process.env[key];
+            else process.env[key] = savedSecretEnv[key];
+          }
         }
 
         // Giant chunk with surrogate-pair emojis truncates quickly without U+FFFD

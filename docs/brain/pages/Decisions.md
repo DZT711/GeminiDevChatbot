@@ -51,3 +51,12 @@ type:: [[type/adr]]
 - **Truthful Sandbox Decoupling**: Decouple Workspace/sandbox availability (`GET /api/workspace/capabilities`) from Agent/Model state. When disabled or unconfigured, omit sandbox/fs tools from LLM declarations and prompt claims, disable unavailable Workspace/Editor/Terminal/Run controls, never emulate shell commands client-side, and keep local previews active.
 - **Identifier-Bounded Build Security Checks**: Match `ENV_REF:*` markers in `scripts/verify-build-security.mjs` on identifier boundaries so distinct error codes (e.g., `SANDBOX_PROVIDER_UNSUPPORTED`) are not misclassified as env var references while keeping `SANDBOX_PROVIDER` env references blocked.
 - **Non-Destructive Abort Semantics**: Treat Stop Generation as a preserved turn (`stopped: true` with `STOPPED` badge) rather than deleting partial assistant text/thinking or appending noisy cancellation text.
+
+---
+
+## Independent Review Decisions (`R39–R45`, 2026-12-18)
+
+- **Fail-Closed Server Fallback Eligibility (`R42`)**: Default non-Hybrid fallback requests to `strict_free_only`; never infer free pricing from `:free` model-name suffixes or provider names; require verified numeric zero pricing (`prompt === 0 && completion === 0 && (request == null || request === 0)`) or server-verified account free quota; never cross provider or key allowlist boundaries; return structured `NO_ELIGIBLE_FALLBACK` (`503`) when no eligible candidate remains.
+- **Immutable Generation Coordination & Non-Truncating Unload Recovery (`R43`)**: Bind every stream to immutable `(runId, sessionId, userMessageId, assistantMessageId, baseMessages)`; finalize idempotently outside React state updaters; never send credentials, skills, preferences, or `thinkingContent` in unload keepalive payloads; return `null` instead of truncating sessions so full-replace `PUT /api/user/state` cannot delete older conversations.
+- **Preserve Split-Boundary Secret Redaction (`R44`)**: Treat trailing-character holdback (`'d'` in `'hello end'` when a secret starts with `'d'`) as a required security invariant, fixing flakiness solely by isolating ambient secret env vars inside unit checks and testing all 16 hex prefixes deterministically.
+- **Owner-Approved Future Frontend Gates (`2026-12-18`, Docs-Only)**: Require `find-skills` / equivalent discovery check before starting `P01-C`, and require design research + owner-reviewed interactive prototype approval + visual regression + accessibility checks before broad `P03-A` chat-first UI redesign.

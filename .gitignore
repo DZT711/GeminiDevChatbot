@@ -45,3 +45,12 @@ get_console.js
 wait_tsc.sh
 db_map.json
 
+# Playwright & transient E2E test artifacts (R45)
+test-results/
+playwright-report/
+blob-report/
+playwright/.auth/
+storageState*.json
+playwright-state*.json
+*.trace.zip
+*.tmp.png

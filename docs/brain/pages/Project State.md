@@ -58,3 +58,20 @@ last-updated:: 2026-12-18
   - `src/server/tests/p01PostA02Regressions.test.ts` (`npm run test:regressions`, wired into `scripts/run-ci-verification.mjs` and `.github/workflows/ci.yml`)
   - `playwright.config.ts` & `e2e/postA02Regressions.spec.ts` (mocked network Playwright E2E)
   - `scripts/verify-serverless-smoke.mjs` (`npm run verify:serverless-smoke`)
+
+---
+
+## Independent Review Corrections (`R39–R45`) — 2026-12-18
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW AND NEW HOSTED CI PENDING`
+- **Reviewed Revision**: `6f8d752c3ef23456503bfa77e4b2a3bd4ab0d6ac` (hosted GitHub Actions `50457053497 — FAILED`, job `155687882002` due to missing Playwright lockfile entries)
+- **Owner-Accepted Baselines**: `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`, owner accepted `2026-12-18`)
+- **Scope Preserved**: `P01-A-03`–`P12` remain paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `src/server/tests/agentActivityPersistence.test.ts` untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+- **Key Additions**:
+  - `src/server/services/routing/fallbackEligibility.ts` (`R42`)
+  - `src/client/services/chatGenerationCoordinator.ts` (`R43`)
+  - `src/server/tests/p01ReviewR39R45.test.ts` (`npm run test:review-r39-r45`)
+  - Stateful mocked SSE Playwright behavioral suite A–G (`e2e/postA02Regressions.spec.ts`) wired into `.github/workflows/ci.yml` (`R40`, `R41`)
+  - Reconciled `package-lock.json` (`R39`), isolated `L2 (R08.1)` hex-prefix test (`R44`), cleaned Playwright artifacts & `.gitignore` (`R45`)
+- **Docs-Only Future Planning Sync**: Recorded owner-approved `2026-12-18` `P01-C` (`find-skills` discovery gate) and `P03-A` (design research, owner-reviewed prototype gate, visual regression, accessibility, chat-first redesign requirements) in `IMPLEMENTATION_PLAN.md` and Local Brain.
+- **Blocked / Not Executed**: Live PostgreSQL (`DATABASE_URL` unset), live E2B sandbox (`E2B_API_KEY` unset), and hosted GitHub Actions CI run (`HAS_DOT_GIT=false` in exported workspace).

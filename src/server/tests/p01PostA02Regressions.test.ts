@@ -364,9 +364,12 @@ async function main() {
 
   await runCase('Group E: useChatSessions persists stopped turns, flushes on pagehide/beforeunload, and drops noisy cancellation wipes', () => {
     const src = readRepoFile('src/client/hooks/useChatSessions.ts');
+    const coordSrc = readRepoFile('src/client/services/chatGenerationCoordinator.ts');
     assert.ok(src.includes('activeStreamRunIdRef'));
     assert.ok(src.includes('captureRequestExecutionSnapshot'));
-    assert.ok(src.includes('stopped: true'));
+    assert.ok(src.includes('ChatGenerationCoordinator'));
+    assert.ok(src.includes('buildKeepaliveSessionsPayload'));
+    assert.ok(coordSrc.includes('stopped: true'));
     assert.ok(src.includes('addEventListener("pagehide"'));
     assert.ok(src.includes('addEventListener("beforeunload"'));
     assert.ok(src.includes('keepalive: true'));

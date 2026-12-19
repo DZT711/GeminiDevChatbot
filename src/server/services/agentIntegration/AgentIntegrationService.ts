@@ -14,6 +14,7 @@ import { appendSystemLog } from '../../logInterceptor.js';
 import { AgentRuntime } from '../../../agent/runtime/AgentRuntime.js';
 import { activeCommandRegistry } from '../../workspace/activeCommandRegistry.js';
 import { UnsupportedProviderError, isSupportedServerProvider } from '../llmService.js';
+import { resolveEligibleFallbackCandidates } from '../routing/fallbackEligibility.js';
 import { formatAgentError } from '../../utils/agentErrorFormatter.js';
 import {
     type BulkCancellationResult,
@@ -791,15 +792,22 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 }
 
                 const isGoogleProvider = !requestedProvider || requestedProvider === 'google';
-                const modelsToTry = isGoogleProvider
-                    ? [
-                        activeModel,
-                        FLASH_3_8_CHAT_MODEL,
-                        DEFAULT_CHAT_MODEL,
-                        FALLBACK_CHAT_MODEL,
-                        PRO_CHAT_MODEL
-                    ]
-                    : [activeModel];
+                const candidateFallbacks = isGoogleProvider
+                    ? [FLASH_3_8_CHAT_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL]
+                    : [];
+                const fallbackResolution = resolveEligibleFallbackCandidates({
+                    provider: requestedProvider || 'google',
+                    requestedModel: activeModel,
+                    candidateModels: candidateFallbacks,
+                    costPolicy: typeof (request as any).costPolicy === 'string'
+                        ? (request as any).costPolicy
+                        : (originalRequestedModel === 'hybrid' ? 'hybrid' : undefined),
+                    strictFreeOnly: (request as any).strictFreeOnly === true,
+                });
+                const modelsToTry = [
+                    activeModel,
+                    ...fallbackResolution.eligibleCandidates.map((c) => c.modelId),
+                ];
                 const uniqueModels = Array.from(new Set(modelsToTry.filter(Boolean)));
                 let responseStream: any = null;
                 let lastStreamError: any = null;

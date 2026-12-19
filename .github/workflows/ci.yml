@@ -18,7 +18,7 @@ jobs:
   verify:
     name: Typecheck, Security Tests & Sentinel Build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -102,6 +102,15 @@ jobs:
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:regressions
 
+      - name: Run independent review correction suite (R39-R45)
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:review-r39-r45
+
       - name: Clean and run production build with synthetic sentinel
         env:
           NODE_ENV: production
@@ -125,6 +134,31 @@ jobs:
       - name: Offline serverless artifact & E2B module smoke check
         run: npm run verify:serverless-smoke
 
+      - name: Install locked Playwright Chromium browser and system dependencies
+        timeout-minutes: 5
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright browser regression suite (synthetic mocked backend)
+        timeout-minutes: 5
+        env:
+          CI: 'true'
+          E2E_BASE_URL: http://127.0.0.1:4173
+          USE_EXECUTION_TOOLS: 'false'
+          SANDBOX_PROVIDER: 'e2b'
+        run: npx playwright test --reporter=list
+
+      - name: Upload sanitized Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-failure-artifacts
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            playwright-report/
+            test-results/**/*.png
+            test-results/**/*trace*.zip
+
       - name: Lightweight dependency vulnerability baseline (non-blocking historical debt)
         run: node scripts/report-npm-audit.mjs
 
@@ -139,7 +173,8 @@ jobs:
             echo "- Commit: \`$CI_COMMIT_SHA\`"
             echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
             echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
-            echo "- Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
+            echo "- Node / Build Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
+            echo "- Browser E2E Checks: \`npx playwright test --reporter=list\` (locked Playwright Chromium against built \`vite preview\` with isolated synthetic mocked backend; reported separately from unit/security suites)"
             echo "- Database / RLS & Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live PostgreSQL/E2B service in CI; mocked E2B isolation covered by SEC-02)"
           } >> "$GITHUB_STEP_SUMMARY"
 

@@ -25,6 +25,11 @@ import { ContextIntegrationService } from '../services/agentIntegration/context/
 import { ContextBuilderAdapter } from '../services/agentIntegration/context/ContextBuilderAdapter.js';
 import { PromptContextMapper } from '../services/agentIntegration/context/PromptContextMapper.js';
 import { ExecutionIntegrationService } from '../services/agentIntegration/execution/ExecutionIntegrationService.js';
+import {
+  buildNoEligibleFallbackOutcome,
+  resolveEligibleFallbackCandidates,
+  type FallbackCatalogEntry,
+} from '../services/routing/fallbackEligibility.js';
 
 export const router = express.Router();
 
@@ -184,7 +189,7 @@ router.post('/chat', async (req, res) => {
       return res.status(401).json({ error: 'Invalid token' });
     }
 
-    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider, keyId } = req.body;
+    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider, keyId, costPolicy, strictFreeOnly } = req.body;
     const requestedProvider = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : undefined;
     const requestedKeyId = typeof keyId === 'string' && keyId.trim() ? keyId.trim() : undefined;
     console.log("[CHAT_REQ] provider:", requestedProvider || 'default', "keyId:", requestedKeyId || 'auto', "model:", model, "customKey:", !!customKey);
@@ -490,6 +495,42 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
 
     let toolLoops = 0;
     let lastUsageMetadata: any = null;
+    const attemptedModels: string[] = [];
+
+    // Load authoritative key allowlist & model pricing catalog for server-side fallback eligibility (R42)
+    let authorizedKeyModels: string[] = [];
+    let catalogEntriesForFallback: FallbackCatalogEntry[] = [];
+    try {
+      if (process.env.DATABASE_URL) {
+        const dbMeta = await txWithUser(userId, async (tx) => {
+          let keyModels: string[] = [];
+          if (requestedKeyId) {
+            const [ownedKey] = await tx.select().from(apiKeys).where(eq(apiKeys.id, requestedKeyId));
+            if (ownedKey && ownedKey.userId === userId && Array.isArray(ownedKey.models)) {
+              keyModels = ownedKey.models.filter((m: unknown): m is string => typeof m === 'string');
+            }
+          }
+          const catalogRows = await tx
+            .select({
+              id: modelInformation.id,
+              provider: modelInformation.provider,
+              pricing: modelInformation.pricing,
+            })
+            .from(modelInformation);
+          return { keyModels, catalogRows };
+        });
+        authorizedKeyModels = dbMeta.keyModels;
+        catalogEntriesForFallback = (dbMeta.catalogRows || []).map((row: any) => ({
+          id: String(row.id || ''),
+          provider: row.provider ? String(row.provider) : undefined,
+          pricing: row.pricing ?? null,
+        }));
+      }
+    } catch {
+      // Fail closed: empty verified catalog means strict free-only rejects unverified fallbacks.
+      authorizedKeyModels = [];
+      catalogEntriesForFallback = [];
+    }
 
     // Auto-save RAG accumulators
     let autoSave_aiOutputText = '';
@@ -657,44 +698,81 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
           const isIncompleteJson = errorMsg.includes('Incomplete JSON segment at the end');
           const needsFallback = isQuotaExceeded || isModelNotFound || isUnavailable || isThoughtSignatureError || isIncompleteJson || isTimeoutOrNetwork;
           const normalizedModel = finalModelUsed.replace('models/', '');
-          
+          if (!attemptedModels.includes(normalizedModel)) {
+            attemptedModels.push(normalizedModel);
+          }
+
           const isOpenRouterUpstreamError = isOpenRouterProvider && (errorMsg.includes('API key not valid') || (errorMsg.includes('400') && errorMsg.includes('type.googleapis.com')));
           const reallyNeedsFallback = needsFallback || isOpenRouterUpstreamError;
-          
-          let fb1 = isOpenRouterProvider ? 'google/gemini-2.5-flash' : 'gemini-3.8-flash';
-          let fb2 = isOpenRouterProvider ? 'meta-llama/llama-3.3-70b-instruct' : 'gemini-3.1-flash-lite';
-          let fb3 = isOpenRouterProvider ? 'google/gemini-2.0-flash-exp:free' : 'gemini-2.5-flash';
-          let fb4 = isOpenRouterProvider ? 'google/gemini-2.0-pro-exp-02-05:free' : 'gemini-3.1-pro-preview';
-          
-          const failureReason = isTimeoutOrNetwork ? 'Network / Headers Timeout' : isModelNotFound ? '404 Not Found' : isQuotaExceeded ? '429 Quota Exceeded' : isUnavailable ? '503 High Demand' : isThoughtSignatureError ? 'Thought Signature Mismatch' : 'Endpoint Error';
 
-          if (reallyNeedsFallback && normalizedModel !== fb1 && normalizedModel !== fb2 && normalizedModel !== fb3 && normalizedModel !== fb4) {
-            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb1}'...`);
-            sendEvent('status', { message: `⚠️ Selected model '${finalModelUsed}' hit limits. Cascading to '${fb1}'.` });
-            finalModelUsed = fb1;
-            formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
-            sendEvent('model_switch', { model: finalModelUsed, isFallback: true });
-          } else if (reallyNeedsFallback && normalizedModel === fb1) {
-            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb2}'...`);
-            sendEvent('status', { message: `⚠️ Cascading to alternative fallback model '${fb2}'...` });
-            finalModelUsed = fb2;
-            formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
-            sendEvent('model_switch', { model: finalModelUsed, isFallback: true });
-          } else if (reallyNeedsFallback && normalizedModel === fb2) {
-            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb3}'...`);
-            sendEvent('status', { message: `⚠️ Cascading to alternative fallback model '${fb3}'...` });
-            finalModelUsed = fb3;
-            formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
-            sendEvent('model_switch', { model: finalModelUsed, isFallback: true });
-          } else if (reallyNeedsFallback && normalizedModel === fb3) {
-            console.log(`[MODEL FALLBACK] Model '${finalModelUsed}' failed (${failureReason}). Cascading to fallback '${fb4}'...`);
-            sendEvent('status', { message: `⚠️ Cascading to alternative fallback model '${fb4}'...` });
-            finalModelUsed = fb4;
-            formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
-            sendEvent('model_switch', { model: finalModelUsed, isFallback: true });
-          } else {
-            console.error(`[MODEL FALLBACK] No further fallback candidates available for model '${finalModelUsed}'`);
+          const failureReason = isTimeoutOrNetwork
+            ? 'Network / Headers Timeout'
+            : isModelNotFound
+              ? '404 Not Found'
+              : isQuotaExceeded
+                ? '429 Quota Exceeded'
+                : isUnavailable
+                  ? '503 High Demand'
+                  : isThoughtSignatureError
+                    ? 'Thought Signature Mismatch'
+                    : 'Endpoint Error';
+
+          if (!reallyNeedsFallback) {
             throw streamError;
+          }
+
+          // Build candidate pool strictly from authorized scope & configured defaults — NO paid OpenRouter hardcoding (R42)
+          const rawCandidatePool: string[] = isOpenRouterProvider
+            ? [...authorizedKeyModels]
+            : [
+                ...authorizedKeyModels,
+                DEFAULT_CHAT_MODEL,
+                FALLBACK_CHAT_MODEL,
+                PRO_CHAT_MODEL,
+              ];
+
+          const fallbackResolution = resolveEligibleFallbackCandidates({
+            provider: loopProvider,
+            requestedModel: String(model || finalModelUsed),
+            candidateModels: rawCandidatePool,
+            alreadyTriedModels: attemptedModels,
+            catalogEntries: catalogEntriesForFallback,
+            allowedKeyModels: authorizedKeyModels.length > 0 ? authorizedKeyModels : undefined,
+            costPolicy: typeof costPolicy === 'string' ? costPolicy : undefined,
+            strictFreeOnly: strictFreeOnly === true,
+          });
+
+          const nextCandidate = fallbackResolution.eligibleCandidates[0];
+          if (nextCandidate) {
+            const previousModel = finalModelUsed;
+            finalModelUsed = nextCandidate.modelId;
+            attemptedModels.push(nextCandidate.modelId.replace('models/', ''));
+            console.log(
+              `[MODEL FALLBACK] Model '${previousModel}' failed (${failureReason}). Switching to policy-verified '${finalModelUsed}' (basis=${nextCandidate.authorizationBasis}, policy=${fallbackResolution.policy}).`,
+            );
+            sendEvent('status', {
+              message: `Selected model '${previousModel}' failed (${failureReason}). Switching to eligible fallback '${finalModelUsed}'.`,
+            });
+            formattedContents = adaptContentsForModelSwitch(formattedContents, finalModelUsed);
+            sendEvent('model_switch', {
+              model: finalModelUsed,
+              provider: loopProvider,
+              previousModel,
+              isFallback: true,
+              reason: failureReason,
+              policy: fallbackResolution.policy,
+              authorizationBasis: nextCandidate.authorizationBasis,
+            });
+          } else {
+            const outcome = buildNoEligibleFallbackOutcome(fallbackResolution, failureReason);
+            console.warn(
+              `[MODEL FALLBACK] No eligible fallback available for '${finalModelUsed}' (provider=${outcome.provider}, policy=${outcome.policy}, rejected=${outcome.rejectedCount})`,
+            );
+            const fallbackErr: any = new Error(outcome.reason);
+            fallbackErr.code = outcome.code;
+            fallbackErr.statusCode = outcome.statusCode;
+            fallbackErr.details = outcome;
+            throw fallbackErr;
           }
         }
       }

@@ -15,6 +15,7 @@
     "test:security": "tsx src/server/tests/p01a01SecretIsolation.test.ts",
     "test:sandbox-security": "tsx src/server/tests/p01a02SandboxIsolation.test.ts",
     "test:regressions": "tsx src/server/tests/p01PostA02Regressions.test.ts",
+    "test:review-r39-r45": "tsx src/server/tests/p01ReviewR39R45.test.ts",
     "test:build-security": "node scripts/verify-build-security.mjs",
     "verify:bundle": "node scripts/verify-bundle-size.mjs",
     "verify:serverless-smoke": "node scripts/verify-serverless-smoke.mjs",
