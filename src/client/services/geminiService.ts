@@ -4,6 +4,8 @@ import { ChatSession, Message, Attachment } from './chatSessionManager';
 import { apiClient } from './apiClient';
 import { storageService } from './storageService';
 import { transparencyLogger, thinkingStore } from '../utils/transparencyLogger';
+import { createSseStreamParser, type GenerationPhase } from '../../shared/streamingProtocol';
+import { createStreamTelemetry, type StreamTelemetryMetrics } from '../../shared/adaptiveReveal';
 
 export const PROVIDER_CONFIGS: Record<string, { name: string, baseUrl?: string, isGoogle?: boolean }> = {
   [Provider.GOOGLE]: { name: "Google", isGoogle: true },
@@ -463,6 +465,9 @@ class GeminiService {
       onTokenUpdate?: (tokens: number) => void;
       onEvent?: (event: any) => void;
       onMessageSaved?: (message: any) => void;
+      onPhase?: (phase: GenerationPhase) => void;
+      onHeartbeat?: () => void;
+      onTelemetry?: (metrics: StreamTelemetryMetrics) => void;
     } = {},
     onChunk?: (chunk: string) => void
   ) {
@@ -494,6 +499,9 @@ class GeminiService {
     };
 
     thinkingStore.reset();
+    config.onPhase?.('connecting');
+    const telemetry = createStreamTelemetry();
+
     let response: Response;
     try {
       response = await fetch('/api/chat', {
@@ -514,116 +522,139 @@ class GeminiService {
 
     if (!response.ok) {
       const errData = await response.json().catch(() => ({ error: 'Failed to communicate with the secure AI chat routing server.' }));
-      throw new Error(errData.error || `HTTP error ${response.status}`);
+      const message = errData?.error || `HTTP error ${response.status}`;
+      const retryable = response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504;
+      throw new ChatHttpError(message, response.status, typeof errData?.code === 'string' ? errData.code : undefined, retryable);
     }
 
+    config.onPhase?.('waiting');
     const reader = response.body?.getReader();
-    const decoder = new TextDecoder();
     let accumulatedText = "";
-    let buffer = "";
+    let streamError: Error | null = null;
+    let firstTokenSeen = false;
 
     if (!reader) throw new Error("Response body is not readable");
 
-    while (true) {
-      if (config.signal?.aborted) {
-        reader.cancel().catch(() => {});
-        throw new ChatAbortedError(accumulatedText);
-      }
+    const sseParser = createSseStreamParser({
+      onHeartbeat: () => {
+        telemetry.markFirstByte();
+        config.onHeartbeat?.();
+      },
+      onMalformed: (raw, err) => {
+        console.warn("SSE JSON chunk parsing incomplete", raw.slice(0, 120), err);
+      },
+      onEvent: (evt) => {
+        if (evt.event === 'end' || streamError) return;
+        const parsed = sseParser.parseJson<any>(evt.data);
+        if (!parsed || typeof parsed !== 'object') return;
 
-      let readResult: ReadableStreamReadResult<Uint8Array>;
-      try {
-        readResult = await reader.read();
-      } catch (readErr: any) {
-        if (config.signal?.aborted || readErr?.name === 'AbortError') {
+        if (parsed.type === 'routing') {
+          const strat = parsed.data?.strategy;
+          const isForced = parsed.data?.forced;
+          console.log(`[AI Query Router] Response Routed: ${strat} (Forced: ${isForced})`);
+          transparencyLogger.log(
+            "Network",
+            parsed.data?.message || `Response Routed: ${strat}`,
+            { strategy: strat, forced: isForced },
+            "completed"
+          );
+        } else if (parsed.type === 'status') {
+          const statusMsg = String(parsed.data?.message || '');
+          transparencyLogger.log("System", statusMsg, {}, "completed");
+          if (/executing|reading|search|tool|sandbox/i.test(statusMsg)) {
+            config.onPhase?.('tool');
+          }
+        } else if (parsed.type === 'text') {
+          if (typeof parsed.data === 'string' && parsed.data.length > 0) {
+            if (!firstTokenSeen) {
+              firstTokenSeen = true;
+              telemetry.markFirstToken();
+              config.onPhase?.('streaming');
+            }
+            accumulatedText += parsed.data;
+            onChunk?.(accumulatedText);
+          }
+        } else if (parsed.type === 'thinking') {
+          config.onPhase?.('thinking');
+          thinkingStore.append(parsed.data);
+        } else if (parsed.type === 'thinking_done') {
+          thinkingStore.finish();
+        } else if (parsed.type === 'metadata') {
+          if (config.onTokenUpdate && parsed.data?.totalTokenCount) {
+            config.onTokenUpdate(parsed.data.totalTokenCount);
+          }
+          if (parsed.data?.model && config.onModelSwitch) {
+            config.onModelSwitch(parsed.data.model, parsed.data.isFallback);
+          }
+        } else if (parsed.type === 'system_event') {
+          if (parsed.data && parsed.data.type === 'knowledge_proposal_created') {
+            config.onEvent?.({ type: 'knowledge_update_needed' });
+          } else if (parsed.data && parsed.data.type === 'workspace_file_changed') {
+            config.onEvent?.({ type: 'workspace_file_changed', ...parsed.data });
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('workspace:refresh', { detail: parsed.data }));
+            }
+          }
+        } else if (parsed.type === 'model_switch') {
+          console.log('[geminiService] RECEIVED MODEL SWITCH', parsed.data?.model, 'isFallback:', parsed.data?.isFallback);
+          if (config.onModelSwitch) {
+            config.onModelSwitch(parsed.data?.model, parsed.data?.isFallback !== false, {
+              provider: parsed.data?.provider,
+              reason: parsed.data?.reason,
+              policy: parsed.data?.policy,
+              previousModel: parsed.data?.previousModel,
+            });
+          }
+        } else if (parsed.type === 'message_saved') {
+          if (config.onMessageSaved) {
+            config.onMessageSaved(parsed.data);
+          }
+        } else if (parsed.type === 'error') {
+          streamError = new Error(typeof parsed.data === 'string' ? parsed.data : String(parsed.data?.message || 'Streaming error'));
+        }
+      },
+    });
+
+    try {
+      while (true) {
+        if (config.signal?.aborted) {
           reader.cancel().catch(() => {});
           throw new ChatAbortedError(accumulatedText);
         }
-        throw readErr;
-      }
-      const { done, value } = readResult;
-      if (done) break;
 
-      const chunk = decoder.decode(value, { stream: true });
-      buffer += chunk;
-      
-      let newlineIndex;
-      while ((newlineIndex = buffer.indexOf('\n\n')) !== -1) {
-        const line = buffer.slice(0, newlineIndex);
-        buffer = buffer.slice(newlineIndex + 2);
-        
-        const trimmed = line.trim();
-        if (!trimmed) continue;
+        let readResult: ReadableStreamReadResult<Uint8Array>;
+        try {
+          readResult = await reader.read();
+        } catch (readErr: any) {
+          if (config.signal?.aborted || readErr?.name === 'AbortError') {
+            reader.cancel().catch(() => {});
+            throw new ChatAbortedError(accumulatedText);
+          }
+          throw readErr;
+        }
+        const { done, value } = readResult;
+        if (done) {
+          sseParser.flush();
+          break;
+        }
 
-        if (trimmed.startsWith('data: ')) {
-          try {
-            const parsed = JSON.parse(trimmed.slice(6));
-            
-            if (parsed.type === 'routing') {
-              const strat = parsed.data.strategy;
-              const isForced = parsed.data.forced;
-              console.log(`[AI Query Router] Response Routed: ${strat} (Forced: ${isForced})`);
-              transparencyLogger.log(
-                "Network", 
-                parsed.data.message || `Response Routed: ${strat}`, 
-                { strategy: strat, forced: isForced },
-                "completed"
-              );
-            } else if (parsed.type === 'status') {
-              transparencyLogger.log(
-                "System",
-                parsed.data.message,
-                {},
-                "completed"
-              );
-            } else if (parsed.type === 'text') {
-              accumulatedText += parsed.data;
-              onChunk?.(accumulatedText);
-            } else if (parsed.type === 'thinking') {
-              thinkingStore.append(parsed.data);
-            } else if (parsed.type === 'thinking_done') {
-              thinkingStore.finish();
-            } else if (parsed.type === 'metadata') {
-              if (config.onTokenUpdate && parsed.data?.totalTokenCount) {
-                config.onTokenUpdate(parsed.data.totalTokenCount);
-              }
-              if (parsed.data?.model && config.onModelSwitch) {
-                config.onModelSwitch(parsed.data.model, parsed.data.isFallback);
-              }
-            } else if (parsed.type === 'system_event') {
-              if (parsed.data && parsed.data.type === 'knowledge_proposal_created') {
-                config.onEvent?.({ type: 'knowledge_update_needed' });
-              } else if (parsed.data && parsed.data.type === 'workspace_file_changed') {
-                config.onEvent?.({ type: 'workspace_file_changed', ...parsed.data });
-                if (typeof window !== 'undefined') {
-                  window.dispatchEvent(new CustomEvent('workspace:refresh', { detail: parsed.data }));
-                }
-              }
-            } else if (parsed.type === 'model_switch') {
-              console.log('[geminiService] RECEIVED MODEL SWITCH', parsed.data?.model, 'isFallback:', parsed.data?.isFallback);
-              if (config.onModelSwitch) {
-                config.onModelSwitch(parsed.data?.model, parsed.data?.isFallback !== false, {
-                  provider: parsed.data?.provider,
-                  reason: parsed.data?.reason,
-                  policy: parsed.data?.policy,
-                  previousModel: parsed.data?.previousModel,
-                });
-              }
-            } else if (parsed.type === 'message_saved') {
-              if (config.onMessageSaved) {
-                config.onMessageSaved(parsed.data);
-              }
-            } else if (parsed.type === 'error') {
-              throw new Error(parsed.data);
-            }
-          } catch (e: any) {
-            if (e.message && (e.message.includes('Unmatched') || e.message.includes('Unexpected check') || e.message.includes('Unexpected end of JSON'))) {
-              console.warn("SSE JSON chunk parsing incomplete", e);
-            } else {
-              throw e;
-            }
+        if (value && value.byteLength > 0) {
+          telemetry.markFirstByte();
+          telemetry.recordChunk(value.byteLength);
+          sseParser.pushBytes(value);
+          if (streamError) {
+            reader.cancel().catch(() => {});
+            throw streamError;
           }
         }
       }
+    } finally {
+      telemetry.markTransportDone();
+      config.onTelemetry?.(telemetry.getMetrics());
+    }
+
+    if (streamError) {
+      throw streamError;
     }
 
     return accumulatedText;
@@ -731,6 +762,20 @@ class GeminiService {
       customKey: customKey || undefined,
     });
     return data?.enhancedPrompt || prompt;
+  }
+}
+
+export class ChatHttpError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+  public readonly retryable: boolean;
+
+  constructor(message: string, status: number, code?: string, retryable: boolean = false) {
+    super(message);
+    this.name = 'ChatHttpError';
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
   }
 }
 

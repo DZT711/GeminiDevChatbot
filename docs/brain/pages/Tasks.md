@@ -101,5 +101,18 @@ type:: [[type/task]]
 - [x] `R53.5` / `R53.6`: Updated `AGENTS.md`, `docs/engineering/AI_STUDIO_WORKFLOW.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, and Local Brain docs.
 - [ ] Owner sync, independent review, and new hosted GitHub Actions run (pending).
 
+---
+
+## Post-P01-A-02 Batch A (`R54`, `R55`, `R56`, `R58`) — 2026-12-20
+
+- [x] `R54`: Pure UTF-8/CRLF/heartbeat/`[DONE]` SSE parser (`src/shared/streamingProtocol.ts`), EOF flush (`genAiStreamPatch.ts`), SSE headers + immediate handshake + 15s keepalive + disconnect `AbortController` propagation (`ChatController.ts`, `AgentAdapter.ts`, `AgentIntegrationService.ts`).
+- [x] `R55`: Grapheme-safe adaptive reveal (`src/shared/adaptiveReveal.ts`), progressive memoized Markdown (`src/shared/progressiveMarkdown.ts`, `ChatMessage.tsx`), reduced-motion + hidden-tab reconcile, privacy-safe numeric telemetry, smart scroll pause + `Jump to latest` (`ChatWindow.tsx`).
+- [x] `R56`: Concurrent per-session `ChatGenerationCoordinator`, synchronous exact-visible-text `handleStop`, honest `STOPPED_BEFORE_TEXT_MESSAGE` persistence (`useChatSessions.ts`, `AgentPanel.tsx`), session-switch live state continuity without global lock.
+- [x] `R58`: Backward-compatible `__dgMeta: 1` envelope in `messages.attachments` JSONB (`string[]` + object `editHistory`, `activeVersionIndex`, `stopped`, `stoppedReason`, `error`, `errorStatus`, thinking metadata), monotonic `clientRevision` + revision-safe diff/upsert (`UserController.ts`), immediate edit/revert persistence, manual-only `Retry` & `Regenerate` (zero paid auto-retry on HTTP `503`).
+- [x] Tests & CI wiring: `src/server/tests/p01ReviewR54BatchA.test.ts` (`npm run test:review-r54-batch-a`) and `e2e/batchAStreamingReliability.spec.ts` (scenarios A–L) added to `scripts/run-ci-verification.mjs` and `.github/workflows/ci.yml`.
+- [ ] Independent source review, hosted GitHub Actions CI run, and live production streaming verification (pending).
+- [ ] Deferred Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused.
+
+
 
 

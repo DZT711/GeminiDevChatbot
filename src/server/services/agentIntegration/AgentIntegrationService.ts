@@ -377,7 +377,7 @@ export class AgentIntegrationService {
     /**
      * Entry point for the new Agent Runtime pipeline.
      */
-    async handleRequest(request: AgentRequest, res: any): Promise<void> {
+    async handleRequest(request: AgentRequest, res: any, externalSignal?: AbortSignal): Promise<void> {
         const executionId = `exec_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
         const abortController = new AbortController();
         const runtime = new AgentRuntime();
@@ -393,8 +393,22 @@ export class AgentIntegrationService {
         };
         AgentIntegrationService.activeExecutions.set(executionId, activeExecution);
 
+        const onExternalAbort = () => {
+            if (!activeExecution.cancelled) {
+                activeExecution.cancelled = true;
+                abortController.abort();
+            }
+        };
+        if (externalSignal) {
+            if (externalSignal.aborted) {
+                onExternalAbort();
+            } else {
+                externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+            }
+        }
+
         const sendEvent = (type: any, data: any) => {
-            if (activeExecution.cancelled) return;
+            if (activeExecution.cancelled || res?.writableEnded || res?.destroyed) return;
             if (type === 'end') {
                 AgentAdapter.handleAgentResponse(res, { type: 'end', data: {} });
             } else {
@@ -842,7 +856,10 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         const initialStream = await aiInstance.models.generateContentStream({
                             model: candidateModel,
                             contents: safeContents,
-                            config: callConfig
+                            config: {
+                                ...callConfig,
+                                abortSignal: abortController.signal,
+                            }
                         });
                         const iterator = initialStream[Symbol.asyncIterator]();
                         const firstResult = await iterator.next();
@@ -994,6 +1011,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
 
                 try {
                     for await (const chunk of responseStream) {
+                        if (activeExecution.cancelled || abortController.signal.aborted) {
+                            break;
+                        }
                         if (chunk.usageMetadata) {
                             lastUsageMetadata = chunk.usageMetadata;
                         }
@@ -1364,11 +1384,16 @@ DO NOT merely answer with speculative or assumed textual output without running 
             sendEvent('error', friendlyError);
             AgentAdapter.handleAgentResponse(res, { type: 'end', data: {} });
         } finally {
+            if (externalSignal) {
+                externalSignal.removeEventListener('abort', onExternalAbort);
+            }
             AgentIntegrationService.activeExecutions.delete(executionId);
             if (!activeExecution.cancelled) {
                 await runtime.completeExecution(executionId).catch(() => {});
             }
-            res.end();
+            if (res && !res.writableEnded && !res.destroyed) {
+                res.end();
+            }
         }
     }
 }

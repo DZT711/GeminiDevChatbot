@@ -25,33 +25,60 @@ export function ensureGenAiStreamPatched(): void {
 
       const originalReader = response.body.getReader();
       const encoder = new TextEncoder();
-      const decoder = new TextDecoder('utf-8');
+      const decoder = new TextDecoder('utf-8', { fatal: false });
       let trailingBuffer = '';
+      let pendingTail = '';
+
+      const normalizeDoneMarkers = (chunkText: string): string => {
+        return chunkText.replace(/data:\s*\[DONE\]/g, ': done');
+      };
 
       const sanitizedStream = new ReadableStream<Uint8Array>({
         async pull(controller) {
           try {
             const { done, value } = await originalReader.read();
             if (done) {
+              const decodedFinal = decoder.decode();
+              const combinedFinal = normalizeDoneMarkers(pendingTail + decodedFinal);
+              pendingTail = '';
+              trailingBuffer += combinedFinal;
+              if (combinedFinal.length > 0) {
+                controller.enqueue(encoder.encode(combinedFinal));
+              }
               const trimmed = trailingBuffer.trim();
               // If there's an unflushed SSE line (e.g., data: {...}\n), appending double newlines
               // allows @google/genai to parse the final chunk instead of throwing 'Incomplete JSON segment at the end'
-              if (trimmed.length > 0 && (trimmed.endsWith('}') || trimmed.endsWith('}\n') || !trimmed.endsWith('\n\n'))) {
-                controller.enqueue(encoder.encode('\n\n\n\n'));
+              if (trimmed.length > 0 && !trailingBuffer.endsWith('\n\n') && !trailingBuffer.endsWith('\r\n\r\n')) {
+                controller.enqueue(encoder.encode('\n\n'));
               }
               controller.close();
               return;
             }
 
-            let text = decoder.decode(value, { stream: true });
-            trailingBuffer += text;
+            const text = decoder.decode(value, { stream: true });
+            const combined = normalizeDoneMarkers(pendingTail + text);
 
-            // Normalize proxy '[DONE]' markers into an SSE comment (: done) so @google/genai does not attempt JSON parse on '[DONE]'
-            if (text.includes('[DONE]')) {
-              text = text.replace(/data:\s*\[DONE\]/g, ': done');
+            // Hold back a small suffix when it could contain the start of a split `data: [DONE]` marker.
+            const maxHold = 16;
+            const tailStart = Math.max(0, combined.length - maxHold);
+            const candidateTail = combined.slice(tailStart);
+            const maybeSplit = candidateTail.includes('data:') || candidateTail.includes('[D') || candidateTail.endsWith('data');
+            if (maybeSplit && combined.length > 0) {
+              const emitPart = combined.slice(0, tailStart);
+              pendingTail = candidateTail;
+              if (emitPart.length > 0) {
+                trailingBuffer += emitPart;
+                controller.enqueue(encoder.encode(emitPart));
+              }
+              // Pull next chunk immediately so the stream does not stall waiting for downstream.
+              return;
             }
 
-            controller.enqueue(encoder.encode(text));
+            pendingTail = '';
+            trailingBuffer += combined;
+            if (combined.length > 0) {
+              controller.enqueue(encoder.encode(combined));
+            }
           } catch (readErr) {
             controller.error(readErr);
           }

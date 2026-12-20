@@ -241,4 +241,31 @@ span.katex {
   animation: aiOrbitPulse 2.2s infinite cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+/* Subtle CSS opacity fade-in for progressive streaming tail (no permanent per-char DOM) */
+@keyframes streamFadeIn {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
 
+.stream-reveal-tail {
+  animation: streamFadeIn 140ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .stream-reveal-tail,
+  .animate-ai-breathe,
+  .animate-ai-pulse,
+  .animate-ai-twinkle,
+  .animate-ai-orbit,
+  .skeleton-shimmer::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

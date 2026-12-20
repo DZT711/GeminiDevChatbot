@@ -10,8 +10,17 @@ import { encryptKey, decryptKey } from '../lib/encryption.js';
 import { CLASSIFICATION_MODEL, EMBEDDING_MODEL } from '../agent/agent.config.js';
 import { di } from "../di.js";
 import { isAuthConfigError, txWithUser, verifyControllerJwt } from './utils.js';
+import {
+  decodeMessageMetaFromAttachments,
+  encodeMessageMetaIntoAttachments,
+  stripInternalMetaAttachments,
+} from '../../shared/streamingProtocol.js';
 
 export const router = express.Router();
+
+// Best-effort monotonic client revision tracker per user to ignore delayed out-of-order PUTs.
+// Note: In multi-instance serverless deployments, per-session updatedAt guards below also prevent stale overwrites.
+const userStateRevisions = new Map<string, number>();
 
 router.get('/user/state', async (req, res) => {
   try {
@@ -38,26 +47,40 @@ router.get('/user/state', async (req, res) => {
         ...s,
         updatedAt: s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now(),
         createdAt: s.createdAt ? new Date(s.createdAt).getTime() : Date.now(),
-        messages: messagesList.filter(m => m.sessionId === s.id).map(m => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          modelName: m.modelUsed,
-          imageUrl: m.imageUrl,
-          videoUrl: m.videoUrl,
-          attachments: m.attachments,
-          rating: m.rating,
-          interactionType: m.interactionType || 'UNKNOWN',
-          messageRole: m.messageRole || (m.role === 'model' ? 'ASSISTANT' : m.role === 'user' ? 'USER' : 'UNKNOWN'),
-          messageKind: m.messageKind || 'UNKNOWN',
-          responseCode: m.responseCode || 'UNKNOWN',
-          surface: m.surface || 'UNKNOWN',
-          executionId: m.executionId,
-          planId: m.planId,
-          toolCallId: m.toolCallId,
-          parentMessageId: m.parentMessageId,
-          createdAt: new Date(m.createdAt).getTime(),
-        })).sort((a, b) => a.createdAt - b.createdAt)
+        messages: messagesList.filter(m => m.sessionId === s.id).map(m => {
+          const meta = decodeMessageMetaFromAttachments(m.attachments);
+          return {
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            modelName: m.modelUsed,
+            imageUrl: m.imageUrl,
+            videoUrl: m.videoUrl,
+            attachments: stripInternalMetaAttachments(m.attachments),
+            rating: m.rating,
+            interactionType: m.interactionType || 'UNKNOWN',
+            messageRole: m.messageRole || (m.role === 'model' ? 'ASSISTANT' : m.role === 'user' ? 'USER' : 'UNKNOWN'),
+            messageKind: m.messageKind || 'UNKNOWN',
+            responseCode: m.responseCode || 'UNKNOWN',
+            surface: m.surface || 'UNKNOWN',
+            executionId: m.executionId,
+            planId: m.planId,
+            toolCallId: m.toolCallId,
+            parentMessageId: m.parentMessageId,
+            createdAt: new Date(m.createdAt).getTime(),
+            ...(meta.editHistory ? { editHistory: meta.editHistory } : {}),
+            ...(typeof meta.activeVersionIndex === 'number' ? { activeVersionIndex: meta.activeVersionIndex } : {}),
+            ...(meta.stopped === true ? { stopped: true } : {}),
+            ...(meta.stoppedReason ? { stoppedReason: meta.stoppedReason } : {}),
+            ...(meta.error ? { error: meta.error } : {}),
+            ...(typeof meta.errorStatus === 'number' ? { errorStatus: meta.errorStatus } : {}),
+            ...(meta.thinkingContent ? { thinkingContent: meta.thinkingContent } : {}),
+            ...(typeof meta.thoughtDurationSeconds === 'number' ? { thoughtDurationSeconds: meta.thoughtDurationSeconds } : {}),
+            ...(meta.isFallback === true ? { isFallback: true } : {}),
+            ...(meta.generationId ? { generationId: meta.generationId } : {}),
+            ...(meta.generationPhase ? { generationPhase: meta.generationPhase } : {}),
+          };
+        }).sort((a, b) => a.createdAt - b.createdAt)
       }));
 
       return { userPrefs: prefs, userKeys: keys, userSkills: skills, formattedSessions: formatted };
@@ -68,6 +91,7 @@ router.get('/user/state', async (req, res) => {
       apiKeys: userKeys.map(k => ({ ...k, key: decryptKey(k.key) })),
       customSkills: userSkills,
       sessions: formattedSessions,
+      revision: userStateRevisions.get(userId) || 0,
     });
   } catch (e: any) {
     if (isAuthConfigError(e)) {
@@ -87,7 +111,24 @@ router.put('/user/state', async (req, res) => {
     if (!payload || !payload.id) return res.status(401).json({ error: 'Invalid token' });
     const userId = payload.id as string;
 
-    const { preferences, apiKeys: newKeys, customSkills: newSkills, sessions: newSessions } = req.body;
+    const { preferences, apiKeys: newKeys, customSkills: newSkills, sessions: newSessions, clientRevision } = req.body;
+    const parsedClientRevision =
+      typeof clientRevision === 'number' && Number.isFinite(clientRevision) && clientRevision >= 0
+        ? Math.floor(clientRevision)
+        : null;
+    const currentRevision = userStateRevisions.get(userId) || 0;
+
+    if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
+      return res.json({
+        success: true,
+        staleIgnored: true,
+        revision: currentRevision,
+      });
+    }
+
+    const acceptedRevision = parsedClientRevision !== null
+      ? Math.max(currentRevision, parsedClientRevision)
+      : currentRevision;
 
     return await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT set_config('app.current_user_id', ${userId}, true)`);
@@ -133,10 +174,16 @@ router.put('/user/state', async (req, res) => {
         }
       }
 
-      // Sessions
+      // Sessions — revision-safe diff/upsert so concurrent/delayed writes cannot wipe newer edits
       if (newSessions && Array.isArray(newSessions)) {
-        // Simple strategy: delete all sessions for user, re-insert
-        await tx.delete(sessions).where(eq(sessions.userId, userId));
+        const existingSessions = await tx.select({
+          id: sessions.id,
+          updatedAt: sessions.updatedAt,
+        }).from(sessions).where(eq(sessions.userId, userId));
+        const existingUpdatedMap = new Map<string, number>();
+        for (const es of existingSessions) {
+          existingUpdatedMap.set(es.id, es.updatedAt ? new Date(es.updatedAt).getTime() : 0);
+        }
 
         // Deduplicate sessions by ID in case client sent duplicate session objects
         const uniqueSessionsMap = new Map<string, any>();
@@ -146,16 +193,37 @@ router.put('/user/state', async (req, res) => {
           }
         }
 
+        // Only delete sessions removed by an explicit non-stale client revision
+        const incomingIds = new Set(uniqueSessionsMap.keys());
+        const removedIds = existingSessions
+          .map(es => es.id)
+          .filter(id => !incomingIds.has(id));
+        if (removedIds.length > 0 && (parsedClientRevision === null || parsedClientRevision >= currentRevision)) {
+          await tx.delete(sessions).where(inArray(sessions.id, removedIds));
+        }
+
         const validRoles = new Set(['user', 'model', 'system', 'tool']);
         const seenMessageIds = new Set<string>();
 
         for (const s of uniqueSessionsMap.values()) {
+          const incomingUpdatedMs = s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now();
+          const existingUpdatedMs = existingUpdatedMap.get(s.id);
+          // Skip overwriting a session if the database already holds a strictly newer snapshot
+          if (
+            typeof existingUpdatedMs === 'number' &&
+            Number.isFinite(incomingUpdatedMs) &&
+            incomingUpdatedMs < existingUpdatedMs &&
+            (parsedClientRevision === null || parsedClientRevision <= currentRevision)
+          ) {
+            continue;
+          }
+
           await tx.insert(sessions).values({
             id: s.id,
             userId,
             title: s.title || 'Chat Session',
             pinned: s.pinned || false,
-            updatedAt: s.updatedAt ? new Date(s.updatedAt) : new Date(),
+            updatedAt: Number.isFinite(incomingUpdatedMs) ? new Date(incomingUpdatedMs) : new Date(),
             createdAt: s.createdAt ? new Date(s.createdAt) : new Date(),
           }).onConflictDoUpdate({
             target: sessions.id,
@@ -166,7 +234,8 @@ router.put('/user/state', async (req, res) => {
             }
           });
 
-          if (s.messages && Array.isArray(s.messages) && s.messages.length > 0) {
+          if (s.messages && Array.isArray(s.messages)) {
+            const incomingMessageIds: string[] = [];
             const msgsToInsert = s.messages.map((m: {
               id?: string;
               role?: string;
@@ -187,12 +256,24 @@ router.put('/user/state', async (req, res) => {
               toolCallId?: string;
               parentMessageId?: string;
               createdAt?: string | number | Date;
+              editHistory?: Array<string | { content: string; timestamp: number; attachments?: unknown[] }>;
+              activeVersionIndex?: number;
+              stopped?: boolean;
+              stoppedReason?: 'user_before_text' | 'user_partial' | 'interrupted';
+              error?: string;
+              errorStatus?: number;
+              thinkingContent?: string;
+              thoughtDurationSeconds?: number;
+              isFallback?: boolean;
+              generationId?: string;
+              generationPhase?: 'connecting' | 'waiting' | 'thinking' | 'streaming' | 'tool' | 'stopping' | 'done' | 'stopped' | 'error';
             }, idx: number) => {
               let msgId = m.id || `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
               if (seenMessageIds.has(msgId)) {
                 msgId = `${msgId}-${s.id.slice(-6)}-${idx}`;
               }
               seenMessageIds.add(msgId);
+              incomingMessageIds.push(msgId);
 
               const role = (m.role && validRoles.has(m.role)) ? (m.role as 'user' | 'model' | 'system' | 'tool') : 'user';
               const rawInteractionType = m.interactionType;
@@ -212,6 +293,19 @@ router.put('/user/state', async (req, res) => {
               }
 
               const surface = m.surface || (isAgent ? 'AGENT' : 'CHAT');
+              const encodedAttachments = encodeMessageMetaIntoAttachments(m.attachments, {
+                editHistory: m.editHistory,
+                activeVersionIndex: m.activeVersionIndex,
+                stopped: m.stopped,
+                stoppedReason: m.stoppedReason,
+                error: m.error,
+                errorStatus: m.errorStatus,
+                thinkingContent: m.thinkingContent,
+                thoughtDurationSeconds: m.thoughtDurationSeconds,
+                isFallback: m.isFallback,
+                generationId: m.generationId,
+                generationPhase: m.generationPhase,
+              });
 
               return {
                 id: msgId,
@@ -221,7 +315,7 @@ router.put('/user/state', async (req, res) => {
                 modelUsed: m.modelName || m.modelUsed,
                 imageUrl: m.imageUrl,
                 videoUrl: m.videoUrl,
-                attachments: m.attachments || [],
+                attachments: encodedAttachments,
                 rating: typeof m.rating === 'number' ? m.rating : 0,
                 interactionType,
                 messageRole,
@@ -261,11 +355,23 @@ router.put('/user/state', async (req, res) => {
                 }
               });
             }
+
+            // Remove messages that were explicitly truncated/deleted in this newer session snapshot
+            const existingMsgs = await tx.select({ id: messages.id }).from(messages).where(eq(messages.sessionId, s.id));
+            const incomingMsgIdSet = new Set(incomingMessageIds);
+            const removedMsgIds = existingMsgs.map(em => em.id).filter(id => !incomingMsgIdSet.has(id));
+            if (removedMsgIds.length > 0) {
+              await tx.delete(messages).where(inArray(messages.id, removedMsgIds));
+            }
           }
         }
       }
 
-      res.json({ success: true });
+      if (parsedClientRevision !== null) {
+        userStateRevisions.set(userId, acceptedRevision);
+      }
+
+      res.json({ success: true, revision: acceptedRevision });
     });
   } catch (e: any) {
     res.status(500).json({ error: e.message });

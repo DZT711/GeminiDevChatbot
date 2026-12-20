@@ -120,6 +120,16 @@ This document preserves all historical M04 technical debt items alongside P00.1 
 - **Deterministic Engineering Skill Bootstrap (`R53`, 2026-12-20 — Implemented Locally, Review & New Hosted CI Pending)**:
   - Resolved hosted CI run `50620144525` (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 upstream `LICENSE*` files created via shell commands while retaining `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `PROJECT_NOTES.md` files.
   - Added `scripts/bootstrap-skills.mjs` (`npm run bootstrap:skills`), explicit `approvedSourceRepositories` + `licenseSourcePath` + `licenseSha256` checksums in `.agents/skill-registry.json`, license hash verification in `scripts/verify-skill-registry.mjs`, `required-tracked-source` vs `reproducible-reviewed-asset` classification (`--pre-bootstrap`) in `scripts/verify-portability.mjs`, unconditional `npm ci` → `bootstrap:skills` → `verify:skills` → `verify:portability` CI ordering with bounded timeouts, and `src/server/tests/p01ReviewR53.test.ts` (`npm run test:review-r53`).
+- **Post-P01-A-02 Batch A Streaming & Conversation Reliability (`R54`, `R55`, `R56`, `R58`, 2026-12-20 — Implemented Locally, Independent Review, Hosted CI & Production Streaming Verification Pending)**:
+  - **Mitigated Locally**:
+    - **`R54`**: Streaming UTF-8/CRLF/heartbeat/`[DONE]` SSE parser (`src/shared/streamingProtocol.ts`), EOF decoder flush (`genAiStreamPatch.ts`), SSE headers + immediate handshake + 15s keepalive + `AbortController` disconnect propagation (`ChatController.ts`, `AgentAdapter.ts`, `AgentIntegrationService.ts`).
+    - **`R55`**: Single-rAF grapheme-safe adaptive reveal (`src/shared/adaptiveReveal.ts`), progressive memoized Markdown (`src/shared/progressiveMarkdown.ts`, `ChatMessage.tsx`), reduced-motion & hidden-tab reconcile, smart scroll pause + `Jump to latest` (`ChatWindow.tsx`).
+    - **`R56`**: Concurrent per-session `ChatGenerationCoordinator`, exact-visible-text `stop()`, honest `STOPPED_BEFORE_TEXT_MESSAGE` persistence (`useChatSessions.ts`, `AgentPanel.tsx`), session-switch live state continuity without global lock.
+    - **`R58`**: Backward-compatible `__dgMeta: 1` envelope in `messages.attachments` JSONB (`editHistory`, `activeVersionIndex`, `stopped`, `stoppedReason`, `error`, `errorStatus`, `thinkingContent`, `thoughtDurationSeconds`, `isFallback`, `generationId`, `generationPhase`), monotonic `clientRevision` + revision-safe diff/upsert (`UserController.ts`), immediate edit/revert persistence, manual-only `Retry` & `Regenerate` (zero paid auto-retry on HTTP `503`).
+  - **Remaining Caveats / Open Follow-Ups**:
+    - **Multi-Instance Serverless Revision Map (`UserController.ts`)**: `userStateRevisions` is an in-memory per-process `Map`, backed by per-session DB `updatedAt` comparisons so stale snapshots cannot overwrite newer sessions across instances. Durable `users.state_revision` and additive `messages.metadata jsonb` columns belong in **`P01-B-01`** alongside full DB persistence hardening (`TD-13`).
+    - **Deferred Batch B**: `R57`, `R59`, and `R60` remain explicitly deferred and unstarted.
+
 
 
 

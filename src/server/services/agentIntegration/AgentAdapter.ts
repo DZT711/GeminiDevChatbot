@@ -103,10 +103,14 @@ export class AgentAdapter {
     }
 
     static handleAgentResponse(res: any, response: AgentResponse) {
+        if (!res || res.writableEnded || res.destroyed) return;
         if (response.type === 'end') {
             res.write(`event: end\ndata: {}\n\n`);
         } else {
             res.write(`data: ${JSON.stringify({ type: response.type, data: response.data })}\n\n`);
+        }
+        if (typeof res.flush === 'function') {
+            res.flush();
         }
     }
 }

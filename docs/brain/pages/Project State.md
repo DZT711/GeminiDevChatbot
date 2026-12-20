@@ -121,5 +121,21 @@ last-updated:: 2026-12-18
 - **Scope Preserved**: `P01-A-01` & `P01-A-02` OWNER ACCEPTED; `P01-A-03`–`P12` paused; production code & `package-lock.json` untouched; `agentActivityPersistence.test.ts` unchanged (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
 - **Blocked / Not Executed**: New hosted GitHub Actions CI run (`HAS_DOT_GIT=false`), live PostgreSQL (`DATABASE_URL` unset), live E2B sandbox (`E2B_API_KEY` unset).
 
+---
+
+## Post-P01-A-02 Batch A — True Streaming, Adaptive Reveal & Conversation Reliability (`R54`, `R55`, `R56`, `R58`) — 2026-12-20
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT SOURCE REVIEW, HOSTED CI AND PRODUCTION STREAMING VERIFICATION PENDING`
+- **Verified Baseline**: `34ef19aa156249c92ede3bd0f3c3b44d5b875de7` (hosted GitHub Actions **`50621423227 — SUCCESS`**, R53 verified: 9 skills / 18 assets restored, R53 `7/7`, Playwright `11/11`)
+- **TinyFish Observations Targeted**: `DG53-A` (end-dump streaming / Stop missing), `DG53-B` (session-switch state loss), `DG53-C` (HTTP `503` truthful manual Retry), `DG53-E` (stop-before-text message loss), `DG53-F` (edit history & Regenerate loss).
+- **Key Additions**:
+  - Shared modules: `src/shared/streamingProtocol.ts`, `src/shared/adaptiveReveal.ts`, `src/shared/progressiveMarkdown.ts`.
+  - Server SSE & persistence: `genAiStreamPatch.ts`, `AgentAdapter.ts`, `ChatController.ts` (handshake, 15s keepalive, `AbortController` disconnect propagation, cleanup), `AgentIntegrationService.ts` (`externalSignal`), `UserController.ts` (`__dgMeta: 1` envelope in `messages.attachments`, monotonic `clientRevision`, revision-safe session diff/upsert).
+  - Client streaming, Stop & UX: `index.css` (opacity-only reveal + reduced motion), `chatSessionManager.ts`, `ChatProvider.tsx`, `chatGenerationCoordinator.ts` (concurrent per-session runs), `geminiService.ts` (`ChatHttpError`, SSE parser, numeric telemetry), `useChatSessions.ts` (single rAF scheduler, exact-visible-text `handleStop`, immediate edit/revert persistence, `handleRegenerateMessage`/`handleRetryMessage`, no cross-session lock), `ChatMessage.tsx` (memoized stable Markdown blocks, badges, accessible Retry/Regenerate/View History), `ChatWindow.tsx` (smart scroll pause + `Jump to latest`), `AgentPanel.tsx`, `DevEngine.tsx`.
+  - Verification suites: `src/server/tests/p01ReviewR54BatchA.test.ts` (`npm run test:review-r54-batch-a`, incl. local Express HTTP SSE relay test) and `e2e/batchAStreamingReliability.spec.ts` (scenarios A–L), wired into `scripts/run-ci-verification.mjs` and `.github/workflows/ci.yml`.
+- **Scope Preserved**: `P01-A-01` & `P01-A-02` OWNER ACCEPTED; Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` paused; `package-lock.json` untouched; `src/server/tests/agentActivityPersistence.test.ts` unchanged (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+- **Blocked / Pending**: Hosted CI run (`HAS_DOT_GIT=false`), live PostgreSQL (`DATABASE_URL` unset), live E2B sandbox (`E2B_API_KEY` unset), live production streaming verification on deployed revision.
+
+
 
 

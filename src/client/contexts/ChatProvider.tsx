@@ -30,6 +30,8 @@ export const ChatProvider: React.FC<{ children: React.ReactNode }> = ({ children
               (m) =>
                 m &&
                 (m.role === "user" ||
+                  m.stopped === true ||
+                  Boolean(m.error) ||
                   Boolean(m.content && m.content.trim()) ||
                   m.imageUrl ||
                   m.videoUrl ||

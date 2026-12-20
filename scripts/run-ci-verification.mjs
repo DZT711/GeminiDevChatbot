@@ -98,6 +98,14 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
+  runStep('Batch A streaming & conversation reliability suite (R54/R55/R56/R58)', npmCmd, ['run', 'test:review-r54-batch-a'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
   runStep('Clean build artifacts', nodeCmd, ['scripts/clean.mjs']);
 
   runStep('Production build with synthetic secret sentinels', npmCmd, ['run', 'build'], {

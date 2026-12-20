@@ -171,6 +171,7 @@ router.post('/execute', async (req, res) => {
 // POST /chat - Fully secure and automated AI router & chat pipeline
 
 router.post('/chat', async (req, res) => {
+  let cleanupStreamLifecycle = () => {};
   try {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -246,13 +247,58 @@ router.post('/chat', async (req, res) => {
       });
     }
 
-    // Set Server-Sent Events headers for high performance streaming
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    // Set Server-Sent Events headers for unbuffered incremental streaming
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
+
+    const flushSse = () => {
+      if (typeof (res as any).flush === 'function') {
+        (res as any).flush();
+      }
+    };
+
+    const clientAbortController = new AbortController();
+    let isClientDisconnected = false;
+    const onClientDisconnect = () => {
+      if (res.writableEnded) return;
+      isClientDisconnected = true;
+      if (!clientAbortController.signal.aborted) {
+        clientAbortController.abort();
+      }
+    };
+    req.on('close', onClientDisconnect);
+    res.on('close', onClientDisconnect);
+
+    // Emit immediate handshake comment so intermediaries release the response stream right away.
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(': sse connected\n\n');
+      flushSse();
+    }
+
+    const heartbeatInterval = setInterval(() => {
+      if (isClientDisconnected || res.writableEnded || res.destroyed) return;
+      res.write(': keepalive\n\n');
+      flushSse();
+    }, 15000);
+    if (typeof (heartbeatInterval as any).unref === 'function') {
+      (heartbeatInterval as any).unref();
+    }
+
+    cleanupStreamLifecycle = () => {
+      clearInterval(heartbeatInterval);
+      req.off('close', onClientDisconnect);
+      res.off('close', onClientDisconnect);
+    };
 
     const sendEvent = (type: string, data: any) => {
+      if (isClientDisconnected || res.writableEnded || res.destroyed) return;
       res.write(`data: ${JSON.stringify({ type, data })}\n\n`);
+      flushSse();
     };
 
     // 1. Determine routing strategy
@@ -280,9 +326,13 @@ router.post('/chat', async (req, res) => {
 
     // --- M04-01 AGENT INTEGRATION BOUNDARY ---
     if (AgentFeatureFlags.USE_AGENT_RUNTIME) {
-        const agentRequest = AgentAdapter.toAgentRequest(req.body, cleanPrompt, routingStrategy, userId, apiKey);
-        const integrationService = new AgentIntegrationService();
-        await integrationService.handleRequest(agentRequest, res);
+        try {
+          const agentRequest = AgentAdapter.toAgentRequest(req.body, cleanPrompt, routingStrategy, userId, apiKey);
+          const integrationService = new AgentIntegrationService();
+          await integrationService.handleRequest(agentRequest, res, clientAbortController.signal);
+        } finally {
+          cleanupStreamLifecycle();
+        }
         return;
     }
     // -----------------------------------------
@@ -559,6 +609,9 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
     const autoSave_toolResponses: any[] = [];
 
     while (toolLoops < 5) {
+      if (isClientDisconnected || clientAbortController.signal.aborted) {
+        break;
+      }
       let responseStream;
       let streamSuccess = false;
       let attemptCount = 0;
@@ -611,7 +664,10 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
           const initialStream = await loopAiInstance.models.generateContentStream({
             model: actualModel,
             contents: adjustedContents,
-            config: Object.keys(finalConfig).length > 0 ? finalConfig : undefined
+            config: {
+              ...(Object.keys(finalConfig).length > 0 ? finalConfig : {}),
+              abortSignal: clientAbortController.signal,
+            }
           });
           
           const iterator = initialStream[Symbol.asyncIterator]();
@@ -818,6 +874,9 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
 
       try {
         for await (const chunk of responseStream) {
+        if (isClientDisconnected || clientAbortController.signal.aborted) {
+          break;
+        }
         if (chunk.usageMetadata) {
           lastUsageMetadata = chunk.usageMetadata;
         }
@@ -1153,18 +1212,26 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
       sendEvent('metadata', lastUsageMetadata);
     }
 
-    res.write('event: end\ndata: {}\n\n');
-    res.end();
+    if (!isClientDisconnected && !res.writableEnded && !res.destroyed) {
+      res.write('event: end\ndata: {}\n\n');
+      flushSse();
+      res.end();
+    }
+    cleanupStreamLifecycle();
   } catch (e: any) {
+    cleanupStreamLifecycle();
     if (e instanceof UnsupportedProviderError || e?.code === 'UNSUPPORTED_PROVIDER') {
       const correlationId = generateSafeCorrelationId('chat');
       const msg = sanitizeServerErrorMessage(e, 'Selected provider is not supported for server chat execution.');
       if (!res.headersSent) {
         return res.status(400).json({ code: 'UNSUPPORTED_PROVIDER', error: msg, correlationId });
       }
-      res.write(`data: ${JSON.stringify({ type: 'error', data: `${msg} (${correlationId})` })}\n\n`);
-      res.write('event: end\ndata: {}\n\n');
-      return res.end();
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`data: ${JSON.stringify({ type: 'error', data: `${msg} (${correlationId})` })}\n\n`);
+        res.write('event: end\ndata: {}\n\n');
+        res.end();
+      }
+      return;
     }
     const diag = formatAgentError(e);
     console.error('[AI Query Router ERROR]:', diag.code, diag.correlationId);
@@ -1176,9 +1243,11 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
         correlationId: diag.correlationId,
       });
     }
-    res.write(`data: ${JSON.stringify({ type: 'error', data: diag.correlationId ? `${errMsg} (Ref: ${diag.correlationId})` : errMsg })}\n\n`);
-    res.write('event: end\ndata: {}\n\n');
-    res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(`data: ${JSON.stringify({ type: 'error', data: diag.correlationId ? `${errMsg} (Ref: ${diag.correlationId})` : errMsg })}\n\n`);
+      res.write('event: end\ndata: {}\n\n');
+      res.end();
+    }
   }
 });
 

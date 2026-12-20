@@ -837,6 +837,8 @@ export default function DevEngine() {
     handleStop,
     handleEditMessage,
     handleRevertMessage,
+    handleRegenerateMessage,
+    handleRetryMessage,
     handleRateMessage,
     handleToggleRepoModal,
     handleStartEditingSession,
@@ -1277,6 +1279,7 @@ export default function DevEngine() {
     setIsSkillsExpanded, isSkillsExpanded, toggleSkill, toggleSkillSuggestions,
     currentContextTokens, currentModelMaxContext,
     repoUrl, setRepoUrl, handleAddRepo, handleStop, apiKeyWarning, setApiKeyWarning, handleRateMessage,
+    handleRegenerateMessage, handleRetryMessage,
     setView, ICON_MAP, scrollRef, showInputBox, handleSubmit, setAutocompleteSuggestion
   };
 
@@ -1311,7 +1314,7 @@ export default function DevEngine() {
     handleResetProposal: handleResetProposalAction,
     handleUpdateProposal,
     handleDeleteNode: handleDeleteNodeAction, handleProposeDeleteNode, handleUpdateNode, handleProposeUpdateNode, executeKSearch, handleCreateProposal,
-    handleStop, handleEditMessage, handleRevertMessage, handleRateMessage, handleToggleRepoModal, handleStartEditingSession, handleSaveSessionTitle,
+    handleStop, handleEditMessage, handleRevertMessage, handleRegenerateMessage, handleRetryMessage, handleRateMessage, handleToggleRepoModal, handleStartEditingSession, handleSaveSessionTitle,
     handleImageGen, handleVideoGen, handlePaste, handleAddRepo, handleEnhancePrompt, handleSummarizeChat, handleSubmit,
     DEFAULT_SKILLS, PROVIDER_CONFIGS, ModelId, handleUploadSkillFile: () => {}, handleCreateCustomSkillManual: () => {}, handleEditSkill, handleGithubImport: () => {},
     Provider, handleCreateSkill, handleKSearch, handleCreateNewProposal, handleSaveProposalEdit, handleSaveNodeEdit,

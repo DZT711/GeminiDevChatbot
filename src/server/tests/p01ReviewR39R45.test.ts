@@ -216,7 +216,7 @@ const r42Cases: TestCase[] = [
 
 const r43Cases: TestCase[] = [
   {
-    name: 'R43.1: stopping before first token finalizes idempotently with only base user turn',
+    name: 'R43.1: stopping before first token finalizes idempotently preserving honest stopped-before-text turn (updated for R56/DG53-E)',
     run: () => {
       const coord = new ChatGenerationCoordinator();
       const binding = coord.start({
@@ -229,8 +229,11 @@ const r43Cases: TestCase[] = [
       const first = coord.finalize(binding.runId, 'stopped');
       assert.ok(first);
       assert.equal(first.alreadyFinalized, false);
-      assert.equal(first.messages.length, 1);
+      assert.equal(first.messages.length, 2);
       assert.equal(first.messages[0]?.id, 'u-1');
+      assert.equal(first.messages[1]?.id, 'a-1');
+      assert.equal(first.messages[1]?.stopped, true);
+      assert.equal(first.messages[1]?.stoppedReason, 'user_before_text');
 
       const second = coord.finalize(binding.runId, 'completed');
       assert.equal(second, null);
@@ -265,7 +268,7 @@ const r43Cases: TestCase[] = [
     },
   },
   {
-    name: 'R43.3: rapid switch A -> B rejects late chunks for A from mutating B and keeps immutable bindings',
+    name: 'R43.3: concurrent switch A -> B isolates immutable bindings per session without cross-session mutation (updated for R56/DG53-B)',
     run: () => {
       const coord = new ChatGenerationCoordinator();
       const runA = coord.start({
@@ -282,7 +285,8 @@ const r43Cases: TestCase[] = [
         assistantMessageId: 'a-B',
         baseMessages: [{ id: 'u-B', role: 'user', content: 'Prompt B' }],
       });
-      assert.equal(coord.isActive(runA.runId), false);
+      // R56 allows concurrent per-session generations so switching A -> B never drops A.
+      assert.equal(coord.isActive(runA.runId), true);
       assert.equal(coord.isActive(runB.runId), true);
 
       coord.recordChunk(runB.runId, 'Clean B');

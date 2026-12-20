@@ -85,5 +85,15 @@ type:: [[type/adr]]
 - **Fail-Closed Immutable Upstream Allowlist**: `bootstrap-skills.mjs` enforces a hardcoded reviewed repository allowlist (`vercel-labs/skills`, `obra/superpowers`, `anthropics/skills`, `github/awesome-copilot`), `raw.githubusercontent.com` HTTPS-only without redirects, full 40-char commit SHAs, explicit `licenseSourcePath`, independently verified SHA-256 digests for **both** `SKILL.md` and `LICENSE*`, symlink/traversal rejection, bounded size/timeout/retries, and atomic temp-file replacement. Never trust a downloaded hash as its own approval or auto-update pinned commits.
 - **No Native AI Studio Auto-Loading Claim**: Document DevGenie's 8-step startup workflow honestly as instruction-based progressive disclosure paired with deterministic hash-verified restoration.
 
+---
+
+## Post-P01-A-02 Batch A Decisions (`R54`, `R55`, `R56`, `R58`, 2026-12-20)
+
+- **Backward-Compatible `__dgMeta: 1` Attachments Envelope (`R58`)**: Without executing destructive DB migrations prior to `P01-B-01`, persist extended message metadata (`editHistory` supporting both `string[]` and object entries, `activeVersionIndex`, `stopped`, `stoppedReason`, `error`, `errorStatus`, `thinkingContent`, `thoughtDurationSeconds`, `isFallback`, `generationId`, `generationPhase`) inside a single `{ __dgMeta: 1, ... }` entry in `messages.attachments` JSONB, stripped deterministically before UI rendering and LLM prompt parts. Supersede with additive `messages.metadata jsonb` and durable `users.state_revision` columns in `P01-B-01`.
+- **Single-rAF Adaptive Reveal & Exact Visible-Text Stop (`R55` / `R56`)**: Replace per-message `setTimeout(15)` timers with one shared `requestAnimationFrame` adaptive grapheme reveal controller (instant first text, code faster than prose, `<1s` post-transport drain, `prefers-reduced-motion`, hidden-tab reconcile) paired with memoized finalized Markdown blocks. On Stop, strictly freeze the exact rendered text without draining any buffered tail, and retain `STOPPED_BEFORE_TEXT_MESSAGE` when stopped before first visible text.
+- **Concurrent Per-Session Generation Coordination (`R56`)**: Track active runs per `sessionId` (`activeRunBySession: Map<string, number>`) with immutable bindings so switching sessions never discards background streaming, stopped, or error states and never locks unrelated chats globally.
+- **Truthful Manual-Only Error Recovery (`R58`)**: Preserve HTTP `503` / `HIGH DEMAND` responses via `ChatHttpError` with manual `Retry` and `Regenerate` actions (no duplicate user prompts) and zero automatic retries of paid inference calls.
+
+
 
 

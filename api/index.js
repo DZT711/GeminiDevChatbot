@@ -632,26 +632,51 @@ function ensureGenAiStreamPatched() {
       }
       const originalReader = response.body.getReader();
       const encoder = new TextEncoder();
-      const decoder = new TextDecoder("utf-8");
+      const decoder = new TextDecoder("utf-8", { fatal: false });
       let trailingBuffer = "";
+      let pendingTail = "";
+      const normalizeDoneMarkers = (chunkText) => {
+        return chunkText.replace(/data:\s*\[DONE\]/g, ": done");
+      };
       const sanitizedStream = new ReadableStream({
         async pull(controller) {
           try {
             const { done, value } = await originalReader.read();
             if (done) {
+              const decodedFinal = decoder.decode();
+              const combinedFinal = normalizeDoneMarkers(pendingTail + decodedFinal);
+              pendingTail = "";
+              trailingBuffer += combinedFinal;
+              if (combinedFinal.length > 0) {
+                controller.enqueue(encoder.encode(combinedFinal));
+              }
               const trimmed = trailingBuffer.trim();
-              if (trimmed.length > 0 && (trimmed.endsWith("}") || trimmed.endsWith("}\n") || !trimmed.endsWith("\n\n"))) {
-                controller.enqueue(encoder.encode("\n\n\n\n"));
+              if (trimmed.length > 0 && !trailingBuffer.endsWith("\n\n") && !trailingBuffer.endsWith("\r\n\r\n")) {
+                controller.enqueue(encoder.encode("\n\n"));
               }
               controller.close();
               return;
             }
-            let text2 = decoder.decode(value, { stream: true });
-            trailingBuffer += text2;
-            if (text2.includes("[DONE]")) {
-              text2 = text2.replace(/data:\s*\[DONE\]/g, ": done");
+            const text2 = decoder.decode(value, { stream: true });
+            const combined = normalizeDoneMarkers(pendingTail + text2);
+            const maxHold = 16;
+            const tailStart = Math.max(0, combined.length - maxHold);
+            const candidateTail = combined.slice(tailStart);
+            const maybeSplit = candidateTail.includes("data:") || candidateTail.includes("[D") || candidateTail.endsWith("data");
+            if (maybeSplit && combined.length > 0) {
+              const emitPart = combined.slice(0, tailStart);
+              pendingTail = candidateTail;
+              if (emitPart.length > 0) {
+                trailingBuffer += emitPart;
+                controller.enqueue(encoder.encode(emitPart));
+              }
+              return;
             }
-            controller.enqueue(encoder.encode(text2));
+            pendingTail = "";
+            trailingBuffer += combined;
+            if (combined.length > 0) {
+              controller.enqueue(encoder.encode(combined));
+            }
           } catch (readErr) {
             controller.error(readErr);
           }
@@ -17505,7 +17530,7 @@ var AgentIntegrationService = class _AgentIntegrationService {
   /**
    * Entry point for the new Agent Runtime pipeline.
    */
-  async handleRequest(request, res) {
+  async handleRequest(request, res, externalSignal) {
     const executionId = `exec_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const abortController = new AbortController();
     const runtime = new AgentRuntime();
@@ -17520,8 +17545,21 @@ var AgentIntegrationService = class _AgentIntegrationService {
       runtime
     };
     _AgentIntegrationService.activeExecutions.set(executionId, activeExecution);
+    const onExternalAbort = () => {
+      if (!activeExecution.cancelled) {
+        activeExecution.cancelled = true;
+        abortController.abort();
+      }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
     const sendEvent = (type, data) => {
-      if (activeExecution.cancelled) return;
+      if (activeExecution.cancelled || res?.writableEnded || res?.destroyed) return;
       if (type === "end") {
         AgentAdapter.handleAgentResponse(res, { type: "end", data: {} });
       } else {
@@ -17937,7 +17975,10 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             const initialStream = await aiInstance.models.generateContentStream({
               model: candidateModel,
               contents: safeContents,
-              config: callConfig
+              config: {
+                ...callConfig,
+                abortSignal: abortController.signal
+              }
             });
             const iterator = initialStream[Symbol.asyncIterator]();
             const firstResult = await iterator.next();
@@ -18036,6 +18077,9 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         let latestThoughtSignature = void 0;
         try {
           for await (const chunk of responseStream) {
+            if (activeExecution.cancelled || abortController.signal.aborted) {
+              break;
+            }
             if (chunk.usageMetadata) {
               lastUsageMetadata = chunk.usageMetadata;
             }
@@ -18347,12 +18391,17 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
       sendEvent("error", friendlyError);
       AgentAdapter.handleAgentResponse(res, { type: "end", data: {} });
     } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
       _AgentIntegrationService.activeExecutions.delete(executionId);
       if (!activeExecution.cancelled) {
         await runtime.completeExecution(executionId).catch(() => {
         });
       }
-      res.end();
+      if (res && !res.writableEnded && !res.destroyed) {
+        res.end();
+      }
     }
   }
 };
@@ -18448,6 +18497,7 @@ ${context.selectedCode}
     return parts.join("\n");
   }
   static handleAgentResponse(res, response) {
+    if (!res || res.writableEnded || res.destroyed) return;
     if (response.type === "end") {
       res.write(`event: end
 data: {}
@@ -18457,6 +18507,9 @@ data: {}
       res.write(`data: ${JSON.stringify({ type: response.type, data: response.data })}
 
 `);
+    }
+    if (typeof res.flush === "function") {
+      res.flush();
     }
   }
 };
@@ -18578,6 +18631,8 @@ router.post("/execute", async (req, res) => {
   }
 });
 router.post("/chat", async (req, res) => {
+  let cleanupStreamLifecycle = () => {
+  };
   try {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -18639,13 +18694,52 @@ router.post("/chat", async (req, res) => {
         error: `API key not configured for provider '${requestedProvider || "google"}'. Please add a matching API key in Settings.`
       });
     }
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    if (typeof res.flushHeaders === "function") {
+      res.flushHeaders();
+    }
+    const flushSse = () => {
+      if (typeof res.flush === "function") {
+        res.flush();
+      }
+    };
+    const clientAbortController = new AbortController();
+    let isClientDisconnected = false;
+    const onClientDisconnect = () => {
+      if (res.writableEnded) return;
+      isClientDisconnected = true;
+      if (!clientAbortController.signal.aborted) {
+        clientAbortController.abort();
+      }
+    };
+    req.on("close", onClientDisconnect);
+    res.on("close", onClientDisconnect);
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(": sse connected\n\n");
+      flushSse();
+    }
+    const heartbeatInterval = setInterval(() => {
+      if (isClientDisconnected || res.writableEnded || res.destroyed) return;
+      res.write(": keepalive\n\n");
+      flushSse();
+    }, 15e3);
+    if (typeof heartbeatInterval.unref === "function") {
+      heartbeatInterval.unref();
+    }
+    cleanupStreamLifecycle = () => {
+      clearInterval(heartbeatInterval);
+      req.off("close", onClientDisconnect);
+      res.off("close", onClientDisconnect);
+    };
     const sendEvent = (type, data) => {
+      if (isClientDisconnected || res.writableEnded || res.destroyed) return;
       res.write(`data: ${JSON.stringify({ type, data })}
 
 `);
+      flushSse();
     };
     let routingStrategy = "DIRECT_CHAT";
     let cleanPrompt = prompt;
@@ -18666,9 +18760,13 @@ router.post("/chat", async (req, res) => {
       sendEvent("routing", { strategy: routingStrategy, forced: false });
     }
     if (AgentFeatureFlags.USE_AGENT_RUNTIME) {
-      const agentRequest = AgentAdapter.toAgentRequest(req.body, cleanPrompt, routingStrategy, userId, apiKey);
-      const integrationService = new AgentIntegrationService();
-      await integrationService.handleRequest(agentRequest, res);
+      try {
+        const agentRequest = AgentAdapter.toAgentRequest(req.body, cleanPrompt, routingStrategy, userId, apiKey);
+        const integrationService = new AgentIntegrationService();
+        await integrationService.handleRequest(agentRequest, res, clientAbortController.signal);
+      } finally {
+        cleanupStreamLifecycle();
+      }
       return;
     }
     let baseSystemPrompt = `You are GeminiDevChatbot, an elite AI Software Engineering Assistant explicitly customized for the development, maintenance, and optimization of this repository.
@@ -18929,6 +19027,9 @@ ${customInstructions}`;
     const autoSave_allFunctionCalls = [];
     const autoSave_toolResponses = [];
     while (toolLoops < 5) {
+      if (isClientDisconnected || clientAbortController.signal.aborted) {
+        break;
+      }
       let responseStream;
       let streamSuccess = false;
       let attemptCount = 0;
@@ -18975,7 +19076,10 @@ ${customInstructions}`;
           const initialStream = await loopAiInstance.models.generateContentStream({
             model: actualModel,
             contents: adjustedContents,
-            config: Object.keys(finalConfig).length > 0 ? finalConfig : void 0
+            config: {
+              ...Object.keys(finalConfig).length > 0 ? finalConfig : {},
+              abortSignal: clientAbortController.signal
+            }
           });
           const iterator = initialStream[Symbol.asyncIterator]();
           const firstResult = await iterator.next();
@@ -19119,6 +19223,9 @@ ${customInstructions}`;
       let latestThoughtSignature = void 0;
       try {
         for await (const chunk of responseStream) {
+          if (isClientDisconnected || clientAbortController.signal.aborted) {
+            break;
+          }
           if (chunk.usageMetadata) {
             lastUsageMetadata = chunk.usageMetadata;
           }
@@ -19444,20 +19551,28 @@ ${autoSave_aiOutputText.substring(0, 4e3)}${autoSave_aiOutputText.length > 4e3 ?
       console.log("[AI Query Router] Response Metrics (usageMetadata):", lastUsageMetadata);
       sendEvent("metadata", lastUsageMetadata);
     }
-    res.write("event: end\ndata: {}\n\n");
-    res.end();
+    if (!isClientDisconnected && !res.writableEnded && !res.destroyed) {
+      res.write("event: end\ndata: {}\n\n");
+      flushSse();
+      res.end();
+    }
+    cleanupStreamLifecycle();
   } catch (e) {
+    cleanupStreamLifecycle();
     if (e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER") {
       const correlationId = generateSafeCorrelationId("chat");
       const msg = sanitizeServerErrorMessage(e, "Selected provider is not supported for server chat execution.");
       if (!res.headersSent) {
         return res.status(400).json({ code: "UNSUPPORTED_PROVIDER", error: msg, correlationId });
       }
-      res.write(`data: ${JSON.stringify({ type: "error", data: `${msg} (${correlationId})` })}
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`data: ${JSON.stringify({ type: "error", data: `${msg} (${correlationId})` })}
 
 `);
-      res.write("event: end\ndata: {}\n\n");
-      return res.end();
+        res.write("event: end\ndata: {}\n\n");
+        res.end();
+      }
+      return;
     }
     const diag = formatAgentError(e);
     console.error("[AI Query Router ERROR]:", diag.code, diag.correlationId);
@@ -19469,11 +19584,13 @@ ${autoSave_aiOutputText.substring(0, 4e3)}${autoSave_aiOutputText.length > 4e3 ?
         correlationId: diag.correlationId
       });
     }
-    res.write(`data: ${JSON.stringify({ type: "error", data: diag.correlationId ? `${errMsg} (Ref: ${diag.correlationId})` : errMsg })}
+    if (!res.writableEnded && !res.destroyed) {
+      res.write(`data: ${JSON.stringify({ type: "error", data: diag.correlationId ? `${errMsg} (Ref: ${diag.correlationId})` : errMsg })}
 
 `);
-    res.write("event: end\ndata: {}\n\n");
-    res.end();
+      res.write("event: end\ndata: {}\n\n");
+      res.end();
+    }
   }
 });
 router.post("/messages/query", async (req, res) => {
@@ -21449,7 +21566,145 @@ init_encryption();
 init_utils();
 import express6 from "express";
 import { eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
+
+// src/shared/streamingProtocol.ts
+var INTERNAL_MESSAGE_META_MARKER = "__dgMeta";
+var INTERNAL_MESSAGE_META_VERSION = 1;
+function isInternalMetaAttachment(item) {
+  return typeof item === "object" && item !== null && item[INTERNAL_MESSAGE_META_MARKER] === INTERNAL_MESSAGE_META_VERSION;
+}
+function stripInternalMetaAttachments(attachments) {
+  if (!Array.isArray(attachments)) return [];
+  return attachments.filter((item) => !isInternalMetaAttachment(item));
+}
+function decodeMessageMetaFromAttachments(attachments) {
+  if (!Array.isArray(attachments)) return {};
+  const found = attachments.find((item) => isInternalMetaAttachment(item));
+  if (!found || typeof found !== "object") return {};
+  const raw = found;
+  const meta = {};
+  if (Array.isArray(raw.editHistory)) {
+    const validVersions = [];
+    for (const v of raw.editHistory) {
+      if (typeof v === "string") {
+        validVersions.push(v);
+      } else if (v && typeof v === "object" && typeof v.content === "string" && typeof v.timestamp === "number" && Number.isFinite(v.timestamp)) {
+        const entry = {
+          content: v.content,
+          timestamp: v.timestamp
+        };
+        if (Array.isArray(v.attachments)) {
+          entry.attachments = stripInternalMetaAttachments(v.attachments);
+        }
+        validVersions.push(entry);
+      }
+    }
+    if (validVersions.length > 0) {
+      meta.editHistory = validVersions;
+    }
+  }
+  if (typeof raw.activeVersionIndex === "number" && Number.isInteger(raw.activeVersionIndex) && raw.activeVersionIndex >= 0) {
+    meta.activeVersionIndex = raw.activeVersionIndex;
+  }
+  if (typeof raw.stopped === "boolean") {
+    meta.stopped = raw.stopped;
+  }
+  if (raw.stoppedReason === "user_before_text" || raw.stoppedReason === "user_partial" || raw.stoppedReason === "interrupted") {
+    meta.stoppedReason = raw.stoppedReason;
+  }
+  if (typeof raw.error === "string" && raw.error.length > 0) {
+    meta.error = raw.error;
+  }
+  if (typeof raw.errorStatus === "number" && Number.isInteger(raw.errorStatus) && raw.errorStatus >= 100 && raw.errorStatus <= 599) {
+    meta.errorStatus = raw.errorStatus;
+  }
+  if (typeof raw.thinkingContent === "string" && raw.thinkingContent.length > 0) {
+    meta.thinkingContent = raw.thinkingContent;
+  }
+  if (typeof raw.thoughtDurationSeconds === "number" && Number.isFinite(raw.thoughtDurationSeconds) && raw.thoughtDurationSeconds >= 0) {
+    meta.thoughtDurationSeconds = raw.thoughtDurationSeconds;
+  }
+  if (typeof raw.isFallback === "boolean") {
+    meta.isFallback = raw.isFallback;
+  }
+  if (typeof raw.generationId === "string" && raw.generationId.length > 0) {
+    meta.generationId = raw.generationId;
+  }
+  if (raw.generationPhase === "connecting" || raw.generationPhase === "waiting" || raw.generationPhase === "thinking" || raw.generationPhase === "streaming" || raw.generationPhase === "tool" || raw.generationPhase === "stopping" || raw.generationPhase === "done" || raw.generationPhase === "stopped" || raw.generationPhase === "error") {
+    meta.generationPhase = raw.generationPhase;
+  }
+  return meta;
+}
+function encodeMessageMetaIntoAttachments(attachments, meta) {
+  const userAttachments = stripInternalMetaAttachments(attachments);
+  const envelope = {
+    [INTERNAL_MESSAGE_META_MARKER]: INTERNAL_MESSAGE_META_VERSION
+  };
+  let hasMeta = false;
+  if (Array.isArray(meta.editHistory) && meta.editHistory.length > 0) {
+    const encodedVersions = [];
+    for (const v of meta.editHistory) {
+      if (typeof v === "string") {
+        encodedVersions.push(v);
+      } else if (v && typeof v === "object" && typeof v.content === "string" && typeof v.timestamp === "number" && Number.isFinite(v.timestamp)) {
+        encodedVersions.push({
+          content: v.content,
+          timestamp: v.timestamp,
+          ...Array.isArray(v.attachments) ? { attachments: stripInternalMetaAttachments(v.attachments) } : {}
+        });
+      }
+    }
+    if (encodedVersions.length > 0) {
+      envelope.editHistory = encodedVersions;
+      hasMeta = true;
+    }
+  }
+  if (typeof meta.activeVersionIndex === "number" && Number.isInteger(meta.activeVersionIndex) && meta.activeVersionIndex >= 0) {
+    envelope.activeVersionIndex = meta.activeVersionIndex;
+    hasMeta = true;
+  }
+  if (meta.stopped === true) {
+    envelope.stopped = true;
+    hasMeta = true;
+  }
+  if (meta.stoppedReason === "user_before_text" || meta.stoppedReason === "user_partial" || meta.stoppedReason === "interrupted") {
+    envelope.stoppedReason = meta.stoppedReason;
+    hasMeta = true;
+  }
+  if (typeof meta.error === "string" && meta.error.length > 0) {
+    envelope.error = meta.error;
+    hasMeta = true;
+  }
+  if (typeof meta.errorStatus === "number" && Number.isInteger(meta.errorStatus) && meta.errorStatus >= 100 && meta.errorStatus <= 599) {
+    envelope.errorStatus = meta.errorStatus;
+    hasMeta = true;
+  }
+  if (typeof meta.thinkingContent === "string" && meta.thinkingContent.length > 0) {
+    envelope.thinkingContent = meta.thinkingContent;
+    hasMeta = true;
+  }
+  if (typeof meta.thoughtDurationSeconds === "number" && Number.isFinite(meta.thoughtDurationSeconds) && meta.thoughtDurationSeconds >= 0) {
+    envelope.thoughtDurationSeconds = meta.thoughtDurationSeconds;
+    hasMeta = true;
+  }
+  if (meta.isFallback === true) {
+    envelope.isFallback = true;
+    hasMeta = true;
+  }
+  if (typeof meta.generationId === "string" && meta.generationId.length > 0) {
+    envelope.generationId = meta.generationId;
+    hasMeta = true;
+  }
+  if (meta.generationPhase === "connecting" || meta.generationPhase === "waiting" || meta.generationPhase === "thinking" || meta.generationPhase === "streaming" || meta.generationPhase === "tool" || meta.generationPhase === "stopping" || meta.generationPhase === "done" || meta.generationPhase === "stopped" || meta.generationPhase === "error") {
+    envelope.generationPhase = meta.generationPhase;
+    hasMeta = true;
+  }
+  return hasMeta ? [...userAttachments, envelope] : userAttachments;
+}
+
+// src/server/controllers/UserController.ts
 var router6 = express6.Router();
+var userStateRevisions = /* @__PURE__ */ new Map();
 router6.get("/user/state", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
@@ -21469,26 +21724,40 @@ router6.get("/user/state", async (req, res) => {
         ...s,
         updatedAt: s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now(),
         createdAt: s.createdAt ? new Date(s.createdAt).getTime() : Date.now(),
-        messages: messagesList.filter((m) => m.sessionId === s.id).map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          modelName: m.modelUsed,
-          imageUrl: m.imageUrl,
-          videoUrl: m.videoUrl,
-          attachments: m.attachments,
-          rating: m.rating,
-          interactionType: m.interactionType || "UNKNOWN",
-          messageRole: m.messageRole || (m.role === "model" ? "ASSISTANT" : m.role === "user" ? "USER" : "UNKNOWN"),
-          messageKind: m.messageKind || "UNKNOWN",
-          responseCode: m.responseCode || "UNKNOWN",
-          surface: m.surface || "UNKNOWN",
-          executionId: m.executionId,
-          planId: m.planId,
-          toolCallId: m.toolCallId,
-          parentMessageId: m.parentMessageId,
-          createdAt: new Date(m.createdAt).getTime()
-        })).sort((a, b) => a.createdAt - b.createdAt)
+        messages: messagesList.filter((m) => m.sessionId === s.id).map((m) => {
+          const meta = decodeMessageMetaFromAttachments(m.attachments);
+          return {
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            modelName: m.modelUsed,
+            imageUrl: m.imageUrl,
+            videoUrl: m.videoUrl,
+            attachments: stripInternalMetaAttachments(m.attachments),
+            rating: m.rating,
+            interactionType: m.interactionType || "UNKNOWN",
+            messageRole: m.messageRole || (m.role === "model" ? "ASSISTANT" : m.role === "user" ? "USER" : "UNKNOWN"),
+            messageKind: m.messageKind || "UNKNOWN",
+            responseCode: m.responseCode || "UNKNOWN",
+            surface: m.surface || "UNKNOWN",
+            executionId: m.executionId,
+            planId: m.planId,
+            toolCallId: m.toolCallId,
+            parentMessageId: m.parentMessageId,
+            createdAt: new Date(m.createdAt).getTime(),
+            ...meta.editHistory ? { editHistory: meta.editHistory } : {},
+            ...typeof meta.activeVersionIndex === "number" ? { activeVersionIndex: meta.activeVersionIndex } : {},
+            ...meta.stopped === true ? { stopped: true } : {},
+            ...meta.stoppedReason ? { stoppedReason: meta.stoppedReason } : {},
+            ...meta.error ? { error: meta.error } : {},
+            ...typeof meta.errorStatus === "number" ? { errorStatus: meta.errorStatus } : {},
+            ...meta.thinkingContent ? { thinkingContent: meta.thinkingContent } : {},
+            ...typeof meta.thoughtDurationSeconds === "number" ? { thoughtDurationSeconds: meta.thoughtDurationSeconds } : {},
+            ...meta.isFallback === true ? { isFallback: true } : {},
+            ...meta.generationId ? { generationId: meta.generationId } : {},
+            ...meta.generationPhase ? { generationPhase: meta.generationPhase } : {}
+          };
+        }).sort((a, b) => a.createdAt - b.createdAt)
       }));
       return { userPrefs: prefs, userKeys: keys, userSkills: skills, formattedSessions: formatted };
     });
@@ -21496,7 +21765,8 @@ router6.get("/user/state", async (req, res) => {
       preferences: userPrefs,
       apiKeys: userKeys.map((k) => ({ ...k, key: decryptKey(k.key) })),
       customSkills: userSkills,
-      sessions: formattedSessions
+      sessions: formattedSessions,
+      revision: userStateRevisions.get(userId) || 0
     });
   } catch (e) {
     if (isAuthConfigError(e)) {
@@ -21513,7 +21783,17 @@ router6.put("/user/state", async (req, res) => {
     const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
     const userId = payload.id;
-    const { preferences, apiKeys: newKeys, customSkills: newSkills, sessions: newSessions } = req.body;
+    const { preferences, apiKeys: newKeys, customSkills: newSkills, sessions: newSessions, clientRevision } = req.body;
+    const parsedClientRevision = typeof clientRevision === "number" && Number.isFinite(clientRevision) && clientRevision >= 0 ? Math.floor(clientRevision) : null;
+    const currentRevision = userStateRevisions.get(userId) || 0;
+    if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
+      return res.json({
+        success: true,
+        staleIgnored: true,
+        revision: currentRevision
+      });
+    }
+    const acceptedRevision = parsedClientRevision !== null ? Math.max(currentRevision, parsedClientRevision) : currentRevision;
     return await db.transaction(async (tx) => {
       await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
       if (preferences) {
@@ -21553,22 +21833,39 @@ router6.put("/user/state", async (req, res) => {
         }
       }
       if (newSessions && Array.isArray(newSessions)) {
-        await tx.delete(sessions).where(eq11(sessions.userId, userId));
+        const existingSessions = await tx.select({
+          id: sessions.id,
+          updatedAt: sessions.updatedAt
+        }).from(sessions).where(eq11(sessions.userId, userId));
+        const existingUpdatedMap = /* @__PURE__ */ new Map();
+        for (const es of existingSessions) {
+          existingUpdatedMap.set(es.id, es.updatedAt ? new Date(es.updatedAt).getTime() : 0);
+        }
         const uniqueSessionsMap = /* @__PURE__ */ new Map();
         for (const s of newSessions) {
           if (s && s.id) {
             uniqueSessionsMap.set(s.id, s);
           }
         }
+        const incomingIds = new Set(uniqueSessionsMap.keys());
+        const removedIds = existingSessions.map((es) => es.id).filter((id) => !incomingIds.has(id));
+        if (removedIds.length > 0 && (parsedClientRevision === null || parsedClientRevision >= currentRevision)) {
+          await tx.delete(sessions).where(inArray7(sessions.id, removedIds));
+        }
         const validRoles = /* @__PURE__ */ new Set(["user", "model", "system", "tool"]);
         const seenMessageIds = /* @__PURE__ */ new Set();
         for (const s of uniqueSessionsMap.values()) {
+          const incomingUpdatedMs = s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now();
+          const existingUpdatedMs = existingUpdatedMap.get(s.id);
+          if (typeof existingUpdatedMs === "number" && Number.isFinite(incomingUpdatedMs) && incomingUpdatedMs < existingUpdatedMs && (parsedClientRevision === null || parsedClientRevision <= currentRevision)) {
+            continue;
+          }
           await tx.insert(sessions).values({
             id: s.id,
             userId,
             title: s.title || "Chat Session",
             pinned: s.pinned || false,
-            updatedAt: s.updatedAt ? new Date(s.updatedAt) : /* @__PURE__ */ new Date(),
+            updatedAt: Number.isFinite(incomingUpdatedMs) ? new Date(incomingUpdatedMs) : /* @__PURE__ */ new Date(),
             createdAt: s.createdAt ? new Date(s.createdAt) : /* @__PURE__ */ new Date()
           }).onConflictDoUpdate({
             target: sessions.id,
@@ -21578,13 +21875,15 @@ router6.put("/user/state", async (req, res) => {
               updatedAt: sql10`excluded.updated_at`
             }
           });
-          if (s.messages && Array.isArray(s.messages) && s.messages.length > 0) {
+          if (s.messages && Array.isArray(s.messages)) {
+            const incomingMessageIds = [];
             const msgsToInsert = s.messages.map((m, idx) => {
               let msgId = m.id || `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
               if (seenMessageIds.has(msgId)) {
                 msgId = `${msgId}-${s.id.slice(-6)}-${idx}`;
               }
               seenMessageIds.add(msgId);
+              incomingMessageIds.push(msgId);
               const role = m.role && validRoles.has(m.role) ? m.role : "user";
               const rawInteractionType = m.interactionType;
               const interactionType = rawInteractionType === "AGENT" || rawInteractionType === "CHAT" ? rawInteractionType : s.workspaceId || m.executionId || m.surface === "AGENT" ? "AGENT" : "CHAT";
@@ -21598,6 +21897,19 @@ router6.put("/user/state", async (req, res) => {
                 responseCode = responseCode === "CHAT_ERROR" ? "AGENT_ERROR" : "AGENT_FINAL";
               }
               const surface = m.surface || (isAgent ? "AGENT" : "CHAT");
+              const encodedAttachments = encodeMessageMetaIntoAttachments(m.attachments, {
+                editHistory: m.editHistory,
+                activeVersionIndex: m.activeVersionIndex,
+                stopped: m.stopped,
+                stoppedReason: m.stoppedReason,
+                error: m.error,
+                errorStatus: m.errorStatus,
+                thinkingContent: m.thinkingContent,
+                thoughtDurationSeconds: m.thoughtDurationSeconds,
+                isFallback: m.isFallback,
+                generationId: m.generationId,
+                generationPhase: m.generationPhase
+              });
               return {
                 id: msgId,
                 sessionId: s.id,
@@ -21606,7 +21918,7 @@ router6.put("/user/state", async (req, res) => {
                 modelUsed: m.modelName || m.modelUsed,
                 imageUrl: m.imageUrl,
                 videoUrl: m.videoUrl,
-                attachments: m.attachments || [],
+                attachments: encodedAttachments,
                 rating: typeof m.rating === "number" ? m.rating : 0,
                 interactionType,
                 messageRole,
@@ -21645,10 +21957,19 @@ router6.put("/user/state", async (req, res) => {
                 }
               });
             }
+            const existingMsgs = await tx.select({ id: messages.id }).from(messages).where(eq11(messages.sessionId, s.id));
+            const incomingMsgIdSet = new Set(incomingMessageIds);
+            const removedMsgIds = existingMsgs.map((em) => em.id).filter((id) => !incomingMsgIdSet.has(id));
+            if (removedMsgIds.length > 0) {
+              await tx.delete(messages).where(inArray7(messages.id, removedMsgIds));
+            }
           }
         }
       }
-      res.json({ success: true });
+      if (parsedClientRevision !== null) {
+        userStateRevisions.set(userId, acceptedRevision);
+      }
+      res.json({ success: true, revision: acceptedRevision });
     });
   } catch (e) {
     res.status(500).json({ error: e.message });

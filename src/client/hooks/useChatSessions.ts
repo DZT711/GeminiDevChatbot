@@ -22,10 +22,18 @@ import {
 } from "@/services/modelSelectionPolicy";
 import {
   ChatGenerationCoordinator,
+  MAX_KEEPALIVE_PAYLOAD_BYTES,
   buildKeepaliveSessionsPayload,
   deduplicateSessionMessages,
   mergeMessagesIntoSessionList,
 } from "@/services/chatGenerationCoordinator";
+import {
+  createAdaptiveRevealController,
+  type AdaptiveRevealController,
+} from "../../shared/adaptiveReveal";
+import {
+  stripInternalMetaAttachments,
+} from "../../shared/streamingProtocol";
 
 
 
@@ -52,6 +60,8 @@ export function useChatSessions({
       (m) =>
         m &&
         (m.role === "user" ||
+          m.stopped === true ||
+          Boolean(m.error) ||
           Boolean(m.content && m.content.trim()) ||
           m.imageUrl ||
           m.videoUrl ||
@@ -162,16 +172,160 @@ export function useChatInteractions(options: any) {
 
   const activeStreamRunIdRef = useRef(0);
   const coordinatorRef = useRef<ChatGenerationCoordinator>(new ChatGenerationCoordinator());
+  const abortControllersBySessionRef = useRef<Map<string, AbortController>>(new Map());
+  const revealControllersByRunRef = useRef<Map<number, AdaptiveRevealController>>(new Map());
+  const rafIdRef = useRef<number | null>(null);
+  const lastFrameTimeRef = useRef<number | null>(null);
   const currentSessionIdRef = useRef<string | null>(currentSessionId);
   const sessionsRef = useRef<ChatSession[]>(sessions || []);
   currentSessionIdRef.current = currentSessionId;
   sessionsRef.current = sessions || [];
+
+  const getPrefersReducedMotion = () => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    try {
+      return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    } catch {
+      return false;
+    }
+  };
+
+  const stopRafIfIdle = () => {
+    if (revealControllersByRunRef.current.size === 0 && rafIdRef.current !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafIdRef.current);
+      }
+      rafIdRef.current = null;
+      lastFrameTimeRef.current = null;
+    }
+  };
+
+  const updateDisplayedMessageForRun = (runId: number, displayedText: string, modelName?: string, phase?: Message['generationPhase']) => {
+    const binding = coordinatorRef.current.getBinding(runId);
+    if (!binding) return;
+    coordinatorRef.current.recordDisplayedText(runId, displayedText);
+
+    if (currentSessionIdRef.current === binding.sessionId) {
+      setMessages((prev: Message[]) => {
+        const idx = prev.findIndex((m) => m.id === binding.assistantMessageId);
+        if (idx === -1) return prev;
+        const current = prev[idx];
+        if (
+          current.content === displayedText &&
+          (!phase || current.generationPhase === phase) &&
+          (!modelName || current.isFallback || current.modelName === modelName)
+        ) {
+          return prev;
+        }
+        const next = [...prev];
+        next[idx] = {
+          ...current,
+          content: displayedText,
+          ...(modelName && !current.isFallback ? { modelName } : {}),
+          ...(phase ? { generationPhase: phase } : {}),
+        };
+        return next;
+      });
+    }
+  };
+
+  const ensureRevealLoop = () => {
+    if (rafIdRef.current !== null) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      // Non-browser / headless fallback: flush immediately
+      for (const [runId, ctrl] of revealControllersByRunRef.current.entries()) {
+        const text = ctrl.flushAll();
+        const prog = coordinatorRef.current.getProgress(runId);
+        updateDisplayedMessageForRun(runId, text, prog?.modelName, prog?.phase);
+      }
+      return;
+    }
+
+    const tick = (now: number) => {
+      const dt = lastFrameTimeRef.current !== null ? now - lastFrameTimeRef.current : 16.67;
+      lastFrameTimeRef.current = now;
+
+      for (const [runId, ctrl] of Array.from(revealControllersByRunRef.current.entries())) {
+        if (!coordinatorRef.current.isActive(runId)) {
+          revealControllersByRunRef.current.delete(runId);
+          continue;
+        }
+        const changed = ctrl.step(dt);
+        if (changed) {
+          const snap = ctrl.getSnapshot();
+          const prog = coordinatorRef.current.getProgress(runId);
+          updateDisplayedMessageForRun(runId, snap.displayedText, prog?.modelName, prog?.phase);
+        }
+      }
+
+      if (revealControllersByRunRef.current.size > 0) {
+        rafIdRef.current = requestAnimationFrame(tick);
+      } else {
+        rafIdRef.current = null;
+        lastFrameTimeRef.current = null;
+      }
+    };
+
+    rafIdRef.current = requestAnimationFrame(tick);
+  };
+
+  // Sync loading indicator and live in-flight assistant output when switching sessions
   useEffect(() => {
-    const activeBinding = coordinatorRef.current.getBinding(activeStreamRunIdRef.current);
-    if (activeBinding && currentSessionId !== activeBinding.sessionId) {
+    if (!currentSessionId) {
+      setIsLoading(false);
+      return;
+    }
+    const activeRunId = coordinatorRef.current.getRunForSession(currentSessionId);
+    if (activeRunId !== undefined) {
+      setIsLoading(true);
+      const binding = coordinatorRef.current.getBinding(activeRunId);
+      const prog = coordinatorRef.current.getProgress(activeRunId);
+      if (binding && prog) {
+        const liveAssistant: Message = {
+          id: binding.assistantMessageId,
+          role: 'model',
+          content: prog.displayedContent || '',
+          ...(prog.thinkingContent ? { thinkingContent: prog.thinkingContent } : {}),
+          ...(prog.modelName ? { modelName: prog.modelName } : {}),
+          ...(prog.isFallback ? { isFallback: true } : {}),
+          generationId: binding.generationId,
+          generationPhase: prog.phase,
+          interactionType: 'CHAT',
+          messageRole: 'ASSISTANT',
+          messageKind: 'CHAT_RESPONSE',
+          responseCode: 'CHAT_FINAL',
+          surface: 'CHAT',
+        };
+        setMessages([...deduplicateSessionMessages([...binding.baseMessages]), liveAssistant]);
+      }
+    } else {
       setIsLoading(false);
     }
-  }, [currentSessionId, setIsLoading]);
+  }, [currentSessionId, setIsLoading, setMessages]);
+
+  // Fast-forward hidden tabs and reconcile on visibility return
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      const hidden = Boolean(document.hidden);
+      for (const [runId, ctrl] of revealControllersByRunRef.current.entries()) {
+        ctrl.setHidden(hidden);
+        if (!hidden) {
+          const snap = ctrl.getSnapshot();
+          const prog = coordinatorRef.current.getProgress(runId);
+          updateDisplayedMessageForRun(runId, snap.displayedText, prog?.modelName, prog?.phase);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (rafIdRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+  }, []);
 
   const persistSessionSnapshot = (targetSessionId: string, msgs: Message[], forcedTitle?: string) => {
     const nextSessions = mergeMessagesIntoSessionList(
@@ -195,19 +349,45 @@ export function useChatInteractions(options: any) {
     outcome: 'completed' | 'stopped' | 'error',
     override?: {
       content?: string;
+      displayedContent?: string;
       thinkingContent?: string;
+      thoughtDurationSeconds?: number;
       errorMessage?: Message;
       modelName?: string;
     },
   ) => {
-    const result = coordinatorRef.current.finalize(runId, outcome, override);
+    const revealCtrl = revealControllersByRunRef.current.get(runId);
+    revealControllersByRunRef.current.delete(runId);
+    stopRafIfIdle();
+
+    let frozenDisplayed = override?.displayedContent;
+    if (outcome === 'stopped' && revealCtrl && typeof frozenDisplayed !== 'string') {
+      frozenDisplayed = revealCtrl.stop();
+    } else if (outcome === 'completed' && revealCtrl) {
+      revealCtrl.markTransportComplete();
+      // Keep completion deterministic & lossless while never adding >1s lag
+      frozenDisplayed = revealCtrl.flushAll();
+    }
+
+    const result = coordinatorRef.current.finalize(runId, outcome, {
+      ...override,
+      ...(typeof frozenDisplayed === 'string' ? { displayedContent: frozenDisplayed } : {}),
+      ...(outcome === 'completed' && typeof frozenDisplayed === 'string' && !override?.content
+        ? { content: frozenDisplayed }
+        : {}),
+    });
     if (!result || result.alreadyFinalized) {
       return result;
     }
     const { binding } = result;
+    const ctrl = abortControllersBySessionRef.current.get(binding.sessionId);
+    if (ctrl) {
+      abortControllersBySessionRef.current.delete(binding.sessionId);
+    }
     // Update visible message thread ONLY when the user is still viewing the originating session
     if (currentSessionIdRef.current === binding.sessionId) {
       setMessages(result.messages);
+      setIsLoading(false);
     }
     // Always persist the originating session cleanly without touching another session's view
     if (result.shouldPersist) {
@@ -287,23 +467,44 @@ export function useChatInteractions(options: any) {
     };
   }, [setMessages, saveCurrentSession, addNotification, currentSessionId]);
 
-  const handleStop = () => {
-    const stoppingRunId = activeStreamRunIdRef.current;
-    activeStreamRunIdRef.current += 1;
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
+  const handleStop = (targetSessionId?: string) => {
+    const sessionId = targetSessionId || currentSessionIdRef.current;
+    const sessionRunId = sessionId ? coordinatorRef.current.getRunForSession(sessionId) : undefined;
+    const stoppingRunId = sessionRunId ?? activeStreamRunIdRef.current;
+
+    // Synchronously freeze visible text & cancel rAF BEFORE aborting transport
+    const revealCtrl = revealControllersByRunRef.current.get(stoppingRunId);
+    const frozenDisplayed = revealCtrl ? revealCtrl.stop() : undefined;
+    if (rafIdRef.current !== null && revealControllersByRunRef.current.size <= 1 && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+      lastFrameTimeRef.current = null;
     }
-    setIsLoading(false);
-    // Finalize immediately & idempotently using coordinator snapshot (never relies on setTimeout(0))
+
+    const sessionAbortCtrl = sessionId ? abortControllersBySessionRef.current.get(sessionId) : undefined;
+    if (sessionAbortCtrl) {
+      sessionAbortCtrl.abort();
+      if (sessionId) abortControllersBySessionRef.current.delete(sessionId);
+    }
+    if (!sessionId || sessionId === currentSessionIdRef.current) {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      setIsLoading(false);
+    }
+
+    // Finalize immediately & idempotently using exact displayed text (never drains buffered tail)
     const partialThought = thinkingStore.get().text;
     finalizeGenerationRun(stoppingRunId, 'stopped', {
+      displayedContent: frozenDisplayed,
       thinkingContent: partialThought || undefined,
     });
   };
 
   const handleEditMessage = async (indexOrId: number | string, newContent: string) => {
-    if (isLoading) return;
+    const currentSid = currentSessionIdRef.current;
+    if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
 
     let targetIdx = -1;
     if (typeof indexOrId === "string") {
@@ -320,12 +521,14 @@ export function useChatInteractions(options: any) {
     const messageToEdit = messages[targetIdx];
     const oldContent = messageToEdit.content;
     const history = messageToEdit.editHistory || [];
+    const nextHistory = [...history, oldContent];
 
-    // Create new message object with history
+    // Create new message object with persisted history and activeVersionIndex
     const updatedMessage: Message = {
       ...messageToEdit,
       content: newContent,
-      editHistory: [...history, oldContent],
+      editHistory: nextHistory,
+      activeVersionIndex: nextHistory.length,
     };
 
     const updatedMessages = [...messages.slice(0, targetIdx), updatedMessage];
@@ -336,15 +539,14 @@ export function useChatInteractions(options: any) {
       sessionId = `session-${Date.now()}`;
       setCurrentSessionId(sessionId);
     }
-    if (saveCurrentSession) {
-      saveCurrentSession(updatedMessages, sessionId);
-    }
+    persistSessionSnapshot(sessionId, updatedMessages);
 
     handleSubmit(undefined, updatedMessages);
   };
 
   const handleRevertMessage = (indexOrId: number | string, versionContent: string) => {
-    if (isLoading) return;
+    const currentSid = currentSessionIdRef.current;
+    if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
 
     let targetIdx = -1;
     if (typeof indexOrId === "string") {
@@ -368,14 +570,16 @@ export function useChatInteractions(options: any) {
     const messageToRevert = messages[targetIdx];
     const oldContent = messageToRevert.content;
     const history = messageToRevert.editHistory || [];
+    const nextHistory = history
+      .filter((h: string) => h !== versionContent)
+      .concat(oldContent);
 
     // Create restored message object: restores previous version and stores current content in history
     const updatedMessage: Message = {
       ...messageToRevert,
       content: versionContent,
-      editHistory: history
-        .filter((h: string) => h !== versionContent)
-        .concat(oldContent),
+      editHistory: nextHistory,
+      activeVersionIndex: nextHistory.length,
     };
 
     // Restore to this checkpoint: truncate subsequent messages and resubmit to regenerate response
@@ -387,9 +591,7 @@ export function useChatInteractions(options: any) {
       sessionId = `session-${Date.now()}`;
       setCurrentSessionId(sessionId);
     }
-    if (saveCurrentSession) {
-      saveCurrentSession(updatedMessages, sessionId);
-    }
+    persistSessionSnapshot(sessionId, updatedMessages);
 
     if (addNotification) {
       addNotification("Restored message to previous state.", "info");
@@ -397,6 +599,44 @@ export function useChatInteractions(options: any) {
 
     // Resubmit to generate fresh assistant response for the restored state
     handleSubmit(undefined, updatedMessages);
+  };
+
+  /**
+   * Retries a stopped/errored assistant message OR regenerates a completed assistant
+   * message strictly WITHOUT duplicating the preceding user prompt.
+   */
+  const handleRegenerateMessage = (assistantMessageIdOrIndex: string | number) => {
+    const currentSid = currentSessionIdRef.current;
+    if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
+
+    let targetIdx = -1;
+    if (typeof assistantMessageIdOrIndex === 'string') {
+      targetIdx = messages.findIndex((m: Message) => m.id === assistantMessageIdOrIndex);
+    } else {
+      targetIdx = assistantMessageIdOrIndex;
+    }
+    if (targetIdx === -1) return;
+
+    // Walk backward to the nearest preceding user message
+    let userIdx = -1;
+    for (let i = targetIdx - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'user') {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx === -1) return;
+
+    const baseMessages = messages.slice(0, userIdx + 1);
+    setMessages(baseMessages);
+    if (currentSessionId) {
+      persistSessionSnapshot(currentSessionId, baseMessages);
+    }
+    handleSubmit(undefined, baseMessages);
+  };
+
+  const handleRetryMessage = (messageIdOrIndex: string | number) => {
+    handleRegenerateMessage(messageIdOrIndex);
   };
 
   const handleRateMessage = async (messageId: string, rating: number) => {
@@ -982,9 +1222,13 @@ export function useChatInteractions(options: any) {
     const targetInput = overrideMessages
       ? overrideMessages[overrideMessages.length - 1]?.content || ""
       : input;
-    if (!targetInput.trim() || isLoading) return;
+    const activeSid = currentSessionIdRef.current;
+    const isCurrentSessionBusy = Boolean(
+      activeSid && coordinatorRef.current.getRunForSession(activeSid) !== undefined
+    );
+    if (!targetInput.trim() || isCurrentSessionBusy) return;
 
-    // Immediately update UI to prevent "holding" old content
+    // Immediately update UI for the active session without globally blocking other sessions
     setIsLoading(true);
     if (!overrideMessages) {
       setInput("");
@@ -1138,7 +1382,18 @@ export function useChatInteractions(options: any) {
         assistantMessageId: assistantMessage.id,
         baseMessages: newMessages,
         modelName: initialModelLabel,
+        userId: user?.id,
+        provider: snapshot.provider,
+        keyId: snapshot.keyId || undefined,
       });
+      const revealCtrl = createAdaptiveRevealController({
+        reducedMotion: getPrefersReducedMotion(),
+      });
+      if (typeof document !== 'undefined' && document.hidden) {
+        revealCtrl.setHidden(true);
+      }
+      abortControllersBySessionRef.current.set(sessionId, localAbortCtrl);
+      revealControllersByRunRef.current.set(binding.runId, revealCtrl);
       // Align ref and currentSessionIdRef synchronously for immediate Stop/navigation safety
       activeStreamRunIdRef.current = binding.runId;
       currentSessionIdRef.current = sessionId;
@@ -1168,18 +1423,20 @@ export function useChatInteractions(options: any) {
           );
         }
 
-        setMessages((prev) => [...prev.filter((m) => m.id !== assistantMessage.id), assistantMessage]);
+        setMessages((prev) => [
+          ...prev.filter((m) => m.id !== assistantMessage.id),
+          { ...assistantMessage, generationId: binding.generationId, generationPhase: 'connecting' },
+        ]);
 
         const history = newMessages
           .filter((m) => m && m.role && m.content)
           .map((m, index) => {
             const parts: any[] = [{ text: m.content }];
             const existingAttachmentNames = new Set<string>();
-            if (m.attachments) {
-              for (const a of m.attachments) {
-                existingAttachmentNames.add(a.name);
-                parts.push(geminiService.attachmentToPart(a));
-              }
+            const cleanAttachments = stripInternalMetaAttachments<Attachment>(m.attachments);
+            for (const a of cleanAttachments) {
+              existingAttachmentNames.add(a.name);
+              parts.push(geminiService.attachmentToPart(a));
             }
             if (index === newMessages.length - 1 && m.role === "user") {
               const repoAttachments = finalAttachments.filter(
@@ -1224,6 +1481,19 @@ export function useChatInteractions(options: any) {
             customBaseUrl: snapshot.customBaseUrl,
             customInstructions: (user || {}).customInstructions,
             githubToken: (user || {}).githubToken,
+            onPhase: (phase) => {
+              if (!coordinatorRef.current.isActive(binding.runId)) return;
+              coordinatorRef.current.setPhase(binding.runId, phase);
+              if (currentSessionIdRef.current === binding.sessionId) {
+                setMessages((prev) => {
+                  const idx = prev.findIndex((m) => m.id === binding.assistantMessageId);
+                  if (idx === -1 || prev[idx].generationPhase === phase) return prev;
+                  const next = [...prev];
+                  next[idx] = { ...next[idx], generationPhase: phase };
+                  return next;
+                });
+              }
+            },
             onModelSwitch: (newModel, isFallback) => {
               if (!coordinatorRef.current.isActive(binding.runId)) return;
               try {
@@ -1261,20 +1531,25 @@ export function useChatInteractions(options: any) {
             const label = `${currentEffective}${activeKey ? ` (${activeKey.name})` : ""}`;
             const currentThought = thinkingStore.get().text;
             coordinatorRef.current.recordChunk(binding.runId, fullContent, currentThought, label);
-            if (currentSessionIdRef.current === binding.sessionId) {
-              setMessages((prev) => {
-                const last = [...prev];
-                const msgIdx = last.findIndex((m) => m.id === binding.assistantMessageId);
-                if (msgIdx > -1) {
-                  const msg = { ...last[msgIdx] };
-                  msg.content = fullContent;
-                  if (!msg.isFallback) {
-                    msg.modelName = label;
-                  }
-                  last[msgIdx] = msg;
-                }
-                return last;
-              });
+            const activeReveal = revealControllersByRunRef.current.get(binding.runId);
+            if (activeReveal) {
+              activeReveal.setReceivedText(fullContent);
+              const snap = activeReveal.getSnapshot();
+              if (snap.displayedText.length === 0 && fullContent.length > 0) {
+                // Instant first visible text without frame delay
+                activeReveal.step(16.67);
+                updateDisplayedMessageForRun(
+                  binding.runId,
+                  activeReveal.getSnapshot().displayedText,
+                  label,
+                  'streaming',
+                );
+              } else if (snap.isDrained || (typeof document !== 'undefined' && document.hidden)) {
+                updateDisplayedMessageForRun(binding.runId, snap.displayedText, label, 'streaming');
+              }
+              ensureRevealLoop();
+            } else {
+              updateDisplayedMessageForRun(binding.runId, fullContent, label, 'streaming');
             }
           },
         );
@@ -1292,18 +1567,24 @@ export function useChatInteractions(options: any) {
           error?.name === "AbortError" ||
           error?.message === "Operation aborted";
         if (isAborted) {
-          const partialText = typeof error?.partialText === "string" ? error.partialText : "";
           const partialThought = thinkingStore.get().text;
+          const activeReveal = revealControllersByRunRef.current.get(binding.runId);
+          const frozenVisible = activeReveal
+            ? activeReveal.stop()
+            : coordinatorRef.current.getProgress(binding.runId)?.displayedContent ?? '';
           finalizeGenerationRun(binding.runId, 'stopped', {
-            content: partialText || undefined,
+            displayedContent: frozenVisible,
             thinkingContent: partialThought || undefined,
           });
-        } else if (!coordinatorRef.current.isFinalized(binding.runId) && binding.runId === activeStreamRunIdRef.current) {
+        } else if (!coordinatorRef.current.isFinalized(binding.runId) && coordinatorRef.current.isActive(binding.runId)) {
           const diag = diagnoseAgentError(error);
+          const errStatus = typeof error?.status === 'number' ? error.status : undefined;
           const errorMsg: Message = {
             id: binding.assistantMessageId,
             role: "model",
             content: `⚠️ **AI Service Notice: ${diag.title}** \`[${diag.badge}]\`\n\n${diag.description}\n\n💡 **Action:** ${diag.suggestion}`,
+            error: diag.description || String(error?.message || 'Service error'),
+            errorStatus: errStatus,
             modelName: coordinatorRef.current.getProgress(binding.runId)?.modelName || initialModelLabel,
             interactionType: 'CHAT',
             messageRole: 'ASSISTANT',
@@ -1321,7 +1602,10 @@ export function useChatInteractions(options: any) {
           transparencyLogger.updateAction(mainActionId, {
             status: "completed",
           });
-        if (binding.runId === activeStreamRunIdRef.current) {
+        if (abortControllersBySessionRef.current.get(binding.sessionId) === localAbortCtrl) {
+          abortControllersBySessionRef.current.delete(binding.sessionId);
+        }
+        if (currentSessionIdRef.current === binding.sessionId && coordinatorRef.current.getRunForSession(binding.sessionId) === undefined) {
           setIsLoading(false);
         }
         if (abortControllerRef.current === localAbortCtrl) {
@@ -1374,7 +1658,18 @@ export function useChatInteractions(options: any) {
         assistantMessageId,
         baseMessages: overrideMessages,
         modelName: initialModelLabel,
+        userId: user?.id,
+        provider: snapshot.provider,
+        keyId: snapshot.keyId || undefined,
       });
+      const retryRevealCtrl = createAdaptiveRevealController({
+        reducedMotion: getPrefersReducedMotion(),
+      });
+      if (typeof document !== 'undefined' && document.hidden) {
+        retryRevealCtrl.setHidden(true);
+      }
+      abortControllersBySessionRef.current.set(sessionId, localAbortCtrl);
+      revealControllersByRunRef.current.set(retryBinding.runId, retryRevealCtrl);
       activeStreamRunIdRef.current = retryBinding.runId;
       currentSessionIdRef.current = sessionId;
 
@@ -1387,17 +1682,19 @@ export function useChatInteractions(options: any) {
         );
         const processedInput = targetInput;
 
-        setMessages([...deduplicateSessionMessages(overrideMessages), assistantMessage]);
+        setMessages([
+          ...deduplicateSessionMessages(overrideMessages),
+          { ...assistantMessage, generationId: retryBinding.generationId, generationPhase: 'connecting' },
+        ]);
 
         const history = overrideMessages
           .filter((m) => m && m.role && m.content)
           .map((m, index) => {
             const parts: any[] = [{ text: m.content }];
-            if (m.attachments) {
-              parts.push(
-                ...m.attachments.map((a) => geminiService.attachmentToPart(a)),
-              );
-            }
+            const cleanAttachments = stripInternalMetaAttachments<Attachment>(m.attachments);
+            parts.push(
+              ...cleanAttachments.map((a) => geminiService.attachmentToPart(a)),
+            );
             if (index === overrideMessages.length - 1 && m.role === "user") {
               const repoAttachments = attachments.filter(
                 (a) => a.type === "repo",
@@ -1437,6 +1734,19 @@ export function useChatInteractions(options: any) {
             customBaseUrl: snapshot.customBaseUrl,
             customInstructions: (user || {}).customInstructions,
             githubToken: (user || {}).githubToken,
+            onPhase: (phase) => {
+              if (!coordinatorRef.current.isActive(retryBinding.runId)) return;
+              coordinatorRef.current.setPhase(retryBinding.runId, phase);
+              if (currentSessionIdRef.current === retryBinding.sessionId) {
+                setMessages((prev) => {
+                  const idx = prev.findIndex((m) => m.id === retryBinding.assistantMessageId);
+                  if (idx === -1 || prev[idx].generationPhase === phase) return prev;
+                  const next = [...prev];
+                  next[idx] = { ...next[idx], generationPhase: phase };
+                  return next;
+                });
+              }
+            },
             onModelSwitch: (newModel, isFallback) => {
               if (!coordinatorRef.current.isActive(retryBinding.runId)) return;
               try {
@@ -1474,20 +1784,24 @@ export function useChatInteractions(options: any) {
             const label = `${currentEffective}${activeKey ? ` (${activeKey.name})` : ""}`;
             const currentThought = thinkingStore.get().text;
             coordinatorRef.current.recordChunk(retryBinding.runId, fullContent, currentThought, label);
-            if (currentSessionIdRef.current === retryBinding.sessionId) {
-              setMessages((prev) => {
-                const last = [...prev];
-                const msgIdx = last.findIndex((m) => m.id === retryBinding.assistantMessageId);
-                if (msgIdx > -1) {
-                  const msg = { ...last[msgIdx] };
-                  msg.content = fullContent;
-                  if (!msg.isFallback) {
-                    msg.modelName = label;
-                  }
-                  last[msgIdx] = msg;
-                }
-                return last;
-              });
+            const activeReveal = revealControllersByRunRef.current.get(retryBinding.runId);
+            if (activeReveal) {
+              activeReveal.setReceivedText(fullContent);
+              const snap = activeReveal.getSnapshot();
+              if (snap.displayedText.length === 0 && fullContent.length > 0) {
+                activeReveal.step(16.67);
+                updateDisplayedMessageForRun(
+                  retryBinding.runId,
+                  activeReveal.getSnapshot().displayedText,
+                  label,
+                  'streaming',
+                );
+              } else if (snap.isDrained || (typeof document !== 'undefined' && document.hidden)) {
+                updateDisplayedMessageForRun(retryBinding.runId, snap.displayedText, label, 'streaming');
+              }
+              ensureRevealLoop();
+            } else {
+              updateDisplayedMessageForRun(retryBinding.runId, fullContent, label, 'streaming');
             }
           },
         );
@@ -1507,18 +1821,24 @@ export function useChatInteractions(options: any) {
           error?.name === "AbortError" ||
           error?.message === "Operation aborted";
         if (isAborted) {
-          const partialText = typeof error?.partialText === "string" ? error.partialText : "";
           const partialThought = thinkingStore.get().text;
+          const activeReveal = revealControllersByRunRef.current.get(retryBinding.runId);
+          const frozenVisible = activeReveal
+            ? activeReveal.stop()
+            : coordinatorRef.current.getProgress(retryBinding.runId)?.displayedContent ?? '';
           finalizeGenerationRun(retryBinding.runId, 'stopped', {
-            content: partialText || undefined,
+            displayedContent: frozenVisible,
             thinkingContent: partialThought || undefined,
           });
-        } else if (!coordinatorRef.current.isFinalized(retryBinding.runId) && retryBinding.runId === activeStreamRunIdRef.current) {
+        } else if (!coordinatorRef.current.isFinalized(retryBinding.runId) && coordinatorRef.current.isActive(retryBinding.runId)) {
           const diag = diagnoseAgentError(error);
+          const errStatus = typeof error?.status === 'number' ? error.status : undefined;
           const errorMsg: Message = {
             id: retryBinding.assistantMessageId,
             role: "model",
             content: `⚠️ **AI Service Notice: ${diag.title}** \`[${diag.badge}]\`\n\n${diag.description}\n\n💡 **Action:** ${diag.suggestion}`,
+            error: diag.description || String(error?.message || 'Service error'),
+            errorStatus: errStatus,
             modelName: coordinatorRef.current.getProgress(retryBinding.runId)?.modelName || initialModelLabel,
             interactionType: 'CHAT',
             messageRole: 'ASSISTANT',
@@ -1536,7 +1856,10 @@ export function useChatInteractions(options: any) {
           transparencyLogger.updateAction(mainRetryActionId, {
             status: "completed",
           });
-        if (retryBinding.runId === activeStreamRunIdRef.current) {
+        if (abortControllersBySessionRef.current.get(retryBinding.sessionId) === localAbortCtrl) {
+          abortControllersBySessionRef.current.delete(retryBinding.sessionId);
+        }
+        if (currentSessionIdRef.current === retryBinding.sessionId && coordinatorRef.current.getRunForSession(retryBinding.sessionId) === undefined) {
           setIsLoading(false);
         }
         if (abortControllerRef.current === localAbortCtrl) {
@@ -1551,6 +1874,8 @@ export function useChatInteractions(options: any) {
     handleStop,
     handleEditMessage,
     handleRevertMessage,
+    handleRegenerateMessage,
+    handleRetryMessage,
     handleRateMessage,
     handleToggleRepoModal,
     handleStartEditingSession,
@@ -1635,6 +1960,7 @@ export function useDevEngineEffects(options: any) {
     const snap = latestSyncPayloadRef.current;
     const myRevision = ++pendingSyncRevisionRef.current;
     const body = {
+      clientRevision: myRevision,
       preferences: {
         theme: snap.theme,
         currentModel: snap.currentModel,
@@ -1742,6 +2068,10 @@ useEffect(() => {
 
         // Now fetch state
         const stateData = await apiClient.get<any>("/api/user/state");
+        if (typeof stateData.revision === 'number' && Number.isFinite(stateData.revision)) {
+          pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, stateData.revision);
+          syncedRevisionRef.current = Math.max(syncedRevisionRef.current, stateData.revision);
+        }
         const hydratedKeys = Array.isArray(stateData.apiKeys) ? stateData.apiKeys : [];
         const hydratedActiveKeyId = stateData.preferences?.activeKeyId || "";
         const hydratedEnabledModels = Array.isArray(stateData.preferences?.enabledModels)
@@ -1984,6 +2314,7 @@ useEffect(() => {
     const timer = setTimeout(async () => {
       try {
         await apiClient.put("/api/user/state", {
+            clientRevision: myRevision,
             preferences: {
               theme,
               currentModel,
@@ -2026,7 +2357,7 @@ useEffect(() => {
       if (!token) return;
       // Supplementary unload recovery: send sessions ONLY (never credentials/skills/preferences)
       // and skip if payload exceeds safe keepalive ceiling to prevent partial-replace data loss.
-      const payload = buildKeepaliveSessionsPayload(snap.sessions);
+      const payload = buildKeepaliveSessionsPayload(snap.sessions, MAX_KEEPALIVE_PAYLOAD_BYTES, rev);
       if (!payload) return;
       lastKeepaliveRevisionRef.current = rev;
       try {
@@ -2063,11 +2394,15 @@ useEffect(() => {
 
 useEffect(() => {
     if (autoScroll && scrollRef.current) {
-      // Use 'auto' behavior to avoid jitter when messages are rapidly streaming
-      scrollRef.current.scrollTo({
-        top: scrollRef.current.scrollHeight,
-        behavior: isLoading ? "auto" : "smooth",
-      });
+      // Only auto-scroll if user is still near bottom (never yank user away from reading history)
+      const el = scrollRef.current;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (distanceFromBottom < 180 || !isLoading) {
+        el.scrollTo({
+          top: el.scrollHeight,
+          behavior: isLoading ? "auto" : "smooth",
+        });
+      }
     }
   }, [messages, autoScroll, isLoading]);
 

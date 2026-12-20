@@ -1,20 +1,33 @@
 import type { ChatSession, Message } from './chatSessionManager';
+import {
+  STOPPED_BEFORE_TEXT_MESSAGE,
+  extractVisibleTextForStop,
+  type GenerationPhase,
+} from '../../shared/streamingProtocol';
 
 export interface GenerationBinding {
   readonly runId: number;
   readonly requestId: string;
+  readonly generationId: string;
+  readonly userId?: string;
   readonly sessionId: string;
   readonly userMessageId: string;
   readonly assistantMessageId: string;
   readonly baseMessages: readonly Message[];
+  readonly provider?: string;
+  readonly model?: string;
+  readonly keyId?: string;
   readonly startedAt: number;
 }
 
 export interface GenerationProgressSnapshot {
   content: string;
+  displayedContent: string;
   thinkingContent: string;
+  thoughtDurationSeconds?: number;
   modelName?: string;
   isFallback?: boolean;
+  phase: GenerationPhase;
 }
 
 export interface FinalizedGenerationResult {
@@ -29,12 +42,14 @@ export const MAX_KEEPALIVE_PAYLOAD_BYTES = 60_000;
 
 /**
  * Pure, framework-agnostic coordinator ensuring every streaming generation is bound to its
- * immutable originating conversation/message IDs, finalizes idempotently at most once,
- * and never corrupts another conversation after rapid navigation.
+ * immutable originating conversation/message/user/provider identity, supports concurrent
+ * per-session runs without overwriting one another, finalizes idempotently at most once,
+ * and preserves truthful stopped/error messages (including Stop before first visible text).
  */
 export class ChatGenerationCoordinator {
   private readonly bindings = new Map<number, GenerationBinding>();
   private readonly progress = new Map<number, GenerationProgressSnapshot>();
+  private readonly activeRunBySession = new Map<string, number>();
   private readonly finalized = new Set<number>();
   private activeRunId = 0;
 
@@ -44,23 +59,36 @@ export class ChatGenerationCoordinator {
     assistantMessageId: string;
     baseMessages: Message[];
     modelName?: string;
+    userId?: string;
+    provider?: string;
+    keyId?: string;
+    generationId?: string;
   }): GenerationBinding {
     const runId = ++this.activeRunId;
+    const generationId = params.generationId || `gen-${Date.now()}-${runId}-${Math.random().toString(36).slice(2, 6)}`;
     const binding: GenerationBinding = Object.freeze({
       runId,
       requestId: `req-${Date.now()}-${runId}`,
+      generationId,
+      userId: params.userId,
       sessionId: params.sessionId,
       userMessageId: params.userMessageId,
       assistantMessageId: params.assistantMessageId,
       baseMessages: Object.freeze(params.baseMessages.map((m) => ({ ...m }))),
+      provider: params.provider,
+      model: params.modelName,
+      keyId: params.keyId,
       startedAt: Date.now(),
     });
     this.bindings.set(runId, binding);
+    this.activeRunBySession.set(params.sessionId, runId);
     this.progress.set(runId, {
       content: '',
+      displayedContent: '',
       thinkingContent: '',
       modelName: params.modelName,
       isFallback: false,
+      phase: 'connecting',
     });
     return binding;
   }
@@ -69,8 +97,31 @@ export class ChatGenerationCoordinator {
     return this.activeRunId;
   }
 
+  public getRunForSession(sessionId: string): number | undefined {
+    const runId = this.activeRunBySession.get(sessionId);
+    if (runId === undefined || this.finalized.has(runId)) return undefined;
+    return runId;
+  }
+
+  public getActiveSessionIds(): string[] {
+    const active: string[] = [];
+    for (const [sessionId, runId] of this.activeRunBySession.entries()) {
+      if (!this.finalized.has(runId)) {
+        active.push(sessionId);
+      }
+    }
+    return active;
+  }
+
+  /**
+   * True when `runId` is still the active (non-finalized) run for its own session.
+   * Allows multiple sessions to stream concurrently without cancelling each other.
+   */
   public isActive(runId: number): boolean {
-    return runId === this.activeRunId && !this.finalized.has(runId);
+    if (this.finalized.has(runId)) return false;
+    const binding = this.bindings.get(runId);
+    if (!binding) return false;
+    return this.activeRunBySession.get(binding.sessionId) === runId;
   }
 
   public isFinalized(runId: number): boolean {
@@ -79,6 +130,14 @@ export class ChatGenerationCoordinator {
 
   public getBinding(runId: number): GenerationBinding | undefined {
     return this.bindings.get(runId);
+  }
+
+  public setPhase(runId: number, phase: GenerationPhase): boolean {
+    if (this.finalized.has(runId)) return false;
+    const snap = this.progress.get(runId);
+    if (!snap) return false;
+    snap.phase = phase;
+    return true;
   }
 
   public recordModelSwitch(runId: number, modelName: string, isFallback: boolean): boolean {
@@ -101,6 +160,25 @@ export class ChatGenerationCoordinator {
     if (modelName && !snap.isFallback) {
       snap.modelName = modelName;
     }
+    if (content.length > 0) {
+      snap.phase = 'streaming';
+    }
+    return true;
+  }
+
+  public recordDisplayedText(runId: number, displayedContent: string): boolean {
+    if (this.finalized.has(runId)) return false;
+    const snap = this.progress.get(runId);
+    if (!snap) return false;
+    snap.displayedContent = displayedContent;
+    return true;
+  }
+
+  public recordThinkingDuration(runId: number, seconds: number): boolean {
+    if (this.finalized.has(runId)) return false;
+    const snap = this.progress.get(runId);
+    if (!snap || !Number.isFinite(seconds) || seconds < 0) return false;
+    snap.thoughtDurationSeconds = seconds;
     return true;
   }
 
@@ -114,7 +192,9 @@ export class ChatGenerationCoordinator {
     outcome: 'completed' | 'stopped' | 'error',
     override?: {
       content?: string;
+      displayedContent?: string;
       thinkingContent?: string;
+      thoughtDurationSeconds?: number;
       errorMessage?: Message;
       modelName?: string;
     },
@@ -133,38 +213,84 @@ export class ChatGenerationCoordinator {
     }
 
     this.finalized.add(runId);
+    if (this.activeRunBySession.get(binding.sessionId) === runId) {
+      this.activeRunBySession.delete(binding.sessionId);
+    }
+
     const snap = this.progress.get(runId);
-    const finalContent =
-      typeof override?.content === 'string' && override.content.trim().length > 0
-        ? override.content
-        : snap?.content || '';
     const finalThinking =
       typeof override?.thinkingContent === 'string' && override.thinkingContent.trim().length > 0
         ? override.thinkingContent
         : snap?.thinkingContent || '';
+    const finalThoughtDuration =
+      typeof override?.thoughtDurationSeconds === 'number'
+        ? override.thoughtDurationSeconds
+        : snap?.thoughtDurationSeconds;
     const finalModelName = override?.modelName || snap?.modelName;
 
     const base = deduplicateSessionMessages([...binding.baseMessages]);
     let nextMessages: Message[] = base;
 
     if (outcome === 'error' && override?.errorMessage) {
-      nextMessages = deduplicateSessionMessages([...base, override.errorMessage]);
-    } else if (finalContent.trim().length > 0 || finalThinking.trim().length > 0) {
+      const errorMsg: Message = {
+        ...override.errorMessage,
+        id: override.errorMessage.id || binding.assistantMessageId,
+        generationId: binding.generationId,
+        generationPhase: 'error',
+      };
+      nextMessages = deduplicateSessionMessages([...base, errorMsg]);
+    } else if (outcome === 'stopped') {
+      // Strictly freeze exact displayed visible text (NEVER drain buffered tail).
+      const exactDisplayed =
+        typeof override?.displayedContent === 'string'
+          ? override.displayedContent
+          : typeof override?.content === 'string'
+          ? override.content
+          : snap?.displayedContent || snap?.content || '';
+      const stopResult = extractVisibleTextForStop(exactDisplayed);
       const assistantMsg: Message = {
         id: binding.assistantMessageId,
         role: 'model',
-        content: finalContent,
+        content: stopResult.content || STOPPED_BEFORE_TEXT_MESSAGE,
         ...(finalThinking ? { thinkingContent: finalThinking } : {}),
+        ...(typeof finalThoughtDuration === 'number' ? { thoughtDurationSeconds: finalThoughtDuration } : {}),
         ...(finalModelName ? { modelName: finalModelName } : {}),
         ...(snap?.isFallback ? { isFallback: true } : {}),
-        ...(outcome === 'stopped' ? { stopped: true } : {}),
+        stopped: true,
+        stoppedReason: stopResult.stoppedReason,
+        generationId: binding.generationId,
+        generationPhase: 'stopped',
         interactionType: 'CHAT',
         messageRole: 'ASSISTANT',
         messageKind: 'CHAT_RESPONSE',
-        responseCode: outcome === 'error' ? 'CHAT_ERROR' : 'CHAT_FINAL',
+        responseCode: 'CHAT_FINAL',
         surface: 'CHAT',
       };
       nextMessages = deduplicateSessionMessages([...base, assistantMsg]);
+    } else {
+      const finalContent =
+        typeof override?.content === 'string' && override.content.trim().length > 0
+          ? override.content
+          : snap?.content || '';
+      if (finalContent.trim().length > 0 || finalThinking.trim().length > 0) {
+        const assistantMsg: Message = {
+          id: binding.assistantMessageId,
+          role: 'model',
+          content: finalContent,
+          ...(finalThinking ? { thinkingContent: finalThinking } : {}),
+          ...(typeof finalThoughtDuration === 'number' ? { thoughtDurationSeconds: finalThoughtDuration } : {}),
+          ...(finalModelName ? { modelName: finalModelName } : {}),
+          ...(snap?.isFallback ? { isFallback: true } : {}),
+          generationId: binding.generationId,
+          generationPhase: 'done',
+          interactionType: 'CHAT',
+          messageRole: 'ASSISTANT',
+          messageKind: 'CHAT_RESPONSE',
+          responseCode: outcome === 'error' ? 'CHAT_ERROR' : 'CHAT_FINAL',
+          surface: 'CHAT',
+        };
+        nextMessages = deduplicateSessionMessages([...base, assistantMsg]);
+      }
     }
 
     // Prune progress snapshot once finalized to keep memory bounded
@@ -197,6 +323,8 @@ export function deduplicateSessionMessages(messages: Message[]): Message[] {
     if (!m || !m.id) continue;
     if (
       m.role === 'model' &&
+      m.stopped !== true &&
+      !m.error &&
       !m.content?.trim() &&
       !m.thinkingContent?.trim() &&
       !m.imageUrl &&
@@ -256,6 +384,7 @@ export function mergeMessagesIntoSessionList(
 export function buildKeepaliveSessionsPayload(
   sessions: ChatSession[],
   maxBytes: number = MAX_KEEPALIVE_PAYLOAD_BYTES,
+  clientRevision?: number,
 ): { body: string; sessionCount: number; byteLength: number; omittedOlder: boolean } | null {
   if (!Array.isArray(sessions) || sessions.length === 0) return null;
 
@@ -272,6 +401,12 @@ export function buildKeepaliveSessionsPayload(
       modelName: m.modelName,
       isFallback: m.isFallback,
       stopped: m.stopped,
+      stoppedReason: m.stoppedReason,
+      error: m.error,
+      errorStatus: m.errorStatus,
+      editHistory: m.editHistory,
+      activeVersionIndex: m.activeVersionIndex,
+      thoughtDurationSeconds: m.thoughtDurationSeconds,
       rating: m.rating,
       interactionType: m.interactionType,
       messageRole: m.messageRole,
@@ -285,10 +420,15 @@ export function buildKeepaliveSessionsPayload(
   const measureBytes = (str: string) =>
     encoder ? encoder.encode(str).byteLength : str.length;
 
+  const wrap = (list: ReturnType<typeof sanitizeSession>[]) =>
+    typeof clientRevision === 'number'
+      ? JSON.stringify({ sessions: list, clientRevision })
+      : JSON.stringify({ sessions: list });
+
   const included: ReturnType<typeof sanitizeSession>[] = [];
   for (let i = 0; i < sorted.length; i++) {
     included.push(sanitizeSession(sorted[i]));
-    const candidate = JSON.stringify({ sessions: included });
+    const candidate = wrap(included);
     if (measureBytes(candidate) > maxBytes) {
       included.pop();
       break;
@@ -296,12 +436,11 @@ export function buildKeepaliveSessionsPayload(
   }
 
   if (included.length === 0 || included.length < sorted.length) {
-    // Do not send a truncated sessions list to a full-replace PUT /api/user/state endpoint;
-    // rely on normal debounced/immediate persistence instead of risking deletion of older sessions.
+    // Do not send a truncated sessions list; rely on normal debounced/immediate persistence instead.
     return null;
   }
 
-  const body = JSON.stringify({ sessions: included });
+  const body = wrap(included);
   return {
     body,
     sessionCount: included.length,

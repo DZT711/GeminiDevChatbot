@@ -43,11 +43,36 @@ export function ChatWindow(props: any) {
     setIsSkillsExpanded, isSkillsExpanded, toggleSkill, toggleSkillSuggestions,
     currentContextTokens, currentModelMaxContext,
     repoUrl, setRepoUrl, handleAddRepo, handleStop, apiKeyWarning, setApiKeyWarning, handleRateMessage,
+    handleRetryMessage, handleRegenerateMessage,
     setView, ICON_MAP, scrollRef, showInputBox, handleSubmit, setAutocompleteSuggestion
   } = props;
   const [previewImage, setPreviewImage] = React.useState<string | null>(null);
   const [isDeepMenuOpen, setIsDeepMenuOpen] = React.useState(false);
+  const [showJumpToLatest, setShowJumpToLatest] = React.useState(false);
   const deepMenuRef = React.useRef<HTMLDivElement | null>(null);
+
+  const handleChatScroll = React.useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const isNearBottom = distanceFromBottom <= 80;
+    setShowJumpToLatest(!isNearBottom);
+    if (typeof setAutoScroll === 'function') {
+      setAutoScroll(isNearBottom);
+    }
+  }, [setAutoScroll]);
+
+  const handleJumpToLatest = React.useCallback(() => {
+    if (scrollRef?.current) {
+      scrollRef.current.scrollTo({
+        top: scrollRef.current.scrollHeight,
+        behavior: 'smooth',
+      });
+    }
+    setShowJumpToLatest(false);
+    if (typeof setAutoScroll === 'function') {
+      setAutoScroll(true);
+    }
+  }, [scrollRef, setAutoScroll]);
 
   const supportsThinking = React.useMemo(() => {
     return isGeminiThinkingConfigSupported(currentModel);
@@ -417,6 +442,7 @@ export function ChatWindow(props: any) {
 
             <div
               ref={scrollRef}
+              onScroll={handleChatScroll}
               className="flex-1 overflow-y-auto custom-scrollbar px-4 pt-4"
             >
               <div className="max-w-4xl mx-auto pb-[50vh]">
@@ -458,6 +484,7 @@ export function ChatWindow(props: any) {
                     .filter((m, idx, all) => {
                       if (!m) return false;
                       if (m.role === "user") return true;
+                      if (m.stopped === true || Boolean(m.error)) return true;
                       const hasContent = Boolean(m.content && m.content.trim());
                       const hasMedia = Boolean(
                         m.imageUrl ||
@@ -481,6 +508,8 @@ export function ChatWindow(props: any) {
                         videoUrl={m.videoUrl}
                         onEdit={(content) => handleEditMessage(m.id || i, content)}
                         onRevert={(content) => handleRevertMessage(m.id || i, content)}
+                        onRetry={() => (handleRetryMessage || handleRegenerateMessage)?.(m.id || i)}
+                        onRegenerate={() => handleRegenerateMessage?.(m.id || i)}
                         attachments={m.attachments}
                         history={m.editHistory}
                         isLatest={i === arr.length - 1}
@@ -492,6 +521,10 @@ export function ChatWindow(props: any) {
                         thinkingContent={m.thinkingContent}
                         thoughtDurationSeconds={m.thoughtDurationSeconds}
                         stopped={m.stopped}
+                        stoppedReason={m.stoppedReason}
+                        error={m.error}
+                        errorStatus={m.errorStatus}
+                        generationPhase={m.generationPhase}
                       />
                     ))
                 )}
@@ -501,6 +534,24 @@ export function ChatWindow(props: any) {
             {/* Float Input Bar */}
             <div className="absolute bottom-0 left-0 right-0 p-8 pt-0 pointer-events-none z-30">
               <div className="max-w-4xl mx-auto pointer-events-auto relative">
+                {showJumpToLatest && messages.length > 0 && (
+                  <div className="flex justify-center mb-3">
+                    <button
+                      type="button"
+                      onClick={handleJumpToLatest}
+                      data-testid="jump-to-latest-btn"
+                      aria-label="Jump to latest messages"
+                      className={cn(
+                        "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-mono border shadow-lg backdrop-blur-md transition-colors cursor-pointer",
+                        theme === 'light'
+                          ? "bg-white/95 text-slate-700 border-slate-300 hover:bg-slate-50"
+                          : "bg-zinc-900/95 text-zinc-200 border-zinc-700 hover:bg-zinc-800"
+                      )}
+                    >
+                      <ArrowDown size={13} /> Jump to latest
+                    </button>
+                  </div>
+                )}
                 {showSkillSuggestions && suggestedSkills.length > 0 && (
                   <motion.div
                     initial={{ opacity: 0, y: 6 }}

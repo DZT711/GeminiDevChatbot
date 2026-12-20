@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { STOPPED_BEFORE_TEXT_MESSAGE } from '../../../shared/streamingProtocol';
 import {
   Bot,
   Send,
@@ -2102,14 +2103,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
               return acc;
             }
             const preservedContent = msg.content || partialFromErr;
-            if (!preservedContent && !msg.thinkingContent) {
-              return acc;
-            }
+            const finalContent = preservedContent.trim()
+              ? preservedContent
+              : STOPPED_BEFORE_TEXT_MESSAGE;
             acc.push({
               ...msg,
               isStreaming: false,
               stopped: true,
-              content: preservedContent,
+              content: finalContent,
               interactionType: 'AGENT',
               messageRole: 'ASSISTANT',
               messageKind: 'AGENT_RESPONSE',

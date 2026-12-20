@@ -7,9 +7,16 @@ import { preprocessMath, katexOptions, useMathRendering } from '@/lib/mathUtils'
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { motion, AnimatePresence } from 'motion/react';
-import { User, Bot, Terminal, Pencil, Check, X, FileText, Link as LinkIcon, Copy, History, RotateCcw, ChevronDown, ChevronUp, Eye, AlertTriangle, ThumbsUp, ThumbsDown } from 'lucide-react';
+import { User, Bot, Terminal, Pencil, Check, X, FileText, Link as LinkIcon, Copy, History, RotateCcw, RefreshCw, ChevronDown, ChevronUp, Eye, AlertTriangle, ThumbsUp, ThumbsDown } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Attachment } from '@/services/chatSessionManager';
+import { splitMarkdownBlocks } from '../../shared/progressiveMarkdown';
+import {
+  STOPPED_BEFORE_TEXT_MESSAGE,
+  stripInternalMetaAttachments,
+  type GenerationPhase,
+  type StoppedReason,
+} from '../../shared/streamingProtocol';
 
 import { CodePreview } from './CodePreview';
 import { ThinkingProcessDrawer } from './ThinkingProcessDrawer';
@@ -83,6 +90,28 @@ const FilePreview = ({ attachment }: { attachment: Attachment }) => {
   );
 };
 
+const StableMarkdownBlock = React.memo(function StableMarkdownBlock({
+  block,
+  remarkPlugins,
+  rehypePlugins,
+  components,
+}: {
+  block: string;
+  remarkPlugins: any[];
+  rehypePlugins: any[];
+  components: any;
+}) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
+      components={components}
+    >
+      {preprocessMath(block)}
+    </ReactMarkdown>
+  );
+});
+
 interface ChatMessageProps {
   role: 'user' | 'model';
   content: string;
@@ -93,6 +122,8 @@ interface ChatMessageProps {
   videoUrl?: string;
   onEdit?: (newContent: string) => void;
   onRevert?: (version: string) => void;
+  onRetry?: () => void;
+  onRegenerate?: () => void;
   attachments?: Attachment[];
   history?: string[];
   isLatest?: boolean;
@@ -105,42 +136,64 @@ interface ChatMessageProps {
   thinkingContent?: string;
   thoughtDurationSeconds?: number;
   stopped?: boolean;
+  stoppedReason?: StoppedReason;
+  error?: string;
+  errorStatus?: number;
+  generationPhase?: GenerationPhase;
 }
 
-export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme = 'midnight', modelName, isFallback, imageUrl, videoUrl, onEdit, onRevert, attachments, history = [], isLatest = false, isLoading = false, userName, userAvatarUrl, id, rating = 0, onRate, thinkingContent, thoughtDurationSeconds, stopped = false }) => {
+export const ChatMessage: React.FC<ChatMessageProps> = ({
+  role,
+  content,
+  theme = 'midnight',
+  modelName,
+  isFallback,
+  imageUrl,
+  videoUrl,
+  onEdit,
+  onRevert,
+  onRetry,
+  onRegenerate,
+  attachments,
+  history = [],
+  isLatest = false,
+  isLoading = false,
+  userName,
+  userAvatarUrl,
+  id,
+  rating = 0,
+  onRate,
+  thinkingContent,
+  thoughtDurationSeconds,
+  stopped = false,
+  stoppedReason,
+  error,
+  errorStatus,
+  generationPhase,
+}) => {
   const isUser = role === 'user';
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState(content);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [msgCopied, setMsgCopied] = useState(false);
-  
-  const [displayedContent, setDisplayedContent] = React.useState(content);
   const [isMathEnabled] = useMathRendering();
 
-  const activeRemarkPlugins = React.useMemo(() => isMathEnabled ? [remarkGfm, remarkMath] : [remarkGfm], [isMathEnabled]);
-  const activeRehypePlugins = React.useMemo(() => isMathEnabled ? [[rehypeKatex, katexOptions]] : [], [isMathEnabled]);
+  const activeRemarkPlugins = React.useMemo(() => (isMathEnabled ? [remarkGfm, remarkMath] : [remarkGfm]), [isMathEnabled]);
+  const activeRehypePlugins = React.useMemo(() => (isMathEnabled ? [[rehypeKatex, katexOptions]] : []), [isMathEnabled]);
+  const displayedContent = content;
+  const visibleAttachments = React.useMemo(
+    () => stripInternalMetaAttachments<Attachment>(attachments),
+    [attachments]
+  );
 
   React.useEffect(() => {
     setEditValue(content);
   }, [content]);
 
-  React.useEffect(() => {
-    if (!isLatest || isUser) {
-      setDisplayedContent(content);
-      return;
-    }
-    
-    // Throttled typing animation for performance
-    let cancel = false;
-    const timeout = setTimeout(() => {
-      if (!cancel) setDisplayedContent(content);
-    }, 15); // Adjust delay to balance typing speed and performance
-    
-    return () => {
-       cancel = true;
-       clearTimeout(timeout);
-    };
-  }, [content, isLatest, isUser]);
+  const splitBlocks = React.useMemo(
+    () => splitMarkdownBlocks(displayedContent),
+    [displayedContent]
+  );
 
   const handleCopyMessage = () => {
     navigator.clipboard.writeText(content);
@@ -149,12 +202,30 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme =
   };
 
   const hasContent = Boolean(content && content.trim());
-  const hasMedia = Boolean(imageUrl || videoUrl || (attachments && attachments.length > 0));
+  const hasMedia = Boolean(imageUrl || videoUrl || visibleAttachments.length > 0);
+  const isStoppedOrError = stopped || Boolean(error);
 
-  // If this is an assistant message with no content and no media, and it is not currently loading as the latest message, never render an empty card
-  if (!isUser && !hasContent && !hasMedia && !(isLoading && isLatest)) {
+  // Never drop stopped or errored assistant messages even when empty before first visible text
+  if (!isUser && !hasContent && !hasMedia && !isStoppedOrError && !(isLoading && isLatest)) {
     return null;
   }
+
+  const effectiveDisplayText = !isUser && stopped && !hasContent
+    ? STOPPED_BEFORE_TEXT_MESSAGE
+    : displayedContent;
+
+  const phaseLabel =
+    generationPhase === 'connecting'
+      ? 'Connecting...'
+      : generationPhase === 'waiting'
+      ? 'Waiting for first token...'
+      : generationPhase === 'thinking'
+      ? 'Thinking...'
+      : generationPhase === 'tool'
+      ? 'Running tool...'
+      : generationPhase === 'stopping'
+      ? 'Stopping...'
+      : 'Generating...';
 
   const handleSave = () => {
     if (editValue.trim()) {
@@ -397,39 +468,64 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme =
             )}
           </div>
 
-          <div className="flex items-center gap-1 opacity-20 group-hover:opacity-100 transition-opacity">
+          <div className="flex items-center gap-1 opacity-60 sm:opacity-30 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
             {!isEditing && (
               <button 
+                type="button"
                 onClick={handleCopyMessage}
                 className={cn(
                   "p-1.5 rounded-lg transition-all",
-                  msgCopied ? "text-green-500 bg-green-500/10" : "text-zinc-600 hover:text-cyan-400 hover:bg-zinc-800"
+                  msgCopied ? "text-green-500 bg-green-500/10" : "text-zinc-500 hover:text-cyan-400 hover:bg-zinc-800"
                 )}
                 title="Copy Message"
+                aria-label="Copy message"
               >
                 {msgCopied ? <Check size={12} /> : <Copy size={12} />}
+              </button>
+            )}
+
+            {!isUser && !isEditing && !isLoading && (isStoppedOrError ? onRetry : onRegenerate) && (
+              <button
+                type="button"
+                onClick={() => (isStoppedOrError ? onRetry?.() : onRegenerate?.())}
+                data-testid={isStoppedOrError ? "message-retry-btn" : "message-regenerate-btn"}
+                className={cn(
+                  "p-1.5 rounded-lg transition-all flex items-center gap-1 text-[10px] font-mono",
+                  isStoppedOrError
+                    ? "text-amber-400 hover:bg-amber-500/10"
+                    : "text-zinc-500 hover:text-cyan-400 hover:bg-zinc-800"
+                )}
+                title={isStoppedOrError ? "Retry response" : "Regenerate response"}
+                aria-label={isStoppedOrError ? "Retry response" : "Regenerate response"}
+              >
+                <RefreshCw size={12} />
+                <span className="hidden sm:inline">{isStoppedOrError ? "Retry" : "Regenerate"}</span>
               </button>
             )}
 
             {!isUser && !isEditing && onRate && (
               <>
                 <button 
+                  type="button"
                   onClick={() => onRate(rating === 1 ? 0 : 1)}
                   className={cn(
                     "p-1.5 rounded-lg transition-all",
-                    rating === 1 ? "text-emerald-400 bg-emerald-500/10" : "text-zinc-600 hover:text-emerald-400 hover:bg-zinc-800"
+                    rating === 1 ? "text-emerald-400 bg-emerald-500/10" : "text-zinc-500 hover:text-emerald-400 hover:bg-zinc-800"
                   )}
                   title="Good Response"
+                  aria-label="Good response"
                 >
                   <ThumbsUp size={12} className={rating === 1 ? "fill-emerald-400/20" : ""} />
                 </button>
                 <button 
+                  type="button"
                   onClick={() => onRate(rating === -1 ? 0 : -1)}
                   className={cn(
                     "p-1.5 rounded-lg transition-all",
-                    rating === -1 ? "text-rose-400 bg-rose-500/10" : "text-zinc-600 hover:text-rose-400 hover:bg-zinc-800"
+                    rating === -1 ? "text-rose-400 bg-rose-500/10" : "text-zinc-500 hover:text-rose-400 hover:bg-zinc-800"
                   )}
                   title="Bad Response"
+                  aria-label="Bad response"
                 >
                   <ThumbsDown size={12} className={rating === -1 ? "fill-rose-400/20" : ""} />
                 </button>
@@ -440,18 +536,23 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme =
               <>
                  {history.length > 0 && (
                   <button 
+                    type="button"
                     onClick={() => setShowHistoryModal(!showHistoryModal)}
-                    className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-600 hover:text-amber-400 relative"
+                    className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-500 hover:text-amber-400 relative"
                     title="View History"
+                    aria-label={`View edit history (${history.length} previous versions)`}
+                    data-testid="message-history-btn"
                   >
                     <History size={12} />
                     <span className="absolute -top-1 -right-1 bg-amber-500/20 text-amber-500 text-[8px] px-1 rounded-full">{history.length}</span>
                   </button>
                 )}
                 <button 
+                  type="button"
                   onClick={handleEditClick}
-                  className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-600 hover:text-cyan-400"
+                  className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-500 hover:text-cyan-400"
                   title="Edit Message"
+                  aria-label="Edit message"
                 >
                   <Pencil size={12} />
                 </button>
@@ -562,8 +663,11 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme =
                 </div>
               </div>
             </div>
-          ) : content.trim() === '' && isLoading && isLatest ? (
-            <div className="p-3">
+          ) : !isUser && content.trim() === '' && !isStoppedOrError && isLoading && isLatest ? (
+            <div className="p-3 space-y-2">
+              <div className="text-[11px] font-mono text-zinc-400" aria-live="polite">
+                {phaseLabel}
+              </div>
               <AgentChatSkeleton theme={theme} showCodeBlock={true} />
             </div>
           ) : (
@@ -574,7 +678,7 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme =
                     theme={theme}
                     thinkingContent={thinkingContent}
                     thoughtDurationSeconds={thoughtDurationSeconds}
-                    isStreaming={isLatest && isLoading}
+                    isStreaming={isLatest && isLoading && !stopped}
                   />
                 </div>
               )}
@@ -632,8 +736,8 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme =
                       <div className={cn("text-sm leading-relaxed break-words", theme === 'light' ? "text-slate-800" : "text-zinc-200")}>
                         {cmd === '/math' ? (
                           <ReactMarkdown
-                            remarkPlugins={[remarkGfm, remarkMath]}
-                            rehypePlugins={[[rehypeKatex, katexOptions]]}
+                            remarkPlugins={activeRemarkPlugins}
+                            rehypePlugins={activeRehypePlugins as any}
                             components={markdownComponents as any}
                           >
                             {preprocessMath(rest)}
@@ -645,26 +749,82 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({ role, content, theme =
                     )}
                   </div>
                 );
-              })() : (
+              })() : !isUser && isLoading && isLatest && !stopped ? (
+                <div>
+                  {splitBlocks.stableBlocks.map((block, bIdx) => (
+                    <StableMarkdownBlock
+                      key={`stable-${bIdx}`}
+                      block={block}
+                      remarkPlugins={activeRemarkPlugins}
+                      rehypePlugins={activeRehypePlugins as any}
+                      components={markdownComponents as any}
+                    />
+                  ))}
+                  {splitBlocks.tailBlock && (
+                    <div className="stream-reveal-tail">
+                      <ReactMarkdown
+                        remarkPlugins={activeRemarkPlugins}
+                        rehypePlugins={activeRehypePlugins as any}
+                        components={markdownComponents as any}
+                      >
+                        {preprocessMath(splitBlocks.tailBlock + ' ▍')}
+                      </ReactMarkdown>
+                    </div>
+                  )}
+                </div>
+              ) : (
                 <ReactMarkdown
-                  remarkPlugins={[remarkGfm, remarkMath]}
-                  rehypePlugins={[[rehypeKatex, katexOptions]]}
+                  remarkPlugins={activeRemarkPlugins}
+                  rehypePlugins={activeRehypePlugins as any}
                   components={markdownComponents as any}
                 >
-                  {preprocessMath(displayedContent + (isLoading && isLatest ? ' ▍' : ''))}
+                  {preprocessMath(effectiveDisplayText)}
                 </ReactMarkdown>
               )}
-              {attachments && attachments.length > 0 && (
+
+              {!isUser && !isLoading && isStoppedOrError && (onRetry || onRegenerate) && (
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-2 pt-3 mt-2 border-t text-xs",
+                    theme === 'light' ? "border-slate-200 text-slate-600" : "border-zinc-800/70 text-zinc-400"
+                  )}
+                >
+                  <span>
+                    {error
+                      ? (errorStatus === 503
+                          ? 'Service temporarily unavailable (HTTP 503). Retry when ready.'
+                          : 'Response did not complete.')
+                      : stoppedReason === 'user_before_text'
+                      ? 'Stopped before any visible text was generated.'
+                      : 'Generation was stopped.'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => (onRetry ? onRetry() : onRegenerate?.())}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-mono text-[11px] font-semibold border transition-colors cursor-pointer",
+                      theme === 'light'
+                        ? "bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300"
+                        : "bg-zinc-900 hover:bg-zinc-800 text-amber-300 border-zinc-700"
+                    )}
+                    data-testid="message-inline-retry-btn"
+                  >
+                    <RefreshCw size={12} /> Retry
+                  </button>
+                </div>
+              )}
+
+              {visibleAttachments.length > 0 && (
                 <div className="flex flex-col gap-2 pt-4 mt-2 border-t border-zinc-800/50">
                   <div className="flex flex-wrap gap-2">
-                    {attachments.map((a, i) => (
+                    {visibleAttachments.map((a, i) => (
                       <div key={i} className="flex items-center gap-2 bg-[#0c0c0e] border border-zinc-800 px-2 py-1 rounded text-[10px] font-mono text-zinc-400">
                         {a.type === 'repo' ? <LinkIcon size={10} className="text-purple-500" /> : <FileText size={10} className="text-cyan-500" />}
                         <span className="truncate max-w-[150px]">{a.name}</span>
                       </div>
                     ))}
                   </div>
-                  {attachments.map((a, i) => (
+                  {visibleAttachments.map((a, i) => (
                     <FilePreview key={i} attachment={a} />
                   ))}
                 </div>

@@ -27,6 +27,12 @@ export interface Message {
   toolCallId?: string;
   parentMessageId?: string;
   stopped?: boolean;
+  stoppedReason?: 'user_before_text' | 'user_partial' | 'interrupted';
+  activeVersionIndex?: number;
+  error?: string;
+  errorStatus?: number;
+  generationId?: string;
+  generationPhase?: 'connecting' | 'waiting' | 'thinking' | 'streaming' | 'tool' | 'stopping' | 'done' | 'stopped' | 'error';
 }
 
 export interface ChatSession {
