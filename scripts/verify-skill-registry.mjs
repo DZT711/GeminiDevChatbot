@@ -76,6 +76,7 @@ export function verifySkillRegistry(options = {}) {
   const rootDir = path.resolve(options.rootDir || process.cwd());
   const registryRel = options.registryPath || '.agents/skill-registry.json';
   const routingRel = options.routingPath || '.agents/skill-routing.md';
+  const requireLicenseIntegrity = Boolean(options.requireLicenseIntegrity);
   const errors = [];
 
   if (!isSafeRelativePath(registryRel)) {
@@ -184,12 +185,29 @@ export function verifySkillRegistry(options = {}) {
       }
     }
 
+    if (requireLicenseIntegrity && entry.licenseSourcePath === undefined) {
+      errors.push(`Skill "${id}" missing required field "licenseSourcePath".`);
+    } else if (entry.licenseSourcePath !== undefined && (typeof entry.licenseSourcePath !== 'string' || !isSafeRelativePath(entry.licenseSourcePath))) {
+      errors.push(`Skill "${id}" has unsafe or invalid licenseSourcePath "${String(entry.licenseSourcePath)}".`);
+    }
+
+    if (requireLicenseIntegrity && entry.licenseSha256 === undefined) {
+      errors.push(`Skill "${id}" missing required field "licenseSha256".`);
+    } else if (entry.licenseSha256 !== undefined && (typeof entry.licenseSha256 !== 'string' || !SHA256_HEX_RE.test(entry.licenseSha256))) {
+      errors.push(`Skill "${id}" must specify a valid 64-char lowercase licenseSha256 checksum.`);
+    }
+
     if (typeof entry.licensePath !== 'string' || !isSafeRelativePath(entry.licensePath)) {
       errors.push(`Skill "${id}" has unsafe or invalid licensePath "${String(entry.licensePath)}".`);
     } else {
       const absLic = resolveInsideRoot(rootDir, entry.licensePath);
       if (!absLic || !fs.existsSync(absLic) || !fs.statSync(absLic).isFile() || fs.statSync(absLic).size === 0) {
         errors.push(`Skill "${id}" licensePath is missing or empty: ${entry.licensePath}`);
+      } else if (typeof entry.licenseSha256 === 'string' && SHA256_HEX_RE.test(entry.licenseSha256)) {
+        const actualLicHash = sha256File(absLic);
+        if (actualLicHash !== entry.licenseSha256) {
+          errors.push(`Skill "${id}" licenseSha256 mismatch (expected ${entry.licenseSha256}, actual ${actualLicHash}).`);
+        }
       }
     }
 
@@ -255,7 +273,7 @@ const isCliEntry =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isCliEntry) {
-  const result = verifySkillRegistry();
+  const result = verifySkillRegistry({ requireLicenseIntegrity: true });
   if (!result.ok) {
     console.error('SKILL REGISTRY VERIFICATION FAILED:');
     for (const err of result.errors) {
@@ -263,5 +281,5 @@ if (isCliEntry) {
     }
     process.exit(1);
   }
-  console.log(`SKILL REGISTRY VERIFICATION PASSED: ${result.skillCount} registered skills validated (schema, provenance, licenses, frontmatter, SHA-256, routing).`);
+  console.log(`SKILL REGISTRY VERIFICATION PASSED: ${result.skillCount} registered skills validated (schema, provenance, licenses, license SHA-256, frontmatter, SHA-256, routing).`);
 }

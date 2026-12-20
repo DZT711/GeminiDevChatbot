@@ -23,18 +23,25 @@
     - Run **`50457053497`** (`6f8d752c3ef23456503bfa77e4b2a3bd4ab0d6ac`): **`FAILED`** at `npm ci` due to missing Playwright lockfile entries (`@playwright/test@1.66.1`).
     - Run **`50460252496`** (`5dc9d15f74542ff0b8e456e5b75c9405526e36d0`): **`SUCCESS`** after lockfile reconciliation (R39–R45; hosted Playwright `11/11` passed in `18.6s`).
     - Run **`50461842616`** (`7d462d105a7530e3eb97aeb76e5e198a9dfbaef2`, job `155702986451`): **`FAILED`** in `test:review-r46-r48` (`Missing skill registry file: .agents/skill-registry.json` at `p01ReviewR46R48.test.ts:463`) because `.gitignore` excluded `.agents/` (fixed in `R49` via selective allowlisting).
+    - Run **`50620144525`** (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 upstream `LICENSE*` files downloaded via shell tools even with `.gitignore` allowlisting (fixed in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
     - Prior owner-accepted baselines: `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`).
 
 ---
 
-## 2. Automatic Skill Routing Procedure (No Native CLI Assumption)
+## 2. Automatic Skill Bootstrap & Routing Procedure (`R53` — No Native CLI Assumption)
 
-1. Read `.agents/skill-routing.md` at the start of a task to identify matching skill IDs for the task category (debugging, security/routing, deps, CI, Playwright, frontend, review, completion, discovery).
-2. Read only the matched `.agents/skills/<skill-id>/SKILL.md` and `PROJECT_NOTES.md` (if present) using progressive disclosure — zero extra LLM routing calls.
-3. Follow DevGenie safety adaptations:
-   - Never run `npx skills add ... -g -y` or execute unreviewed third-party scripts (`.py`, `.sh`, binaries).
-   - Pin external skills by commit SHA, inspect `LICENSE`, record SHA-256 in `.agents/skill-registry.json`, and run `npm run verify:skills`.
-4. Note: Native CLI skill loading is **not** assumed inside Google AI Studio exported workspaces; instruction-based loading via `AGENTS.md` + `.agents/` is the supported baseline.
+Every engineering task MUST begin by executing these 8 steps:
+
+1. **Read project instructions**: `AGENTS.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, and `docs/brain/pages/{Project State,Tasks,Decisions}.md`.
+2. **Check the skill registry**: Inspect `.agents/skill-registry.json` and `.agents/skill-routing.md`.
+3. **Restore missing approved assets where necessary**: Run `npm run bootstrap:skills` (downloads only missing approved `SKILL.md` / `LICENSE*` assets from immutable pinned 40-char GitHub commit SHAs with SHA-256 verification before atomic writes; zero downloads when valid files already exist; never requires credentials).
+4. **Verify skill integrity**: Run `npm run verify:skills` (enforces schema, provenance, license source path, license SHA-256, `SKILL.md` SHA-256, frontmatter, and routing).
+5. **Select relevant skills automatically** using the deterministic routing table in `.agents/skill-routing.md`.
+6. **Load only relevant skill instructions** (`.agents/skills/<skill-id>/SKILL.md` and `PROJECT_NOTES.md`, if present) via progressive disclosure.
+7. **Apply the selected engineering procedures** (never run `npx skills add ... -g -y` or execute unreviewed third-party scripts; use `find-skills` when coverage is insufficient, and review provenance, compatibility, license, and SHA-256 integrity before registering any new external skill).
+8. **Report skills actually applied** honestly in the final verification summary.
+
+> **Important**: Native AI Studio automatic skill loading is **not** assumed or claimed; DevGenie relies on instruction-based routing backed by deterministic hash-verified restoration (`scripts/bootstrap-skills.mjs`).
 
 ---
 
@@ -54,6 +61,7 @@
 ## 4. Standard Verification Commands
 
 ```bash
+npm run bootstrap:skills
 npm run verify:skills
 npm run verify:portability
 npm run typecheck
@@ -64,6 +72,7 @@ npm run test:regressions
 npm run test:review-r39-r45
 npm run test:review-r46-r48
 npm run test:review-r49-r52
+npm run test:review-r53
 npm run verify:ci
 npx playwright test --reporter=list
 node scripts/report-npm-audit.mjs

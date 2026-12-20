@@ -18,6 +18,8 @@
     "test:review-r39-r45": "tsx src/server/tests/p01ReviewR39R45.test.ts",
     "test:review-r46-r48": "tsx src/server/tests/p01ReviewR46R48.test.ts",
     "test:review-r49-r52": "tsx src/server/tests/p01ReviewR49R52.test.ts",
+    "test:review-r53": "tsx src/server/tests/p01ReviewR53.test.ts",
+    "bootstrap:skills": "node scripts/bootstrap-skills.mjs",
     "verify:skills": "node scripts/verify-skill-registry.mjs",
     "verify:portability": "node scripts/verify-portability.mjs",
     "test:build-security": "node scripts/verify-build-security.mjs",

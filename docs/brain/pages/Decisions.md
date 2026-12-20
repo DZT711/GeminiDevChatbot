@@ -77,4 +77,13 @@ type:: [[type/adr]]
 - **Exact-Zero Mantissa Underflow Guard (`R51`)**: Reject any numeric pricing string where `Number(trimmed) === 0` unless the mantissa matches `/^[+]?0*(?:\.0*)?$/`, preventing underflowed positive prices (`"1e-400"`, `"1e-9999"`, long nonzero decimals) from classifying as `'free'`. Remove unverified caller-supplied `(request as any).allowedKeyModels` trust in `AgentIntegrationService.ts` so `keyId`-scoped calls always fail closed unless backed by server-authoritative DB verification.
 - **Exact Commit & CI Provenance (`R52`)**: Never round, truncate, or guess commit SHAs; keep `5dc9d15f74542ff0b8e456e5b75c9405526e36d0` (`50460252496` SUCCESS) and `7d462d105a7530e3eb97aeb76e5e198a9dfbaef2` (`50461842616` FAILED) distinct from `6f8d752c3ef23456503bfa77e4b2a3bd4ab0d6ac` (`50457053497` FAILED).
 
+---
+
+## Deterministic Skill Bootstrap Decisions (`R53`, 2026-12-20)
+
+- **Never Depend on Shell-Downloaded Upstream Files Surviving AI Studio Export**: Confirmed in hosted CI run `50620144525` (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`) that AI Studio snapshot exports can omit the 18 upstream `SKILL.md` / `LICENSE*` files even with `.gitignore` allowlisting. Tracked source files (`AGENTS.md`, registry, routing, `PROJECT_NOTES.md`, bootstrap/verify scripts, CI workflow) are authoritative; upstream skill & license assets are reproducibly restored and hash-verified via `scripts/bootstrap-skills.mjs`.
+- **Fail-Closed Immutable Upstream Allowlist**: `bootstrap-skills.mjs` enforces a hardcoded reviewed repository allowlist (`vercel-labs/skills`, `obra/superpowers`, `anthropics/skills`, `github/awesome-copilot`), `raw.githubusercontent.com` HTTPS-only without redirects, full 40-char commit SHAs, explicit `licenseSourcePath`, independently verified SHA-256 digests for **both** `SKILL.md` and `LICENSE*`, symlink/traversal rejection, bounded size/timeout/retries, and atomic temp-file replacement. Never trust a downloaded hash as its own approval or auto-update pinned commits.
+- **No Native AI Studio Auto-Loading Claim**: Document DevGenie's 8-step startup workflow honestly as instruction-based progressive disclosure paired with deterministic hash-verified restoration.
+
+
 

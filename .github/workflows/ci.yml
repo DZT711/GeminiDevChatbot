@@ -31,7 +31,20 @@ jobs:
           cache: 'npm'
 
       - name: Install locked dependencies
+        timeout-minutes: 5
         run: npm ci
+
+      - name: Deterministically restore approved engineering skills (R53)
+        timeout-minutes: 3
+        run: npm run bootstrap:skills
+
+      - name: Verify skill registry, licenses, checksums, and routing unconditionally (R48/R49/R53)
+        timeout-minutes: 1
+        run: npm run verify:skills
+
+      - name: Verify repository portability and CI input eligibility (R50/R53)
+        timeout-minutes: 1
+        run: npm run verify:portability
 
       - name: Print runtime and commit context
         env:
@@ -111,12 +124,6 @@ jobs:
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:review-r39-r45
 
-      - name: Verify skill registry and routing unconditionally (R48/R49)
-        run: npm run verify:skills
-
-      - name: Verify repository portability and CI input eligibility (R50)
-        run: npm run verify:portability
-
       - name: Run targeted corrections & workflow suite (R46-R48)
         env:
           NODE_ENV: test
@@ -134,6 +141,16 @@ jobs:
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:review-r49-r52
+
+      - name: Run deterministic skill bootstrap & portability suite (R53)
+        timeout-minutes: 2
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:review-r53
 
       - name: Clean and run production build with synthetic sentinel
         env:
@@ -197,7 +214,7 @@ jobs:
             echo "- Commit: \`$CI_COMMIT_SHA\`"
             echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
             echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
-            echo "- Node / Build Checks Passed: \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`verify:skills\`, \`verify:portability\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
+            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
             echo "- Browser E2E Checks: \`npx playwright test --reporter=list\` (locked Playwright Chromium against built \`vite preview\` with isolated synthetic mocked backend; reported separately from unit/security suites)"
             echo "- Database / RLS & Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live PostgreSQL/E2B service in CI; mocked E2B isolation covered by SEC-02)"
           } >> "$GITHUB_STEP_SUMMARY"

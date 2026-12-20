@@ -13,53 +13,65 @@ Treat these as normal operating conditions:
 - Never claim hosted GitHub Actions CI passed for local unpushed edits.
 - Report `PASS`, `FAIL`, `BLOCKED`, and `NOT EXECUTED` honestly per check.
 
-## 2. Native Skill Loading vs Instruction-Based Loading
+## 2. Native Skill Loading vs Instruction-Based Loading (`R53`)
 
 | Mode | Where It Applies | How It Works |
 |---|---|---|
-| **Native skill loading** | Runtimes with built-in skill discovery (not assumed in DevGenie snapshots) | Tool host auto-mounts `SKILL.md` directories |
-| **Instruction-based loading (DevGenie baseline)** | Google AI Studio exported snapshots & standard coding agents | Agent reads `AGENTS.md` → `.agents/skill-routing.md` → only the matched `.agents/skills/<id>/SKILL.md` + `PROJECT_NOTES.md` |
+| **Native skill loading** | Runtimes with built-in skill discovery (**not** assumed or claimed in AI Studio snapshots) | Tool host auto-mounts `SKILL.md` directories |
+| **Instruction-based loading + deterministic bootstrap (DevGenie baseline)** | Google AI Studio exported snapshots & hosted CI | Run `npm run bootstrap:skills` (restores missing pinned assets) → `npm run verify:skills` → read `.agents/skill-routing.md` → load only matched `.agents/skills/<id>/SKILL.md` + `PROJECT_NOTES.md` |
 
-All 9 vendored skills under `.agents/skills/` are instruction-only Markdown files from pinned upstream commits with verified MIT or Apache-2.0 licenses and SHA-256 checksums recorded in `.agents/skill-registry.json`. Zero unreviewed third-party executable scripts are vendored.
+All 9 reviewed skills under `.agents/skills/` are instruction-only Markdown files from 4 approved GitHub repositories (`vercel-labs/skills`, `obra/superpowers`, `anthropics/skills`, `github/awesome-copilot`) at immutable 40-char commit SHAs with verified MIT or Apache-2.0 licenses and SHA-256 checksums for **both** `SKILL.md` and `LICENSE*` recorded in `.agents/skill-registry.json`. Zero unreviewed third-party executable scripts are vendored.
 
-## 3. Selective `.gitignore` Allowlist (`R49`)
+Every future engineering task begins by:
+1. Reading `AGENTS.md` and canonical roadmap/state docs.
+2. Checking `.agents/skill-registry.json` and `.agents/skill-routing.md`.
+3. Restoring missing approved assets via `npm run bootstrap:skills` (zero downloads if valid assets already exist; offline failures report actionable diagnostics).
+4. Verifying skill integrity via `npm run verify:skills`.
+5. Selecting relevant skills automatically using `.agents/skill-routing.md`.
+6. Loading only relevant `SKILL.md` + `PROJECT_NOTES.md` instructions.
+7. Applying the selected engineering procedures (use `find-skills` when coverage is insufficient; require provenance, compatibility, license, and SHA-256 integrity review before registering new skills).
+8. Reporting skills actually applied in the final handoff report.
 
-Root `.gitignore` now selectively allowlists **only** reviewed engineering skill assets:
-- Root `AGENTS.md`
-- `.agents/skill-registry.json` and `.agents/skill-routing.md`
-- Reviewed `SKILL.md`, `LICENSE` / `LICENSE.txt`, and required `PROJECT_NOTES.md` files for all 9 registered skills
+## 3. Tracked Source Files vs Reproducible Reviewed Assets (`R49` / `R53`)
 
-All private and unrelated agent artifacts remain excluded (`.gemini/`, `/.claude/`, `/agent/`, `GEMINI.md`, `skills-lock.json`, `.env*`, caches, temp files, and any unreviewed files/scripts placed under `.agents/`). Never commit `.gemini/settings.json` or expose `NOTION_PAT`.
+AI Studio snapshot exports may omit files created via shell commands (confirmed in hosted CI run `50620144525`). Therefore DevGenie separates:
+- **Required tracked source files** (must always exist in checkout/export): `AGENTS.md`, `.gitignore`, `package.json`, `package-lock.json`, `.github/workflows/ci.yml`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, the 4 `PROJECT_NOTES.md` files, `scripts/bootstrap-skills.mjs`, `scripts/verify-skill-registry.mjs`, `scripts/verify-portability.mjs`, and core source/test/config files.
+- **Reproducible reviewed assets** (may be absent pre-bootstrap; must exist and pass SHA-256 verification after `npm run bootstrap:skills`): the 9 pinned `SKILL.md` files and 9 pinned `LICENSE*` files.
+
+Root `.gitignore` continues to narrowly allowlist `AGENTS.md` and reviewed `.agents/` files while keeping `.gemini/`, `/.claude/`, `/agent/`, `GEMINI.md`, `skills-lock.json`, `.env*`, caches, temp files, and any unreviewed files/scripts excluded. Never commit `.gemini/settings.json` or expose `NOTION_PAT`.
 
 ## 4. Verification Before Handoff
 
-1. Run `npm run verify:skills` after any workflow, routing, or skill update.
-2. Run `npm run verify:portability` to verify all mandatory CI inputs and reviewed skill assets exist and remain eligible for export (note: in snapshots without `.git/`, actual Git tracking is reported as `unverified-no-git-metadata`).
-3. Run `npm run verify:ci` (typecheck, unit, security, sandbox-security, regressions, R39–R45, `verify:skills`, `verify:portability`, R46–R48, R49–R52, sentinel build, build-security, bundle budget, serverless smoke).
-4. Run `npx playwright test --reporter=list` and remove transient outputs (`test-results/`, `playwright-report/`, `blob-report/`).
-5. Run `node scripts/report-npm-audit.mjs` (informational baseline; never blindly run `npm audit fix --force`).
-6. Confirm `dist/`, `server-build/`, and `api/index.js` contain **no** `.agents/`, `AGENTS.md`, or `docs/brain/` files.
-7. Confirm `src/server/tests/agentActivityPersistence.test.ts` remains untouched.
+1. Run `npm run bootstrap:skills` (use `--offline` to verify a fully vendored offline cache without network access; use `--repair` only when intentionally replacing corrupted files from pinned upstream commits).
+2. Run `npm run verify:skills` after any workflow, routing, or skill update.
+3. Run `npm run verify:portability` (or `-- --pre-bootstrap` before restoration in an initial checkout; snapshot mode honestly reports `gitTrackingVerified: false`).
+4. Run `npm run verify:ci` (`bootstrap:skills`, `verify:skills`, `verify:portability`, typecheck, unit, security, sandbox-security, regressions, R39–R45, R46–R48, R49–R52, R53, sentinel build, build-security, bundle budget, serverless smoke).
+5. Run `npx playwright test --reporter=list` and remove transient outputs (`test-results/`, `playwright-report/`, `blob-report/`).
+6. Run `node scripts/report-npm-audit.mjs` (informational baseline; never blindly run `npm audit fix --force`).
+7. Confirm `dist/`, `server-build/`, and `api/index.js` contain **no** `.agents/`, `AGENTS.md`, or `docs/brain/` files.
+8. Confirm `src/server/tests/agentActivityPersistence.test.ts` remains untouched.
 
 ## 5. Historical CI Reference
 
 - `50457053497` (`6f8d752c3ef23456503bfa77e4b2a3bd4ab0d6ac`): **`FAILED`** at `npm ci` (`@playwright/test@1.66.1` lockfile mismatch).
 - `50460252496` (`5dc9d15f74542ff0b8e456e5b75c9405526e36d0`): **`SUCCESS`** (`R39`–`R45` lockfile reconciled; hosted Playwright `11/11` passed in `18.6s`).
 - `50461842616` (`7d462d105a7530e3eb97aeb76e5e198a9dfbaef2`, job `155702986451`): **`FAILED`** in `test:review-r46-r48` (`Missing skill registry file: .agents/skill-registry.json` at `p01ReviewR46R48.test.ts:463` due to `.gitignore` excluding `.agents/`).
+- `50620144525` (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 `LICENSE*` files while keeping `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `PROJECT_NOTES.md` files (resolved in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
 
 ## 6. Reusable AI Studio Bootstrap Prompt
 
 Paste this short prompt at the start of future DevGenie tasks in AI Studio:
 
 ```text
-Before editing, read AGENTS.md, .agents/skill-routing.md, IMPLEMENTATION_PLAN.md,
-docs/TECHNICAL_DEBT.md, and docs/brain/pages/{Project State,Tasks,Decisions}.md.
-Load only the matched .agents/skills/<id>/SKILL.md (and PROJECT_NOTES.md).
-Respect workspace constraints (no .git fabrication, no git push, no unreviewed
-global installs, USE_EXECUTION_TOOLS=false, SANDBOX_PROVIDER=e2b).
-Reproduce root causes first, add deterministic regression tests, verify with
-npm run verify:skills, npm run verify:portability, npm run verify:ci, and
-Playwright (cleaning test-results/), report PASS/FAIL/BLOCKED/NOT EXECUTED
-separately, and never self-accept owner gates.
+Before editing, read AGENTS.md, .agents/skill-registry.json, .agents/skill-routing.md,
+IMPLEMENTATION_PLAN.md, docs/TECHNICAL_DEBT.md, and docs/brain/pages/{Project State,Tasks,Decisions}.md.
+Run npm run bootstrap:skills (only missing approved files downloaded; SHA-256 verified)
+and npm run verify:skills. Select and load only matched .agents/skills/<id>/SKILL.md
+(and PROJECT_NOTES.md). Use find-skills if coverage is insufficient; require provenance,
+compatibility, license, and checksum review before registering new skills.
+Respect workspace constraints (no .git fabrication, no git push, no unreviewed global
+installs, USE_EXECUTION_TOOLS=false, SANDBOX_PROVIDER=e2b). Report skills applied,
+reproduce root causes first, add deterministic regression tests, verify with
+npm run verify:portability, npm run verify:ci, and Playwright (cleaning test-results/),
+report PASS/FAIL/BLOCKED/NOT EXECUTED separately, and never self-accept owner gates.
 ```
-

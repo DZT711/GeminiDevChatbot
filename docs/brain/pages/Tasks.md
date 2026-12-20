@@ -90,4 +90,16 @@ type:: [[type/task]]
 - [x] `R52`: Corrected the prior mistyped `5dc9d15f…e2d8` SHA to verified `5dc9d15f74542ff0b8e456e5b75c9405526e36d0`; recorded CI lineage `50457053497`, `50460252496`, `50461842616`; added `src/server/tests/p01ReviewR49R52.test.ts` (`npm run test:review-r49-r52`).
 - [ ] Manual owner Git sync (commit allowlisted engineering skill files), independent review, and new hosted GitHub Actions run (pending).
 
+---
+
+## Deterministic Skill Bootstrap & Portability (`R53`) — 2026-12-20
+
+- [x] `R53.1`: Added `scripts/bootstrap-skills.mjs` (`npm run bootstrap:skills`), hardcoded approved repositories, 40-char immutable SHAs, verified `licenseSourcePath` + `licenseSha256` checksums, missing-only downloads, `--repair`, `--offline`, redirect/host/size/path/symlink rejections, bounded retries/timeouts, and atomic temp-file writes.
+- [x] `R53.2`: Updated `.github/workflows/ci.yml` and `scripts/run-ci-verification.mjs` to execute `npm ci` → `npm run bootstrap:skills` → `npm run verify:skills` → `npm run verify:portability` unconditionally with bounded timeouts.
+- [x] `R53.3`: Updated `scripts/verify-portability.mjs` to distinguish `required-tracked-source` vs `reproducible-reviewed-asset` (`--pre-bootstrap` mode) while keeping offline fully vendored workspaces supported.
+- [x] `R53.4`: Added `src/server/tests/p01ReviewR53.test.ts` (`npm run test:review-r53`) + live isolated snapshot reproduction matching GitHub commit `f4e76c79a32565451096a65d788d79a6bdc42a2e` (CI `50620144525`).
+- [x] `R53.5` / `R53.6`: Updated `AGENTS.md`, `docs/engineering/AI_STUDIO_WORKFLOW.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, and Local Brain docs.
+- [ ] Owner sync, independent review, and new hosted GitHub Actions run (pending).
+
+
 

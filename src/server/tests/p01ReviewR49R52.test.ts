@@ -110,7 +110,9 @@ function seedMinimalPortableFixture(root: string) {
   );
   writeRel(root, '.github/workflows/ci.yml', 'steps:\n  - run: npm run verify:skills\n');
   writeRel(root, 'package.json', JSON.stringify({ name: 'fixture', scripts: { 'verify:skills': 'node scripts/verify-skill-registry.mjs' } }));
+  writeRel(root, 'scripts/bootstrap-skills.mjs', '// stub\n');
   writeRel(root, 'scripts/verify-skill-registry.mjs', '// stub\n');
+  writeRel(root, 'scripts/verify-portability.mjs', '// stub\n');
   for (const core of [
     'AGENTS.md',
     'package-lock.json',

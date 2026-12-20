@@ -20,6 +20,9 @@ const CORE_MANDATORY_FILES = [
   'src/shared/pricingPolicy.ts',
   'src/server/services/routing/fallbackEligibility.ts',
   'src/client/services/modelSelectionPolicy.ts',
+  'scripts/bootstrap-skills.mjs',
+  'scripts/verify-skill-registry.mjs',
+  'scripts/verify-portability.mjs',
 ];
 
 const PRIVATE_MUST_STAY_IGNORED = [
@@ -220,8 +223,8 @@ export function collectMandatoryExportFiles(rootDir) {
     }
   }
 
-  add('.agents/skill-registry.json', 'engineering-skill-asset', 'skill-registry');
-  add('.agents/skill-routing.md', 'engineering-skill-asset', 'skill-registry');
+  add('.agents/skill-registry.json', 'required-tracked-source', 'skill-registry');
+  add('.agents/skill-routing.md', 'required-tracked-source', 'skill-registry');
 
   const regPath = path.join(rootDir, '.agents/skill-registry.json');
   if (fs.existsSync(regPath)) {
@@ -230,9 +233,9 @@ export function collectMandatoryExportFiles(rootDir) {
       if (Array.isArray(reg.skills)) {
         for (const s of reg.skills) {
           if (s && typeof s === 'object') {
-            if (typeof s.localPath === 'string') add(s.localPath, 'engineering-skill-asset', `skill:${s.id}`);
-            if (typeof s.licensePath === 'string') add(s.licensePath, 'engineering-skill-asset', `skill:${s.id}:license`);
-            if (typeof s.notesPath === 'string') add(s.notesPath, 'engineering-skill-asset', `skill:${s.id}:notes`);
+            if (typeof s.localPath === 'string') add(s.localPath, 'reproducible-reviewed-asset', `skill:${s.id}`);
+            if (typeof s.licensePath === 'string') add(s.licensePath, 'reproducible-reviewed-asset', `skill:${s.id}:license`);
+            if (typeof s.notesPath === 'string') add(s.notesPath, 'required-tracked-source', `skill:${s.id}:notes`);
           }
         }
       }
@@ -268,13 +271,11 @@ export function verifyPortability(options = {}) {
     };
   }
 
+  const allowMissingReproducibleAssets = Boolean(options.allowMissingReproducibleAssets);
+  const requireLicenseIntegrity = Boolean(options.requireLicenseIntegrity);
   const rules = parseGitignore(fs.readFileSync(gitignoreAbs, 'utf-8'));
-  const skillResult = verifySkillRegistry({ rootDir });
-  if (!skillResult.ok) {
-    for (const err of skillResult.errors) {
-      errors.push(`Skill registry error: ${err}`);
-    }
-  }
+  const skillResult = verifySkillRegistry({ rootDir, requireLicenseIntegrity });
+  const missingReproducibleAssets = [];
 
   const mandatory = collectMandatoryExportFiles(rootDir);
   const fileReports = [];
@@ -282,21 +283,26 @@ export function verifyPortability(options = {}) {
   for (const item of mandatory) {
     const abs = path.join(rootDir, item.path);
     const exists = fs.existsSync(abs) && fs.statSync(abs).isFile();
+    const isReproducible = item.category === 'reproducible-reviewed-asset';
     const gitignoreExcluded = isIgnoredByGitignore(item.path, rules, false);
     const gitIgnored = hasGit ? gitCheckIgnored(rootDir, item.path) : null;
     const gitTracked = hasGit ? gitIsTracked(rootDir, item.path) : null;
     const exportEligible = exists && !(hasGit ? Boolean(gitIgnored) : gitignoreExcluded);
 
     if (!exists) {
-      errors.push(`Missing mandatory file (${item.category}): ${item.path}`);
+      if (isReproducible && allowMissingReproducibleAssets) {
+        missingReproducibleAssets.push(item.path);
+      } else {
+        errors.push(`Missing mandatory file (${item.category}): ${item.path}`);
+      }
     }
     if (gitignoreExcluded) {
       errors.push(`Mandatory file excluded by .gitignore (${item.category}): ${item.path}`);
     } else if (hasGit && gitIgnored === true && !gitTracked) {
       errors.push(`Mandatory file ignored by Git and untracked (${item.category}): ${item.path}`);
     }
-    if (hasGit && exists && !gitTracked) {
-      warnings.push(`Mandatory file exists locally but is not yet tracked by Git: ${item.path}`);
+    if (hasGit && exists && !gitTracked && !isReproducible) {
+      warnings.push(`Required tracked source file exists locally but is not yet tracked by Git: ${item.path}`);
     }
 
     fileReports.push({
@@ -310,7 +316,27 @@ export function verifyPortability(options = {}) {
     });
   }
 
-  // Check CI workflow for forbidden conditional skip of verify:skills
+  if (!skillResult.ok) {
+    if (allowMissingReproducibleAssets) {
+      const nonMissingErrors = skillResult.errors.filter(
+        (e) => !/localPath does not exist:|licensePath is missing or empty:/.test(e),
+      );
+      for (const err of nonMissingErrors) {
+        errors.push(`Skill registry error: ${err}`);
+      }
+      if (missingReproducibleAssets.length > 0) {
+        warnings.push(
+          `Pre-bootstrap mode: ${missingReproducibleAssets.length} reproducible reviewed asset(s) absent locally and eligible for deterministic restoration via "npm run bootstrap:skills".`,
+        );
+      }
+    } else {
+      for (const err of skillResult.errors) {
+        errors.push(`Skill registry error: ${err}`);
+      }
+    }
+  }
+
+  // Check CI workflow for mandatory unconditional bootstrap/verify/portability steps
   const ciAbs = path.join(rootDir, '.github/workflows/ci.yml');
   if (fs.existsSync(ciAbs)) {
     const ciText = fs.readFileSync(ciAbs, 'utf-8');
@@ -319,6 +345,12 @@ export function verifyPortability(options = {}) {
     }
     if (/if\s+\[\s+-f\s+\.agents\/skill-registry\.json\s+\]/.test(ciText)) {
       errors.push('.github/workflows/ci.yml still conditionally skips verify:skills on missing .agents/skill-registry.json.');
+    }
+    const idxBootstrap = ciText.indexOf('npm run bootstrap:skills');
+    const idxVerifySkills = ciText.indexOf('npm run verify:skills');
+    const idxVerifyPortability = ciText.indexOf('npm run verify:portability');
+    if (options.enforceCiBootstrapOrder && (idxBootstrap === -1 || idxVerifySkills === -1 || idxVerifyPortability === -1 || !(idxBootstrap < idxVerifySkills && idxVerifySkills < idxVerifyPortability))) {
+      errors.push('.github/workflows/ci.yml must run npm run bootstrap:skills -> npm run verify:skills -> npm run verify:portability unconditionally in order.');
     }
   }
 
@@ -345,16 +377,40 @@ export function verifyPortability(options = {}) {
     );
   }
 
+  const trackedSourceFiles = fileReports
+    .filter((f) => f.category !== 'reproducible-reviewed-asset')
+    .map((f) => f.path);
+  const reproducibleAssets = fileReports
+    .filter((f) => f.category === 'reproducible-reviewed-asset')
+    .map((f) => f.path);
+
   return {
     ok: errors.length === 0,
     mode,
+    preBootstrap: allowMissingReproducibleAssets,
     hasGit,
     gitTrackingVerified: hasGit,
     errors,
     warnings,
-    skillRegistryOk: skillResult.ok,
+    skillRegistryOk: allowMissingReproducibleAssets
+      ? errors.filter((e) => e.startsWith('Skill registry error:')).length === 0
+      : skillResult.ok,
     skillCount: skillResult.skillCount,
-    requiredExportFiles: fileReports.filter((f) => f.category === 'engineering-skill-asset' || f.path === 'AGENTS.md' || f.path === '.gitignore' || f.path === '.github/workflows/ci.yml').map((f) => f.path),
+    trackedSourceFiles,
+    reproducibleAssets,
+    missingReproducibleAssets,
+    requiredExportFiles: fileReports
+      .filter(
+        (f) =>
+          f.path.startsWith('.agents/') ||
+          f.path === 'AGENTS.md' ||
+          f.path === '.gitignore' ||
+          f.path === '.github/workflows/ci.yml' ||
+          f.path === 'scripts/bootstrap-skills.mjs' ||
+          f.path === 'scripts/verify-skill-registry.mjs' ||
+          f.path === 'scripts/verify-portability.mjs',
+      )
+      .map((f) => f.path),
     files: fileReports,
     privateExclusions,
   };
@@ -365,23 +421,30 @@ const isCliEntry =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isCliEntry) {
-  const asJson = process.argv.includes('--json');
-  const result = verifyPortability();
+  const args = new Set(process.argv.slice(2));
+  const asJson = args.has('--json');
+  const preBootstrap = args.has('--pre-bootstrap');
+  const result = verifyPortability({
+    allowMissingReproducibleAssets: preBootstrap,
+    requireLicenseIntegrity: !preBootstrap,
+    enforceCiBootstrapOrder: true,
+  });
   if (asJson) {
     console.log(JSON.stringify(result, null, 2));
     process.exit(result.ok ? 0 : 1);
   }
   if (!result.ok) {
     console.error('PORTABILITY VERIFICATION FAILED:');
-    console.error(`  Mode: ${result.mode} | Git tracking verified: ${result.gitTrackingVerified}`);
+    console.error(`  Mode: ${result.mode} | Pre-bootstrap: ${result.preBootstrap} | Git tracking verified: ${result.gitTrackingVerified}`);
     for (const err of result.errors) {
       console.error(`  - ${err}`);
     }
     process.exit(1);
   }
   console.log('PORTABILITY VERIFICATION PASSED:');
-  console.log(`  - Mode: ${result.mode} | Git tracking verified: ${result.gitTrackingVerified}`);
-  console.log(`  - Mandatory files verified: ${result.files.length} (all exist locally & eligible for export)`);
+  console.log(`  - Mode: ${result.mode} | Pre-bootstrap: ${result.preBootstrap} | Git tracking verified: ${result.gitTrackingVerified}`);
+  console.log(`  - Required tracked source files: ${result.trackedSourceFiles.length}`);
+  console.log(`  - Reproducible reviewed assets (SKILL.md + LICENSE*): ${result.reproducibleAssets.length} (missing: ${result.missingReproducibleAssets.length})`);
   console.log(`  - Registered engineering skills verified: ${result.skillCount}`);
   console.log(`  - Private exclusion rules verified: ${result.privateExclusions.length}/${result.privateExclusions.length}`);
   console.log(`  - Engineering files required for Git sync (${result.requiredExportFiles.length}):`);

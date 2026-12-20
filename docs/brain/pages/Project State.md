@@ -105,4 +105,21 @@ last-updated:: 2026-12-18
   - Fixed erroneous SHA and added `src/server/tests/p01ReviewR49R52.test.ts` (`npm run test:review-r49-r52`) (`R52`)
 - **Blocked / Not Executed**: Live PostgreSQL (`DATABASE_URL` unset), live E2B sandbox (`E2B_API_KEY` unset), new hosted GitHub Actions CI (`HAS_DOT_GIT=false`).
 
+---
+
+## Deterministic Skill Bootstrap & Portability (`R53`) — 2026-12-20
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW AND NEW HOSTED CI PENDING`
+- **Reviewed Commit**: `f4e76c79a32565451096a65d788d79a6bdc42a2e` (hosted GitHub Actions **`50620144525 — FAILED`**, job `156195711094`)
+- **Root Cause**: AI Studio snapshot export dropped all 9 upstream `SKILL.md` and 9 upstream `LICENSE*` files while keeping `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `PROJECT_NOTES.md` files.
+- **Key Additions**:
+  - `scripts/bootstrap-skills.mjs` (`npm run bootstrap:skills`, supports `--offline`, `--repair`, `--json`)
+  - `approvedSourceRepositories` + verified `licenseSourcePath` & `licenseSha256` in `.agents/skill-registry.json`
+  - Strict license SHA-256 verification in `scripts/verify-skill-registry.mjs` (CLI & `requireLicenseIntegrity: true`)
+  - `required-tracked-source` vs `reproducible-reviewed-asset` classification + `--pre-bootstrap` mode in `scripts/verify-portability.mjs`
+  - Unconditional CI sequence `npm ci` → `bootstrap:skills` → `verify:skills` → `verify:portability` with bounded timeouts + `src/server/tests/p01ReviewR53.test.ts` (`npm run test:review-r53`)
+- **Scope Preserved**: `P01-A-01` & `P01-A-02` OWNER ACCEPTED; `P01-A-03`–`P12` paused; production code & `package-lock.json` untouched; `agentActivityPersistence.test.ts` unchanged (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+- **Blocked / Not Executed**: New hosted GitHub Actions CI run (`HAS_DOT_GIT=false`), live PostgreSQL (`DATABASE_URL` unset), live E2B sandbox (`E2B_API_KEY` unset).
+
+
 

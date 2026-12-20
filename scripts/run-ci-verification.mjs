@@ -28,6 +28,12 @@ export function runCiVerification() {
   const syntheticEncryptionKey = crypto.randomBytes(32).toString('hex');
   const syntheticGeminiSentinel = `CI_SENTINEL_${crypto.randomBytes(16).toString('hex')}`;
 
+  runStep('Deterministic engineering skill bootstrap (R53)', npmCmd, ['run', 'bootstrap:skills']);
+
+  runStep('Skill registry and routing verification (R48/R49/R53)', npmCmd, ['run', 'verify:skills']);
+
+  runStep('Portability and CI input eligibility check (R50/R53)', npmCmd, ['run', 'verify:portability']);
+
   runStep('TypeScript typecheck', npmCmd, ['run', 'typecheck']);
 
   runStep('Unit verification suite', npmCmd, ['run', 'test:unit'], {
@@ -68,10 +74,6 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
-  runStep('Skill registry and routing verification (R48/R49)', npmCmd, ['run', 'verify:skills']);
-
-  runStep('Portability and CI input eligibility check (R50)', npmCmd, ['run', 'verify:portability']);
-
   runStep('Targeted corrections & workflow suite (R46-R48)', npmCmd, ['run', 'test:review-r46-r48'], {
     NODE_ENV: 'test',
     JWT_SECRET: syntheticJwtSecret,
@@ -81,6 +83,14 @@ export function runCiVerification() {
   });
 
   runStep('Independent review correction suite (R49-R52)', npmCmd, ['run', 'test:review-r49-r52'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('Deterministic skill bootstrap & portability suite (R53)', npmCmd, ['run', 'test:review-r53'], {
     NODE_ENV: 'test',
     JWT_SECRET: syntheticJwtSecret,
     ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
