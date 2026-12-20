@@ -68,9 +68,19 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
-  runStep('Skill registry and routing verification (R48)', npmCmd, ['run', 'verify:skills']);
+  runStep('Skill registry and routing verification (R48/R49)', npmCmd, ['run', 'verify:skills']);
+
+  runStep('Portability and CI input eligibility check (R50)', npmCmd, ['run', 'verify:portability']);
 
   runStep('Targeted corrections & workflow suite (R46-R48)', npmCmd, ['run', 'test:review-r46-r48'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('Independent review correction suite (R49-R52)', npmCmd, ['run', 'test:review-r49-r52'], {
     NODE_ENV: 'test',
     JWT_SECRET: syntheticJwtSecret,
     ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,

@@ -81,13 +81,28 @@ last-updated:: 2026-12-18
 ## Targeted Corrections (`R46–R47`) & Workflow Hardening (`R48`) — 2026-12-18
 
 - **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW AND NEW HOSTED CI PENDING`
-- **Reviewed Revision**: `5dc9d15f74542ff0b8e456e3a01104a8ef40e2d8` (hosted GitHub Actions **`50460252496 — SUCCESS`**, Playwright `11/11` in `18.6s`; prior failed CI `50457053497` resolved)
+- **Reviewed Revision**: `5dc9d15f74542ff0b8e456e5b75c9405526e36d0` (hosted GitHub Actions **`50460252496 — SUCCESS`**, Playwright `11/11` in `18.6s`; prior failed CI `50457053497` resolved)
 - **Owner-Accepted Baselines**: `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`)
 - **Key Additions**:
   - `src/shared/pricingPolicy.ts` (`R47` single source of truth shared by server & client)
   - Explicit `KeyModelAuthorizationMode` + `resolveKeyModelAuthorization()` + deny-wins `OFF:` across `fallbackEligibility.ts`, `ChatController.ts`, `AgentIntegrationService.ts`, and `modelSelectionPolicy.ts` (`R46`)
   - `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, 9 reviewed MIT/Apache-2.0 `SKILL.md` files (instruction-only, SHA-256 verified), `docs/engineering/AI_STUDIO_WORKFLOW.md`, `scripts/verify-skill-registry.mjs` (`verify:skills`), `src/server/tests/p01ReviewR46R48.test.ts` (`test:review-r46-r48`) (`R48`)
   - `scripts/verify-build-security.mjs` blocks `.agents/`, `AGENTS.md`, `docs/brain/` in `dist/`
-- **Owner Advisory**: `.gitignore` lines 12, 15, 18 ignore `.agents/`, `.gemini/`, `AGENTS.md` — unchanged pending owner decision.
+- **Owner Advisory**: ~~`.gitignore` lines 12, 15, 18 ignore `.agents/`, `.gemini/`, `AGENTS.md`~~ *(updated in `R49`: selective allowlist tracks `AGENTS.md` and reviewed `.agents/` files; `.gemini/` stays ignored)*.
 - **Unmodified Baseline**: `src/server/tests/agentActivityPersistence.test.ts` (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+
+---
+
+## Independent Review Corrections (`R49–R52`) — 2026-12-20
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW AND NEW HOSTED CI PENDING`
+- **Reviewed Revision**: `7d462d105a7530e3eb97aeb76e5e198a9dfbaef2` (hosted GitHub Actions **`50461842616 — FAILED`**, job `155702986451`)
+- **Historical CI Lineage**: `50457053497` (`npm ci` lockfile failure) → `50460252496` (`5dc9d15f74542ff0b8e456e5b75c9405526e36d0`, `R39`–`R45` SUCCESS) → `50461842616` (`7d462d105a7530e3eb97aeb76e5e198a9dfbaef2`, `R46`–`R48` FAILED on missing `.agents/skill-registry.json`)
+- **Key Additions**:
+  - Restored all 9 pinned MIT/Apache-2.0 `SKILL.md` + `LICENSE*` files; selective `.gitignore` allowlist; unconditional `verify:skills` in `.github/workflows/ci.yml` (`R49`)
+  - `scripts/verify-portability.mjs` (`npm run verify:portability`) (`R50`)
+  - Exact-zero mantissa underflow guard in `src/shared/pricingPolicy.ts` + removed unverified `(request as any).allowedKeyModels` trust path in `AgentIntegrationService.ts` (`R51`)
+  - Fixed erroneous SHA and added `src/server/tests/p01ReviewR49R52.test.ts` (`npm run test:review-r49-r52`) (`R52`)
+- **Blocked / Not Executed**: Live PostgreSQL (`DATABASE_URL` unset), live E2B sandbox (`E2B_API_KEY` unset), new hosted GitHub Actions CI (`HAS_DOT_GIT=false`).
+
 

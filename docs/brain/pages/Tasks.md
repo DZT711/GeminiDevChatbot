@@ -77,6 +77,17 @@ type:: [[type/task]]
 - [x] `R47`: Shared strict `src/shared/pricingPolicy.ts` used by server and client; rejects malformed/negative/null/boolean/`NaN`/`Infinity`/empty/object values as `'unknown'`; evaluates operation-relevant dimensions only.
 - [x] `R48`: `AGENTS.md` (12-point verification policy + historical CI refs `50457053497` & `50460252496`), `.agents/skill-registry.json`, `.agents/skill-routing.md`, 9 reviewed MIT/Apache-2.0 vendored `SKILL.md` files (SHA-256 verified, zero unreviewed scripts), `docs/engineering/AI_STUDIO_WORKFLOW.md`, `scripts/verify-skill-registry.mjs` (`verify:skills`), `dist/` dev-artifact exclusions.
 - [x] Regression tests: `src/server/tests/p01ReviewR46R48.test.ts` (`npm run test:review-r46-r48`) wired into `run-ci-verification.mjs` and `.github/workflows/ci.yml`.
-- [ ] Owner decision on `.gitignore` exclusions for `.agents/` and `AGENTS.md` (keep `.gemini/` ignored).
+- [x] ~~Owner decision on `.gitignore` exclusions for `.agents/` and `AGENTS.md`~~ *(implemented in `R49` via selective allowlist; `.gemini/` stays ignored)*.
 - [ ] Independent review & new hosted GitHub Actions run (pending).
+
+---
+
+## Independent Review Corrections (`R49–R52`) — 2026-12-20
+
+- [x] `R49`: Restored all 9 pinned MIT/Apache-2.0 `SKILL.md` + `LICENSE*` files; added narrow `.gitignore` allowlist for `AGENTS.md` and reviewed `.agents/` files; kept `.gemini/`, `/.claude/`, `.env*`, caches, and unreviewed files excluded; made `verify:skills` unconditional in `.github/workflows/ci.yml`.
+- [x] `R50`: Implemented `scripts/verify-portability.mjs` (`npm run verify:portability`) supporting Git-authoritative and snapshot `.gitignore` modes; wired into `run-ci-verification.mjs` and `.github/workflows/ci.yml`.
+- [x] `R51`: Added exact-zero mantissa underflow guard to `src/shared/pricingPolicy.ts` (`"1e-400"` -> `'unknown'`, `"0e-400"` -> `'free'`, `"5e-324"` -> `'paid'`); traced `allowedKeyModels` and removed unverified `(request as any).allowedKeyModels` trust path from `AgentIntegrationService.ts`.
+- [x] `R52`: Corrected the prior mistyped `5dc9d15f…e2d8` SHA to verified `5dc9d15f74542ff0b8e456e5b75c9405526e36d0`; recorded CI lineage `50457053497`, `50460252496`, `50461842616`; added `src/server/tests/p01ReviewR49R52.test.ts` (`npm run test:review-r49-r52`).
+- [ ] Manual owner Git sync (commit allowlisted engineering skill files), independent review, and new hosted GitHub Actions run (pending).
+
 

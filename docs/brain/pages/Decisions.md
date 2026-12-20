@@ -67,5 +67,14 @@ type:: [[type/adr]]
 
 - **Three-State Key Model Authorization (`R46`)**: Never conflate `'unrestricted'` (`models == null` on verified owned key), `'allowlist'` (any array including `[]` or all `OFF:`), and `'unavailable'` (missing DB, lookup failure, missing/non-owned key). Contradictory duplicate entries follow deterministic **deny-wins** (`OFF:` removes enabled duplicates case-insensitively).
 - **Single Shared Strict Pricing Classifier (`R47`)**: Both server (`fallbackEligibility.ts`) and client (`modelSelectionPolicy.ts`) delegate to pure `src/shared/pricingPolicy.ts`, distinguishing `'absent'` vs `'invalid'` vs `'valid'`, scoping checks to operation-relevant dimensions, and returning `'unknown'` (never `'free'`) on any invalid applicable value.
-- **Instruction-Based Pinned Skill Governance (`R48`)**: Vendor only reviewed MIT/Apache-2.0 instruction-only `SKILL.md` files from pinned commit SHAs with local license copies and SHA-256 verification (`npm run verify:skills`). Never execute unreviewed third-party scripts or automatic global installs (`npx skills add ... -g -y`). Preserve `.gitignore` exclusions for `.agents/`, `.gemini/`, and `AGENTS.md` until explicit owner decision.
+- **Instruction-Based Pinned Skill Governance (`R48` / `R49`)**: Vendor only reviewed MIT/Apache-2.0 instruction-only `SKILL.md` files from pinned commit SHAs with local license copies and SHA-256 verification (`npm run verify:skills`). Never execute unreviewed third-party scripts or automatic global installs (`npx skills add ... -g -y`). Selectively allowlist only reviewed skill files and `AGENTS.md` in `.gitignore` while keeping `.gemini/`, `/.claude/`, `.env*`, and unreviewed scripts excluded.
+
+---
+
+## Independent Review Decisions (`R49–R52`, 2026-12-20)
+
+- **Portable Unconditional Skill Registry CI (`R49` / `R50`)**: Never make mandatory CI registry assertions conditional on file existence or skip tests when `.gitignore` excludes required assets. Enforce narrow `.gitignore` allowlisting plus pre-handoff `npm run verify:portability` (honestly distinguishing snapshot `.gitignore` checks from authoritative Git tracking).
+- **Exact-Zero Mantissa Underflow Guard (`R51`)**: Reject any numeric pricing string where `Number(trimmed) === 0` unless the mantissa matches `/^[+]?0*(?:\.0*)?$/`, preventing underflowed positive prices (`"1e-400"`, `"1e-9999"`, long nonzero decimals) from classifying as `'free'`. Remove unverified caller-supplied `(request as any).allowedKeyModels` trust in `AgentIntegrationService.ts` so `keyId`-scoped calls always fail closed unless backed by server-authoritative DB verification.
+- **Exact Commit & CI Provenance (`R52`)**: Never round, truncate, or guess commit SHAs; keep `5dc9d15f74542ff0b8e456e5b75c9405526e36d0` (`50460252496` SUCCESS) and `7d462d105a7530e3eb97aeb76e5e198a9dfbaef2` (`50461842616` FAILED) distinct from `6f8d752c3ef23456503bfa77e4b2a3bd4ab0d6ac` (`50457053497` FAILED).
+
 

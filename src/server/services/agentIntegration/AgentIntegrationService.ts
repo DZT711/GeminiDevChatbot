@@ -803,17 +803,11 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     typeof (request as any).keyId === 'string' && (request as any).keyId.trim()
                         ? (request as any).keyId.trim()
                         : undefined;
-                const providedAllowedModels = (request as any).allowedKeyModels;
-                const keyAuthorization: KeyModelAuthorization = Array.isArray(providedAllowedModels)
-                    ? {
-                        mode: 'allowlist',
-                        models: providedAllowedModels.filter((m: unknown): m is string => typeof m === 'string'),
-                    }
-                    : resolveKeyModelAuthorization({
-                        requestedKeyId,
-                        dbAvailable: false,
-                        ownedKey: null,
-                    });
+                const keyAuthorization: KeyModelAuthorization = resolveKeyModelAuthorization({
+                    requestedKeyId,
+                    dbAvailable: false,
+                    ownedKey: null,
+                });
                 const fallbackResolution = resolveEligibleFallbackCandidates({
                     provider: requestedProvider || 'google',
                     requestedModel: activeModel,

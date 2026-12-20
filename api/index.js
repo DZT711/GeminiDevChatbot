@@ -16870,7 +16870,14 @@ function parsePricingField(pricing, key) {
     if (!Number.isFinite(parsed) || parsed < 0) {
       return { state: "invalid" };
     }
-    return { state: "valid", value: parsed === 0 ? 0 : parsed };
+    if (parsed === 0) {
+      const mantissa = trimmed.split(/[eE]/)[0];
+      if (!/^[+]?0*(?:\.0*)?$/.test(mantissa)) {
+        return { state: "invalid" };
+      }
+      return { state: "valid", value: 0 };
+    }
+    return { state: "valid", value: parsed };
   }
   return { state: "invalid" };
 }
@@ -17895,11 +17902,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         const isGoogleProvider = !requestedProvider || requestedProvider === "google";
         const candidateFallbacks = isGoogleProvider ? [FLASH_3_8_CHAT_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL] : [];
         const requestedKeyId = typeof request.keyId === "string" && request.keyId.trim() ? request.keyId.trim() : void 0;
-        const providedAllowedModels = request.allowedKeyModels;
-        const keyAuthorization = Array.isArray(providedAllowedModels) ? {
-          mode: "allowlist",
-          models: providedAllowedModels.filter((m) => typeof m === "string")
-        } : resolveKeyModelAuthorization({
+        const keyAuthorization = resolveKeyModelAuthorization({
           requestedKeyId,
           dbAvailable: false,
           ownedKey: null

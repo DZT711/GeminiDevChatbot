@@ -80,7 +80,17 @@ export function parsePricingField(
     if (!Number.isFinite(parsed) || parsed < 0) {
       return { state: 'invalid' };
     }
-    return { state: 'valid', value: parsed === 0 ? 0 : parsed };
+    if (parsed === 0) {
+      // Prevent positive underflow (e.g. "1e-400", "1e-9999", 400-digit nonzero decimals)
+      // from silently becoming verified zero ('free'), while preserving genuine zero mantissas
+      // ("0", "0.0", "0e-400", "0.000e+10").
+      const mantissa = trimmed.split(/[eE]/)[0];
+      if (!/^[+]?0*(?:\.0*)?$/.test(mantissa)) {
+        return { state: 'invalid' };
+      }
+      return { state: 'valid', value: 0 };
+    }
+    return { state: 'valid', value: parsed };
   }
   // null, boolean, object, array, symbol, function, bigint are all invalid present values
   return { state: 'invalid' };
