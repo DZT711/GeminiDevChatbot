@@ -315,6 +315,218 @@ export function encodeMessageMetaIntoAttachments(
   return [...userAttachments, envelope];
 }
 
+export type PersistedMessageMetaKey = keyof PersistedMessageMeta;
+
+const PERSISTED_META_KEYS: readonly PersistedMessageMetaKey[] = [
+  'editHistory',
+  'activeVersionIndex',
+  'stopped',
+  'stoppedReason',
+  'error',
+  'errorStatus',
+  'thoughtDurationSeconds',
+  'isFallback',
+  'generationId',
+  'generationPhase',
+];
+
+export interface MergeMessageMetaOptions {
+  /** Explicitly present keys on the incoming payload (never inferred by truthiness). */
+  presentKeys?: ReadonlySet<string>;
+  /** Keys explicitly cleared via null or clearMetaFields. */
+  clearKeys?: ReadonlySet<string>;
+  /** True for partial/keepalive updates where omitted fields must retain existing values. */
+  preserveOmitted: boolean;
+}
+
+/**
+ * Merges incoming message metadata with existing decoded metadata using explicit
+ * field presence checks (never truthiness). Handles `false`, `0`, `[]`, and explicit
+ * `null` clearing safely while unconditionally dropping prohibited `thinkingContent`
+ * and unknown fields (R2-07, R56.3).
+ */
+export function mergePersistedMessageMeta(
+  existingMeta: PersistedMessageMeta | undefined,
+  incomingRaw: Record<string, unknown> | undefined | null,
+  options: MergeMessageMetaOptions,
+): PersistedMessageMeta {
+  const base: PersistedMessageMeta = options.preserveOmitted && existingMeta
+    ? { ...existingMeta }
+    : {};
+
+  if (!incomingRaw || typeof incomingRaw !== 'object') {
+    return base;
+  }
+
+  const rawClearList = Array.isArray((incomingRaw as Record<string, unknown>).clearMetaFields)
+    ? ((incomingRaw as Record<string, unknown>).clearMetaFields as unknown[]).filter(
+        (k): k is string => typeof k === 'string',
+      )
+    : [];
+  const clearSet = new Set<string>(rawClearList);
+  if (options.clearKeys) {
+    for (const k of options.clearKeys) clearSet.add(k);
+  }
+
+  for (const key of PERSISTED_META_KEYS) {
+    if (clearSet.has(key)) {
+      delete base[key];
+      continue;
+    }
+
+    const isPresent = options.presentKeys
+      ? options.presentKeys.has(key)
+      : Object.prototype.hasOwnProperty.call(incomingRaw, key);
+    if (!isPresent) {
+      continue;
+    }
+
+    const value = incomingRaw[key];
+    // Explicit null clears a previously stored metadata field.
+    if (value === null) {
+      delete base[key];
+      continue;
+    }
+    // Undefined means omitted (do not clobber existing on partial writes).
+    if (value === undefined) {
+      continue;
+    }
+
+    switch (key) {
+      case 'editHistory': {
+        const sanitized = sanitizeEditHistory(value);
+        if (sanitized) {
+          base.editHistory = sanitized;
+        } else if (Array.isArray(value) && value.length === 0) {
+          delete base.editHistory;
+        }
+        break;
+      }
+      case 'activeVersionIndex':
+        if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
+          base.activeVersionIndex = value;
+        }
+        break;
+      case 'stopped':
+        if (value === true) {
+          base.stopped = true;
+        } else if (value === false) {
+          delete base.stopped;
+        }
+        break;
+      case 'stoppedReason':
+        if (value === 'user_before_text' || value === 'user_partial' || value === 'interrupted') {
+          base.stoppedReason = value;
+        } else if (value === '') {
+          delete base.stoppedReason;
+        }
+        break;
+      case 'error':
+        if (typeof value === 'string' && value.length > 0) {
+          base.error = value.slice(0, MAX_ERROR_LENGTH);
+        } else if (value === '') {
+          delete base.error;
+        }
+        break;
+      case 'errorStatus':
+        if (typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599) {
+          base.errorStatus = value;
+        }
+        break;
+      case 'thoughtDurationSeconds':
+        if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+          base.thoughtDurationSeconds = value;
+        }
+        break;
+      case 'isFallback':
+        if (value === true) {
+          base.isFallback = true;
+        } else if (value === false) {
+          delete base.isFallback;
+        }
+        break;
+      case 'generationId':
+        if (typeof value === 'string' && value.length > 0) {
+          base.generationId = value.slice(0, MAX_GENERATION_ID_LENGTH);
+        } else if (value === '') {
+          delete base.generationId;
+        }
+        break;
+      case 'generationPhase':
+        if (isValidGenerationPhase(value)) {
+          base.generationPhase = value;
+        }
+        break;
+    }
+  }
+
+  return base;
+}
+
+const ROLE_SORT_ORDER: Record<string, number> = {
+  user: 0,
+  system: 1,
+  tool: 2,
+  model: 3,
+};
+
+/**
+ * Deterministic conversation message ordering (R2-02, R2-08).
+ * Primary: createdAt timestamp ascending.
+ * Tie-break when timestamps match: user before system/tool/model, then lexical id.
+ */
+export function sortMessagesDeterministically<T extends { id?: string; role?: string; createdAt?: number | string | Date }>(
+  items: T[],
+): T[] {
+  return [...items].sort((a, b) => {
+    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    const safeA = Number.isFinite(tA) ? tA : 0;
+    const safeB = Number.isFinite(tB) ? tB : 0;
+    if (safeA !== safeB) return safeA - safeB;
+
+    const rA = ROLE_SORT_ORDER[String(a.role || '').toLowerCase()] ?? 9;
+    const rB = ROLE_SORT_ORDER[String(b.role || '').toLowerCase()] ?? 9;
+    if (rA !== rB) return rA - rB;
+
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+}
+
+const MASK_PREFIX = '••••••••';
+
+export function isMaskedApiKey(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.startsWith(MASK_PREFIX) || trimmed.startsWith('****');
+}
+
+/**
+ * Formats an API key into a safe masked display token (`••••••••abcd`).
+ * Never exposes the full secret.
+ */
+export function maskApiKey(value: unknown): string {
+  if (typeof value !== 'string') return `${MASK_PREFIX}••••`;
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (isMaskedApiKey(trimmed)) {
+    const tail = trimmed.replace(/^[•*]+/, '').slice(-4);
+    return `${MASK_PREFIX}${tail || '••••'}`;
+  }
+  const tail = trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
+  return `${MASK_PREFIX}${tail || '••••'}`;
+}
+
+export function extractKeyLastFour(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (isMaskedApiKey(trimmed)) {
+    return trimmed.replace(/^[•*]+/, '').slice(-4);
+  }
+  return trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
+}
+
 /**
  * Ensures stopping freezes the exact currently displayed visible text
  * (never draining buffered tail content) and falls back to an honest

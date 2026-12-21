@@ -1027,7 +1027,7 @@ function getSafeDbUrl(url) {
   }
   return `${prefix}${user}:${pass}${hostPortDb}`;
 }
-var Pool, dbUrl, isLocal, pool, db;
+var Pool, dbUrl, isLocal, pool, skipAutoMigrations, db;
 var init_db = __esm({
   "src/server/db/index.ts"() {
     init_schema();
@@ -1046,7 +1046,8 @@ var init_db = __esm({
     pool.on("error", (err, client) => {
       console.error("Unexpected error on idle client", err);
     });
-    if (dbUrl) {
+    skipAutoMigrations = process.env.NODE_ENV === "test" && process.env.DEVGENIE_SKIP_AUTO_MIGRATIONS === "true";
+    if (dbUrl && !skipAutoMigrations) {
       runDatabaseMigrations(pool).catch((err) => {
         console.warn("[DB] Automatic migration check failed:", err);
       });
@@ -21561,6 +21562,7 @@ init_db();
 init_schema();
 init_encryption();
 init_utils();
+import crypto5 from "node:crypto";
 import express6 from "express";
 import { and as and3, eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
 
@@ -21721,10 +21723,247 @@ function encodeMessageMetaIntoAttachments(attachments, meta) {
   }
   return [...userAttachments, envelope];
 }
+var PERSISTED_META_KEYS = [
+  "editHistory",
+  "activeVersionIndex",
+  "stopped",
+  "stoppedReason",
+  "error",
+  "errorStatus",
+  "thoughtDurationSeconds",
+  "isFallback",
+  "generationId",
+  "generationPhase"
+];
+function mergePersistedMessageMeta(existingMeta, incomingRaw, options) {
+  const base = options.preserveOmitted && existingMeta ? { ...existingMeta } : {};
+  if (!incomingRaw || typeof incomingRaw !== "object") {
+    return base;
+  }
+  const rawClearList = Array.isArray(incomingRaw.clearMetaFields) ? incomingRaw.clearMetaFields.filter(
+    (k) => typeof k === "string"
+  ) : [];
+  const clearSet = new Set(rawClearList);
+  if (options.clearKeys) {
+    for (const k of options.clearKeys) clearSet.add(k);
+  }
+  for (const key of PERSISTED_META_KEYS) {
+    if (clearSet.has(key)) {
+      delete base[key];
+      continue;
+    }
+    const isPresent = options.presentKeys ? options.presentKeys.has(key) : Object.prototype.hasOwnProperty.call(incomingRaw, key);
+    if (!isPresent) {
+      continue;
+    }
+    const value = incomingRaw[key];
+    if (value === null) {
+      delete base[key];
+      continue;
+    }
+    if (value === void 0) {
+      continue;
+    }
+    switch (key) {
+      case "editHistory": {
+        const sanitized = sanitizeEditHistory(value);
+        if (sanitized) {
+          base.editHistory = sanitized;
+        } else if (Array.isArray(value) && value.length === 0) {
+          delete base.editHistory;
+        }
+        break;
+      }
+      case "activeVersionIndex":
+        if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
+          base.activeVersionIndex = value;
+        }
+        break;
+      case "stopped":
+        if (value === true) {
+          base.stopped = true;
+        } else if (value === false) {
+          delete base.stopped;
+        }
+        break;
+      case "stoppedReason":
+        if (value === "user_before_text" || value === "user_partial" || value === "interrupted") {
+          base.stoppedReason = value;
+        } else if (value === "") {
+          delete base.stoppedReason;
+        }
+        break;
+      case "error":
+        if (typeof value === "string" && value.length > 0) {
+          base.error = value.slice(0, MAX_ERROR_LENGTH);
+        } else if (value === "") {
+          delete base.error;
+        }
+        break;
+      case "errorStatus":
+        if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) {
+          base.errorStatus = value;
+        }
+        break;
+      case "thoughtDurationSeconds":
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+          base.thoughtDurationSeconds = value;
+        }
+        break;
+      case "isFallback":
+        if (value === true) {
+          base.isFallback = true;
+        } else if (value === false) {
+          delete base.isFallback;
+        }
+        break;
+      case "generationId":
+        if (typeof value === "string" && value.length > 0) {
+          base.generationId = value.slice(0, MAX_GENERATION_ID_LENGTH);
+        } else if (value === "") {
+          delete base.generationId;
+        }
+        break;
+      case "generationPhase":
+        if (isValidGenerationPhase(value)) {
+          base.generationPhase = value;
+        }
+        break;
+    }
+  }
+  return base;
+}
+var ROLE_SORT_ORDER = {
+  user: 0,
+  system: 1,
+  tool: 2,
+  model: 3
+};
+function sortMessagesDeterministically(items) {
+  return [...items].sort((a, b) => {
+    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    const safeA = Number.isFinite(tA) ? tA : 0;
+    const safeB = Number.isFinite(tB) ? tB : 0;
+    if (safeA !== safeB) return safeA - safeB;
+    const rA = ROLE_SORT_ORDER[String(a.role || "").toLowerCase()] ?? 9;
+    const rB = ROLE_SORT_ORDER[String(b.role || "").toLowerCase()] ?? 9;
+    if (rA !== rB) return rA - rB;
+    return String(a.id || "").localeCompare(String(b.id || ""));
+  });
+}
+var MASK_PREFIX = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+function isMaskedApiKey(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.startsWith(MASK_PREFIX) || trimmed.startsWith("****");
+}
+function maskApiKey(value) {
+  if (typeof value !== "string") return `${MASK_PREFIX}\u2022\u2022\u2022\u2022`;
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (isMaskedApiKey(trimmed)) {
+    const tail2 = trimmed.replace(/^[•*]+/, "").slice(-4);
+    return `${MASK_PREFIX}${tail2 || "\u2022\u2022\u2022\u2022"}`;
+  }
+  const tail = trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
+  return `${MASK_PREFIX}${tail || "\u2022\u2022\u2022\u2022"}`;
+}
+function extractKeyLastFour(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (isMaskedApiKey(trimmed)) {
+    return trimmed.replace(/^[•*]+/, "").slice(-4);
+  }
+  return trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
+}
 
 // src/server/controllers/UserController.ts
+init_errorSanitizer();
 var router6 = express6.Router();
 var userStateRevisions = /* @__PURE__ */ new Map();
+var VALID_CREDENTIAL_PROVIDERS = /* @__PURE__ */ new Set([
+  "google",
+  "openai",
+  "anthropic",
+  "xai",
+  "groq",
+  "nvidia",
+  "openrouter",
+  "together",
+  "cerebras",
+  "deepseek",
+  "perplexity",
+  "mistral",
+  "ollama",
+  "huggingface",
+  "github",
+  "custom"
+]);
+function makeCorrelationId(req) {
+  const incoming = req.headers["x-correlation-id"];
+  if (typeof incoming === "string" && /^[a-zA-Z0-9._-]{4,64}$/.test(incoming.trim())) {
+    return incoming.trim();
+  }
+  return `corr-${crypto5.randomBytes(6).toString("hex")}`;
+}
+function sendSanitizedError(res, status, code, message, correlationId) {
+  return res.status(status).json({
+    success: false,
+    code,
+    correlationId,
+    error: sanitizePublicErrorMessage(message, "Request could not be completed.")
+  });
+}
+function toSafeMaskedKeyDto(row) {
+  const decrypted = row.key ? decryptKey(row.key) : "";
+  const source = decrypted || "";
+  const masked = source ? maskApiKey(source) : "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  const lastFour = source ? extractKeyLastFour(source) : "";
+  return {
+    id: row.id,
+    name: row.name,
+    provider: row.provider,
+    baseUrl: row.baseUrl ?? void 0,
+    models: Array.isArray(row.models) ? row.models : [],
+    key: masked,
+    maskedKey: masked,
+    lastFour,
+    hasKey: Boolean(row.key && row.key.trim().length > 0),
+    createdAt: row.createdAt ? new Date(row.createdAt).getTime() : void 0
+  };
+}
+async function requireAuthenticatedUser(req, res, correlationId) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    sendSanitizedError(res, 401, "AUTH_REQUIRED", "Authentication required.", correlationId);
+    return null;
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    sendSanitizedError(res, 401, "AUTH_REQUIRED", "Authentication required.", correlationId);
+    return null;
+  }
+  const { payload } = await verifyControllerJwt(token);
+  if (!payload || typeof payload.id !== "string" || !payload.id.trim()) {
+    sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
+    return null;
+  }
+  return payload.id;
+}
+function normalizeProvider(raw) {
+  const normalized = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return VALID_CREDENTIAL_PROVIDERS.has(normalized) ? normalized : "custom";
+}
+function sanitizeModelsList(raw) {
+  if (!Array.isArray(raw)) return void 0;
+  return Array.from(
+    new Set(
+      raw.filter((m) => typeof m === "string").map((m) => m.trim()).filter((m) => m.length > 0 && m.length <= 200)
+    )
+  ).slice(0, 500);
+}
 var CrossSessionMessageConflictError = class extends Error {
   constructor(messageId) {
     super(`Message ID '${messageId}' already belongs to another session.`);
@@ -21732,14 +21971,22 @@ var CrossSessionMessageConflictError = class extends Error {
     this.messageId = messageId;
   }
 };
+var CredentialConflictError = class extends Error {
+  constructor() {
+    super("Credential identifier is unavailable.");
+    this.name = "CredentialConflictError";
+  }
+};
+function isJwtAuthError(err) {
+  const name = err?.name || "";
+  const code = err?.code || "";
+  return name === "JWTExpired" || name === "JWSInvalid" || name === "JWSSignatureVerificationFailed" || name === "JWTClaimValidationFailed" || code.startsWith("ERR_JWT") || code.startsWith("ERR_JWS");
+}
 router6.get("/user/state", async (req, res) => {
+  const correlationId = makeCorrelationId(req);
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith("Bearer ")) return res.status(401).json({ error: "No token" });
-    const token = authHeader.split(" ")[1];
-    const { payload } = await verifyControllerJwt(token);
-    if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
-    const userId = payload.id;
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
     const { userPrefs, userKeys, userSkills, formattedSessions } = await txWithUser(userId, async (tx) => {
       const [prefs] = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
       const keys = await tx.select().from(apiKeys).where(eq11(apiKeys.userId, userId));
@@ -21751,64 +21998,288 @@ router6.get("/user/state", async (req, res) => {
         ...s,
         updatedAt: s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now(),
         createdAt: s.createdAt ? new Date(s.createdAt).getTime() : Date.now(),
-        messages: messagesList.filter((m) => m.sessionId === s.id).map((m) => {
-          const meta = decodeMessageMetaFromAttachments(m.attachments);
-          return {
-            id: m.id,
-            role: m.role,
-            content: m.content,
-            modelName: m.modelUsed,
-            imageUrl: m.imageUrl,
-            videoUrl: m.videoUrl,
-            attachments: stripInternalMetaAttachments(m.attachments),
-            rating: m.rating,
-            interactionType: m.interactionType || "UNKNOWN",
-            messageRole: m.messageRole || (m.role === "model" ? "ASSISTANT" : m.role === "user" ? "USER" : "UNKNOWN"),
-            messageKind: m.messageKind || "UNKNOWN",
-            responseCode: m.responseCode || "UNKNOWN",
-            surface: m.surface || "UNKNOWN",
-            executionId: m.executionId,
-            planId: m.planId,
-            toolCallId: m.toolCallId,
-            parentMessageId: m.parentMessageId,
-            createdAt: new Date(m.createdAt).getTime(),
-            ...meta.editHistory ? { editHistory: meta.editHistory } : {},
-            ...typeof meta.activeVersionIndex === "number" ? { activeVersionIndex: meta.activeVersionIndex } : {},
-            ...meta.stopped === true ? { stopped: true } : {},
-            ...meta.stoppedReason ? { stoppedReason: meta.stoppedReason } : {},
-            ...meta.error ? { error: meta.error } : {},
-            ...typeof meta.errorStatus === "number" ? { errorStatus: meta.errorStatus } : {},
-            ...typeof meta.thoughtDurationSeconds === "number" ? { thoughtDurationSeconds: meta.thoughtDurationSeconds } : {},
-            ...meta.isFallback === true ? { isFallback: true } : {},
-            ...meta.generationId ? { generationId: meta.generationId } : {},
-            ...meta.generationPhase ? { generationPhase: meta.generationPhase } : {}
-          };
-        }).sort((a, b) => a.createdAt - b.createdAt)
-      }));
+        messages: sortMessagesDeterministically(
+          messagesList.filter((m) => m.sessionId === s.id).map((m) => {
+            const meta = decodeMessageMetaFromAttachments(m.attachments);
+            return {
+              id: m.id,
+              role: m.role,
+              content: m.content,
+              modelName: m.modelUsed,
+              imageUrl: m.imageUrl,
+              videoUrl: m.videoUrl,
+              attachments: stripInternalMetaAttachments(m.attachments),
+              rating: m.rating,
+              interactionType: m.interactionType || "UNKNOWN",
+              messageRole: m.messageRole || (m.role === "model" ? "ASSISTANT" : m.role === "user" ? "USER" : "UNKNOWN"),
+              messageKind: m.messageKind || "UNKNOWN",
+              responseCode: m.responseCode || "UNKNOWN",
+              surface: m.surface || "UNKNOWN",
+              executionId: m.executionId,
+              planId: m.planId,
+              toolCallId: m.toolCallId,
+              parentMessageId: m.parentMessageId,
+              createdAt: new Date(m.createdAt).getTime(),
+              ...meta.editHistory ? { editHistory: meta.editHistory } : {},
+              ...typeof meta.activeVersionIndex === "number" ? { activeVersionIndex: meta.activeVersionIndex } : {},
+              ...meta.stopped === true ? { stopped: true } : {},
+              ...meta.stoppedReason ? { stoppedReason: meta.stoppedReason } : {},
+              ...meta.error ? { error: meta.error } : {},
+              ...typeof meta.errorStatus === "number" ? { errorStatus: meta.errorStatus } : {},
+              ...typeof meta.thoughtDurationSeconds === "number" ? { thoughtDurationSeconds: meta.thoughtDurationSeconds } : {},
+              ...meta.isFallback === true ? { isFallback: true } : {},
+              ...meta.generationId ? { generationId: meta.generationId } : {},
+              ...meta.generationPhase ? { generationPhase: meta.generationPhase } : {}
+            };
+          })
+        )
+      })).sort((a, b) => b.updatedAt - a.updatedAt);
       return { userPrefs: prefs, userKeys: keys, userSkills: skills, formattedSessions: formatted };
     });
     res.json({
       preferences: userPrefs,
-      apiKeys: userKeys.map((k) => ({ ...k, key: decryptKey(k.key) })),
+      apiKeys: userKeys.map(toSafeMaskedKeyDto),
       customSkills: userSkills,
       sessions: formattedSessions,
       revision: userStateRevisions.get(userId) || 0
     });
   } catch (e) {
-    if (isAuthConfigError(e)) {
-      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
     }
-    res.status(500).json({ error: e.message });
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, "STATE_READ_FAILED", "Unable to load account state.", correlationId);
+  }
+});
+router6.get("/user/keys", async (req, res) => {
+  const correlationId = makeCorrelationId(req);
+  try {
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
+    const result = await txWithUser(userId, async (tx) => {
+      const rows = await tx.select().from(apiKeys).where(eq11(apiKeys.userId, userId));
+      const [prefs] = await tx.select({ activeKeyId: userPreferences.activeKeyId }).from(userPreferences).where(eq11(userPreferences.userId, userId));
+      return { rows, activeKeyId: prefs?.activeKeyId || "" };
+    });
+    return res.json({
+      success: true,
+      keys: result.rows.map(toSafeMaskedKeyDto),
+      activeKeyId: result.activeKeyId
+    });
+  } catch (e) {
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
+    }
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, "KEYS_READ_FAILED", "Credential storage is temporarily unavailable.", correlationId);
+  }
+});
+router6.post("/user/keys", async (req, res) => {
+  const correlationId = makeCorrelationId(req);
+  try {
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
+    const body = req.body || {};
+    const rawKey = typeof body.key === "string" ? body.key.trim() : "";
+    const rawName = typeof body.name === "string" ? body.name.trim() : "";
+    const rawProvider = body.provider;
+    const rawBaseUrl = typeof body.baseUrl === "string" && body.baseUrl.trim() ? body.baseUrl.trim() : null;
+    const rawModels = sanitizeModelsList(body.models) || [];
+    const setActive = body.setActive === true;
+    const idempotencyHeader = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"].trim() : "";
+    const rawId = typeof body.id === "string" && body.id.trim() ? body.id.trim() : typeof body.operationId === "string" && body.operationId.trim() ? body.operationId.trim() : idempotencyHeader || `key-${Date.now()}-${crypto5.randomBytes(4).toString("hex")}`;
+    if (!/^[a-zA-Z0-9._:-]{3,200}$/.test(rawId)) {
+      return sendSanitizedError(res, 400, "INVALID_KEY_ID", "Invalid credential identifier.", correlationId);
+    }
+    if (!rawKey || isMaskedApiKey(rawKey)) {
+      return sendSanitizedError(res, 400, "INVALID_KEY_VALUE", "Please enter a valid API key.", correlationId);
+    }
+    if (rawKey.length > 512) {
+      return sendSanitizedError(res, 400, "INVALID_KEY_VALUE", "API key exceeds maximum allowed length.", correlationId);
+    }
+    const provider = normalizeProvider(rawProvider);
+    const name = (rawName || `${provider.toUpperCase()} Key`).slice(0, 200);
+    let encryptedValue;
+    try {
+      encryptedValue = encryptKey(rawKey);
+    } catch (encErr) {
+      if (encErr instanceof CredentialDecryptionError) {
+        return sendSanitizedError(
+          res,
+          503,
+          "ENCRYPTION_UNAVAILABLE",
+          "Credential storage encryption is temporarily unavailable.",
+          correlationId
+        );
+      }
+      throw encErr;
+    }
+    const savedResult = await db.transaction(async (tx) => {
+      await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
+      await tx.select({ id: users.id }).from(users).where(eq11(users.id, userId)).for("update");
+      const existingRows = await tx.select().from(apiKeys).where(eq11(apiKeys.id, rawId));
+      if (existingRows.length > 0) {
+        const existing = existingRows[0];
+        if (existing.userId !== userId) {
+          throw new CredentialConflictError();
+        }
+        if (setActive) {
+          const prefs = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
+          if (prefs.length > 0) {
+            await tx.update(userPreferences).set({ activeKeyId: existing.id, updatedAt: /* @__PURE__ */ new Date() }).where(eq11(userPreferences.userId, userId));
+          } else {
+            await tx.insert(userPreferences).values({ userId, activeKeyId: existing.id });
+          }
+        }
+        return { row: existing, alreadyExists: true };
+      }
+      const [inserted] = await tx.insert(apiKeys).values({
+        id: rawId,
+        userId,
+        name,
+        key: encryptedValue,
+        provider,
+        baseUrl: rawBaseUrl,
+        models: rawModels
+      }).returning();
+      if (setActive && inserted) {
+        const prefs = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
+        if (prefs.length > 0) {
+          await tx.update(userPreferences).set({ activeKeyId: inserted.id, updatedAt: /* @__PURE__ */ new Date() }).where(eq11(userPreferences.userId, userId));
+        } else {
+          await tx.insert(userPreferences).values({ userId, activeKeyId: inserted.id });
+        }
+      }
+      return { row: inserted, alreadyExists: false };
+    });
+    const safeKey = toSafeMaskedKeyDto(savedResult.row);
+    return res.status(savedResult.alreadyExists ? 200 : 201).json({
+      success: true,
+      alreadyExists: savedResult.alreadyExists,
+      key: safeKey,
+      activeKeyId: setActive ? safeKey.id : void 0,
+      correlationId
+    });
+  } catch (e) {
+    if (e instanceof CredentialConflictError) {
+      return sendSanitizedError(res, 409, "KEY_ID_CONFLICT", "Credential identifier is unavailable.", correlationId);
+    }
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
+    }
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, "KEY_SAVE_FAILED", "Credential storage is temporarily unavailable.", correlationId);
+  }
+});
+router6.patch("/user/keys/:id", async (req, res) => {
+  const correlationId = makeCorrelationId(req);
+  try {
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
+    const targetId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!targetId) {
+      return sendSanitizedError(res, 400, "INVALID_KEY_ID", "Credential identifier is required.", correlationId);
+    }
+    const body = req.body || {};
+    const updates = {};
+    if (Object.prototype.hasOwnProperty.call(body, "name") && typeof body.name === "string" && body.name.trim()) {
+      updates.name = body.name.trim().slice(0, 200);
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "baseUrl")) {
+      updates.baseUrl = typeof body.baseUrl === "string" && body.baseUrl.trim() ? body.baseUrl.trim() : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "models")) {
+      const sanitized = sanitizeModelsList(body.models);
+      if (sanitized !== void 0) {
+        updates.models = sanitized;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "key") && typeof body.key === "string" && body.key.trim() && !isMaskedApiKey(body.key)) {
+      try {
+        updates.key = encryptKey(body.key.trim());
+      } catch (encErr) {
+        if (encErr instanceof CredentialDecryptionError) {
+          return sendSanitizedError(
+            res,
+            503,
+            "ENCRYPTION_UNAVAILABLE",
+            "Credential storage encryption is temporarily unavailable.",
+            correlationId
+          );
+        }
+        throw encErr;
+      }
+    }
+    const updated = await db.transaction(async (tx) => {
+      await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
+      const [existing] = await tx.select().from(apiKeys).where(and3(eq11(apiKeys.id, targetId), eq11(apiKeys.userId, userId)));
+      if (!existing) return null;
+      if (Object.keys(updates).length === 0) {
+        return existing;
+      }
+      const [row] = await tx.update(apiKeys).set(updates).where(and3(eq11(apiKeys.id, targetId), eq11(apiKeys.userId, userId))).returning();
+      return row;
+    });
+    if (!updated) {
+      return sendSanitizedError(res, 404, "KEY_NOT_FOUND", "API key not found.", correlationId);
+    }
+    return res.json({
+      success: true,
+      key: toSafeMaskedKeyDto(updated),
+      correlationId
+    });
+  } catch (e) {
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
+    }
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, "KEY_UPDATE_FAILED", "Credential storage is temporarily unavailable.", correlationId);
+  }
+});
+router6.delete("/user/keys/:id", async (req, res) => {
+  const correlationId = makeCorrelationId(req);
+  try {
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
+    const targetId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!targetId) {
+      return sendSanitizedError(res, 400, "INVALID_KEY_ID", "Credential identifier is required.", correlationId);
+    }
+    const deletedRows = await db.transaction(async (tx) => {
+      await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
+      return await tx.delete(apiKeys).where(and3(eq11(apiKeys.id, targetId), eq11(apiKeys.userId, userId))).returning({ id: apiKeys.id });
+    });
+    if (deletedRows.length === 0) {
+      return sendSanitizedError(res, 404, "KEY_NOT_FOUND", "API key not found.", correlationId);
+    }
+    return res.json({
+      success: true,
+      deletedId: targetId,
+      correlationId
+    });
+  } catch (e) {
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
+    }
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, "KEY_DELETE_FAILED", "Credential storage is temporarily unavailable.", correlationId);
   }
 });
 router6.put("/user/state", async (req, res) => {
+  const correlationId = makeCorrelationId(req);
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith("Bearer ")) return res.status(401).json({ error: "No token" });
-    const token = authHeader.split(" ")[1];
-    const { payload } = await verifyControllerJwt(token);
-    if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
-    const userId = payload.id;
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
     const {
       preferences,
       apiKeys: newKeys,
@@ -21824,21 +22295,30 @@ router6.put("/user/state", async (req, res) => {
     const isExplicitFullSync = fullSync === true && !isPartialWrite;
     const explicitDeletedIds = Array.isArray(deletedSessionIds) ? deletedSessionIds.filter((id) => typeof id === "string" && id.trim().length > 0) : [];
     const parsedClientRevision = typeof clientRevision === "number" && Number.isFinite(clientRevision) && clientRevision >= 0 ? Math.floor(clientRevision) : null;
-    const outcome = await db.transaction(async (tx) => {
+    const txResult = await db.transaction(async (tx) => {
       await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
       await tx.select({ id: users.id }).from(users).where(eq11(users.id, userId)).for("update");
       const currentRevision = userStateRevisions.get(userId) || 0;
       if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
+        const attemptedIds = Array.isArray(newSessions) ? newSessions.filter((s) => s && typeof s.id === "string").map((s) => s.id) : [];
         return {
           status: 200,
+          commitRevision: null,
           body: {
-            success: true,
+            success: false,
+            acceptedWrite: false,
             staleIgnored: true,
-            revision: currentRevision
+            noOp: true,
+            partial: false,
+            revision: currentRevision,
+            appliedSessionIds: [],
+            staleSessionIds: attemptedIds,
+            correlationId
           }
         };
       }
       const acceptedRevision = parsedClientRevision !== null ? Math.max(currentRevision, parsedClientRevision) : currentRevision;
+      let nonSessionMutated = false;
       if (preferences && !isPartialWrite) {
         const exist = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
         if (exist.length > 0) {
@@ -21846,20 +22326,50 @@ router6.put("/user/state", async (req, res) => {
         } else {
           await tx.insert(userPreferences).values({ userId, ...preferences });
         }
+        nonSessionMutated = true;
       }
       if (newKeys && Array.isArray(newKeys) && !isPartialWrite) {
-        await tx.delete(apiKeys).where(eq11(apiKeys.userId, userId));
-        if (newKeys.length > 0) {
-          await tx.insert(apiKeys).values(newKeys.map((k) => ({
-            id: k.id,
+        const existingKeyRows = await tx.select().from(apiKeys).where(eq11(apiKeys.userId, userId));
+        const existingById = new Map(existingKeyRows.map((k) => [k.id, k]));
+        const incomingIds = /* @__PURE__ */ new Set();
+        const rowsToUpsert = [];
+        for (const k of newKeys) {
+          if (!k || typeof k.id !== "string" || !k.id.trim()) continue;
+          const id = k.id.trim();
+          incomingIds.add(id);
+          const existingOwned = existingById.get(id);
+          let encryptedVal = "";
+          if (typeof k.key === "string" && k.key.trim() && !isMaskedApiKey(k.key)) {
+            encryptedVal = encryptKey(k.key.trim());
+          } else if (existingOwned?.key) {
+            encryptedVal = existingOwned.key;
+          } else {
+            continue;
+          }
+          rowsToUpsert.push({
+            id,
             userId,
-            name: k.name,
-            key: encryptKey(k.key),
-            provider: k.provider,
-            baseUrl: k.baseUrl,
-            models: k.models
-          })));
+            name: typeof k.name === "string" && k.name.trim() ? k.name.trim().slice(0, 200) : existingOwned?.name || "API Key",
+            key: encryptedVal,
+            provider: normalizeProvider(k.provider ?? existingOwned?.provider),
+            baseUrl: k.baseUrl ?? existingOwned?.baseUrl ?? null,
+            models: sanitizeModelsList(k.models) ?? existingOwned?.models ?? []
+          });
         }
+        const upsertIds = rowsToUpsert.map((r) => r.id);
+        if (upsertIds.length > 0) {
+          const allMatching = await tx.select({ id: apiKeys.id, userId: apiKeys.userId }).from(apiKeys).where(inArray7(apiKeys.id, upsertIds));
+          for (const row of allMatching) {
+            if (row.userId !== userId) {
+              throw new CredentialConflictError();
+            }
+          }
+        }
+        await tx.delete(apiKeys).where(eq11(apiKeys.userId, userId));
+        if (rowsToUpsert.length > 0) {
+          await tx.insert(apiKeys).values(rowsToUpsert);
+        }
+        nonSessionMutated = true;
       }
       if (newSkills && Array.isArray(newSkills) && !isPartialWrite) {
         await tx.delete(customSkills).where(eq11(customSkills.userId, userId));
@@ -21874,10 +22384,15 @@ router6.put("/user/state", async (req, res) => {
             isCustom: true
           })));
         }
+        nonSessionMutated = true;
       }
       if (explicitDeletedIds.length > 0 && !isPartialWrite) {
         await tx.delete(sessions).where(and3(eq11(sessions.userId, userId), inArray7(sessions.id, explicitDeletedIds)));
+        nonSessionMutated = true;
       }
+      const appliedSessionIds = [];
+      const staleSessionIds = [];
+      let skippedForeignSessionCount = 0;
       if (newSessions && Array.isArray(newSessions)) {
         const existingSessions = await tx.select({
           id: sessions.id,
@@ -21899,6 +22414,7 @@ router6.put("/user/state", async (req, res) => {
           const removedIds = existingSessions.map((es) => es.id).filter((id) => !incomingIds.has(id));
           if (removedIds.length > 0) {
             await tx.delete(sessions).where(and3(eq11(sessions.userId, userId), inArray7(sessions.id, removedIds)));
+            nonSessionMutated = true;
           }
         }
         const validRoles = /* @__PURE__ */ new Set(["user", "model", "system", "tool"]);
@@ -21907,10 +22423,12 @@ router6.put("/user/state", async (req, res) => {
           const incomingUpdatedMs = s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now();
           const existingUpdatedMs = existingUpdatedMap.get(s.id);
           if (typeof existingUpdatedMs === "number" && Number.isFinite(incomingUpdatedMs) && incomingUpdatedMs < existingUpdatedMs) {
+            staleSessionIds.push(s.id);
             continue;
           }
           const existingOwnerRows = await tx.select({ userId: sessions.userId }).from(sessions).where(eq11(sessions.id, s.id));
           if (existingOwnerRows.length > 0 && existingOwnerRows[0].userId !== userId) {
+            skippedForeignSessionCount += 1;
             continue;
           }
           await tx.insert(sessions).values({
@@ -21945,14 +22463,15 @@ router6.put("/user/state", async (req, res) => {
               }
               seenMessageIds.add(msgId);
               incomingMessageIds.push(msgId);
+              const isObj = m !== null && typeof m === "object";
               rawCandidates.push({
                 msgId,
-                raw: m || {},
-                hasAttachments: m !== null && typeof m === "object" && Object.prototype.hasOwnProperty.call(m, "attachments") && m.attachments !== void 0,
-                hasImageUrl: m !== null && typeof m === "object" && Object.prototype.hasOwnProperty.call(m, "imageUrl") && m.imageUrl !== void 0,
-                hasVideoUrl: m !== null && typeof m === "object" && Object.prototype.hasOwnProperty.call(m, "videoUrl") && m.videoUrl !== void 0,
-                hasModelUsed: m !== null && typeof m === "object" && (Object.prototype.hasOwnProperty.call(m, "modelName") && m.modelName !== void 0 || Object.prototype.hasOwnProperty.call(m, "modelUsed") && m.modelUsed !== void 0),
-                hasRating: m !== null && typeof m === "object" && Object.prototype.hasOwnProperty.call(m, "rating") && typeof m.rating === "number"
+                raw: isObj ? m : {},
+                hasAttachments: isObj && Object.prototype.hasOwnProperty.call(m, "attachments") && m.attachments !== void 0,
+                hasImageUrl: isObj && Object.prototype.hasOwnProperty.call(m, "imageUrl") && m.imageUrl !== void 0,
+                hasVideoUrl: isObj && Object.prototype.hasOwnProperty.call(m, "videoUrl") && m.videoUrl !== void 0,
+                hasModelUsed: isObj && (Object.prototype.hasOwnProperty.call(m, "modelName") && m.modelName !== void 0 || Object.prototype.hasOwnProperty.call(m, "modelUsed") && m.modelUsed !== void 0),
+                hasRating: isObj && Object.prototype.hasOwnProperty.call(m, "rating") && (typeof m.rating === "number" || m.rating === null)
               });
             }
             if (incomingMessageIds.length > 0) {
@@ -21963,7 +22482,8 @@ router6.put("/user/state", async (req, res) => {
                 }
               }
             }
-            const msgsToInsert = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }) => {
+            const baseBatchTimestampMs = Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : Date.now();
+            const msgsToInsert = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }, idx) => {
               const existingMsg = existingMsgById.get(msgId);
               const role = m.role && validRoles.has(m.role) ? m.role : "user";
               const rawInteractionType = m.interactionType;
@@ -21978,39 +22498,35 @@ router6.put("/user/state", async (req, res) => {
                 responseCode = responseCode === "CHAT_ERROR" ? "AGENT_ERROR" : "AGENT_FINAL";
               }
               const surface = m.surface || (isAgent ? "AGENT" : "CHAT");
-              const effectiveUserAttachments = hasAttachments ? m.attachments : isPartialWrite && existingMsg ? stripInternalMetaAttachments(existingMsg.attachments) : m.attachments;
-              const encodedAttachments = encodeMessageMetaIntoAttachments(effectiveUserAttachments, {
-                editHistory: m.editHistory,
-                activeVersionIndex: m.activeVersionIndex,
-                stopped: m.stopped,
-                stoppedReason: m.stoppedReason,
-                error: m.error,
-                errorStatus: m.errorStatus,
-                thoughtDurationSeconds: m.thoughtDurationSeconds,
-                isFallback: m.isFallback,
-                generationId: m.generationId,
-                generationPhase: m.generationPhase
-              });
+              const effectiveUserAttachments = hasAttachments ? stripInternalMetaAttachments(m.attachments) : isPartialWrite && existingMsg ? stripInternalMetaAttachments(existingMsg.attachments) : [];
+              const existingMeta = existingMsg ? decodeMessageMetaFromAttachments(existingMsg.attachments) : void 0;
+              const mergedMeta = mergePersistedMessageMeta(
+                existingMeta,
+                m,
+                { preserveOmitted: isPartialWrite }
+              );
+              const encodedAttachments = encodeMessageMetaIntoAttachments(effectiveUserAttachments, mergedMeta);
+              const createdAt = m.createdAt ? new Date(m.createdAt) : existingMsg?.createdAt ? new Date(existingMsg.createdAt) : new Date(baseBatchTimestampMs + idx);
               return {
                 id: msgId,
                 sessionId: s.id,
                 role,
-                content: typeof m.content === "string" ? m.content : "",
-                modelUsed: hasModelUsed ? m.modelName || m.modelUsed : isPartialWrite ? existingMsg?.modelUsed : m.modelName || m.modelUsed,
-                imageUrl: hasImageUrl ? m.imageUrl : isPartialWrite ? existingMsg?.imageUrl : m.imageUrl,
-                videoUrl: hasVideoUrl ? m.videoUrl : isPartialWrite ? existingMsg?.videoUrl : m.videoUrl,
+                content: typeof m.content === "string" ? m.content : isPartialWrite && existingMsg ? existingMsg.content : "",
+                modelUsed: hasModelUsed ? m.modelName ?? m.modelUsed ?? null : isPartialWrite ? existingMsg?.modelUsed ?? null : m.modelName ?? m.modelUsed ?? null,
+                imageUrl: hasImageUrl ? m.imageUrl : isPartialWrite ? existingMsg?.imageUrl ?? null : m.imageUrl ?? null,
+                videoUrl: hasVideoUrl ? m.videoUrl : isPartialWrite ? existingMsg?.videoUrl ?? null : m.videoUrl ?? null,
                 attachments: encodedAttachments,
-                rating: hasRating ? m.rating : isPartialWrite && typeof existingMsg?.rating === "number" ? existingMsg.rating : typeof m.rating === "number" ? m.rating : 0,
+                rating: hasRating ? m.rating === null ? 0 : m.rating : isPartialWrite && typeof existingMsg?.rating === "number" ? existingMsg.rating : 0,
                 interactionType,
                 messageRole,
                 messageKind,
                 responseCode,
                 surface,
-                executionId: m.executionId || null,
-                planId: m.planId || null,
-                toolCallId: m.toolCallId || null,
-                parentMessageId: m.parentMessageId || null,
-                createdAt: m.createdAt ? new Date(m.createdAt) : existingMsg?.createdAt ? new Date(existingMsg.createdAt) : /* @__PURE__ */ new Date()
+                executionId: m.executionId !== void 0 ? m.executionId : isPartialWrite ? existingMsg?.executionId ?? null : null,
+                planId: m.planId !== void 0 ? m.planId : isPartialWrite ? existingMsg?.planId ?? null : null,
+                toolCallId: m.toolCallId !== void 0 ? m.toolCallId : isPartialWrite ? existingMsg?.toolCallId ?? null : null,
+                parentMessageId: m.parentMessageId !== void 0 ? m.parentMessageId : isPartialWrite ? existingMsg?.parentMessageId ?? null : null,
+                createdAt
               };
             });
             if (msgsToInsert.length > 0) {
@@ -22020,9 +22536,11 @@ router6.put("/user/state", async (req, res) => {
                   // NEVER reassign sessionId on conflict (defense in depth against cross-session/user collision).
                   role: sql10`excluded.role`,
                   content: sql10`excluded.content`,
-                  modelUsed: isPartialWrite ? sql10`COALESCE(excluded.model_used, messages.model_used)` : sql10`excluded.model_used`,
-                  imageUrl: isPartialWrite ? sql10`COALESCE(excluded.image_url, messages.image_url)` : sql10`excluded.image_url`,
-                  videoUrl: isPartialWrite ? sql10`COALESCE(excluded.video_url, messages.video_url)` : sql10`excluded.video_url`,
+                  // Because existingMsg is loaded inside the FOR UPDATE transaction,
+                  // omitted values are already merged and explicit null clears are honored.
+                  modelUsed: sql10`excluded.model_used`,
+                  imageUrl: sql10`excluded.image_url`,
+                  videoUrl: sql10`excluded.video_url`,
                   attachments: sql10`excluded.attachments`,
                   rating: sql10`excluded.rating`,
                   interactionType: sql10`COALESCE(NULLIF(excluded.interaction_type, 'UNKNOWN'), messages.interaction_type, excluded.interaction_type)`,
@@ -22030,10 +22548,10 @@ router6.put("/user/state", async (req, res) => {
                   messageKind: sql10`COALESCE(NULLIF(excluded.message_kind, 'UNKNOWN'), messages.message_kind, excluded.message_kind)`,
                   responseCode: sql10`COALESCE(NULLIF(excluded.response_code, 'UNKNOWN'), messages.response_code, excluded.response_code)`,
                   surface: sql10`COALESCE(NULLIF(excluded.surface, 'UNKNOWN'), messages.surface, excluded.surface)`,
-                  executionId: sql10`COALESCE(excluded.execution_id, messages.execution_id)`,
-                  planId: sql10`COALESCE(excluded.plan_id, messages.plan_id)`,
-                  toolCallId: sql10`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
-                  parentMessageId: sql10`COALESCE(excluded.parent_message_id, messages.parent_message_id)`,
+                  executionId: sql10`excluded.execution_id`,
+                  planId: sql10`excluded.plan_id`,
+                  toolCallId: sql10`excluded.tool_call_id`,
+                  parentMessageId: sql10`excluded.parent_message_id`,
                   createdAt: sql10`excluded.created_at`
                 },
                 setWhere: sql10`${messages.sessionId} = excluded.session_id`
@@ -22048,28 +22566,63 @@ router6.put("/user/state", async (req, res) => {
               }
             }
           }
+          appliedSessionIds.push(s.id);
         }
       }
-      if (parsedClientRevision !== null) {
-        userStateRevisions.set(userId, acceptedRevision);
-      }
+      const hadSessionAttempts = Array.isArray(newSessions) && newSessions.some((s) => s && typeof s.id === "string");
+      const allSessionsSkipped = hadSessionAttempts && appliedSessionIds.length === 0;
+      const isPartialOutcome = appliedSessionIds.length > 0 && (staleSessionIds.length > 0 || skippedForeignSessionCount > 0);
+      const staleIgnored = allSessionsSkipped && staleSessionIds.length > 0;
+      const acceptedWrite = appliedSessionIds.length > 0 || nonSessionMutated;
+      const noOp = !acceptedWrite;
       return {
         status: 200,
-        body: { success: true, revision: acceptedRevision }
+        // R2-06: Advance revision ONLY after transaction commit succeeds (returned to outer scope).
+        commitRevision: parsedClientRevision !== null && acceptedWrite ? acceptedRevision : null,
+        body: {
+          success: !allSessionsSkipped || nonSessionMutated,
+          acceptedWrite,
+          staleIgnored,
+          noOp,
+          partial: isPartialOutcome,
+          revision: acceptedWrite ? acceptedRevision : currentRevision,
+          appliedSessionIds,
+          staleSessionIds,
+          ...skippedForeignSessionCount > 0 ? { skippedSessionCount: skippedForeignSessionCount } : {},
+          correlationId
+        }
       };
     });
-    return res.status(outcome.status).json(outcome.body);
+    if (txResult.commitRevision !== null) {
+      const prev = userStateRevisions.get(userId) || 0;
+      if (txResult.commitRevision > prev) {
+        userStateRevisions.set(userId, txResult.commitRevision);
+      }
+    }
+    return res.status(txResult.status).json(txResult.body);
   } catch (e) {
     if (e instanceof CrossSessionMessageConflictError) {
-      return res.status(409).json({
-        code: "MESSAGE_ID_CONFLICT",
-        error: e.message
-      });
+      return sendSanitizedError(res, 409, "MESSAGE_ID_CONFLICT", e.message, correlationId);
+    }
+    if (e instanceof CredentialConflictError) {
+      return sendSanitizedError(res, 409, "KEY_ID_CONFLICT", "Credential identifier is unavailable.", correlationId);
+    }
+    if (e instanceof CredentialDecryptionError) {
+      return sendSanitizedError(
+        res,
+        503,
+        "ENCRYPTION_UNAVAILABLE",
+        "Credential storage encryption is temporarily unavailable.",
+        correlationId
+      );
+    }
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
     }
     if (isAuthConfigError(e)) {
-      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+      return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
     }
-    res.status(500).json({ error: e.message });
+    return sendSanitizedError(res, 500, "STATE_WRITE_FAILED", "Unable to save state changes.", correlationId);
   }
 });
 

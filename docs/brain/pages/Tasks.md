@@ -128,7 +128,15 @@ type:: [[type/task]]
 - [ ] Push changes, run hosted CI (including `persistence-integration`), independent source re-review, and production TinyFish retest (`DGA54`, `DGA56`, `DG53-F`, `DG53-B`).
 - [ ] Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused.
 
+---
 
+## Batch A Independent Review Corrections — Round 2 (`R2-01`–`R2-12`) — 2026-12-21
 
-
+- [x] `R2-01`–`R2-03`: Shared `mountUserController(app)`, `DEVGENIE_SKIP_AUTO_MIGRATIONS=true` test guard, schema constraint parity, deterministic ordering, exact dynamic counts (`DB01–DB20`, `EDIT01–03`, `KEY-DB01–10`, `DB-FRESH-PROC`).
+- [x] `R2-04`–`R2-09`: `messagesRef` + strict edit persistence acks, superseded-run guard, post-commit `userStateRevisions.set()`, truthful ack payload, `mergePersistedMessageMeta`, late-hydration guards, `STOP01–STOP05` (`test:batch-a-r2` `17/17` PASS).
+- [x] `R2-10`: Real-backend browser suite (`playwright.db.config.ts`, `e2e/liveDbPersistence.spec.ts`, `LIVE-DB-PW01–10`) wired into CI `persistence-integration` job.
+- [x] `R2-11`–`R2-12`: Bounded `createCredentialRegistrationController`, dedicated idempotent `GET/POST/PATCH/DELETE /api/user/keys`, masked-only credential hydration, fail-closed encryption, `KeysView` safe display/delete (`test:credential-registration` `20/20` PASS, `KEY-PW01–08` `8/8` PASS).
+- [x] Full non-DB verification (`verify:ci` PASS, mocked Playwright `45/45` PASS, `verify:portability` PASS, sentinel unchanged).
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LIVE-DB-PW01–10`), independent review, and live production retest.
+- [ ] Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused.
 

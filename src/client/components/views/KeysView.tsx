@@ -45,6 +45,12 @@ import { Provider, ApiKey } from "@/services/types";
 import { validateKeyPrefix } from "@/hooks/useValidation";
 import { geminiService, PROVIDER_CONFIGS } from "@/services/geminiService";
 import { apiClient } from "@/services/apiClient";
+import {
+  createCredentialRegistrationController,
+  type CredentialRegistrationSnapshot,
+  type SafeMaskedApiKeyRecord,
+} from "@/services/credentialRegistration";
+import { isMaskedApiKey } from "../../../shared/streamingProtocol";
 
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "motion/react";
@@ -235,9 +241,95 @@ export function KeysView(props: any) {
   } = props;
   const [isSubmittingKey, setIsSubmittingKey] = React.useState(false);
   const [isTestingKey, setIsTestingKey] = React.useState(false);
+  const [isRefreshingKeys, setIsRefreshingKeys] = React.useState(false);
+  const [regSnapshot, setRegSnapshot] = React.useState<CredentialRegistrationSnapshot | null>(null);
+  const regControllerRef = React.useRef<ReturnType<typeof createCredentialRegistrationController> | null>(null);
+  const pendingSaveKeyRef = React.useRef<{ id?: string; name: string; provider: Provider; key: string; baseUrl?: string } | null>(null);
 
   React.useEffect(() => {
-    setValidationStatus(null);
+    const controller = createCredentialRegistrationController({
+      transport: {
+        persistKey: (payload, signal) =>
+          apiClient.post<{ success: boolean; key: SafeMaskedApiKeyRecord; alreadyExists?: boolean }>(
+            "/api/user/keys",
+            payload,
+            { signal },
+          ),
+        listKeys: (signal) =>
+          apiClient.get<{ keys: SafeMaskedApiKeyRecord[] }>("/api/user/keys", { signal }),
+        verifyKey: async (savedKey, signal) => {
+          const isGoogle =
+            savedKey.provider === Provider.GOOGLE ||
+            String(savedKey.provider || "").toLowerCase() === "google";
+          if (verifyKeyById) {
+            return await verifyKeyById(savedKey, { signal });
+          }
+          return await geminiService.checkKey(
+            isGoogle ? "" : "",
+            savedKey.provider as Provider,
+            savedKey.baseUrl,
+            savedKey.id,
+            signal,
+          );
+        },
+        updateKeyModels: async (keyId, models, signal) => {
+          await apiClient.patch?.(`/api/user/keys/${encodeURIComponent(keyId)}`, { models }, { signal });
+        },
+      },
+      onStateChange: (snap) => {
+        setRegSnapshot(snap);
+        setIsSubmittingKey(snap.isBusySaving);
+        if (snap.state === "saving") {
+          setValidationStatus({ type: "info", message: snap.message });
+        } else if (snap.state === "saved" || snap.state === "verifying") {
+          setValidationStatus({ type: "info", message: snap.message });
+        } else if (snap.state === "verified") {
+          setValidationStatus({ type: "success", message: snap.message });
+        } else if (snap.state === "verification_pending") {
+          setValidationStatus({ type: "info", message: snap.message });
+        } else if (snap.state === "verification_failed" || snap.state === "save_failed" || snap.state === "save_status_unknown") {
+          setValidationStatus({ type: "error", message: snap.message });
+        } else if (snap.state === "cancelled") {
+          setValidationStatus({ type: "info", message: snap.message });
+        }
+      },
+      onSaved: (savedKey) => {
+        // Functional update guarantees existing keys (e.g., key1) are never dropped when adding key2.
+        setApiKeys((prev: any[]) => {
+          const exists = Array.isArray(prev) && prev.some((ek) => ek?.id === savedKey.id);
+          if (exists) {
+            return prev.map((ek) => (ek?.id === savedKey.id ? { ...ek, ...savedKey } : ek));
+          }
+          return [...(Array.isArray(prev) ? prev : []), savedKey];
+        });
+        setActiveKeyId(savedKey.id);
+        markKeyLifecycle?.(savedKey.id, { status: "SAVED" });
+        // Immediately clear plaintext secret from form state once persisted on server (R2-12).
+        setNewKeyVal("");
+        setNewKeyName("");
+        pendingSaveKeyRef.current = null;
+        setIsAddingKey(false);
+      },
+      onModelsUpdated: (keyId, models) => {
+        setApiKeys((prev: any[]) =>
+          (Array.isArray(prev) ? prev : []).map((ek) =>
+            ek?.id === keyId ? { ...ek, models } : ek,
+          ),
+        );
+      },
+    });
+    regControllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      regControllerRef.current = null;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    // Only clear status when opening the add form or switching keys; keep saved/verification banner visible after save.
+    if (isAddingKey || managingKeyId) {
+      setValidationStatus(null);
+    }
   }, [managingKeyId, isAddingKey]);
 
   const {
@@ -319,6 +411,28 @@ export function KeysView(props: any) {
         </header>
 
         <div className="space-y-6">
+          {!managingKeyId && !isAddingKey && regSnapshot && regSnapshot.message && regSnapshot.state !== "idle" && (
+            <div
+              role="status"
+              data-testid="credential-registration-status"
+              className={cn(
+                "p-3 rounded-xl border text-[10px] font-mono text-left",
+                regSnapshot.state === "verification_failed" || regSnapshot.state === "save_failed" || regSnapshot.state === "save_status_unknown"
+                  ? "bg-red-500/10 border-red-500/20 text-red-400"
+                  : regSnapshot.state === "verification_pending"
+                    ? "bg-amber-500/10 border-amber-500/20 text-amber-300"
+                    : "bg-cyan-500/10 border-cyan-500/20 text-cyan-400",
+              )}
+            >
+              <span className="font-bold mr-1">
+                {regSnapshot.state === "verified" || regSnapshot.state === "saved" ? "▶ SAVED:" : "▶ STATUS:"}
+              </span>
+              {regSnapshot.message}
+              {regSnapshot.errorCode && (regSnapshot.state === "save_failed" || regSnapshot.state === "save_status_unknown") && (
+                <span className="ml-1.5 opacity-75">[{regSnapshot.errorCode}]</span>
+              )}
+            </div>
+          )}
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -501,23 +615,71 @@ export function KeysView(props: any) {
                     )}
                   </div>
 
-                  {validationStatus && (
-                    <div
-                      className={cn(
-                        "p-3 rounded-xl border text-[9px] font-mono animate-in slide-in-from-top-1 text-left",
-                        validationStatus.type === "error"
-                          ? "bg-red-500/10 border-red-500/20 text-red-400"
-                          : "bg-cyan-500/10 border-cyan-500/20 text-cyan-400 shadow-[0_0_10px_rgba(6,182,212,0.05)]",
-                      )}
-                    >
-                      <span className="font-bold mr-1">
-                        {validationStatus.type === "error"
-                          ? "▶ ERROR:"
-                          : "▶ STATUS:"}
-                      </span>
-                      {validationStatus.message}
-                    </div>
-                  )}
+                  {(() => {
+                    const showRegBannerInForm = Boolean(
+                      regSnapshot &&
+                        regSnapshot.message &&
+                        regSnapshot.state !== "idle" &&
+                        (regSnapshot.state === "saving" ||
+                          regSnapshot.state === "save_failed" ||
+                          regSnapshot.state === "save_status_unknown" ||
+                          regSnapshot.state === "cancelled" ||
+                          validationStatus?.message === regSnapshot.message) &&
+                        (!validationStatus || validationStatus.message === regSnapshot.message),
+                    );
+                    if (showRegBannerInForm && regSnapshot) {
+                      const isErr =
+                        regSnapshot.state === "verification_failed" ||
+                        regSnapshot.state === "save_failed" ||
+                        regSnapshot.state === "save_status_unknown";
+                      const isPending = regSnapshot.state === "verification_pending";
+                      return (
+                        <div
+                          role="status"
+                          data-testid="credential-registration-status"
+                          className={cn(
+                            "p-3 rounded-xl border text-[9px] font-mono animate-in slide-in-from-top-1 text-left",
+                            isErr
+                              ? "bg-red-500/10 border-red-500/20 text-red-400"
+                              : isPending
+                                ? "bg-amber-500/10 border-amber-500/20 text-amber-300"
+                                : "bg-cyan-500/10 border-cyan-500/20 text-cyan-400 shadow-[0_0_10px_rgba(6,182,212,0.05)]",
+                          )}
+                        >
+                          <span className="font-bold mr-1">
+                            {isErr
+                              ? "▶ ERROR:"
+                              : regSnapshot.state === "verified" || regSnapshot.state === "saved"
+                                ? "▶ SAVED:"
+                                : "▶ STATUS:"}
+                          </span>
+                          {regSnapshot.message}
+                          {regSnapshot.errorCode &&
+                            (regSnapshot.state === "save_failed" || regSnapshot.state === "save_status_unknown") && (
+                              <span className="ml-1.5 opacity-75">[{regSnapshot.errorCode}]</span>
+                            )}
+                        </div>
+                      );
+                    }
+                    if (!validationStatus) return null;
+                    return (
+                      <div
+                        className={cn(
+                          "p-3 rounded-xl border text-[9px] font-mono animate-in slide-in-from-top-1 text-left",
+                          validationStatus.type === "error"
+                            ? "bg-red-500/10 border-red-500/20 text-red-400"
+                            : "bg-cyan-500/10 border-cyan-500/20 text-cyan-400 shadow-[0_0_10px_rgba(6,182,212,0.05)]",
+                        )}
+                      >
+                        <span className="font-bold mr-1">
+                          {validationStatus.type === "error"
+                            ? "▶ ERROR:"
+                            : "▶ STATUS:"}
+                        </span>
+                        {validationStatus.message}
+                      </div>
+                    );
+                  })()}
 
                   <div className="flex gap-2.5 pt-1">
                     <button
@@ -546,6 +708,8 @@ export function KeysView(props: any) {
                         }
 
                         setIsTestingKey(true);
+                        const probeAbort = new AbortController();
+                        const probeTimer = setTimeout(() => probeAbort.abort(), 10_000);
                         try {
                           setValidationStatus({
                             type: "info",
@@ -557,6 +721,8 @@ export function KeysView(props: any) {
                             newKeyProvider === Provider.CUSTOM
                               ? newKeyBaseUrl
                               : undefined,
+                            undefined,
+                            probeAbort.signal,
                           );
                           if (result.valid) {
                             const discovered = result.discoveredModels || result.models || [];
@@ -578,7 +744,15 @@ export function KeysView(props: any) {
                               message: `REJECTED: ${result.error}`,
                             });
                           }
+                        } catch (err: any) {
+                          setValidationStatus({
+                            type: "info",
+                            message: err?.name === "AbortError"
+                              ? "UNVERIFIED (TIMEOUT): Connection probe timed out."
+                              : "UNVERIFIED (NETWORK_ERROR): Provider temporarily unavailable.",
+                          });
                         } finally {
+                          clearTimeout(probeTimer);
                           setIsTestingKey(false);
                         }
                       }}
@@ -586,135 +760,119 @@ export function KeysView(props: any) {
                     >
                       {isTestingKey ? "Testing..." : "Test Connection"}
                     </button>
-                    <button
-                      disabled={isSubmittingKey || isTestingKey}
-                      onClick={async () => {
-                        if (isSubmittingKey || isTestingKey) return;
-                        if (!newKeyVal.trim()) {
-                          setValidationStatus({
-                            type: "error",
-                            message: "Key cannot be empty",
-                          });
-                          return;
-                        }
-
-                        const prefixCheck = validateKeyPrefix(
-                          newKeyProvider,
-                          newKeyVal,
-                          newKeyExpectedPrefix,
-                        );
-                        if (!prefixCheck.valid) {
-                          setValidationStatus({
-                            type: "error",
-                            message: `VALIDATION FAILED: ${prefixCheck.message}`,
-                          });
-                          return;
-                        }
-
-                        setIsSubmittingKey(true);
-                        const generatedId = `key-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-                        const keyObj: ApiKey = {
-                          id: generatedId,
-                          name:
-                            newKeyName.trim() ||
-                            PROVIDER_CONFIGS[newKeyProvider].name,
-                          key: newKeyVal.trim(),
-                          provider: newKeyProvider,
-                          baseUrl:
-                            newKeyProvider === Provider.CUSTOM
-                              ? newKeyBaseUrl.trim()
-                              : undefined,
-                          models: [],
-                        };
-
-                        try {
-                          // 1. Mark SAVING & persist immediately to authoritative server state BEFORE probing by keyId
-                          markKeyLifecycle?.(keyObj.id, { status: "SAVING" });
-                          setValidationStatus({
-                            type: "info",
-                            message: `SAVING ${newKeyProvider.toUpperCase()} CREDENTIAL...`,
-                          });
-
-                          const nextKeys = [...apiKeys, keyObj];
-                          const persisted = syncUserStateImmediate
-                            ? await syncUserStateImmediate({ apiKeys: nextKeys, activeKeyId: keyObj.id })
-                            : true;
-
-                          if (!persisted) {
-                            markKeyLifecycle?.(keyObj.id, { status: "ERROR", error: "Failed to persist API key." });
+                    {isSubmittingKey ? (
+                      <button
+                        type="button"
+                        onClick={() => regControllerRef.current?.cancel()}
+                        className="flex-1 py-3 bg-zinc-800 hover:bg-zinc-700 text-amber-400 rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all active:scale-[0.98] cursor-pointer"
+                      >
+                        Cancel Save
+                      </button>
+                    ) : (
+                      <button
+                        disabled={isTestingKey}
+                        onClick={async () => {
+                          if (isTestingKey || isSubmittingKey) return;
+                          if (!newKeyVal.trim()) {
                             setValidationStatus({
                               type: "error",
-                              message: "SAVE FAILED: Could not persist credential to server. Please retry.",
+                              message: "Key cannot be empty",
                             });
                             return;
                           }
 
-                          setApiKeys(nextKeys);
-                          setActiveKeyId(keyObj.id);
-                          markKeyLifecycle?.(keyObj.id, { status: "SAVED" });
-
-                          // 2. Now verify against server-stored keyId (avoiding raw secret retransmission for Google)
-                          const isGoogle =
-                            keyObj.provider === Provider.GOOGLE ||
-                            String(keyObj.provider || "").toLowerCase() === "google";
-                          setValidationStatus({
-                            type: "info",
-                            message: `VERIFYING ${newKeyProvider.toUpperCase()} CREDENTIAL...`,
-                          });
-                          const result = verifyKeyById
-                            ? await verifyKeyById(keyObj)
-                            : await geminiService.checkKey(
-                                isGoogle ? "" : keyObj.key,
-                                keyObj.provider,
-                                keyObj.baseUrl,
-                                keyObj.id,
-                              );
-
-                          if (result.valid) {
-                            const discovered = result.discoveredModels || result.models || [];
-                            const modelPool = discovered.length > 0 ? discovered : (result.suggestedModels || []);
-                            const updatedKeys = nextKeys.map((ek) =>
-                              ek.id === keyObj.id ? { ...ek, models: modelPool.map((m: any) => m.id) } : ek
-                            );
-                            setApiKeys(updatedKeys);
-                            if (syncUserStateImmediate) {
-                              await syncUserStateImmediate({ apiKeys: updatedKeys, activeKeyId: keyObj.id });
-                            }
-                            setValidationStatus({
-                              type: "success",
-                              message: discovered.length > 0
-                                ? `SAVED & VALID: ${discovered.length} NODES DISCOVERED`
-                                : `SAVED & VERIFIED: ${modelPool.length} SUGGESTED MODELS LOADED`,
-                            });
-                            setIsAddingKey(false);
-                            setNewKeyName("");
-                            setNewKeyVal("");
-                          } else if (result.status === "UNVERIFIED") {
-                            setValidationStatus({
-                              type: "info",
-                              message: `SAVED — UNVERIFIED (${result.reasonCode || "RETRY"}): ${result.error || "Provider temporarily unavailable."}`,
-                            });
-                            setIsAddingKey(false);
-                            setNewKeyName("");
-                            setNewKeyVal("");
-                          } else {
+                          const prefixCheck = validateKeyPrefix(
+                            newKeyProvider,
+                            newKeyVal,
+                            newKeyExpectedPrefix,
+                          );
+                          if (!prefixCheck.valid) {
                             setValidationStatus({
                               type: "error",
-                              message: `SAVED — INVALID: ${result.error || "Credential was rejected by provider."}`,
+                              message: `VALIDATION FAILED: ${prefixCheck.message}`,
                             });
-                            setIsAddingKey(false);
-                            setNewKeyName("");
-                            setNewKeyVal("");
+                            return;
                           }
-                        } finally {
-                          setIsSubmittingKey(false);
-                        }
-                      }}
-                      className="flex-1 py-3 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-black rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all shadow-[0_0_20px_rgba(6,182,212,0.15)] hover:shadow-[0_0_25px_rgba(6,182,212,0.3)] active:scale-[0.98] cursor-pointer"
-                    >
-                      {isSubmittingKey ? "Saving..." : "Save Credentials"}
-                    </button>
+
+                          const stableKeyId =
+                            pendingSaveKeyRef.current?.name === newKeyName.trim() &&
+                            pendingSaveKeyRef.current?.provider === newKeyProvider &&
+                            pendingSaveKeyRef.current?.key === newKeyVal.trim() &&
+                            pendingSaveKeyRef.current?.id
+                              ? pendingSaveKeyRef.current.id
+                              : `key-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+                          pendingSaveKeyRef.current = {
+                            id: stableKeyId,
+                            name: newKeyName.trim(),
+                            provider: newKeyProvider,
+                            key: newKeyVal.trim(),
+                            baseUrl: newKeyProvider === Provider.CUSTOM ? newKeyBaseUrl.trim() : undefined,
+                          };
+
+                          const ctrl = regControllerRef.current;
+                          if (!ctrl) return;
+                          await ctrl.register({
+                            id: stableKeyId,
+                            name:
+                              newKeyName.trim() ||
+                              PROVIDER_CONFIGS[newKeyProvider].name,
+                            key: newKeyVal.trim(),
+                            provider: newKeyProvider,
+                            baseUrl:
+                              newKeyProvider === Provider.CUSTOM
+                                ? newKeyBaseUrl.trim()
+                                : undefined,
+                            setActive: true,
+                          });
+                        }}
+                        className="flex-1 py-3 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-black rounded-xl text-[10px] font-bold uppercase tracking-widest transition-all shadow-[0_0_20px_rgba(6,182,212,0.15)] hover:shadow-[0_0_25px_rgba(6,182,212,0.3)] active:scale-[0.98] cursor-pointer"
+                      >
+                        Save Credentials
+                      </button>
+                    )}
+                    {isSubmittingKey && (
+                      <button
+                        type="button"
+                        disabled
+                        className="flex-1 py-3 bg-cyan-500/60 text-black rounded-xl text-[10px] font-bold uppercase tracking-widest opacity-80 cursor-wait"
+                      >
+                        Saving...
+                      </button>
+                    )}
                   </div>
+                  {regSnapshot && (regSnapshot.state === "save_status_unknown" || regSnapshot.state === "save_failed" || regSnapshot.canReconcile) && (
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      <div className="text-[9px] font-mono text-zinc-500 text-left">
+                        {regSnapshot.state === "save_status_unknown"
+                          ? "Refresh the key list before retrying to confirm whether the key was already stored."
+                          : "Your existing saved keys remain unchanged."}
+                      </div>
+                      {regSnapshot.canReconcile && (
+                        <button
+                          type="button"
+                          disabled={isRefreshingKeys || isSubmittingKey}
+                          onClick={async () => {
+                            const ctrl = regControllerRef.current;
+                            if (!ctrl || isRefreshingKeys) return;
+                            setIsRefreshingKeys(true);
+                            try {
+                              const outcome = await ctrl.reconcile();
+                              if (Array.isArray(outcome.keys)) {
+                                setApiKeys(outcome.keys);
+                              }
+                            } finally {
+                              setIsRefreshingKeys(false);
+                            }
+                          }}
+                          className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-[9px] font-mono font-bold uppercase tracking-wider text-cyan-400 cursor-pointer"
+                        >
+                          <RefreshCw size={10} className={isRefreshingKeys ? "animate-spin" : ""} />
+                          {isRefreshingKeys ? "Refreshing..." : "Refresh Keys"}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               </motion.div>
             )}
@@ -781,25 +939,47 @@ export function KeysView(props: any) {
                                   </div>
                                 )}
                                 <div className="flex items-center gap-2">
-                                  <div className="text-[10px] font-mono text-zinc-600 tracking-widest bg-zinc-950 px-2 py-0.5 rounded border border-zinc-800">
-                                    {visibleKeyIds.includes(k.id)
-                                      ? k.key
-                                      : `••••••••${k.key.slice(-4)}`}
-                                  </div>
-                                  <button
-                                    onClick={() =>
-                                      setVisibleKeyIds((prev) =>
-                                        prev.includes(k.id)
-                                          ? prev.filter((id) => id !== k.id)
-                                          : [...prev, k.id],
-                                      )
-                                    }
-                                    className="text-[10px] text-zinc-500 hover:text-cyan-400 uppercase tracking-wider font-bold"
-                                  >
-                                    {visibleKeyIds.includes(k.id)
-                                      ? "Hide"
-                                      : "Show"}
-                                  </button>
+                                  {(() => {
+                                    const maskedOnly =
+                                      Boolean((k as any).maskedKey) &&
+                                      (!k.key || isMaskedApiKey(k.key));
+                                    const displayMasked =
+                                      (k as any).maskedKey ||
+                                      (k.key && isMaskedApiKey(k.key)
+                                        ? k.key
+                                        : k.key
+                                          ? `••••••••${k.key.slice(-4)}`
+                                          : "••••••••");
+                                    return (
+                                      <>
+                                        <div className="text-[10px] font-mono text-zinc-600 tracking-widest bg-zinc-950 px-2 py-0.5 rounded border border-zinc-800">
+                                          {!maskedOnly && visibleKeyIds.includes(k.id)
+                                            ? k.key
+                                            : displayMasked}
+                                        </div>
+                                        {!maskedOnly && k.key ? (
+                                          <button
+                                            onClick={() =>
+                                              setVisibleKeyIds((prev) =>
+                                                prev.includes(k.id)
+                                                  ? prev.filter((id) => id !== k.id)
+                                                  : [...prev, k.id],
+                                              )
+                                            }
+                                            className="text-[10px] text-zinc-500 hover:text-cyan-400 uppercase tracking-wider font-bold"
+                                          >
+                                            {visibleKeyIds.includes(k.id)
+                                              ? "Hide"
+                                              : "Show"}
+                                          </button>
+                                        ) : (
+                                          <span className="text-[9px] font-mono uppercase tracking-wider text-zinc-600">
+                                            Encrypted at rest
+                                          </span>
+                                        )}
+                                      </>
+                                    );
+                                  })()}
                                 </div>
                               </div>
                             </div>
@@ -825,48 +1005,56 @@ export function KeysView(props: any) {
                                   type: "info",
                                   message: `INITIATING NEURAL PROBE: CHECKING ${k.provider.toUpperCase()} CREDENTIAL...`,
                                 });
-                                const isGoogle = k.provider === Provider.GOOGLE || String(k.provider || '').toLowerCase() === 'google';
-                                const result = verifyKeyById
-                                  ? await verifyKeyById(k)
-                                  : await geminiService.checkKey(
-                                      isGoogle ? '' : k.key,
-                                      k.provider,
-                                      k.baseUrl,
-                                      k.id,
+                                try {
+                                  const isGoogle = k.provider === Provider.GOOGLE || String(k.provider || '').toLowerCase() === 'google';
+                                  const result = verifyKeyById
+                                    ? await verifyKeyById(k)
+                                    : await geminiService.checkKey(
+                                        isGoogle ? '' : (isMaskedApiKey(k.key) ? '' : k.key),
+                                        k.provider,
+                                        k.baseUrl,
+                                        k.id,
+                                      );
+                                  if (result.valid) {
+                                    const discovered = result.discoveredModels || result.models || [];
+                                    if (discovered.length > 0) {
+                                      const modelIds = discovered.map((m) => m.id);
+                                      setApiKeys((prev) =>
+                                        prev.map((prevK) =>
+                                          prevK.id === k.id
+                                            ? { ...prevK, models: modelIds }
+                                            : prevK,
+                                        ),
+                                      );
+                                      await apiClient
+                                        .patch?.(`/api/user/keys/${encodeURIComponent(k.id)}`, { models: modelIds })
+                                        .catch(() => {});
+                                    }
+                                    setValidationStatus({
+                                      type: "success",
+                                      message: discovered.length > 0
+                                        ? `VALID: ${discovered.length} NODES DISCOVERED`
+                                        : `VALID (PROBE): PRESERVING CACHED MODEL LIST (${result.suggestedModels?.length || 0} SUGGESTED)`,
+                                    });
+                                    setTimeout(
+                                      () => setValidationStatus(null),
+                                      2500,
                                     );
-                                if (result.valid) {
-                                  const discovered = result.discoveredModels || result.models || [];
-                                  if (discovered.length > 0) {
-                                    setApiKeys((prev) =>
-                                      prev.map((prevK) =>
-                                        prevK.id === k.id
-                                          ? {
-                                              ...prevK,
-                                              models: discovered.map((m) => m.id),
-                                            }
-                                          : prevK,
-                                      ),
-                                    );
+                                  } else if (result.status === 'UNVERIFIED') {
+                                    setValidationStatus({
+                                      type: "info",
+                                      message: `UNVERIFIED (${result.reasonCode || 'TEMPORARY'}): ${result.error || 'Temporary probe failure.'} Cached configuration preserved.`,
+                                    });
+                                  } else {
+                                    setValidationStatus({
+                                      type: "error",
+                                      message: `INVALID KEY: ${result.error}`,
+                                    });
                                   }
-                                  setValidationStatus({
-                                    type: "success",
-                                    message: discovered.length > 0
-                                      ? `VALID: ${discovered.length} NODES DISCOVERED`
-                                      : `VALID (PROBE): PRESERVING CACHED MODEL LIST (${result.suggestedModels?.length || 0} SUGGESTED)`,
-                                  });
-                                  setTimeout(
-                                    () => setValidationStatus(null),
-                                    2500,
-                                  );
-                                } else if (result.status === 'UNVERIFIED') {
+                                } catch (err: any) {
                                   setValidationStatus({
                                     type: "info",
-                                    message: `UNVERIFIED (${result.reasonCode || 'TEMPORARY'}): ${result.error || 'Temporary probe failure.'} Cached configuration preserved.`,
-                                  });
-                                } else {
-                                  setValidationStatus({
-                                    type: "error",
-                                    message: `INVALID KEY: ${result.error}`,
+                                    message: `VERIFICATION PENDING: ${err?.message || 'Unable to reach verification service.'} Cached configuration preserved.`,
                                   });
                                 }
                               }}
@@ -879,12 +1067,20 @@ export function KeysView(props: any) {
                               {isVerifyingKeyId === k.id ? "Verifying..." : "Refresh"}
                             </button>
                             <button
-                              onClick={() => {
-                                setApiKeys((prev) =>
-                                  prev.filter((ik) => ik.id !== k.id),
-                                );
-                                if (activeKeyId === k.id) setActiveKeyId("");
-                                setManagingKeyId(null);
+                              onClick={async () => {
+                                try {
+                                  await apiClient.delete(`/api/user/keys/${encodeURIComponent(k.id)}`);
+                                  setApiKeys((prev) =>
+                                    prev.filter((ik) => ik.id !== k.id),
+                                  );
+                                  if (activeKeyId === k.id) setActiveKeyId("");
+                                  setManagingKeyId(null);
+                                } catch (err: any) {
+                                  setValidationStatus({
+                                    type: "error",
+                                    message: `DELETE FAILED: ${err?.message || 'Could not remove credential from server.'}`,
+                                  });
+                                }
                               }}
                               className="text-[10px] bg-red-500/10 border border-red-500/20 text-red-400 px-4 py-2 rounded-lg hover:bg-red-500/20 transition-all uppercase font-bold tracking-tighter flex items-center gap-1.5"
                             >
@@ -1251,7 +1447,7 @@ export function KeysView(props: any) {
                             </span>
                           </div>
                           <div className="text-[10px] font-mono text-zinc-600 mt-0.5 tracking-widest truncate">
-                            ••••••••{k.key.slice(-4)}
+                            {(k as any).maskedKey || `••••••••${String(k.key || "").slice(-4)}`}
                           </div>
                           {k.models && (
                             <div className="text-[8px] font-mono text-cyan-500/50 mt-1 uppercase">

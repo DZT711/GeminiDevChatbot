@@ -154,7 +154,17 @@ last-updated:: 2026-12-18
 - **Blocked / Not Executed**: `test:persistence-integration` (`DB01–DB20`) **BLOCKED locally** (`DATABASE_URL`/`psql`/`docker` absent; wired to CI `postgres:16-alpine` job), hosted CI run (`HAS_DOT_GIT=false`), non-superuser RLS check, live production TinyFish retest.
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused; `package-lock.json` untouched.
 
+---
 
+## Post-P01-A-02 Batch A — Independent Review Corrections Round 2 (`R2-01`–`R2-12`) — 2026-12-21
 
-
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW, HOSTED CI, POSTGRESQL VERIFICATION AND PRODUCTION RETEST PENDING`
+- **Reviewed Baseline**: `a161eeaa27e2e33b80524ddcfe601a3ae8ce74af` (hosted CI **`50776179583`**: `verify` `156690769963` SUCCESS; `persistence-integration` `156690770244` FAILED at `DB01` `404`)
+- **Verified Locally**:
+  - `bootstrap:skills` / `verify:skills` / `verify:portability`: **PASS** (`9` skills / `18` assets, `11/11` private exclusions)
+  - `typecheck` / `verify:ci`: **PASS** (incl. `test:batch-a-r2` `17/17`, `test:credential-registration` `20/20`, `test:streaming-integration` `7/7`, sentinel `build`, `test:build-security --require-sentinels` `123` files / `0` leaks, `verify:bundle`, `verify:serverless-smoke`)
+  - Playwright E2E (mocked backend): **PASS (`45/45` — `8/8` `KEY-PW01–KEY-PW08` + `37/37` existing)**
+  - `report-npm-audit`: `32` advisories unchanged (`TD-07`); sentinel `agentActivityPersistence.test.ts` untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`)
+- **Blocked / Not Executed**: `test:persistence-integration` (`DB01–DB20`, `EDIT01–03`, `KEY-DB01–10`, `DB-FRESH-PROC`) and `test:persistence-browser` (`LIVE-DB-PW01–10`) **BLOCKED locally** (`DATABASE_URL`/PostgreSQL/Docker absent; wired to CI); hosted CI (`HAS_DOT_GIT=false`); live production retest.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` paused; `package-lock.json` untouched.
 

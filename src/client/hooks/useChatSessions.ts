@@ -186,9 +186,11 @@ export function useChatInteractions(options: any) {
   const rafIdRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number | null>(null);
   const currentSessionIdRef = useRef<string | null>(currentSessionId);
+  const messagesRef = useRef<Message[]>(messages || []);
   const sessionsRef = useRef<ChatSession[]>(sessions || []);
   const pendingLocalSessionsAtRef = useRef<number>(0);
   currentSessionIdRef.current = currentSessionId;
+  messagesRef.current = Array.isArray(messages) ? messages : [];
   // Guard sessionsRef against stale React render snapshots overwriting a synchronous persistSessionSnapshot write.
   if (Array.isArray(sessions)) {
     const incomingMaxUpdated = sessions.reduce((max, s) => Math.max(max, Number(s?.updatedAt || 0)), 0);
@@ -296,7 +298,10 @@ export function useChatInteractions(options: any) {
       writeRecoverySnapshot(targetSessionId, msgs);
     }
     if (syncUserStateImmediate) {
-      const ok = await syncUserStateImmediate({ sessions: nextSessions });
+      const ok = await syncUserStateImmediate({
+        sessions: nextSessions,
+        targetSessionIds: [targetSessionId],
+      });
       if (ok) {
         clearRecoverySnapshot(targetSessionId);
       }
@@ -642,24 +647,26 @@ export function useChatInteractions(options: any) {
     const currentSid = currentSessionIdRef.current;
     if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
 
+    const currentMsgs = messagesRef.current;
     let targetIdx = -1;
     if (typeof indexOrId === "string") {
-      targetIdx = messages.findIndex((m: Message) => m.id === indexOrId);
+      targetIdx = currentMsgs.findIndex((m: Message) => m.id === indexOrId);
     } else if (typeof indexOrId === "number") {
       targetIdx = indexOrId;
     }
 
-    if (targetIdx === -1 || !messages[targetIdx]) {
+    if (targetIdx === -1 || !currentMsgs[targetIdx]) {
       console.warn("[handleEditMessage] Target message not found for identifier:", indexOrId);
       return;
     }
 
-    const messageToEdit = messages[targetIdx];
+    const messageToEdit = currentMsgs[targetIdx];
     const oldContent = messageToEdit.content;
     const history = messageToEdit.editHistory || [];
     const nextHistory = [...history, oldContent];
 
-    // Create new message object with persisted history and activeVersionIndex
+    // Create new message object with persisted history and activeVersionIndex.
+    // Truncates subsequent assistant messages so an older answer is never attached to the edited prompt.
     const updatedMessage: Message = {
       ...messageToEdit,
       content: newContent,
@@ -667,50 +674,64 @@ export function useChatInteractions(options: any) {
       activeVersionIndex: nextHistory.length,
     };
 
-    const updatedMessages = [...messages.slice(0, targetIdx), updatedMessage];
+    const updatedMessages = [...currentMsgs.slice(0, targetIdx), updatedMessage];
+    messagesRef.current = updatedMessages;
     setMessages(updatedMessages);
 
-    let sessionId = currentSessionId;
+    let sessionId = currentSessionIdRef.current || currentSessionId;
     if (!sessionId) {
       sessionId = `session-${Date.now()}`;
+      currentSessionIdRef.current = sessionId;
       setCurrentSessionId(sessionId);
     }
-    await persistSessionSnapshot(sessionId, updatedMessages);
 
-    handleSubmit(undefined, updatedMessages);
+    // R2-04: Persist edit as an independent durable user action before starting generation.
+    const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, { writeRecovery: true });
+    if (!saved) {
+      setValidationStatus?.({
+        type: "error",
+        message: "Edit saved locally only — could not confirm server persistence. Retry to save.",
+      });
+      if (addNotification) {
+        addNotification("Edit could not be saved to server. Your edited prompt is kept locally — please retry.", "error");
+      }
+      return;
+    }
+
+    void handleSubmit(undefined, updatedMessages);
   };
 
-  const handleRevertMessage = (indexOrId: number | string, versionContent: string) => {
+  const handleRevertMessage = async (indexOrId: number | string, versionContent: string) => {
     const currentSid = currentSessionIdRef.current;
     if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
 
+    const currentMsgs = messagesRef.current;
     let targetIdx = -1;
     if (typeof indexOrId === "string") {
-      targetIdx = messages.findIndex((m: Message) => m.id === indexOrId);
+      targetIdx = currentMsgs.findIndex((m: Message) => m.id === indexOrId);
     } else if (typeof indexOrId === "number") {
       targetIdx = indexOrId;
     }
 
     // Fallback: search by version content in editHistory if index is invalid
-    if (targetIdx === -1 || !messages[targetIdx]) {
-      targetIdx = messages.findIndex((m: Message) =>
+    if (targetIdx === -1 || !currentMsgs[targetIdx]) {
+      targetIdx = currentMsgs.findIndex((m: Message) =>
         m.editHistory && m.editHistory.includes(versionContent)
       );
     }
 
-    if (targetIdx === -1 || !messages[targetIdx]) {
+    if (targetIdx === -1 || !currentMsgs[targetIdx]) {
       console.warn("[handleRevertMessage] Target message not found for identifier:", indexOrId);
       return;
     }
 
-    const messageToRevert = messages[targetIdx];
+    const messageToRevert = currentMsgs[targetIdx];
     const oldContent = messageToRevert.content;
     const history = messageToRevert.editHistory || [];
     const nextHistory = history
       .filter((h: string) => h !== versionContent)
       .concat(oldContent);
 
-    // Create restored message object: restores previous version and stores current content in history
     const updatedMessage: Message = {
       ...messageToRevert,
       content: versionContent,
@@ -718,35 +739,46 @@ export function useChatInteractions(options: any) {
       activeVersionIndex: nextHistory.length,
     };
 
-    // Restore to this checkpoint: truncate subsequent messages and resubmit to regenerate response
-    const updatedMessages = [...messages.slice(0, targetIdx), updatedMessage];
+    const updatedMessages = [...currentMsgs.slice(0, targetIdx), updatedMessage];
+    messagesRef.current = updatedMessages;
     setMessages(updatedMessages);
 
-    let sessionId = currentSessionId;
+    let sessionId = currentSessionIdRef.current || currentSessionId;
     if (!sessionId) {
       sessionId = `session-${Date.now()}`;
+      currentSessionIdRef.current = sessionId;
       setCurrentSessionId(sessionId);
     }
-    void persistSessionSnapshot(sessionId, updatedMessages).then(() => {
+
+    const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, { writeRecovery: true });
+    if (!saved) {
+      setValidationStatus?.({
+        type: "error",
+        message: "Restored version saved locally only — could not confirm server persistence. Please retry.",
+      });
       if (addNotification) {
-        addNotification("Restored message to previous state.", "info");
+        addNotification("Could not persist restored version to server. Kept locally — please retry.", "error");
       }
-      // Resubmit to generate fresh assistant response for the restored state
-      void handleSubmit(undefined, updatedMessages);
-    });
+      return;
+    }
+    if (addNotification) {
+      addNotification("Restored message to previous state.", "info");
+    }
+    void handleSubmit(undefined, updatedMessages);
   };
 
   /**
    * Retries a stopped/errored assistant message OR regenerates a completed assistant
    * message strictly WITHOUT duplicating the preceding user prompt.
    */
-  const handleRegenerateMessage = (assistantMessageIdOrIndex: string | number) => {
+  const handleRegenerateMessage = async (assistantMessageIdOrIndex: string | number) => {
     const currentSid = currentSessionIdRef.current;
     if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
 
+    const currentMsgs = messagesRef.current;
     let targetIdx = -1;
     if (typeof assistantMessageIdOrIndex === 'string') {
-      targetIdx = messages.findIndex((m: Message) => m.id === assistantMessageIdOrIndex);
+      targetIdx = currentMsgs.findIndex((m: Message) => m.id === assistantMessageIdOrIndex);
     } else {
       targetIdx = assistantMessageIdOrIndex;
     }
@@ -755,26 +787,35 @@ export function useChatInteractions(options: any) {
     // Walk backward to the nearest preceding user message
     let userIdx = -1;
     for (let i = targetIdx - 1; i >= 0; i--) {
-      if (messages[i]?.role === 'user') {
+      if (currentMsgs[i]?.role === 'user') {
         userIdx = i;
         break;
       }
     }
     if (userIdx === -1) return;
 
-    const baseMessages = messages.slice(0, userIdx + 1);
+    const baseMessages = currentMsgs.slice(0, userIdx + 1);
+    messagesRef.current = baseMessages;
     setMessages(baseMessages);
-    if (currentSessionId) {
-      void persistSessionSnapshot(currentSessionId, baseMessages).then(() => {
-        void handleSubmit(undefined, baseMessages);
-      });
-      return;
+    const activeSid = currentSessionIdRef.current || currentSessionId;
+    if (activeSid) {
+      const saved = await persistSessionSnapshot(activeSid, baseMessages, undefined, { writeRecovery: true });
+      if (!saved) {
+        setValidationStatus?.({
+          type: "error",
+          message: "Could not save session state before retry. Please retry.",
+        });
+        if (addNotification) {
+          addNotification("Could not confirm session save before retry. Please try again.", "error");
+        }
+        return;
+      }
     }
     void handleSubmit(undefined, baseMessages);
   };
 
   const handleRetryMessage = (messageIdOrIndex: string | number) => {
-    handleRegenerateMessage(messageIdOrIndex);
+    void handleRegenerateMessage(messageIdOrIndex);
   };
 
   const handleRateMessage = async (messageId: string, rating: number) => {
@@ -2115,7 +2156,7 @@ export function useDevEngineEffects(options: any) {
   const lastKeepaliveRevisionRef = React.useRef(-1);
   const syncQueueRef = React.useRef(
     createSerializedStateSyncQueue<Record<string, any> & { clientRevision: number }>(
-      (payload) => apiClient.put<StateSyncResponse>("/api/user/state", payload),
+      (payload, signal) => apiClient.put<StateSyncResponse>("/api/user/state", payload, { signal }),
     ),
   );
 
@@ -2126,12 +2167,14 @@ export function useDevEngineEffects(options: any) {
     sessions: any[];
     activeKeyId: string;
     deletedSessionIds: string[];
+    targetSessionIds: string[];
+    timeoutMs: number;
   }>): Promise<boolean> => {
     const token = storageService.getItem("session");
     if (!token) return false;
     const snap = latestSyncPayloadRef.current;
     const myRevision = ++pendingSyncRevisionRef.current;
-    const body = {
+    const body: Record<string, any> = {
       clientRevision: myRevision,
       preferences: {
         theme: snap.theme,
@@ -2141,20 +2184,29 @@ export function useDevEngineEffects(options: any) {
         enabledModels: snap.globalEnabledModels,
         ...(override?.preferences || {}),
       },
-      apiKeys: override?.apiKeys !== undefined ? override.apiKeys : snap.apiKeys,
       customSkills: override?.customSkills !== undefined ? override.customSkills : snap.customSkills,
       sessions: override?.sessions !== undefined ? override.sessions : snap.sessions,
+      // R2-11.4 / R2-12: Only transmit apiKeys when explicitly requested so session writes
+      // can never erase or race with credentials registered via /api/user/keys.
+      ...(override?.apiKeys !== undefined ? { apiKeys: override.apiKeys } : {}),
       ...(override?.deletedSessionIds && override.deletedSessionIds.length > 0
         ? { deletedSessionIds: override.deletedSessionIds }
         : {}),
     };
-    const result = await syncQueueRef.current.enqueue(body);
+    const targetSessionIds =
+      override?.targetSessionIds && override.targetSessionIds.length > 0
+        ? override.targetSessionIds
+        : [];
+    const result = await syncQueueRef.current.enqueue(body as any, {
+      targetSessionIds,
+      ...(override?.timeoutMs ? { timeoutMs: override.timeoutMs } : {}),
+    });
     if (result.accepted) {
       syncedRevisionRef.current = Math.max(syncedRevisionRef.current, syncQueueRef.current.getSyncedRevision());
       return true;
     }
     if (result.error) {
-      console.warn("Immediate state sync failed:", result.error);
+      console.warn("Immediate state sync failed:", (result.error as Error)?.message || 'unknown error');
     } else if (result.staleIgnored) {
       console.warn("State sync ignored as stale by server; server revision:", result.revision);
       if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
@@ -2298,7 +2350,18 @@ useEffect(() => {
           setActiveKeyId("");
         }
 
-        setApiKeys(hydratedKeys);
+        // R2-11.4: Preserve any credentials registered locally while hydration was in flight.
+        setApiKeys((prevKeys: any[]) => {
+          if (!Array.isArray(prevKeys) || prevKeys.length === 0) return hydratedKeys;
+          const byId = new Map<string, any>();
+          for (const k of hydratedKeys) {
+            if (k?.id) byId.set(k.id, k);
+          }
+          for (const k of prevKeys) {
+            if (k?.id && !byId.has(k.id)) byId.set(k.id, k);
+          }
+          return Array.from(byId.values());
+        });
         clearLegacyGlobalModelPreference();
 
         const activeKeyObj = hydratedKeys.find((k: any) => k?.id === hydratedActiveKeyId) || null;
@@ -2329,11 +2392,29 @@ useEffect(() => {
         }
         if (stateData.sessions) {
           const userSessions = Array.isArray(stateData.sessions) ? stateData.sessions : [];
-          setSessions(userSessions.sort((a: any, b: any) => {
-            const tB = new Date(b.updatedAt || 0).getTime();
-            const tA = new Date(a.updatedAt || 0).getTime();
-            return tB - tA;
-          }));
+          // R2-08: Never let a late hydration response overwrite a strictly newer local session snapshot.
+          setSessions((prevSessions: any[]) => {
+            const merged = new Map<string, any>();
+            for (const s of userSessions) {
+              if (s?.id) merged.set(s.id, s);
+            }
+            if (Array.isArray(prevSessions)) {
+              for (const localS of prevSessions) {
+                if (!localS?.id) continue;
+                const serverS = merged.get(localS.id);
+                const localTs = new Date(localS.updatedAt || 0).getTime();
+                const serverTs = serverS ? new Date(serverS.updatedAt || 0).getTime() : 0;
+                if (!serverS || localTs > serverTs) {
+                  merged.set(localS.id, localS);
+                }
+              }
+            }
+            return Array.from(merged.values()).sort((a: any, b: any) => {
+              const tB = new Date(b.updatedAt || 0).getTime();
+              const tA = new Date(a.updatedAt || 0).getTime();
+              return tB - tA;
+            });
+          });
         }
       } catch (e) {
         console.error("Failed to fetch user context", e);
@@ -2521,7 +2602,8 @@ useEffect(() => {
           showSkillSuggestions: snap.showSkillSuggestions,
           enabledModels: snap.globalEnabledModels,
         },
-        apiKeys: snap.apiKeys,
+        // R2-11.4 / R2-12: Omit apiKeys from debounced session/preferences sync so it never
+        // races with or erases credentials persisted via /api/user/keys.
         customSkills: snap.customSkills,
         sessions: snap.sessions,
       });

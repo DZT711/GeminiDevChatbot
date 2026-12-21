@@ -212,8 +212,20 @@ export class ChatGenerationCoordinator {
       };
     }
 
+    const activeForSession = this.activeRunBySession.get(binding.sessionId);
+    if (activeForSession !== undefined && activeForSession !== runId) {
+      this.finalized.add(runId);
+      return {
+        binding,
+        outcome,
+        messages: deduplicateSessionMessages([...binding.baseMessages]),
+        shouldPersist: false,
+        alreadyFinalized: true,
+      };
+    }
+
     this.finalized.add(runId);
-    if (this.activeRunBySession.get(binding.sessionId) === runId) {
+    if (activeForSession === runId) {
       this.activeRunBySession.delete(binding.sessionId);
     }
 
@@ -494,59 +506,173 @@ export function buildKeepaliveSessionsPayload(
 
 export interface StateSyncResponse {
   success?: boolean;
+  acceptedWrite?: boolean;
   staleIgnored?: boolean;
+  noOp?: boolean;
+  partial?: boolean;
   revision?: number;
   conflict?: boolean;
+  appliedSessionIds?: string[];
+  staleSessionIds?: string[];
+  skippedSessionCount?: number;
+  correlationId?: string;
 }
 
 export interface StateSyncResult {
   accepted: boolean;
   staleIgnored: boolean;
+  partial: boolean;
+  noOp: boolean;
+  timedOut: boolean;
   revision: number | null;
+  appliedSessionIds: string[];
+  staleSessionIds: string[];
+  correlationId?: string;
   error?: unknown;
 }
 
+export interface SerializedStateSyncQueueOptions {
+  initialSyncedRevision?: number;
+  /** Per-request timeout ceiling so a hung request never deadlocks the queue (R2-11.3). */
+  timeoutMs?: number;
+}
+
+export const DEFAULT_STATE_SYNC_TIMEOUT_MS = 15_000;
+
 /**
  * Pure FIFO serialized writer for `/api/user/state` PUT calls.
- * Guarantees out-of-order HTTP arrival cannot occur and refuses to advance
- * `syncedRevision` when the server responds with `staleIgnored: true` or rejects (R56.2).
+ * Guarantees out-of-order HTTP arrival cannot occur, checks per-session
+ * acknowledgement (`appliedSessionIds` / `staleSessionIds`), enforces a bounded
+ * per-request timeout so one hung PUT cannot block subsequent writes, and refuses
+ * to advance `syncedRevision` when the server rejects or ignores writes (R56.2, R2-06, R2-11.3).
  */
 export function createSerializedStateSyncQueue<TPayload extends { clientRevision: number }>(
-  sender: (payload: TPayload) => Promise<StateSyncResponse>,
-  initialSyncedRevision = 0,
+  sender: (payload: TPayload, signal?: AbortSignal) => Promise<StateSyncResponse>,
+  initialSyncedRevisionOrOptions: number | SerializedStateSyncQueueOptions = 0,
 ) {
+  const opts: SerializedStateSyncQueueOptions =
+    typeof initialSyncedRevisionOrOptions === 'number'
+      ? { initialSyncedRevision: initialSyncedRevisionOrOptions }
+      : initialSyncedRevisionOrOptions;
+
   let chain: Promise<void> = Promise.resolve();
-  let syncedRevision = initialSyncedRevision;
+  let syncedRevision = opts.initialSyncedRevision ?? 0;
+  let epoch = 0;
+  const defaultTimeoutMs = opts.timeoutMs ?? DEFAULT_STATE_SYNC_TIMEOUT_MS;
 
   return {
-    enqueue(payload: TPayload): Promise<StateSyncResult> {
+    enqueue(
+      payload: TPayload,
+      enqueueOptions?: { targetSessionIds?: string[]; timeoutMs?: number },
+    ): Promise<StateSyncResult> {
+      const enqueuedEpoch = epoch;
+      const targetSessionIds = enqueueOptions?.targetSessionIds || [];
+      const timeoutMs = enqueueOptions?.timeoutMs ?? defaultTimeoutMs;
+
       return new Promise<StateSyncResult>((resolve) => {
-        chain = chain.then(async () => {
+        const nextTask = async () => {
+          if (enqueuedEpoch !== epoch) {
+            resolve({
+              accepted: false,
+              staleIgnored: false,
+              partial: false,
+              noOp: true,
+              timedOut: false,
+              revision: null,
+              appliedSessionIds: [],
+              staleSessionIds: [],
+              error: new Error('Sync cancelled due to account switch.'),
+            });
+            return;
+          }
+
+          const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          let timedOut = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+
           try {
-            const resp = await sender(payload);
+            const timeoutPromise = new Promise<never>((_, reject) => {
+              if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  abortCtrl?.abort();
+                  const err = new Error(`State sync timed out after ${timeoutMs}ms.`);
+                  err.name = 'SyncTimeoutError';
+                  reject(err);
+                }, timeoutMs);
+              }
+            });
+
+            const resp = await Promise.race([
+              sender(payload, abortCtrl?.signal),
+              timeoutPromise,
+            ]);
+
+            if (enqueuedEpoch !== epoch) {
+              resolve({
+                accepted: false,
+                staleIgnored: false,
+                partial: false,
+                noOp: true,
+                timedOut: false,
+                revision: null,
+                appliedSessionIds: [],
+                staleSessionIds: [],
+                error: new Error('Sync result discarded after account switch.'),
+              });
+              return;
+            }
+
             const serverRev =
               typeof resp?.revision === 'number' && Number.isFinite(resp.revision)
                 ? resp.revision
                 : null;
-            if (resp?.staleIgnored === true) {
-              if (serverRev !== null && serverRev > syncedRevision) {
-                syncedRevision = Math.max(syncedRevision, 0);
-              }
+            const appliedSessionIds = Array.isArray(resp?.appliedSessionIds) ? resp.appliedSessionIds : [];
+            const staleSessionIds = Array.isArray(resp?.staleSessionIds) ? resp.staleSessionIds : [];
+            const hasSessionAckContract =
+              Array.isArray(resp?.appliedSessionIds) || Array.isArray(resp?.staleSessionIds);
+
+            const targetMarkedStale = targetSessionIds.some((id) => staleSessionIds.includes(id));
+            const targetMissingFromApplied =
+              hasSessionAckContract &&
+              targetSessionIds.length > 0 &&
+              targetSessionIds.some((id) => !appliedSessionIds.includes(id));
+
+            if (
+              resp?.staleIgnored === true ||
+              targetMarkedStale ||
+              targetMissingFromApplied ||
+              resp?.acceptedWrite === false
+            ) {
               resolve({
                 accepted: false,
-                staleIgnored: true,
+                staleIgnored: resp?.staleIgnored === true || targetMarkedStale,
+                partial: Boolean(resp?.partial),
+                noOp: Boolean(resp?.noOp),
+                timedOut: false,
                 revision: serverRev,
+                appliedSessionIds,
+                staleSessionIds,
+                correlationId: resp?.correlationId,
               });
               return;
             }
+
             if (resp?.success === false || resp?.conflict === true) {
               resolve({
                 accepted: false,
                 staleIgnored: false,
+                partial: Boolean(resp?.partial),
+                noOp: Boolean(resp?.noOp),
+                timedOut: false,
                 revision: serverRev,
+                appliedSessionIds,
+                staleSessionIds,
+                correlationId: resp?.correlationId,
               });
               return;
             }
+
             const ackRev = serverRev !== null ? serverRev : payload.clientRevision;
             if (ackRev > syncedRevision) {
               syncedRevision = ackRev;
@@ -554,17 +680,35 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
             resolve({
               accepted: true,
               staleIgnored: false,
+              partial: Boolean(resp?.partial),
+              noOp: Boolean(resp?.noOp),
+              timedOut: false,
               revision: ackRev,
+              appliedSessionIds,
+              staleSessionIds,
+              correlationId: resp?.correlationId,
             });
           } catch (error) {
             resolve({
               accepted: false,
               staleIgnored: false,
+              partial: false,
+              noOp: false,
+              timedOut,
               revision: null,
+              appliedSessionIds: [],
+              staleSessionIds: [],
               error,
             });
+          } finally {
+            if (timer !== undefined) {
+              clearTimeout(timer);
+            }
           }
-        });
+        };
+
+        // Always advance the chain even if a task throws unexpectedly (never deadlock).
+        chain = chain.then(nextTask, nextTask);
       });
     },
     getSyncedRevision(): number {
@@ -574,6 +718,10 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
       if (Number.isFinite(serverRevision) && serverRevision > syncedRevision) {
         syncedRevision = Math.floor(serverRevision);
       }
+    },
+    resetForAccountSwitch(): void {
+      epoch += 1;
+      syncedRevision = 0;
     },
   };
 }

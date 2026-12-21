@@ -103,7 +103,12 @@ type:: [[type/adr]]
 - **Serialized State Sync & Partial Write Contract (`R56.2` / `R58.1`)**: Client writes flow strictly FIFO through `createSerializedStateSyncQueue`, never advancing `syncedRevision` on `staleIgnored: true`. Keepalive/partial writes must declare `partial: true, keepalive: true` so the server preserves unrelated sessions and omitted media/attachment/rating fields, while `UserController` serializes writes per user with `SELECT ... FOR UPDATE`, enforces monotonic `updatedAt`, requires explicit `deletedSessionIds`, and rejects cross-session message ID collisions with HTTP `409`.
 - **Owner-Provided Gemini Free Test Model Priority (Historical Observation Only)**: Recorded in `IMPLEMENTATION_PLAN.md` Section 32 for reference only — never hardcoded as permanent pricing/quota truth.
 
+---
 
+## Batch A Independent Review Round 2 Decisions (`R2-01`–`R2-12`, 2026-12-21)
 
-
+- **Shared Router Mount Contract (`R2-01`)**: Production entrypoints and integration tests must both mount `UserController` via `mountUserController(app)` (`app.use('/api', router)`) and reference exported `USER_STATE_ROUTE` / `USER_KEYS_ROUTE` constants so route-prefix drift cannot silently pass mocked suites.
+- **Post-Commit Revision Tracking & Truthful Acks (`R2-06`)**: Update `userStateRevisions` strictly after `db.transaction` commits, and return explicit `acceptedWrite`, `staleIgnored`, `noOp`, `partial`, `appliedSessionIds`, and `staleSessionIds` so clients never mistake an ignored or failed write for saved state.
+- **Decoupled Masked-Only Credential Lifecycle (`R2-11` / `R2-12`)**: Persist API keys exclusively via dedicated idempotent `POST/PATCH/DELETE /api/user/keys` endpoints using bounded timeouts (`15s` persist, `10s` verify, `15s` discovery), strict save-before-verify separation, and lost-ack reconciliation via `GET /api/user/keys`. Never return decrypted plaintext or `enc::` ciphertext to the browser, omit `apiKeys` from routine session `PUT /api/user/state`, and fail closed (`503 ENCRYPTION_UNAVAILABLE`) when encryption configuration is absent.
+- **Separate Real-DB Browser Suite (`R2-10`)**: Keep mocked browser tests (`playwright.config.ts`) cleanly separated from `playwright.db.config.ts` (`LIVE-DB-PW01–10`) so CI validates real Express + `UserController` + disposable PostgreSQL end-to-end without intercepting persistence routes.
 

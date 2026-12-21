@@ -1,18 +1,22 @@
 /**
- * Real PostgreSQL Persistence Integration Suite (R58.2 / DB01–DB20)
+ * Real PostgreSQL Persistence Integration Suite (R2-01..R2-03, R2-06..R2-08, R2-11..R2-12)
  *
- * Validates actual Express UserController + Drizzle + pg persistence semantics
- * against an ephemeral PostgreSQL database.
- *
- * NOTE: Unless executed under a dedicated non-superuser PostgreSQL role, this
- * suite verifies API/SQL persistence and ownership enforcement semantics rather
- * than full PostgreSQL Row-Level Security (RLS) policy enforcement.
+ * Covers:
+ * - DB01–DB20 (20 independent PostgreSQL persistence & ack cases)
+ * - EDIT01–EDIT03 (DB-backed edit commit barrier, continuation, and 503 recovery)
+ * - KEY-DB01–KEY-DB10 (dedicated encrypted credential endpoints & cross-user isolation)
+ * - DB-FRESH-PROC (separate Node/tsx application process hydration against same DB)
  *
  * Safety guard: refuses to run when DATABASE_URL is missing OR points at a
  * non-local / hosted / production-looking database unless
  * DEVGENIE_ALLOW_EPHEMERAL_TEST_DB=true is explicitly set.
+ *
+ * NOTE: Unless executed under a dedicated non-superuser PostgreSQL role, this
+ * suite verifies API/SQL persistence and ownership enforcement semantics rather
+ * than full PostgreSQL Row-Level Security (RLS) policy enforcement.
  */
 import assert from 'node:assert/strict';
+import cp from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import express from 'express';
@@ -23,7 +27,7 @@ function validateSafeTestDatabaseUrl(): string {
   const dbUrl = process.env.DATABASE_URL?.trim();
   if (!dbUrl) {
     throw new Error(
-      'BLOCKED: DATABASE_URL is not set. Set DATABASE_URL to a disposable PostgreSQL test database (e.g., postgres://...127.0.0.1:5432/devgenie_test) to execute DB01–DB20.',
+      'BLOCKED: DATABASE_URL is not set. Set DATABASE_URL to a disposable PostgreSQL test database (e.g., postgres://...127.0.0.1:5432/devgenie_test) to execute persistence integration tests.',
     );
   }
   let parsed: URL;
@@ -61,11 +65,29 @@ if (!process.env.ENCRYPTION_MASTER_KEY) {
   process.env.ENCRYPTION_MASTER_KEY = crypto.randomBytes(32).toString('hex');
 }
 process.env.NODE_ENV = 'test';
+process.env.DEVGENIE_SKIP_AUTO_MIGRATIONS = 'true';
 process.env.ALLOW_SHARED_SERVER_GEMINI_KEY = 'false';
 process.env.USE_EXECUTION_TOOLS = 'false';
 
-const USER_A = '11111111-1111-4111-8111-111111111111';
-const USER_B = '22222222-2222-4222-8222-222222222222';
+const RUN_ID = crypto.randomBytes(4).toString('hex');
+const PREFIX = `dbtest-${RUN_ID}-`;
+const USER_A = crypto.randomUUID();
+const USER_B = crypto.randomUUID();
+
+function makeSyntheticKey(label: string): string {
+  return `synth_test_${label}_${crypto.randomBytes(10).toString('hex')}`;
+}
+
+function sanitizeDiag(obj: {
+  testId: string;
+  method: string;
+  path: string;
+  status: number;
+  code?: unknown;
+  correlationId?: unknown;
+}): string {
+  return `[DIAG] test=${obj.testId} method=${obj.method} path=${obj.path} status=${obj.status} code=${String(obj.code ?? 'none')} correlationId=${String(obj.correlationId ?? 'none')}`;
+}
 
 async function initSchema(pool: Pool): Promise<void> {
   await pool.query(`
@@ -126,6 +148,19 @@ async function initSchema(pool: Pool): Promise<void> {
       created_at timestamp NOT NULL DEFAULT now()
     );
 
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_interaction_response_compatibility'
+      ) THEN
+        ALTER TABLE messages ADD CONSTRAINT chk_interaction_response_compatibility CHECK (
+          NOT (interaction_type = 'CHAT' AND response_code IN ('AGENT_FINAL', 'AGENT_TOOL_RESULT', 'AGENT_PLAN_UPDATE', 'AGENT_ERROR'))
+          AND
+          NOT (interaction_type = 'AGENT' AND response_code IN ('CHAT_FINAL', 'CHAT_ERROR'))
+        );
+      END IF;
+    END $$;
+
     CREATE TABLE IF NOT EXISTS api_keys (
       id varchar(255) PRIMARY KEY,
       user_id uuid NOT NULL REFERENCES users(id) ON DELETE cascade,
@@ -162,17 +197,11 @@ async function initSchema(pool: Pool): Promise<void> {
 
 async function seedUsers(pool: Pool): Promise<void> {
   await pool.query(
-    `DELETE FROM messages WHERE session_id LIKE 'dbtest-%'`,
-  );
-  await pool.query(
-    `DELETE FROM sessions WHERE id LIKE 'dbtest-%'`,
-  );
-  await pool.query(
     `INSERT INTO users (id, email, name, role) VALUES
-      ($1, 'dbtest-a@example.test', 'Test User A', 'USER'),
-      ($2, 'dbtest-b@example.test', 'Test User B', 'USER')
+      ($1, $2, 'Test User A', 'USER'),
+      ($3, $4, 'Test User B', 'USER')
      ON CONFLICT (id) DO NOTHING`,
-    [USER_A, USER_B],
+    [USER_A, `${PREFIX}a@example.test`, USER_B, `${PREFIX}b@example.test`],
   );
 }
 
@@ -185,22 +214,22 @@ async function signJwt(userId: string): Promise<string> {
     .sign(secret);
 }
 
-async function putState(baseUrl: string, token: string, body: Record<string, unknown>) {
-  const resp = await fetch(`${baseUrl}/api/user/state`, {
-    method: 'PUT',
+async function apiJson(
+  baseUrl: string,
+  token: string,
+  method: string,
+  path: string,
+  body?: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+) {
+  const resp = await fetch(`${baseUrl}${path}`, {
+    method,
     headers: {
-      'Content-Type': 'application/json',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       Authorization: `Bearer ${token}`,
+      ...extraHeaders,
     },
-    body: JSON.stringify(body),
-  });
-  const json = await resp.json().catch(() => ({}));
-  return { status: resp.status, body: json as any };
-}
-
-async function getState(baseUrl: string, token: string) {
-  const resp = await fetch(`${baseUrl}/api/user/state`, {
-    headers: { Authorization: `Bearer ${token}` },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const json = await resp.json().catch(() => ({}));
   return { status: resp.status, body: json as any };
@@ -211,13 +240,20 @@ async function main() {
   await initSchema(pool);
   await seedUsers(pool);
 
-  const { router: userRouter, _resetUserStateRevisionsForTest } = await import('../controllers/UserController.js');
+  const {
+    mountUserController,
+    USER_STATE_ROUTE,
+    USER_KEYS_ROUTE,
+    _resetUserStateRevisionsForTest,
+    _getUserStateRevisionForTest,
+  } = await import('../controllers/UserController.js');
   const { pool: appPool } = await import('../db/index.js');
   _resetUserStateRevisionsForTest();
 
   const app = express();
   app.use(express.json({ limit: '4mb' }));
-  app.use('/api/user', userRouter);
+  // R2-01: Must use the shared production mount helper (mounts at /api, never /api/user).
+  mountUserController(app);
 
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -227,434 +263,784 @@ async function main() {
   const tokenA = await signJwt(USER_A);
   const tokenB = await signJwt(USER_B);
 
-  let passed = 0;
-  const run = async (name: string, fn: () => Promise<void>) => {
-    await fn();
-    console.log(`PASS: ${name}`);
-    passed += 1;
+  const putState = (token: string, body: Record<string, unknown>) =>
+    apiJson(baseUrl, token, 'PUT', USER_STATE_ROUTE, body);
+  const getState = (token: string) =>
+    apiJson(baseUrl, token, 'GET', USER_STATE_ROUTE);
+
+  const tests: Array<{ id: string; name: string; fn: () => Promise<void> }> = [];
+  const register = (id: string, name: string, fn: () => Promise<void>) => {
+    tests.push({ id, name, fn });
   };
 
-  try {
-    // DB01: Create & read sessions + messages
-    await run('DB01: create and read sessions and messages', async () => {
-      const put = await putState(baseUrl, tokenA, {
-        clientRevision: 1,
-        sessions: [{
-          id: 'dbtest-s1',
-          title: 'First Session',
-          updatedAt: 1000,
-          pinned: false,
-          messages: [
-            { id: 'dbtest-m1', role: 'user', content: 'Hello DB' },
-            { id: 'dbtest-m2', role: 'model', content: 'Hello User', modelName: 'gemini-2.5-flash' },
-          ],
-        }],
-      });
-      assert.equal(put.status, 200);
-      assert.equal(put.body.revision, 1);
+  const sId = (name: string) => `${PREFIX}${name}`;
+  const mId = (name: string) => `${PREFIX}m-${name}`;
+  const kId = (name: string) => `${PREFIX}k-${name}`;
 
-      const get = await getState(baseUrl, tokenA);
-      assert.equal(get.status, 200);
-      const s1 = get.body.sessions.find((s: any) => s.id === 'dbtest-s1');
-      assert.ok(s1);
-      assert.equal(s1.messages.length, 2);
-      assert.equal(s1.messages[1].content, 'Hello User');
+  // ── DB01–DB20 (20 independent PostgreSQL persistence cases) ───────────────
+  register('DB01', 'create and read sessions and messages with truthful ack', async () => {
+    const put = await putState(tokenA, {
+      clientRevision: 1,
+      targetSessionIds: [sId('s1')],
+      sessions: [{
+        id: sId('s1'),
+        title: 'First Session',
+        updatedAt: 1000,
+        pinned: false,
+        messages: [
+          { id: mId('1'), role: 'user', content: 'Hello DB' },
+          { id: mId('2'), role: 'model', content: 'Hello User', modelName: 'gemini-2.5-flash' },
+        ],
+      }],
     });
+    assert.equal(put.status, 200, sanitizeDiag({ testId: 'DB01', method: 'PUT', path: USER_STATE_ROUTE, status: put.status, code: put.body?.code, correlationId: put.body?.correlationId }));
+    assert.equal(put.body.success, true);
+    assert.equal(put.body.acceptedWrite, true);
+    assert.equal(put.body.staleIgnored, false);
+    assert.equal(put.body.revision, 1);
+    assert.deepEqual(put.body.appliedSessionIds, [sId('s1')]);
+    assert.deepEqual(put.body.staleSessionIds, []);
 
-    // DB02: Stopped-before-text persisted honestly
-    await run('DB02: stopped-before-text assistant turn persists cleanly', async () => {
-      const put = await putState(baseUrl, tokenA, {
-        clientRevision: 2,
-        sessions: [{
-          id: 'dbtest-s2',
-          title: 'Stopped Early',
-          updatedAt: 2000,
-          messages: [
-            { id: 'dbtest-s2-u1', role: 'user', content: 'Explain quantum' },
-            {
-              id: 'dbtest-s2-a1',
-              role: 'model',
-              content: 'Stopped before any visible text was generated.',
-              stopped: true,
-              stoppedReason: 'user_before_text',
-            },
-          ],
-        }],
-      });
-      assert.equal(put.status, 200);
-      const s2 = (await getState(baseUrl, tokenA)).body.sessions.find((s: any) => s.id === 'dbtest-s2');
-      assert.equal(s2.messages[1].stopped, true);
-      assert.equal(s2.messages[1].stoppedReason, 'user_before_text');
-    });
+    const get = await getState(tokenA);
+    assert.equal(get.status, 200);
+    const s1 = get.body.sessions.find((s: any) => s.id === sId('s1'));
+    assert.ok(s1);
+    assert.equal(s1.messages.length, 2);
+    assert.equal(s1.messages[1].content, 'Hello User');
+  });
 
-    // DB03: DGA54 partial 34-item stopped response persists cleanly
-    await run('DB03: DGA54 partial 34-item stopped response persists and survives reload', async () => {
-      const partial34 = Array.from({ length: 34 }, (_, i) => `${i + 1}. Item ${i + 1}`).join('\n');
-      const put = await putState(baseUrl, tokenA, {
-        clientRevision: 3,
-        sessions: [{
-          id: 'dbtest-dga54',
-          title: 'DGA54',
-          updatedAt: 3000,
-          messages: [
-            { id: 'dbtest-dga54-u', role: 'user', content: 'List 80 items' },
-            {
-              id: 'dbtest-dga54-a',
-              role: 'model',
-              content: partial34,
-              stopped: true,
-              stoppedReason: 'user_partial',
-              modelName: 'gemini-2.5-flash',
-            },
-          ],
-        }],
-      });
-      assert.equal(put.status, 200);
-      const s = (await getState(baseUrl, tokenA)).body.sessions.find((x: any) => x.id === 'dbtest-dga54');
-      assert.equal(s.messages[1].content, partial34);
-      assert.equal(s.messages[1].stoppedReason, 'user_partial');
-    });
-
-    // DB04: Edit 2+3 -> 2+4 stores editHistory & activeVersionIndex
-    await run('DB04: edit 2+3 -> 2+4 persists editHistory and activeVersionIndex', async () => {
-      await putState(baseUrl, tokenA, {
-        clientRevision: 4,
-        sessions: [{
-          id: 'dbtest-dga56',
-          title: 'Math',
-          updatedAt: 4000,
-          messages: [
-            { id: 'dbtest-dga56-u', role: 'user', content: '2+3' },
-            { id: 'dbtest-dga56-a', role: 'model', content: '5' },
-          ],
-        }],
-      });
-      const editPut = await putState(baseUrl, tokenA, {
-        clientRevision: 5,
-        sessions: [{
-          id: 'dbtest-dga56',
-          title: 'Math',
-          updatedAt: 4500,
-          messages: [
-            {
-              id: 'dbtest-dga56-u',
-              role: 'user',
-              content: '2+4',
-              editHistory: ['2+3'],
-              activeVersionIndex: 1,
-            },
-          ],
-        }],
-      });
-      assert.equal(editPut.status, 200);
-      const s = (await getState(baseUrl, tokenA)).body.sessions.find((x: any) => x.id === 'dbtest-dga56');
-      assert.equal(s.messages.length, 1);
-      assert.equal(s.messages[0].content, '2+4');
-      assert.deepEqual(s.messages[0].editHistory, ['2+3']);
-      assert.equal(s.messages[0].activeVersionIndex, 1);
-    });
-
-    // DB05: DGA56 failed edit preserves 2+4 and does NOT resurrect old 5
-    await run('DB05: DGA56 failed edit preserves 2+4 and error turn without duplicating old 5', async () => {
-      const failPut = await putState(baseUrl, tokenA, {
-        clientRevision: 6,
-        sessions: [{
-          id: 'dbtest-dga56',
-          title: 'Math',
-          updatedAt: 5000,
-          messages: [
-            {
-              id: 'dbtest-dga56-u',
-              role: 'user',
-              content: '2+4',
-              editHistory: ['2+3'],
-              activeVersionIndex: 1,
-            },
-            {
-              id: 'dbtest-dga56-err',
-              role: 'model',
-              content: 'Service temporarily unavailable.',
-              error: 'High demand',
-              errorStatus: 503,
-            },
-          ],
-        }],
-      });
-      assert.equal(failPut.status, 200);
-      const s = (await getState(baseUrl, tokenA)).body.sessions.find((x: any) => x.id === 'dbtest-dga56');
-      assert.equal(s.messages.length, 2);
-      assert.equal(s.messages[0].content, '2+4');
-      assert.equal(s.messages[1].errorStatus, 503);
-      assert.equal(s.messages.some((m: any) => m.id === 'dbtest-dga56-a'), false);
-    });
-
-    // DB06: Successful edit 2+4 -> 6 + revert to 2+3
-    await run('DB06: retry edited prompt produces 6 and revert restores 2+3 with history', async () => {
-      await putState(baseUrl, tokenA, {
-        clientRevision: 7,
-        sessions: [{
-          id: 'dbtest-dga56',
-          title: 'Math',
-          updatedAt: 5500,
-          messages: [
-            { id: 'dbtest-dga56-u', role: 'user', content: '2+4', editHistory: ['2+3'], activeVersionIndex: 1 },
-            { id: 'dbtest-dga56-a2', role: 'model', content: '6' },
-          ],
-        }],
-      });
-      await putState(baseUrl, tokenA, {
-        clientRevision: 8,
-        sessions: [{
-          id: 'dbtest-dga56',
-          title: 'Math',
-          updatedAt: 6000,
-          messages: [
-            { id: 'dbtest-dga56-u', role: 'user', content: '2+3', editHistory: ['2+4'], activeVersionIndex: 1 },
-            { id: 'dbtest-dga56-a3', role: 'model', content: '5' },
-          ],
-        }],
-      });
-      const s = (await getState(baseUrl, tokenA)).body.sessions.find((x: any) => x.id === 'dbtest-dga56');
-      assert.equal(s.messages[0].content, '2+3');
-      assert.deepEqual(s.messages[0].editHistory, ['2+4']);
-      assert.equal(s.messages[1].content, '5');
-    });
-
-    // DB07: Multi-edit history cap enforced (<=50)
-    await run('DB07: editHistory capped at 50 entries', async () => {
-      const longHist = Array.from({ length: 65 }, (_, i) => `v${i}`);
-      await putState(baseUrl, tokenA, {
-        clientRevision: 9,
-        sessions: [{
-          id: 'dbtest-cap',
-          title: 'Cap Test',
-          updatedAt: 7000,
-          messages: [{ id: 'dbtest-cap-u', role: 'user', content: 'latest', editHistory: longHist }],
-        }],
-      });
-      const s = (await getState(baseUrl, tokenA)).body.sessions.find((x: any) => x.id === 'dbtest-cap');
-      assert.ok(s.messages[0].editHistory.length <= 50);
-    });
-
-    // DB08: Monotonic guard rejects older updatedAt even with higher clientRevision
-    await run('DB08: older incomingUpdatedMs rejected even when clientRevision is higher', async () => {
-      await putState(baseUrl, tokenA, {
-        clientRevision: 10,
-        sessions: [{
-          id: 'dbtest-mono',
-          title: 'Newer',
-          updatedAt: 10000,
-          messages: [
-            { id: 'dbtest-mono-u', role: 'user', content: 'Q' },
-            { id: 'dbtest-mono-a', role: 'model', content: 'Complete Answer' },
-          ],
-        }],
-      });
-      await putState(baseUrl, tokenA, {
-        clientRevision: 99,
-        sessions: [{
-          id: 'dbtest-mono',
-          title: 'Stale Older',
-          updatedAt: 9000,
-          messages: [
-            { id: 'dbtest-mono-u', role: 'user', content: 'Q' },
-          ],
-        }],
-      });
-      const s = (await getState(baseUrl, tokenA)).body.sessions.find((x: any) => x.id === 'dbtest-mono');
-      assert.equal(s.messages.length, 2);
-      assert.equal(s.messages[1].content, 'Complete Answer');
-    });
-
-    // DB09: Stale clientRevision returns staleIgnored:true without overwriting DB
-    await run('DB09: stale clientRevision returns staleIgnored:true', async () => {
-      const stale = await putState(baseUrl, tokenA, {
-        clientRevision: 1,
-        sessions: [{ id: 'dbtest-mono', title: 'Ancient', updatedAt: 12000, messages: [] }],
-      });
-      assert.equal(stale.status, 200);
-      assert.equal(stale.body.staleIgnored, true);
-      const s = (await getState(baseUrl, tokenA)).body.sessions.find((x: any) => x.id === 'dbtest-mono');
-      assert.equal(s.title, 'Newer');
-    });
-
-    // DB10: Concurrent PUT serialization via FOR UPDATE row lock
-    await run('DB10: concurrent PUTs serialize cleanly without losing updates', async () => {
-      const [r1, r2] = await Promise.all([
-        putState(baseUrl, tokenA, {
-          partial: true,
-          sessions: [{ id: 'dbtest-conc-1', title: 'C1', updatedAt: 11000, messages: [{ id: 'dbtest-c1-u', role: 'user', content: 'one' }] }],
-        }),
-        putState(baseUrl, tokenA, {
-          partial: true,
-          sessions: [{ id: 'dbtest-conc-2', title: 'C2', updatedAt: 11001, messages: [{ id: 'dbtest-c2-u', role: 'user', content: 'two' }] }],
-        }),
-      ]);
-      assert.equal(r1.status, 200);
-      assert.equal(r2.status, 200);
-      const all = (await getState(baseUrl, tokenA)).body.sessions;
-      assert.ok(all.some((s: any) => s.id === 'dbtest-conc-1'));
-      assert.ok(all.some((s: any) => s.id === 'dbtest-conc-2'));
-    });
-
-    // DB11–DB12: Partial/keepalive PUT preserves omitted attachments/media and unrelated sessions
-    await run('DB11–DB12: partial/keepalive PUT preserves omitted attachments/imageUrl/videoUrl and unrelated sessions', async () => {
-      await putState(baseUrl, tokenA, {
-        partial: true,
-        sessions: [{
-          id: 'dbtest-media',
-          title: 'Media Session',
-          updatedAt: 12000,
-          messages: [{
-            id: 'dbtest-media-m1',
-            role: 'user',
-            content: 'Look at this',
-            imageUrl: 'https://example.test/img.png',
-            videoUrl: 'https://example.test/vid.mp4',
-            attachments: [{ name: 'doc.txt', type: 'text/plain', content: 'secret-free' }],
-            rating: 1,
-          }],
-        }],
-      });
-      await putState(baseUrl, tokenA, {
-        partial: true,
-        keepalive: true,
-        sessions: [{
-          id: 'dbtest-media',
-          title: 'Media Session',
-          updatedAt: 12500,
-          messages: [{ id: 'dbtest-media-m1', role: 'user', content: 'Look at this' }],
-        }],
-      });
-      const all = (await getState(baseUrl, tokenA)).body.sessions;
-      assert.ok(all.some((s: any) => s.id === 'dbtest-s1'), 'Unrelated session must survive keepalive');
-      const m = all.find((s: any) => s.id === 'dbtest-media').messages[0];
-      assert.equal(m.imageUrl, 'https://example.test/img.png');
-      assert.equal(m.videoUrl, 'https://example.test/vid.mp4');
-      assert.equal(m.rating, 1);
-      assert.equal(m.attachments[0].name, 'doc.txt');
-    });
-
-    // DB13: Explicit deletedSessionIds deletes only targeted owned session
-    await run('DB13: deletedSessionIds removes targeted owned session only', async () => {
-      await putState(baseUrl, tokenA, {
-        partial: true,
-        deletedSessionIds: ['dbtest-conc-1'],
-        sessions: [],
-      });
-      const all = (await getState(baseUrl, tokenA)).body.sessions;
-      assert.equal(all.some((s: any) => s.id === 'dbtest-conc-1'), false);
-      assert.ok(all.some((s: any) => s.id === 'dbtest-conc-2'));
-    });
-
-    // DB14–DB15: Cross-user session isolation & cross-session message ID collision returns 409
-    await run('DB14–DB15: cross-user isolation and 409 MESSAGE_ID_CONFLICT', async () => {
-      await putState(baseUrl, tokenB, {
-        partial: true,
-        sessions: [{
-          id: 'dbtest-userb-s1',
-          title: 'User B Private',
-          updatedAt: 13000,
-          messages: [{ id: 'dbtest-userb-m1', role: 'user', content: 'B only' }],
-        }],
-      });
-      // User A cannot delete User B's session
-      await putState(baseUrl, tokenA, {
-        partial: true,
-        deletedSessionIds: ['dbtest-userb-s1'],
-        sessions: [],
-      });
-      const bSessions = (await getState(baseUrl, tokenB)).body.sessions;
-      assert.ok(bSessions.some((s: any) => s.id === 'dbtest-userb-s1'));
-
-      // User A attempting to write User B's message ID into User A's session gets 409
-      const collision = await putState(baseUrl, tokenA, {
-        partial: true,
-        sessions: [{
-          id: 'dbtest-s1',
-          title: 'Collide',
-          updatedAt: 13500,
-          messages: [{ id: 'dbtest-userb-m1', role: 'user', content: 'hijack' }],
-        }],
-      });
-      assert.equal(collision.status, 409);
-      assert.equal(collision.body.code, 'MESSAGE_ID_CONFLICT');
-    });
-
-    // DB16–DB17: Zero raw thinkingContent persisted or returned (including legacy row scrub)
-    await run('DB16–DB17: zero raw thinkingContent in SQL rows or GET response (even legacy seeded row)', async () => {
-      await putState(baseUrl, tokenA, {
-        partial: true,
-        sessions: [{
-          id: 'dbtest-think',
-          title: 'Thinking Privacy',
-          updatedAt: 14000,
-          messages: [{
-            id: 'dbtest-think-m1',
+  register('DB02', 'stopped-before-text assistant turn persists cleanly', async () => {
+    const put = await putState(tokenA, {
+      clientRevision: 2,
+      sessions: [{
+        id: sId('s2'),
+        title: 'Stopped Early',
+        updatedAt: 2000,
+        messages: [
+          { id: mId('s2-u1'), role: 'user', content: 'Explain quantum' },
+          {
+            id: mId('s2-a1'),
             role: 'model',
-            content: 'Answer',
-            thinkingContent: 'SECRET_REASONING_TRACE_DO_NOT_STORE',
-            thoughtDurationSeconds: 2.3,
-          }],
-        }],
-      });
-      const rawRow = await pool.query(`SELECT attachments::text AS att FROM messages WHERE id = 'dbtest-think-m1'`);
-      assert.equal(rawRow.rows[0].att.includes('SECRET_REASONING_TRACE_DO_NOT_STORE'), false);
-
-      // Simulate legacy row containing raw thinkingContent
-      await pool.query(
-        `UPDATE messages SET attachments = $1::jsonb WHERE id = 'dbtest-think-m1'`,
-        [JSON.stringify([{ __dgMeta: 1, thinkingContent: 'LEGACY_SECRET_THOUGHT', thoughtDurationSeconds: 2.3 }])],
-      );
-      const get = await getState(baseUrl, tokenA);
-      const m = get.body.sessions.find((s: any) => s.id === 'dbtest-think').messages[0];
-      assert.equal(m.thinkingContent, undefined);
-      assert.equal(m.thoughtDurationSeconds, 2.3);
-      assert.equal(JSON.stringify(get.body).includes('LEGACY_SECRET_THOUGHT'), false);
-    });
-
-    // DB18–DB19: Interrupted outcome & error metadata round-trip
-    await run('DB18–DB19: interrupted outcome and error metadata survive SQL round-trip', async () => {
-      await putState(baseUrl, tokenA, {
-        partial: true,
-        sessions: [{
-          id: 'dbtest-int',
-          title: 'Interrupted',
-          updatedAt: 15000,
-          messages: [{
-            id: 'dbtest-int-m1',
-            role: 'model',
-            content: 'Partial before drop',
+            content: 'Stopped before any visible text was generated.',
             stopped: true,
-            stoppedReason: 'interrupted',
-            generationPhase: 'interrupted',
-          }],
+            stoppedReason: 'user_before_text',
+          },
+        ],
+      }],
+    });
+    assert.equal(put.status, 200, sanitizeDiag({ testId: 'DB02', method: 'PUT', path: USER_STATE_ROUTE, status: put.status, code: put.body?.code, correlationId: put.body?.correlationId }));
+    const s2 = (await getState(tokenA)).body.sessions.find((s: any) => s.id === sId('s2'));
+    assert.equal(s2.messages[1].stopped, true);
+    assert.equal(s2.messages[1].stoppedReason, 'user_before_text');
+  });
+
+  register('DB03', 'DGA54 partial 34-item stopped response persists and survives reload', async () => {
+    const partial34 = Array.from({ length: 34 }, (_, i) => `${i + 1}. Item ${i + 1}`).join('\n');
+    const put = await putState(tokenA, {
+      clientRevision: 3,
+      sessions: [{
+        id: sId('dga54'),
+        title: 'DGA54',
+        updatedAt: 3000,
+        messages: [
+          { id: mId('dga54-u'), role: 'user', content: 'List 80 items' },
+          {
+            id: mId('dga54-a'),
+            role: 'model',
+            content: partial34,
+            stopped: true,
+            stoppedReason: 'user_partial',
+            modelName: 'gemini-2.5-flash',
+          },
+        ],
+      }],
+    });
+    assert.equal(put.status, 200);
+    const s = (await getState(tokenA)).body.sessions.find((x: any) => x.id === sId('dga54'));
+    assert.equal(s.messages[1].content, partial34);
+    assert.equal(s.messages[1].stoppedReason, 'user_partial');
+  });
+
+  register('DB04', 'edit 2+3 -> 2+4 persists editHistory and activeVersionIndex', async () => {
+    await putState(tokenA, {
+      clientRevision: 4,
+      sessions: [{
+        id: sId('dga56'),
+        title: 'Math',
+        updatedAt: 4000,
+        messages: [
+          { id: mId('dga56-u'), role: 'user', content: '2+3' },
+          { id: mId('dga56-a'), role: 'model', content: '5' },
+        ],
+      }],
+    });
+    const editPut = await putState(tokenA, {
+      clientRevision: 5,
+      sessions: [{
+        id: sId('dga56'),
+        title: 'Math',
+        updatedAt: 4500,
+        messages: [{
+          id: mId('dga56-u'),
+          role: 'user',
+          content: '2+4',
+          editHistory: ['2+3'],
+          activeVersionIndex: 1,
         }],
+      }],
+    });
+    assert.equal(editPut.status, 200);
+    assert.deepEqual(editPut.body.appliedSessionIds, [sId('dga56')]);
+    const s = (await getState(tokenA)).body.sessions.find((x: any) => x.id === sId('dga56'));
+    assert.equal(s.messages.length, 1);
+    assert.equal(s.messages[0].content, '2+4');
+    assert.deepEqual(s.messages[0].editHistory, ['2+3']);
+    assert.equal(s.messages[0].activeVersionIndex, 1);
+  });
+
+  register('DB05', 'DGA56 failed edit preserves 2+4 and 503 error turn without duplicating old 5', async () => {
+    const failPut = await putState(tokenA, {
+      clientRevision: 6,
+      sessions: [{
+        id: sId('dga56'),
+        title: 'Math',
+        updatedAt: 5000,
+        messages: [
+          {
+            id: mId('dga56-u'),
+            role: 'user',
+            content: '2+4',
+            editHistory: ['2+3'],
+            activeVersionIndex: 1,
+          },
+          {
+            id: mId('dga56-err'),
+            role: 'model',
+            content: 'Service temporarily unavailable.',
+            error: 'High demand',
+            errorStatus: 503,
+          },
+        ],
+      }],
+    });
+    assert.equal(failPut.status, 200);
+    const s = (await getState(tokenA)).body.sessions.find((x: any) => x.id === sId('dga56'));
+    assert.equal(s.messages.length, 2);
+    assert.equal(s.messages[0].content, '2+4');
+    assert.equal(s.messages[1].errorStatus, 503);
+    assert.equal(s.messages.some((m: any) => m.id === mId('dga56-a')), false);
+  });
+
+  register('DB06', 'retry edited prompt produces 6 and revert restores 2+3 with history', async () => {
+    await putState(tokenA, {
+      clientRevision: 7,
+      sessions: [{
+        id: sId('dga56'),
+        title: 'Math',
+        updatedAt: 5500,
+        messages: [
+          { id: mId('dga56-u'), role: 'user', content: '2+4', editHistory: ['2+3'], activeVersionIndex: 1 },
+          { id: mId('dga56-a2'), role: 'model', content: '6' },
+        ],
+      }],
+    });
+    await putState(tokenA, {
+      clientRevision: 8,
+      sessions: [{
+        id: sId('dga56'),
+        title: 'Math',
+        updatedAt: 6000,
+        messages: [
+          { id: mId('dga56-u'), role: 'user', content: '2+3', editHistory: ['2+4'], activeVersionIndex: 1 },
+          { id: mId('dga56-a3'), role: 'model', content: '5' },
+        ],
+      }],
+    });
+    const s = (await getState(tokenA)).body.sessions.find((x: any) => x.id === sId('dga56'));
+    assert.equal(s.messages[0].content, '2+3');
+    assert.deepEqual(s.messages[0].editHistory, ['2+4']);
+    assert.equal(s.messages[1].content, '5');
+  });
+
+  register('DB07', 'editHistory capped at 50 entries', async () => {
+    const longHist = Array.from({ length: 65 }, (_, i) => `v${i}`);
+    await putState(tokenA, {
+      clientRevision: 9,
+      sessions: [{
+        id: sId('cap'),
+        title: 'Cap Test',
+        updatedAt: 7000,
+        messages: [{ id: mId('cap-u'), role: 'user', content: 'latest', editHistory: longHist }],
+      }],
+    });
+    const s = (await getState(tokenA)).body.sessions.find((x: any) => x.id === sId('cap'));
+    assert.ok(s.messages[0].editHistory.length <= 50);
+  });
+
+  register('DB08', 'older incomingUpdatedMs rejected truthfully with staleSessionIds and acceptedWrite:false', async () => {
+    await putState(tokenA, {
+      clientRevision: 10,
+      sessions: [{
+        id: sId('mono'),
+        title: 'Newer',
+        updatedAt: 10000,
+        messages: [
+          { id: mId('mono-u'), role: 'user', content: 'Q' },
+          { id: mId('mono-a'), role: 'model', content: 'Complete Answer' },
+        ],
+      }],
+    });
+    const stale = await putState(tokenA, {
+      clientRevision: 99,
+      sessions: [{
+        id: sId('mono'),
+        title: 'Stale Older',
+        updatedAt: 9000,
+        messages: [{ id: mId('mono-u'), role: 'user', content: 'Q' }],
+      }],
+    });
+    assert.equal(stale.status, 200);
+    assert.equal(stale.body.staleIgnored, true);
+    assert.equal(stale.body.acceptedWrite, false);
+    assert.deepEqual(stale.body.appliedSessionIds, []);
+    assert.deepEqual(stale.body.staleSessionIds, [sId('mono')]);
+    const s = (await getState(tokenA)).body.sessions.find((x: any) => x.id === sId('mono'));
+    assert.equal(s.messages.length, 2);
+    assert.equal(s.messages[1].content, 'Complete Answer');
+  });
+
+  register('DB09', 'stale clientRevision returns staleIgnored:true and acceptedWrite:false', async () => {
+    const stale = await putState(tokenA, {
+      clientRevision: 1,
+      sessions: [{ id: sId('mono'), title: 'Ancient', updatedAt: 12000, messages: [] }],
+    });
+    assert.equal(stale.status, 200);
+    assert.equal(stale.body.staleIgnored, true);
+    assert.equal(stale.body.acceptedWrite, false);
+    const s = (await getState(tokenA)).body.sessions.find((x: any) => x.id === sId('mono'));
+    assert.equal(s.title, 'Newer');
+  });
+
+  register('DB10', 'concurrent PUTs serialize cleanly without losing updates', async () => {
+    const [r1, r2] = await Promise.all([
+      putState(tokenA, {
+        partial: true,
+        sessions: [{ id: sId('conc-1'), title: 'C1', updatedAt: 11000, messages: [{ id: mId('c1-u'), role: 'user', content: 'one' }] }],
+      }),
+      putState(tokenA, {
+        partial: true,
+        sessions: [{ id: sId('conc-2'), title: 'C2', updatedAt: 11001, messages: [{ id: mId('c2-u'), role: 'user', content: 'two' }] }],
+      }),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    const all = (await getState(tokenA)).body.sessions;
+    assert.ok(all.some((s: any) => s.id === sId('conc-1')));
+    assert.ok(all.some((s: any) => s.id === sId('conc-2')));
+  });
+
+  register('DB11', 'partial/keepalive PUT preserves omitted attachments, imageUrl, videoUrl, rating, and metadata', async () => {
+    await putState(tokenA, {
+      partial: true,
+      sessions: [{
+        id: sId('media'),
+        title: 'Media Session',
+        updatedAt: 12000,
+        messages: [{
+          id: mId('media-m1'),
+          role: 'user',
+          content: 'Look at this',
+          imageUrl: 'https://example.test/img.png',
+          videoUrl: 'https://example.test/vid.mp4',
+          attachments: [{ name: 'doc.txt', type: 'text/plain', content: 'secret-free' }],
+          rating: 1,
+          stopped: true,
+          stoppedReason: 'user_partial',
+          thoughtDurationSeconds: 1.8,
+        }],
+      }],
+    });
+    await putState(tokenA, {
+      partial: true,
+      keepalive: true,
+      sessions: [{
+        id: sId('media'),
+        title: 'Media Session',
+        updatedAt: 12500,
+        messages: [{ id: mId('media-m1'), role: 'user', content: 'Look at this' }],
+      }],
+    });
+    const m = (await getState(tokenA)).body.sessions.find((s: any) => s.id === sId('media')).messages[0];
+    assert.equal(m.imageUrl, 'https://example.test/img.png');
+    assert.equal(m.videoUrl, 'https://example.test/vid.mp4');
+    assert.equal(m.rating, 1);
+    assert.equal(m.attachments[0].name, 'doc.txt');
+    assert.equal(m.stopped, true);
+    assert.equal(m.stoppedReason, 'user_partial');
+    assert.equal(m.thoughtDurationSeconds, 1.8);
+  });
+
+  register('DB12', 'partial/keepalive PUT preserves unrelated sessions untouched', async () => {
+    const all = (await getState(tokenA)).body.sessions;
+    assert.ok(all.some((s: any) => s.id === sId('s1')), 'Unrelated session s1 must survive keepalive');
+    assert.ok(all.some((s: any) => s.id === sId('dga54')), 'Unrelated session dga54 must survive keepalive');
+  });
+
+  register('DB13', 'explicit deletedSessionIds removes targeted owned session only', async () => {
+    await putState(tokenA, {
+      partial: true,
+      deletedSessionIds: [sId('conc-1')],
+      sessions: [],
+    });
+    const all = (await getState(tokenA)).body.sessions;
+    assert.equal(all.some((s: any) => s.id === sId('conc-1')), false);
+    assert.ok(all.some((s: any) => s.id === sId('conc-2')));
+  });
+
+  register('DB14', 'cross-user isolation prevents deleting or reading another user sessions', async () => {
+    await putState(tokenB, {
+      partial: true,
+      sessions: [{
+        id: sId('userb-s1'),
+        title: 'User B Private',
+        updatedAt: 13000,
+        messages: [{ id: mId('userb-m1'), role: 'user', content: 'B only' }],
+      }],
+    });
+    await putState(tokenA, {
+      partial: true,
+      deletedSessionIds: [sId('userb-s1')],
+      sessions: [],
+    });
+    const aSessions = (await getState(tokenA)).body.sessions;
+    const bSessions = (await getState(tokenB)).body.sessions;
+    assert.equal(aSessions.some((s: any) => s.id === sId('userb-s1')), false);
+    assert.ok(bSessions.some((s: any) => s.id === sId('userb-s1')));
+  });
+
+  register('DB15', 'cross-user message ID collision returns 409 MESSAGE_ID_CONFLICT without mutating User B', async () => {
+    const collision = await putState(tokenA, {
+      partial: true,
+      sessions: [{
+        id: sId('s1'),
+        title: 'Collide',
+        updatedAt: 13500,
+        messages: [{ id: mId('userb-m1'), role: 'user', content: 'hijack' }],
+      }],
+    });
+    assert.equal(collision.status, 409);
+    assert.equal(collision.body.code, 'MESSAGE_ID_CONFLICT');
+    const bMsg = (await getState(tokenB)).body.sessions.find((s: any) => s.id === sId('userb-s1')).messages[0];
+    assert.equal(bMsg.content, 'B only');
+  });
+
+  register('DB16', 'zero raw thinkingContent persisted in SQL rows on write', async () => {
+    await putState(tokenA, {
+      partial: true,
+      sessions: [{
+        id: sId('think'),
+        title: 'Thinking Privacy',
+        updatedAt: 14000,
+        messages: [{
+          id: mId('think-m1'),
+          role: 'model',
+          content: 'Answer',
+          thinkingContent: 'SECRET_REASONING_TRACE_DO_NOT_STORE',
+          thoughtDurationSeconds: 2.3,
+        }],
+      }],
+    });
+    const rawRow = await pool.query(`SELECT attachments::text AS att FROM messages WHERE id = $1`, [mId('think-m1')]);
+    assert.equal(rawRow.rows[0].att.includes('SECRET_REASONING_TRACE_DO_NOT_STORE'), false);
+  });
+
+  register('DB17', 'legacy seeded row containing raw thinkingContent is scrubbed on GET while preserving duration', async () => {
+    await pool.query(
+      `UPDATE messages SET attachments = $1::jsonb WHERE id = $2`,
+      [JSON.stringify([{ __dgMeta: 1, thinkingContent: 'LEGACY_SECRET_THOUGHT', thoughtDurationSeconds: 2.3 }]), mId('think-m1')],
+    );
+    const get = await getState(tokenA);
+    const m = get.body.sessions.find((s: any) => s.id === sId('think')).messages[0];
+    assert.equal(m.thinkingContent, undefined);
+    assert.equal(m.thoughtDurationSeconds, 2.3);
+    assert.equal(JSON.stringify(get.body).includes('LEGACY_SECRET_THOUGHT'), false);
+  });
+
+  register('DB18', 'interrupted outcome and generationPhase survive SQL round-trip', async () => {
+    await putState(tokenA, {
+      partial: true,
+      sessions: [{
+        id: sId('int'),
+        title: 'Interrupted',
+        updatedAt: 15000,
+        messages: [{
+          id: mId('int-m1'),
+          role: 'model',
+          content: 'Partial before drop',
+          stopped: true,
+          stoppedReason: 'interrupted',
+          generationPhase: 'interrupted',
+        }],
+      }],
+    });
+    const m = (await getState(tokenA)).body.sessions.find((s: any) => s.id === sId('int')).messages[0];
+    assert.equal(m.stopped, true);
+    assert.equal(m.stoppedReason, 'interrupted');
+    assert.equal(m.generationPhase, 'interrupted');
+  });
+
+  register('DB19', 'failed transaction rollback does NOT advance in-memory userStateRevisions', async () => {
+    const revBefore = _getUserStateRevisionForTest(USER_A);
+    const failed = await putState(tokenA, {
+      clientRevision: revBefore + 50,
+      partial: true,
+      sessions: [{
+        id: sId('rollback'),
+        title: 'Should Rollback',
+        updatedAt: 16000,
+        messages: [
+          { id: mId('rollback-ok'), role: 'user', content: 'ok' },
+          { id: mId('userb-m1'), role: 'user', content: 'boom' },
+        ],
+      }],
+    });
+    assert.equal(failed.status, 409);
+    const revAfter = _getUserStateRevisionForTest(USER_A);
+    assert.equal(revAfter, revBefore, 'userStateRevisions must only advance after DB transaction commit');
+    const row = await pool.query(`SELECT id FROM sessions WHERE id = $1`, [sId('rollback')]);
+    assert.equal(row.rows.length, 0);
+  });
+
+  register('DB20', 'fresh pg Pool sees durable rows and deterministic ordering for equal timestamps', async () => {
+    const sameTs = new Date('2026-12-01T12:00:00.000Z').toISOString();
+    await putState(tokenA, {
+      partial: true,
+      sessions: [{
+        id: sId('order'),
+        title: 'Ordering',
+        updatedAt: 17000,
+        messages: [
+          { id: mId('ord-m2'), role: 'model', content: 'Answer', createdAt: sameTs },
+          { id: mId('ord-m1'), role: 'user', content: 'Question', createdAt: sameTs },
+        ],
+      }],
+    });
+    const freshPool = new Pool({ connectionString: validatedDbUrl });
+    try {
+      const res = await freshPool.query(`SELECT id FROM sessions WHERE user_id = $1 AND id LIKE $2`, [USER_A, `${PREFIX}%`]);
+      assert.ok(res.rows.length >= 7);
+    } finally {
+      await freshPool.end();
+    }
+    const ord = (await getState(tokenA)).body.sessions.find((s: any) => s.id === sId('order'));
+    assert.equal(ord.messages[0].role, 'user', 'Equal timestamps must order user before model');
+    assert.equal(ord.messages[1].role, 'model');
+  });
+
+  // ── DB-backed Edit Matrix (EDIT01–EDIT03) ───────────────────────────────
+  register('EDIT01', '2+3 -> 5 then edit to 2+4 commits in SQL before continuation answer', async () => {
+    await putState(tokenA, {
+      partial: true,
+      sessions: [{
+        id: sId('edit-matrix'),
+        title: 'Edit Matrix',
+        updatedAt: 20000,
+        messages: [
+          { id: mId('em-u'), role: 'user', content: '2+3' },
+          { id: mId('em-a1'), role: 'model', content: '5' },
+        ],
+      }],
+    });
+    const editAck = await putState(tokenA, {
+      partial: true,
+      targetSessionIds: [sId('edit-matrix')],
+      sessions: [{
+        id: sId('edit-matrix'),
+        title: 'Edit Matrix',
+        updatedAt: 20500,
+        messages: [{ id: mId('em-u'), role: 'user', content: '2+4', editHistory: ['2+3'], activeVersionIndex: 1 }],
+      }],
+    });
+    assert.equal(editAck.status, 200);
+    assert.equal(editAck.body.acceptedWrite, true);
+    assert.deepEqual(editAck.body.appliedSessionIds, [sId('edit-matrix')]);
+
+    // Verify directly in SQL before any answer exists
+    const rows = await pool.query(`SELECT id, content FROM messages WHERE session_id = $1 ORDER BY created_at ASC`, [sId('edit-matrix')]);
+    assert.equal(rows.rows.length, 1);
+    assert.equal(rows.rows[0].content, '2+4');
+  });
+
+  register('EDIT02', 'continuation answer 6 persists after committed edit without resurrecting 5', async () => {
+    const cont = await putState(tokenA, {
+      partial: true,
+      sessions: [{
+        id: sId('edit-matrix'),
+        title: 'Edit Matrix',
+        updatedAt: 21000,
+        messages: [
+          { id: mId('em-u'), role: 'user', content: '2+4', editHistory: ['2+3'], activeVersionIndex: 1 },
+          { id: mId('em-a2'), role: 'model', content: '6' },
+        ],
+      }],
+    });
+    assert.equal(cont.status, 200);
+    const s = (await getState(tokenA)).body.sessions.find((x: any) => x.id === sId('edit-matrix'));
+    assert.equal(s.messages.length, 2);
+    assert.equal(s.messages[0].content, '2+4');
+    assert.equal(s.messages[1].content, '6');
+  });
+
+  register('EDIT03', '503 failure after committed edit preserves 2+4 and error turn in SQL', async () => {
+    await putState(tokenA, {
+      partial: true,
+      sessions: [{
+        id: sId('edit-matrix'),
+        title: 'Edit Matrix',
+        updatedAt: 21500,
+        messages: [
+          { id: mId('em-u'), role: 'user', content: '2+4', editHistory: ['2+3'], activeVersionIndex: 1 },
+          { id: mId('em-err'), role: 'model', content: 'High demand', errorStatus: 503 },
+        ],
+      }],
+    });
+    const rows = await pool.query(`SELECT content FROM messages WHERE session_id = $1`, [sId('edit-matrix')]);
+    assert.ok(rows.rows.some((r: any) => r.content === '2+4'));
+    assert.ok(!rows.rows.some((r: any) => r.content === '2+3'));
+  });
+
+  // ── Dedicated Credential DB Suite (KEY-DB01–KEY-DB10) ───────────────────
+  const rawKey1 = makeSyntheticKey('k1');
+  const rawKey2 = makeSyntheticKey('k2');
+
+  register('KEY-DB01', 'POST /api/user/keys stores encrypted enc:: ciphertext and returns masked DTO only', async () => {
+    const res = await apiJson(baseUrl, tokenA, 'POST', USER_KEYS_ROUTE, {
+      id: kId('1'),
+      name: 'Google Key 1',
+      provider: 'google',
+      key: rawKey1,
+      models: ['gemini-2.5-flash'],
+      setActive: true,
+    });
+    assert.equal(res.status, 201, sanitizeDiag({ testId: 'KEY-DB01', method: 'POST', path: USER_KEYS_ROUTE, status: res.status, code: res.body?.code, correlationId: res.body?.correlationId }));
+    assert.equal(res.body.success, true);
+    assert.equal(JSON.stringify(res.body).includes(rawKey1), false, 'Response must never echo plaintext key');
+    assert.equal(res.body.key.hasKey, true);
+    assert.ok(String(res.body.key.maskedKey || '').includes('••••'));
+
+    const sqlRow = await pool.query(`SELECT api_key_value FROM api_keys WHERE id = $1`, [kId('1')]);
+    assert.equal(sqlRow.rows.length, 1);
+    assert.ok(String(sqlRow.rows[0].api_key_value).startsWith('enc::'), 'Key must be encrypted at rest');
+    assert.equal(String(sqlRow.rows[0].api_key_value).includes(rawKey1), false);
+  });
+
+  register('KEY-DB02', 'registering key2 preserves key1 in SQL and returned key list', async () => {
+    const res = await apiJson(baseUrl, tokenA, 'POST', USER_KEYS_ROUTE, {
+      id: kId('2'),
+      name: 'Google Key 2',
+      provider: 'google',
+      key: rawKey2,
+      models: ['gemini-2.5-flash'],
+      setActive: true,
+    });
+    assert.equal(res.status, 201);
+    assert.equal(JSON.stringify(res.body).includes(rawKey2), false);
+
+    const list = await apiJson(baseUrl, tokenA, 'GET', USER_KEYS_ROUTE);
+    assert.equal(list.status, 200);
+    const ids = (list.body.keys || []).map((k: any) => k.id);
+    assert.ok(ids.includes(kId('1')), 'key1 must be preserved');
+    assert.ok(ids.includes(kId('2')), 'key2 must be stored');
+  });
+
+  register('KEY-DB03', 'GET /api/user/keys and GET /api/user/state never expose plaintext or enc:: ciphertext', async () => {
+    const list = await apiJson(baseUrl, tokenA, 'GET', USER_KEYS_ROUTE);
+    const state = await getState(tokenA);
+    for (const payload of [JSON.stringify(list.body), JSON.stringify(state.body)]) {
+      assert.equal(payload.includes(rawKey1), false);
+      assert.equal(payload.includes(rawKey2), false);
+      assert.equal(payload.includes('enc::'), false);
+    }
+  });
+
+  register('KEY-DB04', 'idempotent replay of POST /api/user/keys creates zero duplicate rows', async () => {
+    const replay = await apiJson(
+      baseUrl,
+      tokenA,
+      'POST',
+      USER_KEYS_ROUTE,
+      { id: kId('2'), name: 'Google Key 2', provider: 'google', key: rawKey2 },
+      { 'Idempotency-Key': `idem-${RUN_ID}-k2` },
+    );
+    assert.ok(replay.status === 200 || replay.status === 201);
+    assert.equal(replay.body.alreadyExists, true);
+    const rows = await pool.query(`SELECT id FROM api_keys WHERE user_id = $1 AND id LIKE $2`, [USER_A, `${PREFIX}k-%`]);
+    assert.equal(rows.rows.length, 2);
+  });
+
+  register('KEY-DB05', 'session-only PUT /api/user/state omitting apiKeys preserves key1 and key2', async () => {
+    const put = await putState(tokenA, {
+      partial: true,
+      sessions: [{ id: sId('key-preserve'), title: 'Chat', updatedAt: 25000, messages: [{ id: mId('kp-u'), role: 'user', content: 'hi' }] }],
+    });
+    assert.equal(put.status, 200);
+    const list = await apiJson(baseUrl, tokenA, 'GET', USER_KEYS_ROUTE);
+    assert.equal(list.body.keys.filter((k: any) => k.id.startsWith(`${PREFIX}k-`)).length, 2);
+  });
+
+  register('KEY-DB06', 'stale or legacy partial PUT /api/user/state cannot drop existing keys or overwrite ciphertext with mask', async () => {
+    await putState(tokenA, {
+      clientRevision: 1,
+      apiKeys: [{ id: kId('1'), name: 'Only One', provider: 'google', key: '••••••••1234' }],
+      sessions: [],
+    });
+    const list = await apiJson(baseUrl, tokenA, 'GET', USER_KEYS_ROUTE);
+    assert.equal(list.body.keys.filter((k: any) => k.id.startsWith(`${PREFIX}k-`)).length, 2);
+    const sqlRow = await pool.query(`SELECT api_key_value FROM api_keys WHERE id = $1`, [kId('1')]);
+    assert.ok(String(sqlRow.rows[0].api_key_value).startsWith('enc::'));
+  });
+
+  register('KEY-DB07', 'PATCH /api/user/keys/:id updates models without modifying encrypted key value', async () => {
+    const before = (await pool.query(`SELECT api_key_value FROM api_keys WHERE id = $1`, [kId('2')])).rows[0].api_key_value;
+    const patch = await apiJson(baseUrl, tokenA, 'PATCH', `${USER_KEYS_ROUTE}/${encodeURIComponent(kId('2'))}`, {
+      models: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+    });
+    assert.equal(patch.status, 200);
+    assert.deepEqual(patch.body.key.models, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    const after = (await pool.query(`SELECT api_key_value FROM api_keys WHERE id = $1`, [kId('2')])).rows[0].api_key_value;
+    assert.equal(after, before);
+  });
+
+  register('KEY-DB08', 'cross-user key ID collision returns 409 KEY_ID_CONFLICT without leaking ownership', async () => {
+    const conflict = await apiJson(baseUrl, tokenB, 'POST', USER_KEYS_ROUTE, {
+      id: kId('1'),
+      name: 'Attempt Hijack',
+      provider: 'google',
+      key: makeSyntheticKey('hijack'),
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.code, 'KEY_ID_CONFLICT');
+    assert.equal(JSON.stringify(conflict.body).includes(USER_A), false);
+  });
+
+  register('KEY-DB09', 'DELETE /api/user/keys/:id deletes only owned key and blocks foreign deletion', async () => {
+    const foreignDel = await apiJson(baseUrl, tokenB, 'DELETE', `${USER_KEYS_ROUTE}/${encodeURIComponent(kId('1'))}`);
+    assert.ok(foreignDel.status === 404 || foreignDel.status === 403);
+    const stillExists = await pool.query(`SELECT id FROM api_keys WHERE id = $1`, [kId('1')]);
+    assert.equal(stillExists.rows.length, 1);
+
+    const ownDel = await apiJson(baseUrl, tokenA, 'DELETE', `${USER_KEYS_ROUTE}/${encodeURIComponent(kId('2'))}`);
+    assert.equal(ownDel.status, 200);
+    const deleted = await pool.query(`SELECT id FROM api_keys WHERE id = $1`, [kId('2')]);
+    assert.equal(deleted.rows.length, 0);
+  });
+
+  register('KEY-DB10', 'missing ENCRYPTION_MASTER_KEY fails closed with 503 ENCRYPTION_UNAVAILABLE and zero partial row', async () => {
+    const savedMaster = process.env.ENCRYPTION_MASTER_KEY;
+    delete process.env.ENCRYPTION_MASTER_KEY;
+    try {
+      const fail = await apiJson(baseUrl, tokenA, 'POST', USER_KEYS_ROUTE, {
+        id: kId('noenc'),
+        name: 'No Enc Key',
+        provider: 'google',
+        key: makeSyntheticKey('noenc'),
       });
-      const m = (await getState(baseUrl, tokenA)).body.sessions.find((s: any) => s.id === 'dbtest-int').messages[0];
-      assert.equal(m.stopped, true);
-      assert.equal(m.stoppedReason, 'interrupted');
-      assert.equal(m.generationPhase, 'interrupted');
-    });
+      assert.equal(fail.status, 503);
+      assert.equal(fail.body.code, 'ENCRYPTION_UNAVAILABLE');
+      const row = await pool.query(`SELECT id FROM api_keys WHERE id = $1`, [kId('noenc')]);
+      assert.equal(row.rows.length, 0);
+    } finally {
+      process.env.ENCRYPTION_MASTER_KEY = savedMaster;
+    }
+  });
 
-    // DB20: Fresh PostgreSQL pool reload confirms durability
-    await run('DB20: fresh pg Pool connection sees durable committed rows', async () => {
-      const freshPool = new Pool({ connectionString: validatedDbUrl });
+  // ── Separate Application Process Hydration (R2-08) ──────────────────────
+  register('DB-FRESH-PROC', 'separate app process with fresh in-memory state hydrates committed sessions and masked keys', async () => {
+    const childCode = `
+      import http from 'node:http';
+      import express from 'express';
+      import { mountUserController, USER_STATE_ROUTE, _resetUserStateRevisionsForTest } from './src/server/controllers/UserController.ts';
+      import { pool } from './src/server/db/index.ts';
+      _resetUserStateRevisionsForTest();
+      const app = express();
+      app.use(express.json());
+      mountUserController(app);
+      const srv = http.createServer(app);
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      const { port } = srv.address();
       try {
-        const res = await freshPool.query(`SELECT id, title FROM sessions WHERE user_id = $1 AND id LIKE 'dbtest-%'`, [USER_A]);
-        assert.ok(res.rows.length >= 6);
-        assert.ok(res.rows.some((r: any) => r.id === 'dbtest-dga54'));
-        assert.ok(res.rows.some((r: any) => r.id === 'dbtest-dga56'));
+        const resp = await fetch('http://127.0.0.1:' + port + USER_STATE_ROUTE, {
+          headers: { Authorization: 'Bearer ' + process.env.TEST_TOKEN_A },
+        });
+        const data = await resp.json();
+        const sessionIds = (data.sessions || []).map((s) => s.id);
+        const keyIds = (data.apiKeys || []).map((k) => k.id);
+        const raw = JSON.stringify(data);
+        process.stdout.write(JSON.stringify({
+          status: resp.status,
+          hasDga54: sessionIds.includes(${JSON.stringify(sId('dga54'))}),
+          hasEditMatrix: sessionIds.includes(${JSON.stringify(sId('edit-matrix'))}),
+          hasOrder: sessionIds.includes(${JSON.stringify(sId('order'))}),
+          hasKey1: keyIds.includes(${JSON.stringify(kId('1'))}),
+          leaksCipher: raw.includes('enc::'),
+        }));
       } finally {
-        await freshPool.end();
+        await new Promise((r) => srv.close(() => r()));
+        await pool.end().catch(() => {});
       }
+    `;
+    const child = cp.spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', childCode], {
+      env: {
+        ...process.env,
+        NODE_ENV: 'test',
+        DEVGENIE_SKIP_AUTO_MIGRATIONS: 'true',
+        TEST_TOKEN_A: tokenA,
+      },
+      encoding: 'utf8',
+      timeout: 30_000,
     });
+    assert.equal(child.status, 0, `Fresh process exited with ${child.status}: ${child.stderr}`);
+    const parsed = JSON.parse(child.stdout.trim().split('\n').pop() || '{}');
+    assert.equal(parsed.status, 200);
+    assert.equal(parsed.hasDga54, true);
+    assert.equal(parsed.hasEditMatrix, true);
+    assert.equal(parsed.hasOrder, true);
+    assert.equal(parsed.hasKey1, true);
+    assert.equal(parsed.leaksCipher, false);
+  });
 
-    console.log(`\n[BATCH-A-PERSISTENCE-INT] ${passed}/18 suites (DB01–DB20) passed against PostgreSQL.`);
+  // ── Execute Registered Cases with Truthful Dynamic Reporting ────────────
+  let executed = 0;
+  let passed = 0;
+  let failed = 0;
+  const failures: Array<{ id: string; message: string }> = [];
+
+  try {
+    for (const tc of tests) {
+      executed += 1;
+      try {
+        await tc.fn();
+        passed += 1;
+        console.log(`PASS: ${tc.id}: ${tc.name}`);
+      } catch (err: any) {
+        failed += 1;
+        const msg = err?.message || String(err);
+        failures.push({ id: tc.id, message: msg });
+        console.error(`FAIL: ${tc.id}: ${tc.name} -> ${msg}`);
+      }
+    }
+
+    console.log(
+      `\n[BATCH-A-PERSISTENCE-INT] Summary: registered=${tests.length} executed=${executed} passed=${passed} failed=${failed} blocked=0 skipped=0`,
+    );
+    if (failed > 0) {
+      throw new Error(`${failed}/${executed} PostgreSQL persistence integration test(s) failed: ${failures.map((f) => f.id).join(', ')}`);
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await pool.query(`DELETE FROM messages WHERE session_id LIKE 'dbtest-%'`).catch(() => {});
-    await pool.query(`DELETE FROM sessions WHERE id LIKE 'dbtest-%'`).catch(() => {});
+    await pool.query(`DELETE FROM messages WHERE session_id LIKE $1`, [`${PREFIX}%`]).catch(() => {});
+    await pool.query(`DELETE FROM sessions WHERE id LIKE $1`, [`${PREFIX}%`]).catch(() => {});
+    await pool.query(`DELETE FROM api_keys WHERE id LIKE $1`, [`${PREFIX}%`]).catch(() => {});
     await pool.query(`DELETE FROM users WHERE id IN ($1, $2)`, [USER_A, USER_B]).catch(() => {});
     await pool.end();
     await appPool?.end?.().catch(() => {});
@@ -662,6 +1048,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('[BATCH-A-PERSISTENCE-INT] FAILED:', err);
+  console.error('[BATCH-A-PERSISTENCE-INT] FAILED:', err?.message || err);
   process.exit(1);
 });

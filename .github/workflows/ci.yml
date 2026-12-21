@@ -172,6 +172,26 @@ jobs:
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:batch-a-corrections
 
+      - name: Run Batch A Round 2 suite (R2-01–R2-09)
+        timeout-minutes: 2
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:batch-a-r2
+
+      - name: Run credential registration resilience suite (R2-11/R2-12)
+        timeout-minutes: 2
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:credential-registration
+
       - name: Run real ChatController SSE streaming integration suite (R54.3)
         timeout-minutes: 2
         env:
@@ -244,18 +264,18 @@ jobs:
             echo "- Commit: \`$CI_COMMIT_SHA\`"
             echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
             echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
-            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, \`test:review-r54-batch-a\`, \`test:batch-a-corrections\`, \`test:streaming-integration\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
-            echo "- Browser E2E Checks: \`npx playwright test --reporter=list\` (locked Playwright Chromium against built \`vite preview\` with isolated synthetic mocked backend; reported separately from unit/security suites)"
-            echo "- PostgreSQL Persistence Integration: Executed in dedicated \`persistence-integration\` CI job (\`postgres:16-alpine\`; API/SQL semantics — non-superuser RLS verification remains separate)"
+            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, \`test:review-r54-batch-a\`, \`test:batch-a-corrections\`, \`test:batch-a-r2\`, \`test:credential-registration\`, \`test:streaming-integration\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
+            echo "- Browser E2E Checks: \`npx playwright test --reporter=list\` (locked Playwright Chromium against built \`vite preview\` with isolated synthetic mocked backend; includes KEY-PW01–KEY-PW08)"
+            echo "- PostgreSQL Persistence Integration: Executed in dedicated \`persistence-integration\` CI job (\`postgres:16-alpine\`; DB01–DB20, EDIT01–EDIT03, KEY-DB01–KEY-DB10, DB-FRESH-PROC, and LIVE-DB-PW01–LIVE-DB-PW10)"
             echo "- Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live E2B key in CI; mocked E2B isolation covered by SEC-02)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   persistence-integration:
-    name: PostgreSQL Persistence Integration (DB01–DB20)
+    name: PostgreSQL Persistence Integration (DB01–DB20 + Live Browser)
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     services:
       postgres:
@@ -306,10 +326,11 @@ jobs:
             );
           '
 
-      - name: Run real PostgreSQL persistence integration suite (DB01–DB20)
-        timeout-minutes: 3
+      - name: Run real PostgreSQL persistence integration suite (DB01–DB20, EDIT01–03, KEY-DB01–10, DB-FRESH-PROC)
+        timeout-minutes: 4
         env:
           NODE_ENV: test
+          DEVGENIE_SKIP_AUTO_MIGRATIONS: 'true'
           DATABASE_URL: postgres://devgenie_ci:ci_ephemeral_test_db_password_only@127.0.0.1:5432/devgenie_test
           DEVGENIE_ALLOW_EPHEMERAL_TEST_DB: 'true'
           JWT_SECRET: ${{ env.CI_DB_JWT_SECRET }}
@@ -318,4 +339,28 @@ jobs:
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:persistence-integration
 
+      - name: Build production client for real-DB browser suite
+        env:
+          NODE_ENV: production
+          JWT_SECRET: ${{ env.CI_DB_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_DB_ENCRYPTION_KEY }}
+        run: npm run clean && npm run build
 
+      - name: Install locked Playwright Chromium browser for real-DB browser suite
+        timeout-minutes: 5
+        run: npx playwright install --with-deps chromium
+
+      - name: Run real-backend PostgreSQL browser suite (LIVE-DB-PW01–LIVE-DB-PW10)
+        timeout-minutes: 5
+        env:
+          CI: 'true'
+          NODE_ENV: test
+          DEVGENIE_SKIP_AUTO_MIGRATIONS: 'true'
+          E2E_DB_BASE_URL: http://127.0.0.1:4174
+          DATABASE_URL: postgres://devgenie_ci:ci_ephemeral_test_db_password_only@127.0.0.1:5432/devgenie_test
+          DEVGENIE_ALLOW_EPHEMERAL_TEST_DB: 'true'
+          JWT_SECRET: ${{ env.CI_DB_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_DB_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:persistence-browser

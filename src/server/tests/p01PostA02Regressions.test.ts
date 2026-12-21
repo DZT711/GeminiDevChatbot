@@ -226,14 +226,15 @@ async function main() {
     assert.ok(src.includes('activeKeyId'));
   });
 
-  await runCase('Group B: KeysView saves via syncUserStateImmediate before verifying by keyId with duplicate-submit guards', () => {
+  await runCase('Group B: KeysView saves via dedicated /api/user/keys controller before verifying by keyId with duplicate-submit guards', () => {
     const src = readRepoFile('src/client/components/views/KeysView.tsx');
     assert.ok(src.includes('isSubmittingKey'));
-    assert.ok(src.includes('syncUserStateImmediate'));
+    assert.ok(src.includes('createCredentialRegistrationController'));
+    assert.ok(src.includes('/api/user/keys'));
     assert.ok(src.includes('verifyKeyById'));
-    const saveIdx = src.indexOf('await syncUserStateImmediate');
-    const verifyIdx = src.indexOf('verifyKeyById(', saveIdx);
-    assert.ok(saveIdx > 0 && verifyIdx > saveIdx, 'syncUserStateImmediate must execute before verifyKeyById');
+    const persistIdx = src.indexOf('persistKey:');
+    const verifyIdx = src.indexOf('verifyKey:', persistIdx);
+    assert.ok(persistIdx > 0 && verifyIdx > persistIdx, 'persistKey must be configured before verifyKey');
   });
 
   // ===== GROUP C: Sandbox capabilities & honest UX =====

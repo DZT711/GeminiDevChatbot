@@ -119,6 +119,7 @@ export function useValidation(apiKeys: any[], activeKeyId?: string) {
       };
 
       const maxAttempts = 2; // 1 initial attempt + 1 bounded retry on transient failure
+      const perAttemptTimeoutMs = 10_000;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         if (options?.signal?.aborted) {
           if (perKeySeqRef.current[targetId] === mySeq) {
@@ -131,16 +132,34 @@ export function useValidation(apiKeys: any[], activeKeyId?: string) {
             error: "Verification cancelled.",
           };
         }
+        const attemptAbort = new AbortController();
+        let attemptTimedOut = false;
+        const onParentAbort = () => attemptAbort.abort();
+        if (options?.signal) {
+          options.signal.addEventListener("abort", onParentAbort, { once: true });
+        }
+        const attemptTimer = setTimeout(() => {
+          attemptTimedOut = true;
+          attemptAbort.abort();
+        }, perAttemptTimeoutMs);
+
         try {
           lastRes = await geminiService.checkKey(
             isGoogle ? "" : (keyObj.key || ""),
             (keyObj.provider as Provider) || Provider.GOOGLE,
             keyObj.baseUrl,
             targetId,
-            options?.signal,
+            attemptAbort.signal,
           );
         } catch (err: any) {
-          if (err?.name === "AbortError") {
+          if (attemptTimedOut) {
+            lastRes = {
+              valid: false,
+              status: "UNVERIFIED",
+              reasonCode: "TIMEOUT",
+              error: "Provider verification timed out.",
+            };
+          } else if (err?.name === "AbortError" || options?.signal?.aborted) {
             if (perKeySeqRef.current[targetId] === mySeq) {
               setIsVerifyingKeyId((curr) => (curr === targetId ? null : curr));
             }
@@ -150,13 +169,19 @@ export function useValidation(apiKeys: any[], activeKeyId?: string) {
               reasonCode: "ABORTED",
               error: "Verification cancelled.",
             };
+          } else {
+            lastRes = {
+              valid: false,
+              status: "UNVERIFIED",
+              reasonCode: "NETWORK_ERROR",
+              error: err?.message || "Connection probe failed.",
+            };
           }
-          lastRes = {
-            valid: false,
-            status: "UNVERIFIED",
-            reasonCode: "NETWORK_ERROR",
-            error: err?.message || "Connection probe failed.",
-          };
+        } finally {
+          clearTimeout(attemptTimer);
+          if (options?.signal) {
+            options.signal.removeEventListener("abort", onParentAbort);
+          }
         }
 
         if (lastRes.valid || lastRes.status === "VALID" || isConclusiveInvalidResult(lastRes)) {
@@ -245,7 +270,7 @@ export function useValidation(apiKeys: any[], activeKeyId?: string) {
   }, [activeKeyId, apiKeys, keyLifecycleById]);
 
   const keysSignature = JSON.stringify(
-    (apiKeys || []).map((k) => ({ id: k?.id, provider: k?.provider, hasKey: Boolean(k?.key && String(k.key).trim().length > 5) })),
+    (apiKeys || []).map((k) => ({ id: k?.id, provider: k?.provider, hasKey: Boolean(k?.hasKey || (k?.key && String(k.key).trim().length > 5)) })),
   );
 
   useEffect(() => {
@@ -261,13 +286,15 @@ export function useValidation(apiKeys: any[], activeKeyId?: string) {
     }
 
     const activeKeyObj = (apiKeys || []).find((k) => k?.id === activeKeyId);
-    if (
-      !activeKeyObj ||
-      typeof activeKeyObj.key !== "string" ||
-      activeKeyObj.key.trim().length <= 5 ||
-      activeKeyObj.key.startsWith("dummy") ||
-      activeKeyObj.key.startsWith("your_")
-    ) {
+    const hasUsableCredential = Boolean(
+      activeKeyObj &&
+        (activeKeyObj.hasKey === true ||
+          (typeof activeKeyObj.key === "string" &&
+            activeKeyObj.key.trim().length > 5 &&
+            !activeKeyObj.key.startsWith("dummy") &&
+            !activeKeyObj.key.startsWith("your_"))),
+    );
+    if (!hasUsableCredential) {
       setApiKeyWarning(null);
       return;
     }

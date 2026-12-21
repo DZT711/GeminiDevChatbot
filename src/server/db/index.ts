@@ -44,15 +44,19 @@ export const pool = new Pool({
   ssl: isLocal ? undefined : { rejectUnauthorized: false },
   max: 10,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 1500,
+  connectionTimeoutMillis: 3000,
+  query_timeout: 10000,
 });
 
 pool.on('error', (err, client) => {
   console.error('Unexpected error on idle client', err);
 });
 
-// Run non-blocking schema migration check on startup
-if (dbUrl) {
+// Run non-blocking schema migration check on startup (skipped only in isolated test mode
+// when DEVGENIE_SKIP_AUTO_MIGRATIONS=true so test fixtures never race with background DDL).
+const skipAutoMigrations =
+  process.env.NODE_ENV === 'test' && process.env.DEVGENIE_SKIP_AUTO_MIGRATIONS === 'true';
+if (dbUrl && !skipAutoMigrations) {
   runDatabaseMigrations(pool).catch((err) => {
     console.warn('[DB] Automatic migration check failed:', err);
   });

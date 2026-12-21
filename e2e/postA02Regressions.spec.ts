@@ -248,7 +248,14 @@ async function setupStatefulBackend(
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ ok: true }),
+        body: JSON.stringify({
+          success: true,
+          ok: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          appliedSessionIds: Array.isArray(body.sessions) ? body.sessions.map((s: any) => s?.id).filter(Boolean) : [],
+          staleSessionIds: [],
+        }),
       });
       return;
     }
@@ -269,6 +276,73 @@ async function setupStatefulBackend(
         globalEnabledModels: state.globalEnabledModels,
       }),
     });
+  });
+
+  await page.route('**/api/user/keys', async (route) => {
+    const method = route.request().method();
+    if (method === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ keys: state.apiKeys, activeKeyId: state.activeKeyId }),
+      });
+      return;
+    }
+    if (method === 'POST') {
+      if (putDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, putDelayMs));
+      }
+      const body = (route.request().postDataJSON() ?? {}) as Record<string, any>;
+      const rawKey = String(body.key || '');
+      const lastFour = rawKey.slice(-4);
+      const maskedKey = `••••••••${lastFour}`;
+      const existing = state.apiKeys.find((k) => k.id === body.id);
+      const saved = existing ?? {
+        id: String(body.id),
+        name: String(body.name || body.provider),
+        provider: String(body.provider || 'google'),
+        baseUrl: body.baseUrl,
+        models: Array.isArray(body.models) ? body.models : [],
+        key: maskedKey,
+        maskedKey,
+        lastFour,
+        hasKey: true,
+      };
+      if (!existing) {
+        state.apiKeys = [...state.apiKeys, saved];
+      }
+      if (body.setActive) {
+        state.activeKeyId = saved.id;
+      }
+      await route.fulfill({
+        status: existing ? 200 : 201,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, alreadyExists: Boolean(existing), key: saved, activeKeyId: state.activeKeyId }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.route('**/api/user/keys/*', async (route) => {
+    const method = route.request().method();
+    const id = decodeURIComponent(route.request().url().split('/api/user/keys/')[1] || '');
+    if (method === 'PATCH') {
+      const body = (route.request().postDataJSON() ?? {}) as Record<string, any>;
+      state.apiKeys = state.apiKeys.map((k) =>
+        k.id === id ? { ...k, ...(Array.isArray(body.models) ? { models: body.models } : {}) } : k,
+      );
+      const updated = state.apiKeys.find((k) => k.id === id);
+      await route.fulfill({ status: updated ? 200 : 404, contentType: 'application/json', body: JSON.stringify({ success: Boolean(updated), key: updated }) });
+      return;
+    }
+    if (method === 'DELETE') {
+      state.apiKeys = state.apiKeys.filter((k) => k.id !== id);
+      if (state.activeKeyId === id) state.activeKeyId = '';
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true }) });
+      return;
+    }
+    await route.continue();
   });
 
   await page.route('**/api/workspace/capabilities', async (route) => {

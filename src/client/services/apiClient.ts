@@ -145,6 +145,9 @@ export const apiClient = {
   },
 
   get<T>(endpoint: string, options?: RequestOptions): Promise<T> {
+    if (options?.signal) {
+      return apiClient.request<T>(endpoint, { ...options, method: 'GET' });
+    }
     const cacheKey = `GET:${endpoint}`;
     if (inFlightGetRequests.has(cacheKey)) {
       return inFlightGetRequests.get(cacheKey) as Promise<T>;
@@ -169,6 +172,14 @@ export const apiClient = {
     return apiClient.request<T>(endpoint, {
       ...options,
       method: 'PUT',
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  },
+
+  patch<T>(endpoint: string, body?: any, options?: RequestOptions): Promise<T> {
+    return apiClient.request<T>(endpoint, {
+      ...options,
+      method: 'PATCH',
       body: body ? JSON.stringify(body) : undefined,
     });
   },
