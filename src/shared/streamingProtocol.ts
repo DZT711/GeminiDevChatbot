@@ -7,8 +7,14 @@
  */
 
 export const STOPPED_BEFORE_TEXT_MESSAGE = 'Stopped before a response was generated.';
+export const INTERRUPTED_BEFORE_TEXT_MESSAGE = 'Connection closed before a response was generated.';
 export const INTERNAL_MESSAGE_META_MARKER = '__dgMeta';
 export const INTERNAL_MESSAGE_META_VERSION = 1;
+
+export const MAX_EDIT_HISTORY_ENTRIES = 50;
+export const MAX_ERROR_LENGTH = 2000;
+export const MAX_GENERATION_ID_LENGTH = 128;
+export const MAX_META_ENVELOPE_BYTES = 64_000;
 
 export type GenerationPhase =
   | 'connecting'
@@ -17,9 +23,33 @@ export type GenerationPhase =
   | 'streaming'
   | 'tool'
   | 'stopping'
+  | 'transport_complete'
+  | 'draining'
   | 'done'
   | 'stopped'
+  | 'interrupted'
+  | 'failed'
   | 'error';
+
+const VALID_GENERATION_PHASES = new Set<string>([
+  'connecting',
+  'waiting',
+  'thinking',
+  'streaming',
+  'tool',
+  'stopping',
+  'transport_complete',
+  'draining',
+  'done',
+  'stopped',
+  'interrupted',
+  'failed',
+  'error',
+]);
+
+export function isValidGenerationPhase(value: unknown): value is GenerationPhase {
+  return typeof value === 'string' && VALID_GENERATION_PHASES.has(value);
+}
 
 export type StoppedReason = 'user_before_text' | 'user_partial' | 'interrupted';
 
@@ -31,6 +61,11 @@ export interface MessageEditVersion {
 
 export type MessageEditEntry = string | MessageEditVersion;
 
+/**
+ * Validated metadata persisted in the internal message envelope.
+ * SECURITY / PRIVACY (R56.3): Raw provider `thinkingContent` is NEVER persisted,
+ * decoded, or re-exported here — only numeric `thoughtDurationSeconds`.
+ */
 export interface PersistedMessageMeta {
   editHistory?: MessageEditEntry[];
   activeVersionIndex?: number;
@@ -38,7 +73,6 @@ export interface PersistedMessageMeta {
   stoppedReason?: StoppedReason;
   error?: string;
   errorStatus?: number;
-  thinkingContent?: string;
   thoughtDurationSeconds?: number;
   isFallback?: boolean;
   generationId?: string;
@@ -66,8 +100,46 @@ export function stripInternalMetaAttachments<T = unknown>(attachments: unknown):
   return attachments.filter((item) => !isInternalMetaAttachment(item)) as T[];
 }
 
+function sanitizeEditHistory(rawHistory: unknown): MessageEditEntry[] | undefined {
+  if (!Array.isArray(rawHistory)) return undefined;
+  const validVersions: MessageEditEntry[] = [];
+  for (const v of rawHistory) {
+    if (typeof v === 'string') {
+      validVersions.push(v);
+    } else if (
+      v &&
+      typeof v === 'object' &&
+      typeof (v as Record<string, unknown>).content === 'string' &&
+      typeof (v as Record<string, unknown>).timestamp === 'number' &&
+      Number.isFinite((v as Record<string, unknown>).timestamp)
+    ) {
+      const entry: MessageEditVersion = {
+        content: (v as Record<string, unknown>).content as string,
+        timestamp: (v as Record<string, unknown>).timestamp as number,
+      };
+      if (Array.isArray((v as Record<string, unknown>).attachments)) {
+        entry.attachments = stripInternalMetaAttachments((v as Record<string, unknown>).attachments);
+      }
+      validVersions.push(entry);
+    }
+  }
+  if (validVersions.length === 0) return undefined;
+  // Preserve the most recent entries when capping history length.
+  return validVersions.length > MAX_EDIT_HISTORY_ENTRIES
+    ? validVersions.slice(validVersions.length - MAX_EDIT_HISTORY_ENTRIES)
+    : validVersions;
+}
+
+function measureUtf8Bytes(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length;
+}
+
 /**
- * Extracts validated internal persistence metadata from an attachments array.
+ * Extracts validated, allowlisted internal persistence metadata from an attachments array.
+ * Legacy raw `thinkingContent` and any unknown fields are unconditionally dropped (R56.3).
  */
 export function decodeMessageMetaFromAttachments(attachments: unknown): PersistedMessageMeta {
   if (!Array.isArray(attachments)) return {};
@@ -77,31 +149,9 @@ export function decodeMessageMetaFromAttachments(attachments: unknown): Persiste
   const raw = found as unknown as Record<string, unknown>;
   const meta: PersistedMessageMeta = {};
 
-  if (Array.isArray(raw.editHistory)) {
-    const validVersions: MessageEditEntry[] = [];
-    for (const v of raw.editHistory) {
-      if (typeof v === 'string') {
-        validVersions.push(v);
-      } else if (
-        v &&
-        typeof v === 'object' &&
-        typeof (v as Record<string, unknown>).content === 'string' &&
-        typeof (v as Record<string, unknown>).timestamp === 'number' &&
-        Number.isFinite((v as Record<string, unknown>).timestamp)
-      ) {
-        const entry: MessageEditVersion = {
-          content: (v as Record<string, unknown>).content as string,
-          timestamp: (v as Record<string, unknown>).timestamp as number,
-        };
-        if (Array.isArray((v as Record<string, unknown>).attachments)) {
-          entry.attachments = stripInternalMetaAttachments((v as Record<string, unknown>).attachments);
-        }
-        validVersions.push(entry);
-      }
-    }
-    if (validVersions.length > 0) {
-      meta.editHistory = validVersions;
-    }
+  const editHistory = sanitizeEditHistory(raw.editHistory);
+  if (editHistory) {
+    meta.editHistory = editHistory;
   }
 
   if (
@@ -125,7 +175,7 @@ export function decodeMessageMetaFromAttachments(attachments: unknown): Persiste
   }
 
   if (typeof raw.error === 'string' && raw.error.length > 0) {
-    meta.error = raw.error;
+    meta.error = raw.error.slice(0, MAX_ERROR_LENGTH);
   }
 
   if (
@@ -137,10 +187,7 @@ export function decodeMessageMetaFromAttachments(attachments: unknown): Persiste
     meta.errorStatus = raw.errorStatus;
   }
 
-  if (typeof raw.thinkingContent === 'string' && raw.thinkingContent.length > 0) {
-    meta.thinkingContent = raw.thinkingContent;
-  }
-
+  // NOTE (R56.3): raw `thinkingContent` is intentionally NOT decoded or exposed.
   if (
     typeof raw.thoughtDurationSeconds === 'number' &&
     Number.isFinite(raw.thoughtDurationSeconds) &&
@@ -154,20 +201,10 @@ export function decodeMessageMetaFromAttachments(attachments: unknown): Persiste
   }
 
   if (typeof raw.generationId === 'string' && raw.generationId.length > 0) {
-    meta.generationId = raw.generationId;
+    meta.generationId = raw.generationId.slice(0, MAX_GENERATION_ID_LENGTH);
   }
 
-  if (
-    raw.generationPhase === 'connecting' ||
-    raw.generationPhase === 'waiting' ||
-    raw.generationPhase === 'thinking' ||
-    raw.generationPhase === 'streaming' ||
-    raw.generationPhase === 'tool' ||
-    raw.generationPhase === 'stopping' ||
-    raw.generationPhase === 'done' ||
-    raw.generationPhase === 'stopped' ||
-    raw.generationPhase === 'error'
-  ) {
+  if (isValidGenerationPhase(raw.generationPhase)) {
     meta.generationPhase = raw.generationPhase;
   }
 
@@ -175,13 +212,13 @@ export function decodeMessageMetaFromAttachments(attachments: unknown): Persiste
 }
 
 /**
- * Encodes extra message persistence fields into a single internal metadata envelope
- * appended to the message's `attachments` array, preserving all user attachments.
- * Returns the cleaned user attachments if no extra metadata is present.
+ * Encodes allowlisted, bounded message persistence fields into a single internal
+ * metadata envelope appended to the message's `attachments` array, preserving all
+ * user attachments. Raw `thinkingContent` and unknown keys are unconditionally stripped (R56.3).
  */
 export function encodeMessageMetaIntoAttachments(
   attachments: unknown,
-  meta: PersistedMessageMeta
+  meta: PersistedMessageMeta & { thinkingContent?: unknown }
 ): unknown[] {
   const userAttachments = stripInternalMetaAttachments(attachments);
   const envelope: InternalMetaEnvelope = {
@@ -189,31 +226,10 @@ export function encodeMessageMetaIntoAttachments(
   };
   let hasMeta = false;
 
-  if (Array.isArray(meta.editHistory) && meta.editHistory.length > 0) {
-    const encodedVersions: MessageEditEntry[] = [];
-    for (const v of meta.editHistory) {
-      if (typeof v === 'string') {
-        encodedVersions.push(v);
-      } else if (
-        v &&
-        typeof v === 'object' &&
-        typeof v.content === 'string' &&
-        typeof v.timestamp === 'number' &&
-        Number.isFinite(v.timestamp)
-      ) {
-        encodedVersions.push({
-          content: v.content,
-          timestamp: v.timestamp,
-          ...(Array.isArray(v.attachments)
-            ? { attachments: stripInternalMetaAttachments(v.attachments) }
-            : {}),
-        });
-      }
-    }
-    if (encodedVersions.length > 0) {
-      envelope.editHistory = encodedVersions;
-      hasMeta = true;
-    }
+  const editHistory = sanitizeEditHistory(meta.editHistory);
+  if (editHistory) {
+    envelope.editHistory = editHistory;
+    hasMeta = true;
   }
 
   if (
@@ -240,7 +256,7 @@ export function encodeMessageMetaIntoAttachments(
   }
 
   if (typeof meta.error === 'string' && meta.error.length > 0) {
-    envelope.error = meta.error;
+    envelope.error = meta.error.slice(0, MAX_ERROR_LENGTH);
     hasMeta = true;
   }
 
@@ -254,11 +270,7 @@ export function encodeMessageMetaIntoAttachments(
     hasMeta = true;
   }
 
-  if (typeof meta.thinkingContent === 'string' && meta.thinkingContent.length > 0) {
-    envelope.thinkingContent = meta.thinkingContent;
-    hasMeta = true;
-  }
-
+  // NOTE (R56.3): raw `thinkingContent` is NEVER encoded into persisted metadata.
   if (
     typeof meta.thoughtDurationSeconds === 'number' &&
     Number.isFinite(meta.thoughtDurationSeconds) &&
@@ -274,26 +286,33 @@ export function encodeMessageMetaIntoAttachments(
   }
 
   if (typeof meta.generationId === 'string' && meta.generationId.length > 0) {
-    envelope.generationId = meta.generationId;
+    envelope.generationId = meta.generationId.slice(0, MAX_GENERATION_ID_LENGTH);
     hasMeta = true;
   }
 
-  if (
-    meta.generationPhase === 'connecting' ||
-    meta.generationPhase === 'waiting' ||
-    meta.generationPhase === 'thinking' ||
-    meta.generationPhase === 'streaming' ||
-    meta.generationPhase === 'tool' ||
-    meta.generationPhase === 'stopping' ||
-    meta.generationPhase === 'done' ||
-    meta.generationPhase === 'stopped' ||
-    meta.generationPhase === 'error'
-  ) {
+  if (isValidGenerationPhase(meta.generationPhase)) {
     envelope.generationPhase = meta.generationPhase;
     hasMeta = true;
   }
 
-  return hasMeta ? [...userAttachments, envelope] : userAttachments;
+  if (!hasMeta) {
+    return userAttachments;
+  }
+
+  // Enforce total envelope size ceiling by trimming oldest editHistory entries if needed.
+  if (Array.isArray(envelope.editHistory)) {
+    while (
+      envelope.editHistory.length > 1 &&
+      measureUtf8Bytes(JSON.stringify(envelope)) > MAX_META_ENVELOPE_BYTES
+    ) {
+      envelope.editHistory = envelope.editHistory.slice(1);
+    }
+    if (typeof envelope.activeVersionIndex === 'number' && envelope.activeVersionIndex > envelope.editHistory.length) {
+      envelope.activeVersionIndex = envelope.editHistory.length;
+    }
+  }
+
+  return [...userAttachments, envelope];
 }
 
 /**

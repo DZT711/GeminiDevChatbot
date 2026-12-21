@@ -24,6 +24,8 @@ export interface AdaptiveRevealOptions {
 export interface AdaptiveRevealSnapshot {
   receivedText: string;
   displayedText: string;
+  lastEmittedDelta: string;
+  deltaSeq: number;
   pendingLength: number;
   isTransportComplete: boolean;
   isStopped: boolean;
@@ -127,34 +129,81 @@ export function splitGraphemes(text: string): string[] {
   return clusters;
 }
 
+interface FenceState {
+  inFence: boolean;
+  fenceChar: string;
+  fenceLen: number;
+  currentLine: string;
+}
+
+function createFenceState(): FenceState {
+  return { inFence: false, fenceChar: '', fenceLen: 0, currentLine: '' };
+}
+
+function processFenceLine(state: FenceState, line: string): void {
+  const trimmed = line.trimStart();
+  const match = trimmed.match(/^(`{3,}|~{3,})/);
+  if (!match) return;
+  const marker = match[1];
+  if (!state.inFence) {
+    state.inFence = true;
+    state.fenceChar = marker[0];
+    state.fenceLen = marker.length;
+  } else if (
+    marker[0] === state.fenceChar &&
+    marker.length >= state.fenceLen &&
+    trimmed.slice(marker.length).trim() === ''
+  ) {
+    state.inFence = false;
+    state.fenceChar = '';
+    state.fenceLen = 0;
+  }
+}
+
+/**
+ * Incrementally advances fenced code block state over ONLY the newly appended
+ * slice so per-frame pacing runs in O(delta) instead of O(totalLength).
+ */
+function advanceFenceState(state: FenceState, delta: string): void {
+  if (!delta) return;
+  let start = 0;
+  while (start < delta.length) {
+    const nlIdx = delta.indexOf('\n', start);
+    if (nlIdx === -1) {
+      state.currentLine += delta.slice(start);
+      break;
+    }
+    const completedLine = state.currentLine + delta.slice(start, nlIdx);
+    processFenceLine(state, completedLine);
+    state.currentLine = '';
+    start = nlIdx + 1;
+  }
+}
+
+function isFenceStateInsideCode(state: FenceState): boolean {
+  if (!state.currentLine) return state.inFence;
+  const copy: FenceState = {
+    inFence: state.inFence,
+    fenceChar: state.fenceChar,
+    fenceLen: state.fenceLen,
+    currentLine: '',
+  };
+  processFenceLine(copy, state.currentLine);
+  return copy.inFence;
+}
+
 /**
  * Determines whether the cursor position at the end of `text` is currently
  * inside an unclosed fenced code block (``` or ~~~).
  */
 export function isInsideFencedCodeBlock(text: string): boolean {
   if (!text) return false;
-  let inFence = false;
-  let fenceChar = '';
-  let fenceLen = 0;
-
-  const lines = text.split('\n');
-  for (const line of lines) {
-    const trimmed = line.trimStart();
-    const match = trimmed.match(/^(`{3,}|~{3,})/);
-    if (!match) continue;
-    const marker = match[1];
-    if (!inFence) {
-      inFence = true;
-      fenceChar = marker[0];
-      fenceLen = marker.length;
-    } else if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed.slice(marker.length).trim() === '') {
-      inFence = false;
-      fenceChar = '';
-      fenceLen = 0;
-    }
-  }
-  return inFence;
+  const state = createFenceState();
+  advanceFenceState(state, text);
+  return isFenceStateInsideCode(state);
 }
+
+const BOUNDARY_JOINER_REGEX = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f\ufe0e\ufe0f\u200d\u{1f3fb}-\u{1f3ff}]/u;
 
 export function createAdaptiveRevealController(
   options: AdaptiveRevealOptions = {}
@@ -171,27 +220,42 @@ export function createAdaptiveRevealController(
   let receivedGraphemes: string[] = [];
   let displayedCount = 0;
   let displayedText = '';
+  let lastEmittedDelta = '';
+  let deltaSeq = 0;
+  let fenceState = createFenceState();
   let carry = 0;
   let isTransportComplete = false;
   let isStopped = false;
   let hasEmittedFirstChunk = false;
   let elapsedSinceCompleteMs = 0;
 
+  const resetDisplayedToCount = (count: number) => {
+    displayedCount = Math.max(0, Math.min(receivedGraphemes.length, count));
+    displayedText = displayedCount > 0 ? receivedGraphemes.slice(0, displayedCount).join('') : '';
+    fenceState = createFenceState();
+    advanceFenceState(fenceState, displayedText);
+  };
+
   const rebuildGraphemes = (nextText: string) => {
     receivedText = nextText;
     receivedGraphemes = splitGraphemes(nextText);
     if (displayedCount > receivedGraphemes.length) {
-      // Upstream replaced/shrank content (e.g. reset or error replacement).
-      displayedCount = receivedGraphemes.length;
-      displayedText = receivedGraphemes.join('');
+      resetDisplayedToCount(receivedGraphemes.length);
     }
   };
 
   const revealToCount = (nextCount: number): boolean => {
     const clamped = Math.max(displayedCount, Math.min(receivedGraphemes.length, nextCount));
     if (clamped === displayedCount) return false;
+    let delta = '';
+    for (let i = displayedCount; i < clamped; i++) {
+      delta += receivedGraphemes[i];
+    }
     displayedCount = clamped;
-    displayedText = receivedGraphemes.slice(0, displayedCount).join('');
+    displayedText += delta;
+    lastEmittedDelta = delta;
+    deltaSeq += 1;
+    advanceFenceState(fenceState, delta);
     if (displayedCount > 0) {
       hasEmittedFirstChunk = true;
     }
@@ -212,14 +276,31 @@ export function createAdaptiveRevealController(
       if (text.startsWith(receivedText)) {
         const delta = text.slice(receivedText.length);
         receivedText = text;
-        const added = splitGraphemes(delta);
-        if (added.length > 0) {
-          // If the boundary could merge a combining mark into the previous cluster, re-segment tail safely.
+        if (delta.length > 0) {
           const last = receivedGraphemes[receivedGraphemes.length - 1];
-          if (last && /[\u0300-\u036f\u200d\ufe0f]/.test(added[0])) {
-            rebuildGraphemes(text);
+          const firstCp = Array.from(delta)[0] || '';
+          const mayMerge =
+            Boolean(last) &&
+            (BOUNDARY_JOINER_REGEX.test(firstCp) ||
+              last.endsWith('\u200d') ||
+              // Split UTF-16 surrogate pair boundary
+              (last.length > 0 && last.charCodeAt(last.length - 1) >= 0xd800 && last.charCodeAt(last.length - 1) <= 0xdbff));
+
+          if (mayMerge) {
+            // Re-segment only a bounded tail window (last 4 clusters + delta) instead of the entire message.
+            const windowStart = Math.max(0, receivedGraphemes.length - 4);
+            const prefixTail = receivedGraphemes.slice(windowStart).join('');
+            const resegmentedTail = splitGraphemes(prefixTail + delta);
+            receivedGraphemes.splice(windowStart, receivedGraphemes.length - windowStart, ...resegmentedTail);
+            // If displayedCount fell inside the re-segmented tail, realign displayedText safely.
+            if (displayedCount > windowStart) {
+              resetDisplayedToCount(Math.min(displayedCount, receivedGraphemes.length));
+            }
           } else {
-            receivedGraphemes.push(...added);
+            const added = splitGraphemes(delta);
+            if (added.length > 0) {
+              receivedGraphemes.push(...added);
+            }
           }
         }
       } else {
@@ -268,7 +349,7 @@ export function createAdaptiveRevealController(
         return revealToCount(displayedCount + initialBatch);
       }
 
-      const inCode = isInsideFencedCodeBlock(displayedText);
+      const inCode = isFenceStateInsideCode(fenceState);
       const baseCps = inCode ? codeCps : proseCps;
 
       let stepCount: number;
@@ -283,6 +364,11 @@ export function createAdaptiveRevealController(
         carry += (effectiveCps * safeDt) / 1000;
         stepCount = Math.floor(carry);
         if (stepCount < minStep) stepCount = minStep;
+        // Keep final chunking smooth rather than flushing everything on frame 1 when modest backlog exists.
+        if (pending > minStep * 2 && remainingDrainMs > 60) {
+          const cap = Math.max(minStep, Math.ceil(pending / Math.max(2, remainingDrainMs / 16.67)));
+          stepCount = Math.min(stepCount, Math.max(cap, Math.ceil(pending * 0.45)));
+        }
       } else {
         // Backlog catch-up scales smoothly above base cps when upstream bursts ahead.
         const backlogMultiplier = pending > 240 ? 3.5 : pending > 120 ? 2.2 : pending > 60 ? 1.5 : 1;
@@ -316,11 +402,13 @@ export function createAdaptiveRevealController(
       return {
         receivedText,
         displayedText,
+        lastEmittedDelta,
+        deltaSeq,
         pendingLength: Math.max(0, receivedGraphemes.length - displayedCount),
         isTransportComplete,
         isStopped,
         isDrained: displayedCount >= receivedGraphemes.length,
-        inCodeBlock: isInsideFencedCodeBlock(displayedText),
+        inCodeBlock: isFenceStateInsideCode(fenceState),
       };
     },
   };

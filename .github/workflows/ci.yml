@@ -162,6 +162,26 @@ jobs:
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:review-r54-batch-a
 
+      - name: Run Batch A independent review corrections R1 suite
+        timeout-minutes: 2
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:batch-a-corrections
+
+      - name: Run real ChatController SSE streaming integration suite (R54.3)
+        timeout-minutes: 2
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:streaming-integration
+
       - name: Clean and run production build with synthetic sentinel
         env:
           NODE_ENV: production
@@ -224,8 +244,78 @@ jobs:
             echo "- Commit: \`$CI_COMMIT_SHA\`"
             echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
             echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
-            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, \`test:review-r54-batch-a\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
+            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, \`test:review-r54-batch-a\`, \`test:batch-a-corrections\`, \`test:streaming-integration\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
             echo "- Browser E2E Checks: \`npx playwright test --reporter=list\` (locked Playwright Chromium against built \`vite preview\` with isolated synthetic mocked backend; reported separately from unit/security suites)"
-            echo "- Database / RLS & Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live PostgreSQL/E2B service in CI; mocked E2B isolation covered by SEC-02)"
+            echo "- PostgreSQL Persistence Integration: Executed in dedicated \`persistence-integration\` CI job (\`postgres:16-alpine\`; API/SQL semantics — non-superuser RLS verification remains separate)"
+            echo "- Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live E2B key in CI; mocked E2B isolation covered by SEC-02)"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  persistence-integration:
+    name: PostgreSQL Persistence Integration (DB01–DB20)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: devgenie_ci
+          POSTGRES_DB: devgenie_test
+          POSTGRES_PASSWORD: ci_ephemeral_test_db_password_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U devgenie_ci -d devgenie_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js 22 LTS
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install locked dependencies
+        timeout-minutes: 5
+        run: npm ci
+
+      - name: Generate ephemeral masked CI secrets for persistence suite
+        run: |
+          set +x
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const jwt = crypto.randomBytes(32).toString("hex");
+            const enc = crypto.randomBytes(32).toString("hex");
+            for (const value of [jwt, enc]) {
+              process.stdout.write("::add-mask::" + value + "\n");
+            }
+            fs.appendFileSync(
+              process.env.GITHUB_ENV,
+              [
+                "CI_DB_JWT_SECRET=" + jwt,
+                "CI_DB_ENCRYPTION_KEY=" + enc,
+              ].join("\n") + "\n"
+            );
+          '
+
+      - name: Run real PostgreSQL persistence integration suite (DB01–DB20)
+        timeout-minutes: 3
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgres://devgenie_ci:ci_ephemeral_test_db_password_only@127.0.0.1:5432/devgenie_test
+          DEVGENIE_ALLOW_EPHEMERAL_TEST_DB: 'true'
+          JWT_SECRET: ${{ env.CI_DB_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_DB_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:persistence-integration
+
 

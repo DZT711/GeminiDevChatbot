@@ -113,6 +113,22 @@ type:: [[type/task]]
 - [ ] Independent source review, hosted GitHub Actions CI run, and live production streaming verification (pending).
 - [ ] Deferred Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused.
 
+---
+
+## Batch A Independent Review Corrections — Round 1 (`R54.1–R58.2`) — 2026-12-20
+
+- [x] `R54.1`: Smooth post-transport `draining` phase (no `flushAll()` snap), O(delta) reveal, bounded tail re-segmentation, incremental `FenceState`.
+- [x] `R54.2`: Bounded O(1) opacity-only `.stream-reveal-delta` / `.stream-reveal-structured` fade in `ChatMessage.tsx` + `index.css` (`prefers-reduced-motion` compliant).
+- [x] `R54.3`: Real `ChatController` SSE integration suite (`batchAStreamingIntegration.test.ts`, `7/7`) + fixed `AgentIntegrationService.ts:1095` mid-stream error swallowing.
+- [x] `R54.4`: Strict EOF / terminal event enforcement (`ChatStreamInterruptedError`, `INTERRUPTED` badge + honest notice + manual `Retry`).
+- [x] `R55.1` / `R56.1` / `R56.2` / `R58.1`: Guarded `sessionsRef` & `abortControllerRef`, awaited edit persistence, `createSerializedStateSyncQueue`, `staleIgnored` handling, `FOR UPDATE` row lock, `partial: true, keepalive: true`, `409 MESSAGE_ID_CONFLICT`, logout-cleared `devgenie_recovery_v1:*` recovery snapshot.
+- [x] `R56.3`: Removed raw `thinkingContent` from persisted metadata/DB/API (scrubs legacy rows on read); preserved numeric `thoughtDurationSeconds`.
+- [x] `R58.2`: Added `batchAPersistenceIntegration.test.ts` (`DB01–DB20`) & dedicated CI `postgres:16-alpine` job (`persistence-integration`).
+- [x] Playwright `PW01–PW14` (`e2e/batchACorrectionsR1.spec.ts`, `14/14` PASS) + existing `23/23` PASS (`37/37` total, mocked backend).
+- [ ] Push changes, run hosted CI (including `persistence-integration`), independent source re-review, and production TinyFish retest (`DGA54`, `DGA56`, `DG53-F`, `DG53-B`).
+- [ ] Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused.
+
+
 
 
 

@@ -103,6 +103,7 @@ async function setupStatefulBackend(
       win.__e2eCloseStream = (index: number) => {
         const s = win.__e2eChatStreams[index];
         if (!s || s.closed) return false;
+        s.send('event: end\ndata: {}\n\n');
         s.close();
         return true;
       };
@@ -186,6 +187,7 @@ async function setupStatefulBackend(
               }, 25);
               setTimeout(() => {
                 entry.send(`data: ${JSON.stringify({ type: 'text', data: 'Part two completed cleanly.' })}\n\n`);
+                entry.send('event: end\ndata: {}\n\n');
                 entry.close();
               }, 80);
             }

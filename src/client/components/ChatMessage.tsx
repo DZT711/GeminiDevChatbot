@@ -12,6 +12,7 @@ import { cn } from '@/lib/utils';
 import { Attachment } from '@/services/chatSessionManager';
 import { splitMarkdownBlocks } from '../../shared/progressiveMarkdown';
 import {
+  INTERRUPTED_BEFORE_TEXT_MESSAGE,
   STOPPED_BEFORE_TEXT_MESSAGE,
   stripInternalMetaAttachments,
   type GenerationPhase,
@@ -89,6 +90,87 @@ const FilePreview = ({ attachment }: { attachment: Attachment }) => {
     </div>
   );
 };
+
+const PLAIN_PROSE_MARKDOWN_DELIM = /[`*_$\[\]<>|#\\\n]/;
+
+/**
+ * Renders plain streaming prose with bounded O(1) DOM nodes:
+ * settled text stays static without re-animating, while only the latest
+ * appended delta receives a short opacity-only fade-in.
+ */
+function StreamTailBlock({
+  tailBlock,
+  remarkPlugins,
+  rehypePlugins,
+  components,
+}: {
+  tailBlock: string;
+  remarkPlugins: any[];
+  rehypePlugins: any[];
+  components: any;
+}) {
+  const prevTailRef = React.useRef('');
+  const seqRef = React.useRef(0);
+  const deltaRef = React.useRef({ settled: tailBlock, delta: '', seq: 0 });
+
+  const isPlainProse = tailBlock.length > 0 && !PLAIN_PROSE_MARKDOWN_DELIM.test(tailBlock);
+
+  if (isPlainProse && tailBlock !== prevTailRef.current) {
+    const prev = prevTailRef.current;
+    if (prev.length > 0 && tailBlock.startsWith(prev)) {
+      seqRef.current += 1;
+      deltaRef.current = {
+        settled: prev,
+        delta: tailBlock.slice(prev.length),
+        seq: seqRef.current,
+      };
+    } else {
+      deltaRef.current = {
+        settled: tailBlock,
+        delta: '',
+        seq: seqRef.current,
+      };
+    }
+    prevTailRef.current = tailBlock;
+  } else if (!isPlainProse) {
+    prevTailRef.current = tailBlock;
+    deltaRef.current = { settled: tailBlock, delta: '', seq: seqRef.current };
+  }
+
+  if (isPlainProse) {
+    const { settled, delta, seq } = deltaRef.current;
+    return (
+      <div
+        className="mb-4 last:mb-0 leading-relaxed whitespace-pre-wrap"
+        data-testid="stream-tail-prose"
+      >
+        <span>{settled}</span>
+        {delta && (
+          <span
+            key={`delta-${seq}`}
+            className="stream-reveal-delta"
+            data-testid="stream-reveal-delta"
+          >
+            {delta}
+          </span>
+        )}
+        <span className="select-none" aria-hidden="true"> ▍</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="stream-reveal-structured" data-testid="stream-tail-structured">
+      <ReactMarkdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        components={components}
+      >
+        {preprocessMath(tailBlock + ' ▍')}
+      </ReactMarkdown>
+    </div>
+  );
+}
 
 const StableMarkdownBlock = React.memo(function StableMarkdownBlock({
   block,
@@ -211,7 +293,7 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
   }
 
   const effectiveDisplayText = !isUser && stopped && !hasContent
-    ? STOPPED_BEFORE_TEXT_MESSAGE
+    ? (stoppedReason === 'interrupted' ? INTERRUPTED_BEFORE_TEXT_MESSAGE : STOPPED_BEFORE_TEXT_MESSAGE)
     : displayedContent;
 
   const phaseLabel =
@@ -223,8 +305,14 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
       ? 'Thinking...'
       : generationPhase === 'tool'
       ? 'Running tool...'
+      : generationPhase === 'transport_complete' || generationPhase === 'draining'
+      ? 'Finishing response...'
       : generationPhase === 'stopping'
       ? 'Stopping...'
+      : generationPhase === 'interrupted'
+      ? 'Connection interrupted'
+      : generationPhase === 'failed'
+      ? 'Response failed'
       : 'Generating...';
 
   const handleSave = () => {
@@ -463,7 +551,7 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
                 )}
                 data-testid="message-stopped-badge"
               >
-                STOPPED
+                {stoppedReason === 'interrupted' ? 'INTERRUPTED' : 'STOPPED'}
               </span>
             )}
           </div>
@@ -672,7 +760,7 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
-              {!isUser && (isLatest || thinkingContent) && (
+              {!isUser && (isLatest || thinkingContent || (typeof thoughtDurationSeconds === 'number' && thoughtDurationSeconds > 0)) && (
                 <div className="-mx-2 mb-4">
                   <ThinkingProcessDrawer
                     theme={theme}
@@ -761,15 +849,12 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
                     />
                   ))}
                   {splitBlocks.tailBlock && (
-                    <div className="stream-reveal-tail">
-                      <ReactMarkdown
-                        remarkPlugins={activeRemarkPlugins}
-                        rehypePlugins={activeRehypePlugins as any}
-                        components={markdownComponents as any}
-                      >
-                        {preprocessMath(splitBlocks.tailBlock + ' ▍')}
-                      </ReactMarkdown>
-                    </div>
+                    <StreamTailBlock
+                      tailBlock={splitBlocks.tailBlock}
+                      remarkPlugins={activeRemarkPlugins}
+                      rehypePlugins={activeRehypePlugins as any}
+                      components={markdownComponents as any}
+                    />
                   )}
                 </div>
               ) : (
@@ -794,6 +879,8 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
                       ? (errorStatus === 503
                           ? 'Service temporarily unavailable (HTTP 503). Retry when ready.'
                           : 'Response did not complete.')
+                      : stoppedReason === 'interrupted'
+                      ? 'Connection closed before response completed.'
                       : stoppedReason === 'user_before_text'
                       ? 'Stopped before any visible text was generated.'
                       : 'Generation was stopped.'}

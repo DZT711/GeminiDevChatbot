@@ -94,6 +94,16 @@ type:: [[type/adr]]
 - **Concurrent Per-Session Generation Coordination (`R56`)**: Track active runs per `sessionId` (`activeRunBySession: Map<string, number>`) with immutable bindings so switching sessions never discards background streaming, stopped, or error states and never locks unrelated chats globally.
 - **Truthful Manual-Only Error Recovery (`R58`)**: Preserve HTTP `503` / `HIGH DEMAND` responses via `ChatHttpError` with manual `Retry` and `Regenerate` actions (no duplicate user prompts) and zero automatic retries of paid inference calls.
 
+---
+
+## Batch A Independent Review Round 1 Decisions (`R54.1–R58.2`, 2026-12-20)
+
+- **No Raw `thinkingContent` Persistence (`R56.3`)**: Raw internal reasoning text stays strictly ephemeral in memory during active streaming and is stripped on encode, decode, `PUT`/`GET /api/user/state`, and browser recovery records (legacy rows scrubbed on read). Only numeric `thoughtDurationSeconds` persists and renders `"Thought for Ns"`.
+- **Fail-Closed SSE Terminal Verification & Error Propagation (`R54.3` / `R54.4`)**: `consumeChatSseStream` requires an explicit `event: end` or `data: [DONE]` terminal marker; premature EOF or invalid terminal JSON throws `ChatStreamInterruptedError` and surfaces truthful `INTERRUPTED` UI with manual `Retry`. Real upstream mid-stream errors in `AgentIntegrationService` must re-throw instead of being silently swallowed after partial output.
+- **Serialized State Sync & Partial Write Contract (`R56.2` / `R58.1`)**: Client writes flow strictly FIFO through `createSerializedStateSyncQueue`, never advancing `syncedRevision` on `staleIgnored: true`. Keepalive/partial writes must declare `partial: true, keepalive: true` so the server preserves unrelated sessions and omitted media/attachment/rating fields, while `UserController` serializes writes per user with `SELECT ... FOR UPDATE`, enforces monotonic `updatedAt`, requires explicit `deletedSessionIds`, and rejects cross-session message ID collisions with HTTP `409`.
+- **Owner-Provided Gemini Free Test Model Priority (Historical Observation Only)**: Recorded in `IMPLEMENTATION_PLAN.md` Section 32 for reference only — never hardcoded as permanent pricing/quota truth.
+
+
 
 
 

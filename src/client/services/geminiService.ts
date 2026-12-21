@@ -527,137 +527,7 @@ class GeminiService {
       throw new ChatHttpError(message, response.status, typeof errData?.code === 'string' ? errData.code : undefined, retryable);
     }
 
-    config.onPhase?.('waiting');
-    const reader = response.body?.getReader();
-    let accumulatedText = "";
-    let streamError: Error | null = null;
-    let firstTokenSeen = false;
-
-    if (!reader) throw new Error("Response body is not readable");
-
-    const sseParser = createSseStreamParser({
-      onHeartbeat: () => {
-        telemetry.markFirstByte();
-        config.onHeartbeat?.();
-      },
-      onMalformed: (raw, err) => {
-        console.warn("SSE JSON chunk parsing incomplete", raw.slice(0, 120), err);
-      },
-      onEvent: (evt) => {
-        if (evt.event === 'end' || streamError) return;
-        const parsed = sseParser.parseJson<any>(evt.data);
-        if (!parsed || typeof parsed !== 'object') return;
-
-        if (parsed.type === 'routing') {
-          const strat = parsed.data?.strategy;
-          const isForced = parsed.data?.forced;
-          console.log(`[AI Query Router] Response Routed: ${strat} (Forced: ${isForced})`);
-          transparencyLogger.log(
-            "Network",
-            parsed.data?.message || `Response Routed: ${strat}`,
-            { strategy: strat, forced: isForced },
-            "completed"
-          );
-        } else if (parsed.type === 'status') {
-          const statusMsg = String(parsed.data?.message || '');
-          transparencyLogger.log("System", statusMsg, {}, "completed");
-          if (/executing|reading|search|tool|sandbox/i.test(statusMsg)) {
-            config.onPhase?.('tool');
-          }
-        } else if (parsed.type === 'text') {
-          if (typeof parsed.data === 'string' && parsed.data.length > 0) {
-            if (!firstTokenSeen) {
-              firstTokenSeen = true;
-              telemetry.markFirstToken();
-              config.onPhase?.('streaming');
-            }
-            accumulatedText += parsed.data;
-            onChunk?.(accumulatedText);
-          }
-        } else if (parsed.type === 'thinking') {
-          config.onPhase?.('thinking');
-          thinkingStore.append(parsed.data);
-        } else if (parsed.type === 'thinking_done') {
-          thinkingStore.finish();
-        } else if (parsed.type === 'metadata') {
-          if (config.onTokenUpdate && parsed.data?.totalTokenCount) {
-            config.onTokenUpdate(parsed.data.totalTokenCount);
-          }
-          if (parsed.data?.model && config.onModelSwitch) {
-            config.onModelSwitch(parsed.data.model, parsed.data.isFallback);
-          }
-        } else if (parsed.type === 'system_event') {
-          if (parsed.data && parsed.data.type === 'knowledge_proposal_created') {
-            config.onEvent?.({ type: 'knowledge_update_needed' });
-          } else if (parsed.data && parsed.data.type === 'workspace_file_changed') {
-            config.onEvent?.({ type: 'workspace_file_changed', ...parsed.data });
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(new CustomEvent('workspace:refresh', { detail: parsed.data }));
-            }
-          }
-        } else if (parsed.type === 'model_switch') {
-          console.log('[geminiService] RECEIVED MODEL SWITCH', parsed.data?.model, 'isFallback:', parsed.data?.isFallback);
-          if (config.onModelSwitch) {
-            config.onModelSwitch(parsed.data?.model, parsed.data?.isFallback !== false, {
-              provider: parsed.data?.provider,
-              reason: parsed.data?.reason,
-              policy: parsed.data?.policy,
-              previousModel: parsed.data?.previousModel,
-            });
-          }
-        } else if (parsed.type === 'message_saved') {
-          if (config.onMessageSaved) {
-            config.onMessageSaved(parsed.data);
-          }
-        } else if (parsed.type === 'error') {
-          streamError = new Error(typeof parsed.data === 'string' ? parsed.data : String(parsed.data?.message || 'Streaming error'));
-        }
-      },
-    });
-
-    try {
-      while (true) {
-        if (config.signal?.aborted) {
-          reader.cancel().catch(() => {});
-          throw new ChatAbortedError(accumulatedText);
-        }
-
-        let readResult: ReadableStreamReadResult<Uint8Array>;
-        try {
-          readResult = await reader.read();
-        } catch (readErr: any) {
-          if (config.signal?.aborted || readErr?.name === 'AbortError') {
-            reader.cancel().catch(() => {});
-            throw new ChatAbortedError(accumulatedText);
-          }
-          throw readErr;
-        }
-        const { done, value } = readResult;
-        if (done) {
-          sseParser.flush();
-          break;
-        }
-
-        if (value && value.byteLength > 0) {
-          telemetry.markFirstByte();
-          telemetry.recordChunk(value.byteLength);
-          sseParser.pushBytes(value);
-          if (streamError) {
-            reader.cancel().catch(() => {});
-            throw streamError;
-          }
-        }
-      }
-    } finally {
-      telemetry.markTransportDone();
-      config.onTelemetry?.(telemetry.getMetrics());
-    }
-
-    if (streamError) {
-      throw streamError;
-    }
-
-    return accumulatedText;
+    return consumeChatSseStream(response, config, onChunk, telemetry);
   }
 
   private ensureAuthenticated(): string {
@@ -787,6 +657,216 @@ export class ChatAbortedError extends Error {
     this.name = 'AbortError';
     this.partialText = partialText;
   }
+}
+
+export type StreamInterruptionReason = 'unexpected_eof' | 'invalid_terminal';
+
+export class ChatStreamInterruptedError extends Error {
+  public readonly partialText: string;
+  public readonly reason: StreamInterruptionReason;
+
+  constructor(
+    partialText: string = '',
+    reason: StreamInterruptionReason = 'unexpected_eof',
+    message?: string,
+  ) {
+    super(
+      message ||
+        (reason === 'invalid_terminal'
+          ? 'Stream ended with an invalid completion marker.'
+          : 'Connection closed before the response finished streaming.'),
+    );
+    this.name = 'ChatStreamInterruptedError';
+    this.partialText = partialText;
+    this.reason = reason;
+  }
+}
+
+export interface ConsumeChatSseConfig {
+  signal?: AbortSignal;
+  onModelSwitch?: (model: string, isFallback?: boolean, meta?: { provider?: string; reason?: string; policy?: string; previousModel?: string }) => void;
+  onTokenUpdate?: (tokens: number) => void;
+  onEvent?: (event: any) => void;
+  onMessageSaved?: (message: any) => void;
+  onPhase?: (phase: GenerationPhase) => void;
+  onHeartbeat?: () => void;
+  onTelemetry?: (metrics: StreamTelemetryMetrics) => void;
+}
+
+/**
+ * Consumes a DevGenie SSE response stream.
+ * Strict terminal semantics (R54.4): EOF without an explicit valid `event: end` or
+ * `data: [DONE]` terminal marker throws `ChatStreamInterruptedError` rather than
+ * silently fabricating a successful completion.
+ */
+export async function consumeChatSseStream(
+  response: Response,
+  config: ConsumeChatSseConfig = {},
+  onChunk?: (accumulatedText: string) => void,
+  telemetry: ReturnType<typeof createStreamTelemetry> = createStreamTelemetry(),
+): Promise<string> {
+  config.onPhase?.('waiting');
+  const reader = response.body?.getReader();
+  let accumulatedText = '';
+  let streamError: Error | null = null;
+  let firstTokenSeen = false;
+  let terminalEventSeen = false;
+  let invalidTerminalSeen = false;
+
+  if (!reader) throw new Error('Response body is not readable');
+
+  const sseParser = createSseStreamParser({
+    onHeartbeat: () => {
+      telemetry.markFirstByte();
+      config.onHeartbeat?.();
+    },
+    onDone: () => {
+      terminalEventSeen = true;
+    },
+    onMalformed: (raw, err) => {
+      console.warn('SSE JSON chunk parsing incomplete', raw.slice(0, 120), err);
+    },
+    onEvent: (evt) => {
+      if (streamError) return;
+      if (evt.event === 'end') {
+        const trimmed = evt.data.trim();
+        if (trimmed.length > 0 && trimmed !== '{}') {
+          try {
+            const endPayload = JSON.parse(trimmed);
+            if (!endPayload || typeof endPayload !== 'object' || Array.isArray(endPayload)) {
+              invalidTerminalSeen = true;
+            }
+          } catch {
+            invalidTerminalSeen = true;
+          }
+        }
+        return;
+      }
+      const parsed = sseParser.parseJson<any>(evt.data);
+      if (!parsed || typeof parsed !== 'object') return;
+
+      if (parsed.type === 'routing') {
+        const strat = parsed.data?.strategy;
+        const isForced = parsed.data?.forced;
+        console.log(`[AI Query Router] Response Routed: ${strat} (Forced: ${isForced})`);
+        transparencyLogger.log(
+          'Network',
+          parsed.data?.message || `Response Routed: ${strat}`,
+          { strategy: strat, forced: isForced },
+          'completed',
+        );
+      } else if (parsed.type === 'status') {
+        const statusMsg = String(parsed.data?.message || '');
+        transparencyLogger.log('System', statusMsg, {}, 'completed');
+        if (/executing|reading|search|tool|sandbox/i.test(statusMsg)) {
+          config.onPhase?.('tool');
+        }
+      } else if (parsed.type === 'text') {
+        if (typeof parsed.data === 'string' && parsed.data.length > 0) {
+          if (!firstTokenSeen) {
+            firstTokenSeen = true;
+            telemetry.markFirstToken();
+            config.onPhase?.('streaming');
+          }
+          accumulatedText += parsed.data;
+          onChunk?.(accumulatedText);
+        }
+      } else if (parsed.type === 'thinking') {
+        config.onPhase?.('thinking');
+        thinkingStore.append(parsed.data);
+      } else if (parsed.type === 'thinking_done') {
+        thinkingStore.finish();
+      } else if (parsed.type === 'metadata') {
+        if (config.onTokenUpdate && parsed.data?.totalTokenCount) {
+          config.onTokenUpdate(parsed.data.totalTokenCount);
+        }
+        if (parsed.data?.model && config.onModelSwitch) {
+          config.onModelSwitch(parsed.data.model, parsed.data.isFallback);
+        }
+      } else if (parsed.type === 'system_event') {
+        if (parsed.data && parsed.data.type === 'knowledge_proposal_created') {
+          config.onEvent?.({ type: 'knowledge_update_needed' });
+        } else if (parsed.data && parsed.data.type === 'workspace_file_changed') {
+          config.onEvent?.({ type: 'workspace_file_changed', ...parsed.data });
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('workspace:refresh', { detail: parsed.data }));
+          }
+        }
+      } else if (parsed.type === 'model_switch') {
+        console.log('[geminiService] RECEIVED MODEL SWITCH', parsed.data?.model, 'isFallback:', parsed.data?.isFallback);
+        if (config.onModelSwitch) {
+          config.onModelSwitch(parsed.data?.model, parsed.data?.isFallback !== false, {
+            provider: parsed.data?.provider,
+            reason: parsed.data?.reason,
+            policy: parsed.data?.policy,
+            previousModel: parsed.data?.previousModel,
+          });
+        }
+      } else if (parsed.type === 'message_saved') {
+        if (config.onMessageSaved) {
+          config.onMessageSaved(parsed.data);
+        }
+      } else if (parsed.type === 'error') {
+        streamError = new Error(
+          typeof parsed.data === 'string'
+            ? parsed.data
+            : String(parsed.data?.message || 'Streaming error'),
+        );
+      }
+    },
+  });
+
+  try {
+    while (true) {
+      if (config.signal?.aborted) {
+        reader.cancel().catch(() => {});
+        throw new ChatAbortedError(accumulatedText);
+      }
+
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readResult = await reader.read();
+      } catch (readErr: any) {
+        if (config.signal?.aborted || readErr?.name === 'AbortError') {
+          reader.cancel().catch(() => {});
+          throw new ChatAbortedError(accumulatedText);
+        }
+        throw readErr;
+      }
+      const { done, value } = readResult;
+      if (done) {
+        sseParser.flush();
+        break;
+      }
+
+      if (value && value.byteLength > 0) {
+        telemetry.markFirstByte();
+        telemetry.recordChunk(value.byteLength);
+        sseParser.pushBytes(value);
+        if (streamError) {
+          reader.cancel().catch(() => {});
+          throw streamError;
+        }
+      }
+    }
+  } finally {
+    telemetry.markTransportDone();
+    config.onTelemetry?.(telemetry.getMetrics());
+  }
+
+  if (streamError) {
+    throw streamError;
+  }
+
+  if (invalidTerminalSeen) {
+    throw new ChatStreamInterruptedError(accumulatedText, 'invalid_terminal');
+  }
+
+  if (!terminalEventSeen) {
+    throw new ChatStreamInterruptedError(accumulatedText, 'unexpected_eof');
+  }
+
+  return accumulatedText;
 }
 
 export const geminiService = new GeminiService();

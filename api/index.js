@@ -18141,11 +18141,8 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               sendEvent("text", currentModelText);
             }
           } else {
-            if (currentModelText.trim().length > 0 || currentThoughtText.trim().length > 0 || currentFunctionCalls.length > 0) {
-              console.warn(`[AgentRuntime] Stream iteration interrupted (${iterErrStr}), preserving generated output.`);
-            } else {
-              throw streamIterErr;
-            }
+            console.warn(`[AgentRuntime] Stream iteration failed (${iterErrStr}); propagating error after ${currentModelText.length} emitted chars.`);
+            throw streamIterErr;
           }
         }
         if (loopNeedsToolExecution) {
@@ -19621,7 +19618,7 @@ router.post("/messages/query", async (req, res) => {
       if (!userObj) {
         throw new Error("User not found");
       }
-      const { and: and4, ilike, desc: desc3 } = await import("drizzle-orm");
+      const { and: and5, ilike, desc: desc3 } = await import("drizzle-orm");
       const conditions = [];
       const shouldScopeToUser = userObj.role !== "ADMIN" || !includeAllUsers;
       let scopedSessionIds = null;
@@ -19676,7 +19673,7 @@ router.post("/messages/query", async (req, res) => {
         const cleanQuery = `%${query.trim()}%`;
         conditions.push(ilike(messages.content, cleanQuery));
       }
-      const whereClause = conditions.length > 0 ? and4(...conditions) : void 0;
+      const whereClause = conditions.length > 0 ? and5(...conditions) : void 0;
       return await tx.select().from(messages).where(whereClause).orderBy(desc3(messages.createdAt)).limit(Number(limit) || 50);
     });
     res.json({ results });
@@ -19949,7 +19946,7 @@ router2.get(["/auth/github/callback", "/auth/github/callback/"], async (req, res
       [user] = await db.update(users).set({ role: "ADMIN" }).where(eq7(users.id, user.id)).returning();
     }
     const existingAccount = await db.query.accounts.findFirst({
-      where: (accounts6, { eq: eq13, and: and4 }) => and4(eq13(accounts6.provider, "github"), eq13(accounts6.providerAccountId, String(userData.id)))
+      where: (accounts5, { eq: eq13, and: and5 }) => and5(eq13(accounts5.provider, "github"), eq13(accounts5.providerAccountId, String(userData.id)))
     });
     if (!existingAccount) {
       await db.insert(accounts).values({
@@ -20075,7 +20072,7 @@ router2.get(["/auth/google/callback", "/auth/google/callback/"], async (req, res
       }).returning();
     }
     const existingAccount = await db.query.accounts.findFirst({
-      where: (accounts6, { eq: eq13, and: and4 }) => and4(eq13(accounts6.provider, "google"), eq13(accounts6.providerAccountId, String(userData.id)))
+      where: (accounts5, { eq: eq13, and: and5 }) => and5(eq13(accounts5.provider, "google"), eq13(accounts5.providerAccountId, String(userData.id)))
     });
     if (!existingAccount) {
       await db.insert(accounts).values({
@@ -20140,8 +20137,8 @@ router3.get("/admin/logs", async (req, res) => {
     }
     const { payload } = await verifyControllerJwt(tokenStr);
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
-    const { users: users4 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
-    const [userRecord] = await db.select().from(users4).where(eq8(users4.id, payload.id));
+    const { users: users3 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const [userRecord] = await db.select().from(users3).where(eq8(users3.id, payload.id));
     if (!userRecord || userRecord.role !== "ADMIN") {
       return res.status(403).json({ error: "Forbidden. Admin only." });
     }
@@ -20409,9 +20406,9 @@ router4.put("/knowledge/:id", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { users: users4, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const { users: users3, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq9(users4.id, payload.id)
+      where: eq9(users3.id, payload.id)
     });
     if (!userObj || userObj.role !== "ADMIN") {
       return res.status(403).json({ error: "Forbidden: Only administrators can update knowledge nodes directly." });
@@ -20466,9 +20463,9 @@ router4.delete("/knowledge/:id", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { users: users4, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const { users: users3, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq9(users4.id, payload.id)
+      where: eq9(users3.id, payload.id)
     });
     if (!userObj || userObj.role !== "ADMIN") {
       return res.status(403).json({ error: "Forbidden: Only administrators can delete knowledge nodes directly." });
@@ -20527,7 +20524,7 @@ router4.put("/knowledge/proposals/:id", async (req, res) => {
     }
     const proposedContent = req.body.proposedContent !== void 0 ? req.body.proposedContent : req.body.content;
     const { reason, status } = req.body;
-    const { users: users4, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const { users: users3, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const [proposal] = await txWithUser(payload.id, async (tx) => {
       return await tx.select().from(knowledgeProposals2).where(eq9(knowledgeProposals2.id, req.params.id));
     });
@@ -20535,7 +20532,7 @@ router4.put("/knowledge/proposals/:id", async (req, res) => {
       return res.status(404).json({ error: "Proposal not found" });
     }
     const userObj = await db.query.users.findFirst({
-      where: eq9(users4.id, payload.id)
+      where: eq9(users3.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (proposal.userId !== payload.id && !isAdmin) {
@@ -20564,9 +20561,9 @@ router4.post("/knowledge/proposals/:id/approve", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { users: users4, knowledgeProposals: knowledgeProposals2, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const { users: users3, knowledgeProposals: knowledgeProposals2, knowledgeNodes: knowledgeNodes2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq9(users4.id, payload.id)
+      where: eq9(users3.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
@@ -20660,9 +20657,9 @@ router4.post("/knowledge/proposals/:id/reject", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { users: users4, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const { users: users3, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq9(users4.id, payload.id)
+      where: eq9(users3.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
@@ -20695,9 +20692,9 @@ router4.delete("/knowledge/proposals/:id", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { users: users4, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const { users: users3, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq9(users4.id, payload.id)
+      where: eq9(users3.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
@@ -20722,9 +20719,9 @@ router4.post("/knowledge/proposals/:id/reset", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { users: users4, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
+    const { users: users3, knowledgeProposals: knowledgeProposals2 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const userObj = await db.query.users.findFirst({
-      where: eq9(users4.id, payload.id)
+      where: eq9(users3.id, payload.id)
     });
     const isAdmin = userObj?.role?.toUpperCase() === "ADMIN" || userObj?.email === "nguyensihuynsh711@gmail.com";
     if (!isAdmin) {
@@ -21565,11 +21562,33 @@ init_schema();
 init_encryption();
 init_utils();
 import express6 from "express";
-import { eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
+import { and as and3, eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
 
 // src/shared/streamingProtocol.ts
 var INTERNAL_MESSAGE_META_MARKER = "__dgMeta";
 var INTERNAL_MESSAGE_META_VERSION = 1;
+var MAX_EDIT_HISTORY_ENTRIES = 50;
+var MAX_ERROR_LENGTH = 2e3;
+var MAX_GENERATION_ID_LENGTH = 128;
+var MAX_META_ENVELOPE_BYTES = 64e3;
+var VALID_GENERATION_PHASES = /* @__PURE__ */ new Set([
+  "connecting",
+  "waiting",
+  "thinking",
+  "streaming",
+  "tool",
+  "stopping",
+  "transport_complete",
+  "draining",
+  "done",
+  "stopped",
+  "interrupted",
+  "failed",
+  "error"
+]);
+function isValidGenerationPhase(value) {
+  return typeof value === "string" && VALID_GENERATION_PHASES.has(value);
+}
 function isInternalMetaAttachment(item) {
   return typeof item === "object" && item !== null && item[INTERNAL_MESSAGE_META_MARKER] === INTERNAL_MESSAGE_META_VERSION;
 }
@@ -21577,31 +21596,41 @@ function stripInternalMetaAttachments(attachments) {
   if (!Array.isArray(attachments)) return [];
   return attachments.filter((item) => !isInternalMetaAttachment(item));
 }
+function sanitizeEditHistory(rawHistory) {
+  if (!Array.isArray(rawHistory)) return void 0;
+  const validVersions = [];
+  for (const v of rawHistory) {
+    if (typeof v === "string") {
+      validVersions.push(v);
+    } else if (v && typeof v === "object" && typeof v.content === "string" && typeof v.timestamp === "number" && Number.isFinite(v.timestamp)) {
+      const entry = {
+        content: v.content,
+        timestamp: v.timestamp
+      };
+      if (Array.isArray(v.attachments)) {
+        entry.attachments = stripInternalMetaAttachments(v.attachments);
+      }
+      validVersions.push(entry);
+    }
+  }
+  if (validVersions.length === 0) return void 0;
+  return validVersions.length > MAX_EDIT_HISTORY_ENTRIES ? validVersions.slice(validVersions.length - MAX_EDIT_HISTORY_ENTRIES) : validVersions;
+}
+function measureUtf8Bytes(text2) {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text2).byteLength;
+  }
+  return text2.length;
+}
 function decodeMessageMetaFromAttachments(attachments) {
   if (!Array.isArray(attachments)) return {};
   const found = attachments.find((item) => isInternalMetaAttachment(item));
   if (!found || typeof found !== "object") return {};
   const raw = found;
   const meta = {};
-  if (Array.isArray(raw.editHistory)) {
-    const validVersions = [];
-    for (const v of raw.editHistory) {
-      if (typeof v === "string") {
-        validVersions.push(v);
-      } else if (v && typeof v === "object" && typeof v.content === "string" && typeof v.timestamp === "number" && Number.isFinite(v.timestamp)) {
-        const entry = {
-          content: v.content,
-          timestamp: v.timestamp
-        };
-        if (Array.isArray(v.attachments)) {
-          entry.attachments = stripInternalMetaAttachments(v.attachments);
-        }
-        validVersions.push(entry);
-      }
-    }
-    if (validVersions.length > 0) {
-      meta.editHistory = validVersions;
-    }
+  const editHistory = sanitizeEditHistory(raw.editHistory);
+  if (editHistory) {
+    meta.editHistory = editHistory;
   }
   if (typeof raw.activeVersionIndex === "number" && Number.isInteger(raw.activeVersionIndex) && raw.activeVersionIndex >= 0) {
     meta.activeVersionIndex = raw.activeVersionIndex;
@@ -21613,13 +21642,10 @@ function decodeMessageMetaFromAttachments(attachments) {
     meta.stoppedReason = raw.stoppedReason;
   }
   if (typeof raw.error === "string" && raw.error.length > 0) {
-    meta.error = raw.error;
+    meta.error = raw.error.slice(0, MAX_ERROR_LENGTH);
   }
   if (typeof raw.errorStatus === "number" && Number.isInteger(raw.errorStatus) && raw.errorStatus >= 100 && raw.errorStatus <= 599) {
     meta.errorStatus = raw.errorStatus;
-  }
-  if (typeof raw.thinkingContent === "string" && raw.thinkingContent.length > 0) {
-    meta.thinkingContent = raw.thinkingContent;
   }
   if (typeof raw.thoughtDurationSeconds === "number" && Number.isFinite(raw.thoughtDurationSeconds) && raw.thoughtDurationSeconds >= 0) {
     meta.thoughtDurationSeconds = raw.thoughtDurationSeconds;
@@ -21628,9 +21654,9 @@ function decodeMessageMetaFromAttachments(attachments) {
     meta.isFallback = raw.isFallback;
   }
   if (typeof raw.generationId === "string" && raw.generationId.length > 0) {
-    meta.generationId = raw.generationId;
+    meta.generationId = raw.generationId.slice(0, MAX_GENERATION_ID_LENGTH);
   }
-  if (raw.generationPhase === "connecting" || raw.generationPhase === "waiting" || raw.generationPhase === "thinking" || raw.generationPhase === "streaming" || raw.generationPhase === "tool" || raw.generationPhase === "stopping" || raw.generationPhase === "done" || raw.generationPhase === "stopped" || raw.generationPhase === "error") {
+  if (isValidGenerationPhase(raw.generationPhase)) {
     meta.generationPhase = raw.generationPhase;
   }
   return meta;
@@ -21641,23 +21667,10 @@ function encodeMessageMetaIntoAttachments(attachments, meta) {
     [INTERNAL_MESSAGE_META_MARKER]: INTERNAL_MESSAGE_META_VERSION
   };
   let hasMeta = false;
-  if (Array.isArray(meta.editHistory) && meta.editHistory.length > 0) {
-    const encodedVersions = [];
-    for (const v of meta.editHistory) {
-      if (typeof v === "string") {
-        encodedVersions.push(v);
-      } else if (v && typeof v === "object" && typeof v.content === "string" && typeof v.timestamp === "number" && Number.isFinite(v.timestamp)) {
-        encodedVersions.push({
-          content: v.content,
-          timestamp: v.timestamp,
-          ...Array.isArray(v.attachments) ? { attachments: stripInternalMetaAttachments(v.attachments) } : {}
-        });
-      }
-    }
-    if (encodedVersions.length > 0) {
-      envelope.editHistory = encodedVersions;
-      hasMeta = true;
-    }
+  const editHistory = sanitizeEditHistory(meta.editHistory);
+  if (editHistory) {
+    envelope.editHistory = editHistory;
+    hasMeta = true;
   }
   if (typeof meta.activeVersionIndex === "number" && Number.isInteger(meta.activeVersionIndex) && meta.activeVersionIndex >= 0) {
     envelope.activeVersionIndex = meta.activeVersionIndex;
@@ -21672,15 +21685,11 @@ function encodeMessageMetaIntoAttachments(attachments, meta) {
     hasMeta = true;
   }
   if (typeof meta.error === "string" && meta.error.length > 0) {
-    envelope.error = meta.error;
+    envelope.error = meta.error.slice(0, MAX_ERROR_LENGTH);
     hasMeta = true;
   }
   if (typeof meta.errorStatus === "number" && Number.isInteger(meta.errorStatus) && meta.errorStatus >= 100 && meta.errorStatus <= 599) {
     envelope.errorStatus = meta.errorStatus;
-    hasMeta = true;
-  }
-  if (typeof meta.thinkingContent === "string" && meta.thinkingContent.length > 0) {
-    envelope.thinkingContent = meta.thinkingContent;
     hasMeta = true;
   }
   if (typeof meta.thoughtDurationSeconds === "number" && Number.isFinite(meta.thoughtDurationSeconds) && meta.thoughtDurationSeconds >= 0) {
@@ -21692,19 +21701,37 @@ function encodeMessageMetaIntoAttachments(attachments, meta) {
     hasMeta = true;
   }
   if (typeof meta.generationId === "string" && meta.generationId.length > 0) {
-    envelope.generationId = meta.generationId;
+    envelope.generationId = meta.generationId.slice(0, MAX_GENERATION_ID_LENGTH);
     hasMeta = true;
   }
-  if (meta.generationPhase === "connecting" || meta.generationPhase === "waiting" || meta.generationPhase === "thinking" || meta.generationPhase === "streaming" || meta.generationPhase === "tool" || meta.generationPhase === "stopping" || meta.generationPhase === "done" || meta.generationPhase === "stopped" || meta.generationPhase === "error") {
+  if (isValidGenerationPhase(meta.generationPhase)) {
     envelope.generationPhase = meta.generationPhase;
     hasMeta = true;
   }
-  return hasMeta ? [...userAttachments, envelope] : userAttachments;
+  if (!hasMeta) {
+    return userAttachments;
+  }
+  if (Array.isArray(envelope.editHistory)) {
+    while (envelope.editHistory.length > 1 && measureUtf8Bytes(JSON.stringify(envelope)) > MAX_META_ENVELOPE_BYTES) {
+      envelope.editHistory = envelope.editHistory.slice(1);
+    }
+    if (typeof envelope.activeVersionIndex === "number" && envelope.activeVersionIndex > envelope.editHistory.length) {
+      envelope.activeVersionIndex = envelope.editHistory.length;
+    }
+  }
+  return [...userAttachments, envelope];
 }
 
 // src/server/controllers/UserController.ts
 var router6 = express6.Router();
 var userStateRevisions = /* @__PURE__ */ new Map();
+var CrossSessionMessageConflictError = class extends Error {
+  constructor(messageId) {
+    super(`Message ID '${messageId}' already belongs to another session.`);
+    this.name = "CrossSessionMessageConflictError";
+    this.messageId = messageId;
+  }
+};
 router6.get("/user/state", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
@@ -21751,7 +21778,6 @@ router6.get("/user/state", async (req, res) => {
             ...meta.stoppedReason ? { stoppedReason: meta.stoppedReason } : {},
             ...meta.error ? { error: meta.error } : {},
             ...typeof meta.errorStatus === "number" ? { errorStatus: meta.errorStatus } : {},
-            ...meta.thinkingContent ? { thinkingContent: meta.thinkingContent } : {},
             ...typeof meta.thoughtDurationSeconds === "number" ? { thoughtDurationSeconds: meta.thoughtDurationSeconds } : {},
             ...meta.isFallback === true ? { isFallback: true } : {},
             ...meta.generationId ? { generationId: meta.generationId } : {},
@@ -21783,20 +21809,37 @@ router6.put("/user/state", async (req, res) => {
     const { payload } = await verifyControllerJwt(token);
     if (!payload || !payload.id) return res.status(401).json({ error: "Invalid token" });
     const userId = payload.id;
-    const { preferences, apiKeys: newKeys, customSkills: newSkills, sessions: newSessions, clientRevision } = req.body;
+    const {
+      preferences,
+      apiKeys: newKeys,
+      customSkills: newSkills,
+      sessions: newSessions,
+      clientRevision,
+      partial,
+      keepalive,
+      fullSync,
+      deletedSessionIds
+    } = req.body || {};
+    const isPartialWrite = partial === true || keepalive === true;
+    const isExplicitFullSync = fullSync === true && !isPartialWrite;
+    const explicitDeletedIds = Array.isArray(deletedSessionIds) ? deletedSessionIds.filter((id) => typeof id === "string" && id.trim().length > 0) : [];
     const parsedClientRevision = typeof clientRevision === "number" && Number.isFinite(clientRevision) && clientRevision >= 0 ? Math.floor(clientRevision) : null;
-    const currentRevision = userStateRevisions.get(userId) || 0;
-    if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
-      return res.json({
-        success: true,
-        staleIgnored: true,
-        revision: currentRevision
-      });
-    }
-    const acceptedRevision = parsedClientRevision !== null ? Math.max(currentRevision, parsedClientRevision) : currentRevision;
-    return await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
-      if (preferences) {
+      await tx.select({ id: users.id }).from(users).where(eq11(users.id, userId)).for("update");
+      const currentRevision = userStateRevisions.get(userId) || 0;
+      if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
+        return {
+          status: 200,
+          body: {
+            success: true,
+            staleIgnored: true,
+            revision: currentRevision
+          }
+        };
+      }
+      const acceptedRevision = parsedClientRevision !== null ? Math.max(currentRevision, parsedClientRevision) : currentRevision;
+      if (preferences && !isPartialWrite) {
         const exist = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
         if (exist.length > 0) {
           await tx.update(userPreferences).set(preferences).where(eq11(userPreferences.userId, userId));
@@ -21804,7 +21847,7 @@ router6.put("/user/state", async (req, res) => {
           await tx.insert(userPreferences).values({ userId, ...preferences });
         }
       }
-      if (newKeys && Array.isArray(newKeys)) {
+      if (newKeys && Array.isArray(newKeys) && !isPartialWrite) {
         await tx.delete(apiKeys).where(eq11(apiKeys.userId, userId));
         if (newKeys.length > 0) {
           await tx.insert(apiKeys).values(newKeys.map((k) => ({
@@ -21818,7 +21861,7 @@ router6.put("/user/state", async (req, res) => {
           })));
         }
       }
-      if (newSkills && Array.isArray(newSkills)) {
+      if (newSkills && Array.isArray(newSkills) && !isPartialWrite) {
         await tx.delete(customSkills).where(eq11(customSkills.userId, userId));
         if (newSkills.length > 0) {
           await tx.insert(customSkills).values(newSkills.map((s) => ({
@@ -21832,9 +21875,13 @@ router6.put("/user/state", async (req, res) => {
           })));
         }
       }
+      if (explicitDeletedIds.length > 0 && !isPartialWrite) {
+        await tx.delete(sessions).where(and3(eq11(sessions.userId, userId), inArray7(sessions.id, explicitDeletedIds)));
+      }
       if (newSessions && Array.isArray(newSessions)) {
         const existingSessions = await tx.select({
           id: sessions.id,
+          userId: sessions.userId,
           updatedAt: sessions.updatedAt
         }).from(sessions).where(eq11(sessions.userId, userId));
         const existingUpdatedMap = /* @__PURE__ */ new Map();
@@ -21843,28 +21890,34 @@ router6.put("/user/state", async (req, res) => {
         }
         const uniqueSessionsMap = /* @__PURE__ */ new Map();
         for (const s of newSessions) {
-          if (s && s.id) {
+          if (s && s.id && typeof s.id === "string") {
             uniqueSessionsMap.set(s.id, s);
           }
         }
         const incomingIds = new Set(uniqueSessionsMap.keys());
-        const removedIds = existingSessions.map((es) => es.id).filter((id) => !incomingIds.has(id));
-        if (removedIds.length > 0 && (parsedClientRevision === null || parsedClientRevision >= currentRevision)) {
-          await tx.delete(sessions).where(inArray7(sessions.id, removedIds));
+        if (isExplicitFullSync && parsedClientRevision !== null && parsedClientRevision >= currentRevision) {
+          const removedIds = existingSessions.map((es) => es.id).filter((id) => !incomingIds.has(id));
+          if (removedIds.length > 0) {
+            await tx.delete(sessions).where(and3(eq11(sessions.userId, userId), inArray7(sessions.id, removedIds)));
+          }
         }
         const validRoles = /* @__PURE__ */ new Set(["user", "model", "system", "tool"]);
         const seenMessageIds = /* @__PURE__ */ new Set();
         for (const s of uniqueSessionsMap.values()) {
           const incomingUpdatedMs = s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now();
           const existingUpdatedMs = existingUpdatedMap.get(s.id);
-          if (typeof existingUpdatedMs === "number" && Number.isFinite(incomingUpdatedMs) && incomingUpdatedMs < existingUpdatedMs && (parsedClientRevision === null || parsedClientRevision <= currentRevision)) {
+          if (typeof existingUpdatedMs === "number" && Number.isFinite(incomingUpdatedMs) && incomingUpdatedMs < existingUpdatedMs) {
+            continue;
+          }
+          const existingOwnerRows = await tx.select({ userId: sessions.userId }).from(sessions).where(eq11(sessions.id, s.id));
+          if (existingOwnerRows.length > 0 && existingOwnerRows[0].userId !== userId) {
             continue;
           }
           await tx.insert(sessions).values({
             id: s.id,
             userId,
             title: s.title || "Chat Session",
-            pinned: s.pinned || false,
+            pinned: Boolean(s.pinned),
             updatedAt: Number.isFinite(incomingUpdatedMs) ? new Date(incomingUpdatedMs) : /* @__PURE__ */ new Date(),
             createdAt: s.createdAt ? new Date(s.createdAt) : /* @__PURE__ */ new Date()
           }).onConflictDoUpdate({
@@ -21873,17 +21926,45 @@ router6.put("/user/state", async (req, res) => {
               title: sql10`excluded.title`,
               pinned: sql10`excluded.pinned`,
               updatedAt: sql10`excluded.updated_at`
-            }
+            },
+            setWhere: sql10`${sessions.userId} = excluded.user_id`
           });
           if (s.messages && Array.isArray(s.messages)) {
+            const existingMsgs = await tx.select().from(messages).where(eq11(messages.sessionId, s.id));
+            const existingMsgById = /* @__PURE__ */ new Map();
+            for (const em of existingMsgs) {
+              existingMsgById.set(em.id, em);
+            }
             const incomingMessageIds = [];
-            const msgsToInsert = s.messages.map((m, idx) => {
-              let msgId = m.id || `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+            const rawCandidates = [];
+            for (let idx = 0; idx < s.messages.length; idx++) {
+              const m = s.messages[idx];
+              let msgId = m?.id && typeof m.id === "string" ? m.id : `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
               if (seenMessageIds.has(msgId)) {
                 msgId = `${msgId}-${s.id.slice(-6)}-${idx}`;
               }
               seenMessageIds.add(msgId);
               incomingMessageIds.push(msgId);
+              rawCandidates.push({
+                msgId,
+                raw: m || {},
+                hasAttachments: m !== null && typeof m === "object" && Object.prototype.hasOwnProperty.call(m, "attachments") && m.attachments !== void 0,
+                hasImageUrl: m !== null && typeof m === "object" && Object.prototype.hasOwnProperty.call(m, "imageUrl") && m.imageUrl !== void 0,
+                hasVideoUrl: m !== null && typeof m === "object" && Object.prototype.hasOwnProperty.call(m, "videoUrl") && m.videoUrl !== void 0,
+                hasModelUsed: m !== null && typeof m === "object" && (Object.prototype.hasOwnProperty.call(m, "modelName") && m.modelName !== void 0 || Object.prototype.hasOwnProperty.call(m, "modelUsed") && m.modelUsed !== void 0),
+                hasRating: m !== null && typeof m === "object" && Object.prototype.hasOwnProperty.call(m, "rating") && typeof m.rating === "number"
+              });
+            }
+            if (incomingMessageIds.length > 0) {
+              const existingOwners = await tx.select({ id: messages.id, sessionId: messages.sessionId }).from(messages).where(inArray7(messages.id, incomingMessageIds));
+              for (const row of existingOwners) {
+                if (row.sessionId !== s.id) {
+                  throw new CrossSessionMessageConflictError(row.id);
+                }
+              }
+            }
+            const msgsToInsert = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }) => {
+              const existingMsg = existingMsgById.get(msgId);
               const role = m.role && validRoles.has(m.role) ? m.role : "user";
               const rawInteractionType = m.interactionType;
               const interactionType = rawInteractionType === "AGENT" || rawInteractionType === "CHAT" ? rawInteractionType : s.workspaceId || m.executionId || m.surface === "AGENT" ? "AGENT" : "CHAT";
@@ -21897,14 +21978,14 @@ router6.put("/user/state", async (req, res) => {
                 responseCode = responseCode === "CHAT_ERROR" ? "AGENT_ERROR" : "AGENT_FINAL";
               }
               const surface = m.surface || (isAgent ? "AGENT" : "CHAT");
-              const encodedAttachments = encodeMessageMetaIntoAttachments(m.attachments, {
+              const effectiveUserAttachments = hasAttachments ? m.attachments : isPartialWrite && existingMsg ? stripInternalMetaAttachments(existingMsg.attachments) : m.attachments;
+              const encodedAttachments = encodeMessageMetaIntoAttachments(effectiveUserAttachments, {
                 editHistory: m.editHistory,
                 activeVersionIndex: m.activeVersionIndex,
                 stopped: m.stopped,
                 stoppedReason: m.stoppedReason,
                 error: m.error,
                 errorStatus: m.errorStatus,
-                thinkingContent: m.thinkingContent,
                 thoughtDurationSeconds: m.thoughtDurationSeconds,
                 isFallback: m.isFallback,
                 generationId: m.generationId,
@@ -21914,12 +21995,12 @@ router6.put("/user/state", async (req, res) => {
                 id: msgId,
                 sessionId: s.id,
                 role,
-                content: m.content || "",
-                modelUsed: m.modelName || m.modelUsed,
-                imageUrl: m.imageUrl,
-                videoUrl: m.videoUrl,
+                content: typeof m.content === "string" ? m.content : "",
+                modelUsed: hasModelUsed ? m.modelName || m.modelUsed : isPartialWrite ? existingMsg?.modelUsed : m.modelName || m.modelUsed,
+                imageUrl: hasImageUrl ? m.imageUrl : isPartialWrite ? existingMsg?.imageUrl : m.imageUrl,
+                videoUrl: hasVideoUrl ? m.videoUrl : isPartialWrite ? existingMsg?.videoUrl : m.videoUrl,
                 attachments: encodedAttachments,
-                rating: typeof m.rating === "number" ? m.rating : 0,
+                rating: hasRating ? m.rating : isPartialWrite && typeof existingMsg?.rating === "number" ? existingMsg.rating : typeof m.rating === "number" ? m.rating : 0,
                 interactionType,
                 messageRole,
                 messageKind,
@@ -21929,19 +22010,19 @@ router6.put("/user/state", async (req, res) => {
                 planId: m.planId || null,
                 toolCallId: m.toolCallId || null,
                 parentMessageId: m.parentMessageId || null,
-                createdAt: m.createdAt ? new Date(m.createdAt) : /* @__PURE__ */ new Date()
+                createdAt: m.createdAt ? new Date(m.createdAt) : existingMsg?.createdAt ? new Date(existingMsg.createdAt) : /* @__PURE__ */ new Date()
               };
             });
             if (msgsToInsert.length > 0) {
               await tx.insert(messages).values(msgsToInsert).onConflictDoUpdate({
                 target: messages.id,
                 set: {
-                  sessionId: sql10`excluded.session_id`,
+                  // NEVER reassign sessionId on conflict (defense in depth against cross-session/user collision).
                   role: sql10`excluded.role`,
                   content: sql10`excluded.content`,
-                  modelUsed: sql10`excluded.model_used`,
-                  imageUrl: sql10`excluded.image_url`,
-                  videoUrl: sql10`excluded.video_url`,
+                  modelUsed: isPartialWrite ? sql10`COALESCE(excluded.model_used, messages.model_used)` : sql10`excluded.model_used`,
+                  imageUrl: isPartialWrite ? sql10`COALESCE(excluded.image_url, messages.image_url)` : sql10`excluded.image_url`,
+                  videoUrl: isPartialWrite ? sql10`COALESCE(excluded.video_url, messages.video_url)` : sql10`excluded.video_url`,
                   attachments: sql10`excluded.attachments`,
                   rating: sql10`excluded.rating`,
                   interactionType: sql10`COALESCE(NULLIF(excluded.interaction_type, 'UNKNOWN'), messages.interaction_type, excluded.interaction_type)`,
@@ -21954,14 +22035,17 @@ router6.put("/user/state", async (req, res) => {
                   toolCallId: sql10`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
                   parentMessageId: sql10`COALESCE(excluded.parent_message_id, messages.parent_message_id)`,
                   createdAt: sql10`excluded.created_at`
-                }
+                },
+                setWhere: sql10`${messages.sessionId} = excluded.session_id`
               });
             }
-            const existingMsgs = await tx.select({ id: messages.id }).from(messages).where(eq11(messages.sessionId, s.id));
-            const incomingMsgIdSet = new Set(incomingMessageIds);
-            const removedMsgIds = existingMsgs.map((em) => em.id).filter((id) => !incomingMsgIdSet.has(id));
-            if (removedMsgIds.length > 0) {
-              await tx.delete(messages).where(inArray7(messages.id, removedMsgIds));
+            const shouldPruneSessionMessages = !isPartialWrite || s.authoritativeMessages === true;
+            if (shouldPruneSessionMessages) {
+              const incomingMsgIdSet = new Set(incomingMessageIds);
+              const removedMsgIds = existingMsgs.map((em) => em.id).filter((id) => !incomingMsgIdSet.has(id));
+              if (removedMsgIds.length > 0) {
+                await tx.delete(messages).where(and3(eq11(messages.sessionId, s.id), inArray7(messages.id, removedMsgIds)));
+              }
             }
           }
         }
@@ -21969,9 +22053,22 @@ router6.put("/user/state", async (req, res) => {
       if (parsedClientRevision !== null) {
         userStateRevisions.set(userId, acceptedRevision);
       }
-      res.json({ success: true, revision: acceptedRevision });
+      return {
+        status: 200,
+        body: { success: true, revision: acceptedRevision }
+      };
     });
+    return res.status(outcome.status).json(outcome.body);
   } catch (e) {
+    if (e instanceof CrossSessionMessageConflictError) {
+      return res.status(409).json({
+        code: "MESSAGE_ID_CONFLICT",
+        error: e.message
+      });
+    }
+    if (isAuthConfigError(e)) {
+      return res.status(503).json({ code: "AUTH_CONFIG_UNAVAILABLE", error: e.message });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -23028,7 +23125,7 @@ init_googleEndpointGuard();
 init_llmService();
 init_errorSanitizer();
 import express9 from "express";
-import { and as and3, eq as eq12 } from "drizzle-orm";
+import { and as and4, eq as eq12 } from "drizzle-orm";
 var SUGGESTED_GOOGLE_MODELS = [
   {
     id: "gemini-3.8-flash",
@@ -23074,11 +23171,11 @@ async function defaultResolveCallerRole(userId) {
     return null;
   }
   try {
-    const [{ db: db2 }, { users: users4 }] = await Promise.all([
+    const [{ db: db2 }, { users: users3 }] = await Promise.all([
       Promise.resolve().then(() => (init_db(), db_exports)),
       Promise.resolve().then(() => (init_schema(), schema_exports))
     ]);
-    const [row] = await db2.select({ role: users4.role }).from(users4).where(eq12(users4.id, userId));
+    const [row] = await db2.select({ role: users3.role }).from(users3).where(eq12(users3.id, userId));
     return typeof row?.role === "string" ? row.role.trim().toUpperCase() : null;
   } catch {
     return null;
@@ -23091,7 +23188,7 @@ async function defaultResolveOwnedKeyRecord(userId, keyId) {
       Promise.resolve().then(() => (init_schema(), schema_exports))
     ]);
     const row = await txWithUser2(userId, async (tx) => {
-      const [found] = await tx.select().from(apiKeys5).where(and3(eq12(apiKeys5.id, keyId), eq12(apiKeys5.userId, userId)));
+      const [found] = await tx.select().from(apiKeys5).where(and4(eq12(apiKeys5.id, keyId), eq12(apiKeys5.userId, userId)));
       return found ?? null;
     });
     if (!row || !row.key) {
@@ -23127,7 +23224,7 @@ async function defaultResolveCallerGoogleKeyRecord(userId) {
     const selectedEncrypted = await txWithUser2(userId, async (tx) => {
       const [prefs] = await tx.select().from(userPreferences6).where(eq12(userPreferences6.userId, userId));
       if (prefs?.activeKeyId) {
-        const [activeRow] = await tx.select().from(apiKeys5).where(and3(eq12(apiKeys5.id, prefs.activeKeyId), eq12(apiKeys5.userId, userId)));
+        const [activeRow] = await tx.select().from(apiKeys5).where(and4(eq12(apiKeys5.id, prefs.activeKeyId), eq12(apiKeys5.userId, userId)));
         if (activeRow?.key && (!activeRow.provider || activeRow.provider.toLowerCase() === "google")) {
           return activeRow.key;
         }

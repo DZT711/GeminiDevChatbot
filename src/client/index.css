@@ -241,14 +241,22 @@ span.katex {
   animation: aiOrbitPulse 2.2s infinite cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* Subtle CSS opacity fade-in for progressive streaming tail (no permanent per-char DOM) */
+/* Bounded opacity-only fade-in for newly appended streaming deltas (O(1) DOM, no per-char spans) */
 @keyframes streamFadeIn {
   from {
-    opacity: 0.35;
+    opacity: 0.25;
   }
   to {
     opacity: 1;
   }
+}
+
+.stream-reveal-delta {
+  animation: streamFadeIn 130ms ease-out;
+}
+
+.stream-reveal-structured {
+  animation: streamFadeIn 150ms ease-out;
 }
 
 .stream-reveal-tail {
@@ -259,6 +267,8 @@ span.katex {
   html {
     scroll-behavior: auto;
   }
+  .stream-reveal-delta,
+  .stream-reveal-structured,
   .stream-reveal-tail,
   .animate-ai-breathe,
   .animate-ai-pulse,

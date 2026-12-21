@@ -1,3 +1,5 @@
+import type { GenerationPhase } from '../../shared/streamingProtocol';
+
 export interface Attachment {
   name: string;
   content: string;
@@ -32,7 +34,7 @@ export interface Message {
   error?: string;
   errorStatus?: number;
   generationId?: string;
-  generationPhase?: 'connecting' | 'waiting' | 'thinking' | 'streaming' | 'tool' | 'stopping' | 'done' | 'stopped' | 'error';
+  generationPhase?: GenerationPhase;
 }
 
 export interface ChatSession {

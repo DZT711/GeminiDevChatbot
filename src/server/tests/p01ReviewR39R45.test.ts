@@ -264,7 +264,7 @@ const r43Cases: TestCase[] = [
       assert.equal(assistant?.isFallback, true);
       assert.equal(assistant?.modelName, 'gemini-2.5-pro');
       assert.equal(assistant?.content, 'Streams deliver chunks incrementally');
-      assert.equal(assistant?.thinkingContent, 'Plan outline');
+      assert.equal(assistant?.thinkingContent, undefined);
     },
   },
   {
@@ -339,7 +339,9 @@ const r43Cases: TestCase[] = [
       assert.ok(small);
       assert.ok(small.byteLength <= MAX_KEEPALIVE_PAYLOAD_BYTES);
       const parsed = JSON.parse(small.body);
-      assert.deepEqual(Object.keys(parsed), ['sessions']);
+      assert.deepEqual(Object.keys(parsed).sort(), ['keepalive', 'partial', 'sessions']);
+      assert.equal(parsed.partial, true);
+      assert.equal(parsed.keepalive, true);
       assert.equal(parsed.apiKeys, undefined);
       assert.equal(parsed.customSkills, undefined);
       assert.equal(parsed.preferences, undefined);

@@ -352,7 +352,7 @@ const tests: TestCase[] = [
       assert.equal(decoded.stoppedReason, 'user_partial');
       assert.equal(decoded.error, 'Temporary overload');
       assert.equal(decoded.errorStatus, 503);
-      assert.equal(decoded.thinkingContent, 'Checked arithmetic');
+      assert.equal((decoded as Record<string, unknown>).thinkingContent, undefined);
       assert.equal(decoded.thoughtDurationSeconds, 1.5);
       assert.equal(decoded.isFallback, true);
       assert.deepEqual(stripInternalMetaAttachments(encoded), userFiles);

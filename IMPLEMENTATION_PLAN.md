@@ -961,5 +961,34 @@ On **`2026-12-16`**, the user formally **approved**:
 - **Deferred Batch B (Not Started)**: `R57`, `R59`, `R60` remain explicitly deferred out of Batch A.
 - **New Verification Suites**: `src/server/tests/p01ReviewR54BatchA.test.ts` (`npm run test:review-r54-batch-a`, including live local ephemeral Express SSE relay integration test) and `e2e/batchAStreamingReliability.spec.ts` (scenarios A–L), wired into `scripts/run-ci-verification.mjs` and `.github/workflows/ci.yml`.
 
+---
+
+## 32. Post-P01-A-02 Batch A — Independent Review Corrections Round 1 (`R54.1–R54.4`, `R55.1`, `R56.1–R56.3`, `R58.1–R58.2`, `2026-12-20`)
+
+- **Reviewed Baseline**: `42121eac498eeea5bff8f3a0eb246e2786173910` (hosted GitHub Actions **`50626960552 — SUCCESS`**, Batch A `30/30`, Playwright `23/23` mocked E2E).
+- **Independent Production Incidents Targeted (`TinyFish` — preserved untouched)**: `DGA54` (80-item stop at 34 / lost assistant response after reload), `DGA56` (failed edit `2+3`→`2+4` reverted on reload and duplicated `5` + failed response), `DG53-F` (edited version lost on reload), `DG53-B` (active generating session switch re-verification).
+- **Status**: **`IMPLEMENTED LOCALLY — INDEPENDENT SOURCE RE-REVIEW, HOSTED CI, POSTGRESQL VERIFICATION AND PRODUCTION RETEST PENDING`** (not self-accepted; Batch B `R57`/`R59`/`R60` and `P01-A-03`–`P12` remain paused).
+- **Implemented Round 1 Corrections** (full matrix in [`docs/engineering/BATCH_A_CORRECTIONS_R1.md`](./docs/engineering/BATCH_A_CORRECTIONS_R1.md)):
+  - **`R54.1` / `R54.2`**: Removed transport-complete `flushAll()` snap; added `transport_complete` / `draining` phases with ~1000ms safety drain timer; switched `adaptiveReveal.ts` to O(delta) append, bounded tail re-segmentation, and incremental `FenceState`; added bounded O(1) `.stream-reveal-delta` / `.stream-reveal-structured` opacity-only fade in `ChatMessage.tsx` and `index.css` (disabled under `prefers-reduced-motion`).
+  - **`R54.3` & Bug Found**: Added real `ChatController` SSE integration suite (`src/server/tests/batchAStreamingIntegration.test.ts`, `7/7` PASS using barrier-synchronized stub via `di.llmService.getClient`). **`SSE-05` uncovered and fixed a real production bug**: `AgentIntegrationService.ts:1095` previously swallowed mid-stream upstream `503`/provider errors when partial output existed, emitting a false `event: end`.
+  - **`R54.4`**: Enforced explicit `event: end` / `data: [DONE]` terminal event tracking in `consumeChatSseStream` (`ChatStreamInterruptedError` for `unexpected_eof` and `invalid_terminal`), truthful `INTERRUPTED` badge and `'Connection closed before response completed.'` notice with manual `Retry`.
+  - **`R55.1` / `R56.1` / `R56.2` / `R58.1`**: Guarded `sessionsRef.current` against stale React renders and `AgentPanel.tsx` `abortControllerRef.current` cleanup; awaited edit persistence before `handleSubmit`; implemented strict FIFO `createSerializedStateSyncQueue` refusing to advance `syncedRevision` on `staleIgnored: true`; added explicit `partial: true, keepalive: true` flags and `deletedSessionIds`; added transactional `SELECT ... FOR UPDATE` row lock, ownership predicates, monotonic `updatedAt` guard, cross-session message ID `409 MESSAGE_ID_CONFLICT`, and partial-write preservation of omitted `attachments`/`imageUrl`/`videoUrl`/`rating` in `UserController.ts`; added secret/thinking-free `sessionStorage` recovery (`devgenie_recovery_v1:*`) cleared on acknowledged DB save and logout (`storageService.ts`).
+  - **`R56.3`**: Completely removed raw `thinkingContent` from `PersistedMessageMeta`, `encodeMessageMetaIntoAttachments`, `decodeMessageMetaFromAttachments` (scrubs legacy rows on read), `UserController.ts`, `chatGenerationCoordinator.ts`, and `useChatSessions.ts`, while keeping numeric `thoughtDurationSeconds` visible on historical turns.
+  - **`R58.2`**: Added `src/server/tests/batchAPersistenceIntegration.test.ts` (`DB01–DB20`, fail-closed host/URL guard; API/SQL semantics — non-superuser RLS verification remains separate) and dedicated `persistence-integration` GitHub Actions job (`postgres:16-alpine`).
+- **Existing Test Adjustments**: `p01ReviewR39R45.test.ts` (`R43.2` `thinkingContent === undefined`, `R43.5` `['keepalive', 'partial', 'sessions']`), `p01ReviewR54BatchA.test.ts` (#21 `thinkingContent === undefined`), `e2e/postA02Regressions.spec.ts` (emit `event: end\ndata: {}\n\n` in mocked SSE helper).
+- **Additive Schema Migration Proposal (NOT EXECUTED)**: `ALTER TABLE users ADD COLUMN IF NOT EXISTS state_revision bigint NOT NULL DEFAULT 0;` and `ALTER TABLE messages ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb;` (rollout & rollback plan in `BATCH_A_CORRECTIONS_R1.md`).
+- **Deferred Batch B (`R57`, `R59`, `R60` — Docs-Only, Not Started)**: Remains paused until owner authorization.
+- **Owner-Provided Gemini Free Test Model Priority (Historical Observation Only — NOT Permanent Pricing/Quota Policy)**:
+  1. Gemini 3.8 Flash (`5` RPM / `20` RPD)
+  2. Gemini 3.1 Flash Lite (`15` RPM / `500` RPD)
+  3. Gemini 3.5 Flash Lite (`15` RPM / `500` RPD)
+  4. Gemini 3.6 Flash (`5` RPM / `20` RPD)
+  5. Gemini 3 Flash (`5` RPM / `20` RPD)
+  6. Gemini 4 Hydrogen (`5` RPM / `20` RPD)
+  7. Gemini Helium (`5` RPM / `20` RPD)
+  8. Gemini 2.5 Flash Lite (`10` RPM / `20` RPD)
+- **Verification**: `verify:ci` PASS (incl. `test:batch-a-corrections` `18/18`, `test:streaming-integration` `7/7`, `test:review-r39-r45` `16/16`, `test:review-r54-batch-a` `30/30`), Playwright `37/37` PASS (`23/23` existing + `14/14` new `PW01–PW14`, mocked backend), `npm audit` `32` advisories unchanged (`TD-07`), sentinel untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`). `DB01–DB20` is `BLOCKED` locally (`DATABASE_URL` absent) and wired into CI.
+
+
 
 

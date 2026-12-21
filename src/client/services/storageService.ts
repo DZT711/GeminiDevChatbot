@@ -50,6 +50,18 @@ export const storageService = {
     this.removeItem('devengine_enabled_models');
     this.removeItem('devengine_last_model');
     this.removeItem('devgenie_planning_fixtures');
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
+          const key = window.sessionStorage.key(i);
+          if (key && key.startsWith('devgenie_recovery_v1:')) {
+            window.sessionStorage.removeItem(key);
+          }
+        }
+      }
+    } catch {
+      // ignore storage errors on logout
+    }
   },
   
   getParsedItem<T>(key: string, defaultValue: T): T {

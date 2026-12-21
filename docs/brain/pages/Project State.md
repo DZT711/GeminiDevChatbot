@@ -136,6 +136,25 @@ last-updated:: 2026-12-18
 - **Scope Preserved**: `P01-A-01` & `P01-A-02` OWNER ACCEPTED; Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` paused; `package-lock.json` untouched; `src/server/tests/agentActivityPersistence.test.ts` unchanged (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
 - **Blocked / Pending**: Hosted CI run (`HAS_DOT_GIT=false`), live PostgreSQL (`DATABASE_URL` unset), live E2B sandbox (`E2B_API_KEY` unset), live production streaming verification on deployed revision.
 
+---
+
+## Post-P01-A-02 Batch A — Independent Review Corrections Round 1 (`R54.1–R58.2`) — 2026-12-20
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT SOURCE RE-REVIEW, HOSTED CI, POSTGRESQL VERIFICATION AND PRODUCTION RETEST PENDING`
+- **Reviewed Baseline**: `42121eac498eeea5bff8f3a0eb246e2786173910` (hosted CI **`50626960552 — SUCCESS`**, mocked E2E only)
+- **Production Incidents Targeted**: `DGA54`, `DGA56`, `DG53-F`, `DG53-B` (external TinyFish sessions preserved untouched)
+- **Verified Locally**:
+  - `bootstrap:skills` / `verify:skills` / `verify:portability`: **PASS** (`9` skills / `18` assets, `11/11` private exclusions)
+  - `typecheck` / `lint`: **PASS** (`0` errors)
+  - `test:batch-a-corrections`: **PASS (`18/18`)** | `test:review-r39-r45`: **PASS (`16/16`)** | `test:review-r54-batch-a`: **PASS (`30/30`)**
+  - `test:streaming-integration` (real `ChatController` + `AgentIntegrationService`, stub upstream LLM): **PASS (`7/7`)** — caught & fixed `AgentIntegrationService.ts:1095` swallowing mid-stream `503` errors after partial text
+  - `verify:ci` (all suites + sentinel `build` + `test:build-security --require-sentinels` + `verify:bundle` + `verify:serverless-smoke`): **PASS**
+  - Playwright E2E (synthetic mocked backend): **PASS (`37/37` — `23/23` existing + `14/14` new `PW01–PW14`)**
+  - `report-npm-audit`: `32` advisories unchanged (`TD-07`); sentinel `agentActivityPersistence.test.ts` untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`)
+- **Blocked / Not Executed**: `test:persistence-integration` (`DB01–DB20`) **BLOCKED locally** (`DATABASE_URL`/`psql`/`docker` absent; wired to CI `postgres:16-alpine` job), hosted CI run (`HAS_DOT_GIT=false`), non-superuser RLS check, live production TinyFish retest.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused; `package-lock.json` untouched.
+
+
 
 
 

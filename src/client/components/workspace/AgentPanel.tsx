@@ -2148,7 +2148,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
       }
     } finally {
       setIsStreaming(false);
-      abortControllerRef.current = null;
+      if (abortControllerRef.current === abortCtrl) {
+        abortControllerRef.current = null;
+      }
       onRefreshWorkspace?.();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('workspace:refresh', { detail: { reason: 'send_message_completed', workspaceId } }));

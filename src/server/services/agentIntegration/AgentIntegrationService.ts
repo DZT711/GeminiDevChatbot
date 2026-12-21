@@ -1091,12 +1091,11 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             sendEvent('text', currentModelText);
                         }
                     } else {
-                        // If partial content was produced, preserve it and continue cleanly
-                        if (currentModelText.trim().length > 0 || currentThoughtText.trim().length > 0 || currentFunctionCalls.length > 0) {
-                            console.warn(`[AgentRuntime] Stream iteration interrupted (${iterErrStr}), preserving generated output.`);
-                        } else {
-                            throw streamIterErr;
-                        }
+                        // Never silently swallow real upstream stream errors as successful completion.
+                        // Already-emitted partial text remains visible on the client, and re-throwing
+                        // propagates an honest error event instead of a false terminal success (R54.3 / DGA54).
+                        console.warn(`[AgentRuntime] Stream iteration failed (${iterErrStr}); propagating error after ${currentModelText.length} emitted chars.`);
+                        throw streamIterErr;
                     }
                 }
 
