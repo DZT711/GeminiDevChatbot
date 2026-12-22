@@ -24,6 +24,7 @@ export const router = express.Router();
 
 export const USER_STATE_ROUTE = '/api/user/state';
 export const USER_KEYS_ROUTE = '/api/user/keys';
+export const USER_SESSIONS_ROUTE = '/api/user/sessions';
 
 /**
  * Shared router mounting helper used by production verification and integration tests
@@ -36,8 +37,8 @@ export function mountUserController(app: express.Express): void {
 // Best-effort monotonic client revision tracker per user to ignore delayed out-of-order PUTs.
 // LIMITATION (R56.2 / R2-06): Process-local until the additive `users.state_revision` column migration
 // (documented in docs/engineering/BATCH_A_CORRECTIONS_R1.md / R2.md) is approved and executed.
-// On real PostgreSQL, the `FOR UPDATE` row lock on `users` below serializes concurrent writes
-// within the database transaction regardless of instance count.
+// On real PostgreSQL, the `FOR NO KEY UPDATE` row lock on `users` below serializes concurrent
+// state writes within the database transaction without blocking concurrent `api_keys` FK checks (`FOR KEY SHARE`).
 const userStateRevisions = new Map<string, number>();
 
 export function _resetUserStateRevisionsForTest(): void {
@@ -219,23 +220,52 @@ function isJwtAuthError(err: unknown): boolean {
   );
 }
 
-function extractPgErrorCode(err: unknown): string {
+export function extractPgErrorCode(err: unknown): string {
   const direct = (err as { code?: unknown })?.code;
   if (typeof direct === 'string' && direct) return direct;
-  const cause = (err as { cause?: { code?: unknown } })?.cause?.code;
-  return typeof cause === 'string' ? cause : '';
+  const cause = (err as { cause?: { code?: unknown; errors?: Array<{ code?: unknown }> } })?.cause;
+  if (typeof cause?.code === 'string' && cause.code) return cause.code;
+  const nestedErrors = (err as { errors?: Array<{ code?: unknown }> })?.errors;
+  if (Array.isArray(nestedErrors)) {
+    const found = nestedErrors.find((e) => typeof e?.code === 'string' && e.code);
+    if (found && typeof found.code === 'string') return found.code;
+  }
+  if (Array.isArray(cause?.errors)) {
+    const found = cause.errors.find((e) => typeof e?.code === 'string' && e.code);
+    if (found && typeof found.code === 'string') return found.code;
+  }
+  return '';
 }
 
-function classifyDbError(err: unknown): { status: number; code: string; message: string } | null {
+export function classifyDbError(err: unknown): { status: number; code: string; message: string } | null {
   const pgCode = extractPgErrorCode(err);
-  const rawMessage = String((err as { message?: unknown })?.message || '').toLowerCase();
+  const cause = (err as { cause?: { message?: unknown; errors?: Array<{ message?: unknown }> } })?.cause;
+  const messageParts = [
+    String((err as { message?: unknown })?.message || ''),
+    String(cause?.message || ''),
+    ...(Array.isArray((err as { errors?: Array<{ message?: unknown }> })?.errors)
+      ? (err as { errors: Array<{ message?: unknown }> }).errors.map((e) => String(e?.message || ''))
+      : []),
+    ...(Array.isArray(cause?.errors) ? cause.errors.map((e) => String(e?.message || '')) : []),
+  ];
+  const rawMessage = messageParts.join(' ').toLowerCase();
+
+  if (
+    pgCode === '55P03' || // lock_not_available / lock_timeout
+    rawMessage.includes('lock timeout') ||
+    rawMessage.includes('canceling statement due to lock timeout')
+  ) {
+    return {
+      status: 503,
+      code: 'DB_LOCK_TIMEOUT',
+      message: 'Database lock timed out while processing the request. Please try again.',
+    };
+  }
 
   if (
     pgCode === '57014' || // query_canceled / statement_timeout
-    pgCode === '55P03' || // lock_not_available / lock_timeout
     rawMessage.includes('query read timeout') ||
-    rawMessage.includes('statement timeout') ||
-    rawMessage.includes('lock timeout')
+    rawMessage.includes('statement timeout')
   ) {
     return {
       status: 503,
@@ -245,17 +275,26 @@ function classifyDbError(err: unknown): { status: number; code: string; message:
   }
 
   if (
-    pgCode === 'ECONNREFUSED' ||
     pgCode === 'ETIMEDOUT' ||
+    rawMessage.includes('connection timeout') ||
+    rawMessage.includes('timeout exceeded when trying to connect')
+  ) {
+    return {
+      status: 503,
+      code: 'DB_CONNECTION_TIMEOUT',
+      message: 'Timed out connecting to the database. Please try again.',
+    };
+  }
+
+  if (
+    pgCode === 'ECONNREFUSED' ||
     pgCode === 'ENOTFOUND' ||
     pgCode === 'ECONNRESET' ||
     pgCode === '53300' || // too_many_connections
     pgCode === '08000' ||
     pgCode === '08001' ||
     pgCode === '08006' ||
-    rawMessage.includes('connection terminated') ||
-    rawMessage.includes('connection timeout') ||
-    rawMessage.includes('timeout exceeded when trying to connect')
+    rawMessage.includes('connection terminated')
   ) {
     return {
       status: 503,
@@ -275,13 +314,157 @@ function classifyDbError(err: unknown): { status: number; code: string; message:
   return null;
 }
 
-function logSanitizedControllerError(routeLabel: string, correlationId: string, err: unknown): void {
-  const e = err as { name?: unknown; code?: unknown } | null;
+function nowPerfMs(): number {
+  return Number(process.hrtime.bigint() / 1_000_000n);
+}
+
+function elapsedPerfMs(startedAt: number): number {
+  return Math.max(0, nowPerfMs() - startedAt);
+}
+
+function stableJsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a == null && b == null) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+function areStringArraysEqual(a: unknown, b: unknown): boolean {
+  const arrA = Array.isArray(a) ? a : [];
+  const arrB = Array.isArray(b) ? b : [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i++) {
+    if (arrA[i] !== arrB[i]) return false;
+  }
+  return true;
+}
+
+export interface ComparableMessageRow {
+  id: string;
+  sessionId: string;
+  role: string;
+  content: string;
+  modelUsed?: string | null;
+  imageUrl?: string | null;
+  videoUrl?: string | null;
+  attachments?: unknown;
+  rating?: number | null;
+  interactionType?: string | null;
+  messageRole?: string | null;
+  messageKind?: string | null;
+  responseCode?: string | null;
+  surface?: string | null;
+  executionId?: string | null;
+  planId?: string | null;
+  toolCallId?: string | null;
+  parentMessageId?: string | null;
+  createdAt: Date | string | number;
+}
+
+function toTimestampMs(value: Date | string | number | null | undefined): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'string') {
+    const parsed = new Date(value).getTime();
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+export function isPersistedMessageRowEqual(
+  existing: ComparableMessageRow,
+  candidate: ComparableMessageRow,
+): boolean {
+  return (
+    existing.id === candidate.id &&
+    existing.sessionId === candidate.sessionId &&
+    existing.role === candidate.role &&
+    existing.content === candidate.content &&
+    (existing.modelUsed ?? null) === (candidate.modelUsed ?? null) &&
+    (existing.imageUrl ?? null) === (candidate.imageUrl ?? null) &&
+    (existing.videoUrl ?? null) === (candidate.videoUrl ?? null) &&
+    (existing.rating ?? 0) === (candidate.rating ?? 0) &&
+    (existing.interactionType ?? 'UNKNOWN') === (candidate.interactionType ?? 'UNKNOWN') &&
+    (existing.messageRole ?? 'UNKNOWN') === (candidate.messageRole ?? 'UNKNOWN') &&
+    (existing.messageKind ?? 'UNKNOWN') === (candidate.messageKind ?? 'UNKNOWN') &&
+    (existing.responseCode ?? 'UNKNOWN') === (candidate.responseCode ?? 'UNKNOWN') &&
+    (existing.surface ?? 'UNKNOWN') === (candidate.surface ?? 'UNKNOWN') &&
+    (existing.executionId ?? null) === (candidate.executionId ?? null) &&
+    (existing.planId ?? null) === (candidate.planId ?? null) &&
+    (existing.toolCallId ?? null) === (candidate.toolCallId ?? null) &&
+    (existing.parentMessageId ?? null) === (candidate.parentMessageId ?? null) &&
+    toTimestampMs(existing.createdAt) === toTimestampMs(candidate.createdAt) &&
+    stableJsonEqual(existing.attachments ?? [], candidate.attachments ?? [])
+  );
+}
+
+export function diffChangedMessageRows<T extends ComparableMessageRow>(
+  existingById: Map<string, ComparableMessageRow>,
+  candidates: T[],
+): T[] {
+  const changed: T[] = [];
+  for (const candidate of candidates) {
+    const existing = existingById.get(candidate.id);
+    if (!existing || !isPersistedMessageRowEqual(existing, candidate)) {
+      changed.push(candidate);
+    }
+  }
+  return changed;
+}
+
+function sanitizePreferencesPatch(raw: unknown): Partial<typeof userPreferences.$inferInsert> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const input = raw as Record<string, unknown>;
+  const patch: Partial<typeof userPreferences.$inferInsert> = {};
+  if (typeof input.theme === 'string') patch.theme = input.theme;
+  if (typeof input.currentModel === 'string') {
+    patch.currentModel = input.currentModel;
+  } else if (input.currentModel === null) {
+    patch.currentModel = null;
+  }
+  if (typeof input.activeKeyId === 'string') {
+    patch.activeKeyId = input.activeKeyId;
+  } else if (input.activeKeyId === null) {
+    patch.activeKeyId = null;
+  }
+  if (typeof input.showSkillSuggestions === 'boolean') {
+    patch.showSkillSuggestions = input.showSkillSuggestions;
+  }
+  if (Array.isArray(input.enabledModels)) {
+    patch.enabledModels = input.enabledModels.filter((m): m is string => typeof m === 'string');
+  } else if (input.enabledModels === null) {
+    patch.enabledModels = null;
+  }
+  return patch;
+}
+
+function toSafeDate(value: unknown, fallbackMs: number): Date {
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value;
+  if (typeof value === 'string' || typeof value === 'number') {
+    const ms = new Date(value).getTime();
+    if (Number.isFinite(ms)) return new Date(ms);
+  }
+  return new Date(fallbackMs);
+}
+
+function logSanitizedControllerError(
+  routeLabel: string,
+  correlationId: string,
+  err: unknown,
+  dbErrorCode?: string,
+): void {
+  const e = err as { name?: unknown; code?: unknown; cause?: { name?: unknown; code?: unknown } } | null;
   console.error(`[UserController] ${routeLabel} failed`, {
     correlationId,
     name: typeof e?.name === 'string' ? e.name : 'Error',
     code: typeof e?.code === 'string' ? e.code : undefined,
     pgCode: extractPgErrorCode(err) || undefined,
+    ...(typeof e?.cause?.name === 'string' ? { causeName: e.cause.name } : {}),
+    ...(typeof e?.cause?.code === 'string' ? { causeCode: e.cause.code } : {}),
+    ...(dbErrorCode ? { dbErrorCode } : {}),
   });
 }
 
@@ -430,8 +613,17 @@ router.get('/user/keys', async (req, res) => {
 
 router.post('/user/keys', async (req, res) => {
   const correlationId = makeCorrelationId(req);
+  const reqStartedAt = nowPerfMs();
+  let authMs = 0;
+  let encryptMs = 0;
+  let txConnectMs = 0;
+  let insertMs = 0;
+  let activateMs = 0;
+  let commitMs = 0;
   try {
+    const authStartedAt = nowPerfMs();
     const userId = await requireAuthenticatedUser(req, res, correlationId);
+    authMs = elapsedPerfMs(authStartedAt);
     if (!userId) return;
 
     const body = req.body || {};
@@ -464,11 +656,13 @@ router.post('/user/keys', async (req, res) => {
     const provider = normalizeProvider(rawProvider);
     const name = (rawName || `${provider.toUpperCase()} Key`).slice(0, 200);
 
-    // Fail closed if encryption configuration is missing or insecure (never plaintext fallback).
+    // Fail closed if dedicated encryption configuration is missing or insecure (never JWT_SECRET or plaintext).
+    const encryptStartedAt = nowPerfMs();
     let encryptedValue: string;
     try {
       encryptedValue = encryptKey(rawKey);
     } catch (encErr) {
+      encryptMs = elapsedPerfMs(encryptStartedAt);
       if (encErr instanceof CredentialDecryptionError) {
         return sendSanitizedError(
           res,
@@ -480,13 +674,19 @@ router.post('/user/keys', async (req, res) => {
       }
       throw encErr;
     }
+    encryptMs = elapsedPerfMs(encryptStartedAt);
 
+    // Stage 1: Short bounded transaction that commits ONLY the api_keys insert.
+    // Activating user_preferences happens in a separate post-commit transaction (R3-01 / LOCK06)
+    // so contention on user_preferences can never roll back a saved credential.
+    const txStartedAt = nowPerfMs();
+    let commitStartedAt = txStartedAt;
     const savedResult = await db.transaction(async (tx) => {
+      txConnectMs = elapsedPerfMs(txStartedAt);
       await applyTransactionTimeouts(tx, 3000, 8000);
       await tx.execute(sql`SELECT set_config('app.current_user_id', ${userId}, true)`);
 
-      // Avoid locking the `users` row FOR UPDATE here so credential saves can never
-      // stall or deadlock behind concurrent session/state PUT transactions.
+      const insertStartedAt = nowPerfMs();
       const insertedRows = await tx
         .insert(apiKeys)
         .values({
@@ -520,26 +720,74 @@ router.post('/user/keys', async (req, res) => {
         alreadyExists = true;
       }
 
-      if (setActive && targetRow) {
-        await tx
-          .insert(userPreferences)
-          .values({ userId, activeKeyId: targetRow.id })
-          .onConflictDoUpdate({
-            target: userPreferences.userId,
-            set: { activeKeyId: targetRow.id, updatedAt: new Date() },
-          });
-      }
-
+      insertMs = elapsedPerfMs(insertStartedAt);
+      commitStartedAt = nowPerfMs();
       return { row: targetRow, alreadyExists };
+    });
+    commitMs = elapsedPerfMs(commitStartedAt);
+
+    // Stage 2: Optional post-commit activation in a short separate bounded transaction.
+    let activationSucceeded = true;
+    let activationWarning: string | undefined;
+    if (setActive && savedResult.row) {
+      const activateStartedAt = nowPerfMs();
+      try {
+        await db.transaction(async (tx) => {
+          await applyTransactionTimeouts(tx, 1500, 3000);
+          await tx.execute(sql`SELECT set_config('app.current_user_id', ${userId}, true)`);
+          await tx
+            .insert(userPreferences)
+            .values({ userId, activeKeyId: savedResult.row.id })
+            .onConflictDoUpdate({
+              target: userPreferences.userId,
+              set: { activeKeyId: savedResult.row.id, updatedAt: new Date() },
+            });
+        });
+      } catch (actErr) {
+        activationSucceeded = false;
+        activationWarning = 'Key was saved, but setting it as active timed out. Select it manually or refresh.';
+        console.warn('[UserController] POST /user/keys activation skipped', {
+          correlationId,
+          pgCode: extractPgErrorCode(actErr) || undefined,
+          activateMs: elapsedPerfMs(activateStartedAt),
+        });
+      }
+      activateMs = elapsedPerfMs(activateStartedAt);
+    }
+
+    const totalMs = elapsedPerfMs(reqStartedAt);
+    const timingsMs = {
+      authMs,
+      encryptMs,
+      txConnectMs,
+      insertMs,
+      activateMs,
+      commitMs,
+      totalMs,
+    };
+    const status = savedResult.alreadyExists ? 200 : 201;
+    console.info('[UserController] POST /user/keys timing', {
+      correlationId,
+      status,
+      alreadyExists: savedResult.alreadyExists,
+      activationSucceeded: setActive ? activationSucceeded : undefined,
+      timingsMs,
     });
 
     const safeKey = toSafeMaskedKeyDto(savedResult.row);
-    return res.status(savedResult.alreadyExists ? 200 : 201).json({
+    return res.status(status).json({
       success: true,
       alreadyExists: savedResult.alreadyExists,
       key: safeKey,
-      activeKeyId: setActive ? safeKey.id : undefined,
+      activeKeyId: setActive && activationSucceeded ? safeKey.id : undefined,
+      ...(setActive
+        ? {
+            activationSucceeded,
+            ...(activationWarning ? { activationWarning } : {}),
+          }
+        : {}),
       correlationId,
+      timingsMs,
     });
   } catch (e: any) {
     if (e instanceof CredentialConflictError) {
@@ -693,6 +941,52 @@ router.delete('/user/keys/:id', async (req, res) => {
   }
 });
 
+// Dedicated explicit session delete endpoint (R3-06 / DB13).
+router.delete('/user/sessions/:id', async (req, res) => {
+  const correlationId = makeCorrelationId(req);
+  try {
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
+
+    const targetId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!targetId) {
+      return sendSanitizedError(res, 400, 'INVALID_SESSION_ID', 'Session identifier is required.', correlationId);
+    }
+
+    const deletedRows = await db.transaction(async (tx) => {
+      await applyTransactionTimeouts(tx, 3000, 8000);
+      await tx.execute(sql`SELECT set_config('app.current_user_id', ${userId}, true)`);
+      return await tx
+        .delete(sessions)
+        .where(and(eq(sessions.id, targetId), eq(sessions.userId, userId)))
+        .returning({ id: sessions.id });
+    });
+
+    if (deletedRows.length === 0) {
+      return sendSanitizedError(res, 404, 'SESSION_NOT_FOUND', 'Session not found.', correlationId);
+    }
+
+    return res.json({
+      success: true,
+      deletedId: targetId,
+      correlationId,
+    });
+  } catch (e: any) {
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, 'INVALID_TOKEN', 'Your session has expired. Please sign in again.', correlationId);
+    }
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, 'AUTH_CONFIG_UNAVAILABLE', e.message, correlationId);
+    }
+    const dbErr = classifyDbError(e);
+    logSanitizedControllerError('DELETE /user/sessions/:id', correlationId, e);
+    if (dbErr) {
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, 'SESSION_DELETE_FAILED', 'Unable to delete session.', correlationId);
+  }
+});
+
 router.put('/user/state', async (req, res) => {
   const correlationId = makeCorrelationId(req);
   try {
@@ -709,10 +1003,13 @@ router.put('/user/state', async (req, res) => {
       keepalive,
       fullSync,
       deletedSessionIds,
+      authoritativeDelete,
     } = req.body || {};
 
-    const isPartialWrite = partial === true || keepalive === true;
+    const isKeepaliveWrite = keepalive === true;
+    const isPartialWrite = partial === true || isKeepaliveWrite;
     const isExplicitFullSync = fullSync === true && !isPartialWrite;
+    const isAuthoritativeDelete = !isKeepaliveWrite && (!isPartialWrite || authoritativeDelete === true);
     const explicitDeletedIds: string[] = Array.isArray(deletedSessionIds)
       ? deletedSessionIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
       : [];
@@ -722,20 +1019,79 @@ router.put('/user/state', async (req, res) => {
         ? Math.floor(clientRevision)
         : null;
 
+    // R3-04: Pre-normalize, deduplicate, and encrypt incoming plaintext secrets BEFORE opening DB transaction
+    // so CPU/crypto work never holds PostgreSQL row locks.
+    const preparedKeys: Array<{
+      id: string;
+      name?: string;
+      encryptedNewSecret?: string;
+      provider?: string;
+      hasProvider: boolean;
+      baseUrl?: string | null;
+      hasBaseUrl: boolean;
+      models?: string[];
+    }> = [];
+    if (newKeys && Array.isArray(newKeys) && !isPartialWrite) {
+      const seenKeyIds = new Set<string>();
+      for (const k of newKeys) {
+        if (!k || typeof k.id !== 'string' || !k.id.trim()) continue;
+        const id = k.id.trim();
+        if (seenKeyIds.has(id)) continue;
+        seenKeyIds.add(id);
+
+        let encryptedNewSecret: string | undefined;
+        if (typeof k.key === 'string' && k.key.trim() && !isMaskedApiKey(k.key)) {
+          encryptedNewSecret = encryptKey(k.key.trim());
+        }
+        const hasProvider = Object.prototype.hasOwnProperty.call(k, 'provider') && k.provider !== undefined;
+        const hasBaseUrl = Object.prototype.hasOwnProperty.call(k, 'baseUrl') && k.baseUrl !== undefined;
+        preparedKeys.push({
+          id,
+          name: typeof k.name === 'string' && k.name.trim() ? k.name.trim().slice(0, 200) : undefined,
+          encryptedNewSecret,
+          provider: hasProvider ? normalizeProvider(k.provider) : undefined,
+          hasProvider,
+          baseUrl: hasBaseUrl ? (typeof k.baseUrl === 'string' && k.baseUrl.trim() ? k.baseUrl.trim() : null) : undefined,
+          hasBaseUrl,
+          models: sanitizeModelsList(k.models),
+        });
+      }
+    }
+
+    const preparedSkills = (newSkills && Array.isArray(newSkills) && !isKeepaliveWrite)
+      ? newSkills
+          .filter((s: any) => s && typeof s.id === 'string' && s.id.trim())
+          .map((s: any) => ({
+            id: s.id,
+            userId,
+            name: s.name,
+            description: s.description,
+            systemPrompt: s.systemPrompt,
+            model: s.model || null,
+            isCustom: true,
+          }))
+      : null;
+
+    const uniqueSessionsMap = new Map<string, any>();
+    if (newSessions && Array.isArray(newSessions)) {
+      for (const s of newSessions) {
+        if (s && s.id && typeof s.id === 'string') {
+          uniqueSessionsMap.set(s.id, s);
+        }
+      }
+    }
+
     const txResult = await db.transaction(async (tx) => {
       await applyTransactionTimeouts(tx, 4000, 10000);
       await tx.execute(sql`SELECT set_config('app.current_user_id', ${userId}, true)`);
-      // Serialize concurrent state writes for the same user inside PostgreSQL.
-      await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for('update');
+      // R3-01: Serialize concurrent state writes for the same user WITHOUT blocking
+      // PostgreSQL FK validation (`FOR KEY SHARE`) on concurrent `INSERT INTO api_keys`.
+      await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for('no key update');
 
       const currentRevision = userStateRevisions.get(userId) || 0;
 
       if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
-        const attemptedIds = Array.isArray(newSessions)
-          ? newSessions
-              .filter((s: any) => s && typeof s.id === 'string')
-              .map((s: any) => s.id as string)
-          : [];
+        const attemptedIds = Array.from(uniqueSessionsMap.keys());
         return {
           status: 200,
           commitRevision: null as number | null,
@@ -759,96 +1115,132 @@ router.put('/user/state', async (req, res) => {
 
       let nonSessionMutated = false;
 
-      // Preferences
-      if (preferences && !isPartialWrite) {
-        const exist = await tx.select().from(userPreferences).where(eq(userPreferences.userId, userId));
-        if (exist.length > 0) {
-          await tx.update(userPreferences).set(preferences).where(eq(userPreferences.userId, userId));
-        } else {
-          await tx.insert(userPreferences).values({ userId, ...preferences });
+      // Preferences (allowlisted columns only; skip write when empty or unchanged — R3-04 / R4-07)
+      if (preferences && typeof preferences === 'object' && !isKeepaliveWrite) {
+        const sanitizedPrefs = sanitizePreferencesPatch(preferences);
+        const prefKeys = Object.keys(sanitizedPrefs) as Array<keyof typeof sanitizedPrefs>;
+        if (prefKeys.length > 0) {
+          const exist = await tx.select().from(userPreferences).where(eq(userPreferences.userId, userId));
+          if (exist.length > 0) {
+            const currentPrefs = exist[0] as Record<string, unknown>;
+            const hasPrefDiff = prefKeys.some((key) => !stableJsonEqual(currentPrefs[key], sanitizedPrefs[key]));
+            if (hasPrefDiff) {
+              await tx.update(userPreferences).set(sanitizedPrefs).where(eq(userPreferences.userId, userId));
+              nonSessionMutated = true;
+            }
+          } else {
+            await tx.insert(userPreferences).values({ userId, ...sanitizedPrefs });
+            nonSessionMutated = true;
+          }
         }
-        nonSessionMutated = true;
       }
 
-      // API Keys (legacy full-list sync preserved for backward compatibility).
-      // R2-11.4 / R2-12: Session-only & partial writes NEVER touch api_keys.
-      // Masked values echoed back from hydrated client preserve existing encrypted ciphertext.
-      if (newKeys && Array.isArray(newKeys) && !isPartialWrite) {
-        const existingKeyRows = await tx
+      // API Keys (R3-03: Targeted upsert-only compatibility path).
+      // NEVER deletes omitted credentials, NEVER resets created_at, NEVER overwrites
+      // ciphertext with masked values, and NEVER runs on partial/keepalive writes.
+      if (preparedKeys.length > 0 && !isPartialWrite) {
+        const incomingIds = preparedKeys.map((k) => k.id);
+        const allMatching = await tx
           .select()
           .from(apiKeys)
-          .where(eq(apiKeys.userId, userId));
-        const existingById = new Map(existingKeyRows.map((k) => [k.id, k]));
+          .where(inArray(apiKeys.id, incomingIds));
 
-        const incomingIds = new Set<string>();
-        const rowsToUpsert: Array<typeof apiKeys.$inferInsert> = [];
-        for (const k of newKeys) {
-          if (!k || typeof k.id !== 'string' || !k.id.trim()) continue;
-          const id = k.id.trim();
-          incomingIds.add(id);
-          const existingOwned = existingById.get(id);
-
-          let encryptedVal = '';
-          if (typeof k.key === 'string' && k.key.trim() && !isMaskedApiKey(k.key)) {
-            encryptedVal = encryptKey(k.key.trim());
-          } else if (existingOwned?.key) {
-            encryptedVal = existingOwned.key;
-          } else {
-            // Skip entries with no real secret and no existing stored record
-            continue;
+        const existingById = new Map<string, (typeof allMatching)[number]>();
+        for (const row of allMatching) {
+          if (row.userId !== userId) {
+            throw new CredentialConflictError();
           }
+          existingById.set(row.id, row);
+        }
+
+        const rowsToUpsert: Array<typeof apiKeys.$inferInsert> = [];
+        for (const k of preparedKeys) {
+          const existingOwned = existingById.get(k.id);
+          const effectiveKey = k.encryptedNewSecret ?? existingOwned?.key ?? '';
+          if (!effectiveKey) continue;
+
+          const effectiveName = k.name ?? existingOwned?.name ?? 'API Key';
+          const effectiveProvider = k.hasProvider ? k.provider! : (existingOwned?.provider || 'custom');
+          const effectiveBaseUrl = k.hasBaseUrl ? (k.baseUrl ?? null) : (existingOwned?.baseUrl ?? null);
+          const effectiveModels = k.models ?? existingOwned?.models ?? [];
+
+          const isUnchanged = Boolean(
+            existingOwned &&
+            existingOwned.name === effectiveName &&
+            existingOwned.key === effectiveKey &&
+            existingOwned.provider === effectiveProvider &&
+            (existingOwned.baseUrl ?? null) === effectiveBaseUrl &&
+            areStringArraysEqual(existingOwned.models, effectiveModels),
+          );
+          if (isUnchanged) continue;
 
           rowsToUpsert.push({
-            id,
+            id: k.id,
             userId,
-            name: typeof k.name === 'string' && k.name.trim() ? k.name.trim().slice(0, 200) : (existingOwned?.name || 'API Key'),
-            key: encryptedVal,
-            provider: normalizeProvider(k.provider ?? existingOwned?.provider),
-            baseUrl: k.baseUrl ?? existingOwned?.baseUrl ?? null,
-            models: sanitizeModelsList(k.models) ?? existingOwned?.models ?? [],
+            name: effectiveName,
+            key: effectiveKey,
+            provider: effectiveProvider,
+            baseUrl: effectiveBaseUrl,
+            models: effectiveModels,
           });
         }
 
-        // Cross-user key ID collision guard (never overwrite another user's credential)
-        const upsertIds = rowsToUpsert.map((r) => r.id);
-        if (upsertIds.length > 0) {
-          const allMatching = await tx
-            .select({ id: apiKeys.id, userId: apiKeys.userId })
-            .from(apiKeys)
-            .where(inArray(apiKeys.id, upsertIds));
-          for (const row of allMatching) {
-            if (row.userId !== userId) {
-              throw new CredentialConflictError();
-            }
-          }
-        }
-
-        await tx.delete(apiKeys).where(eq(apiKeys.userId, userId));
         if (rowsToUpsert.length > 0) {
-          await tx.insert(apiKeys).values(rowsToUpsert);
+          await tx
+            .insert(apiKeys)
+            .values(rowsToUpsert)
+            .onConflictDoUpdate({
+              target: apiKeys.id,
+              set: {
+                name: sql`excluded.name`,
+                key: sql`excluded.api_key_value`,
+                provider: sql`excluded.provider`,
+                baseUrl: sql`excluded.base_url`,
+                models: sql`excluded.models`,
+              },
+              setWhere: sql`${apiKeys.userId} = excluded.user_id`,
+            });
+          nonSessionMutated = true;
         }
-        nonSessionMutated = true;
       }
 
-      // Custom Skills
-      if (newSkills && Array.isArray(newSkills) && !isPartialWrite) {
-        await tx.delete(customSkills).where(eq(customSkills.userId, userId));
-        if (newSkills.length > 0) {
-          await tx.insert(customSkills).values(newSkills.map((s: any) => ({
+      // Custom Skills (skip delete+reinsert when identical — R3-04 / R4-07)
+      if (preparedSkills !== null && !isKeepaliveWrite) {
+        const existingSkills = await tx.select().from(customSkills).where(eq(customSkills.userId, userId));
+        const sortById = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
+        const normExisting = existingSkills
+          .map((s) => ({
             id: s.id,
-            userId,
+            name: s.name,
+            description: s.description,
+            systemPrompt: s.systemPrompt,
+            model: s.model || null,
+            isCustom: Boolean(s.isCustom),
+          }))
+          .sort(sortById);
+        const normIncoming = preparedSkills
+          .map((s) => ({
+            id: s.id,
             name: s.name,
             description: s.description,
             systemPrompt: s.systemPrompt,
             model: s.model || null,
             isCustom: true,
-          })));
+          }))
+          .sort(sortById);
+
+        if (!stableJsonEqual(normExisting, normIncoming)) {
+          await tx.delete(customSkills).where(eq(customSkills.userId, userId));
+          if (preparedSkills.length > 0) {
+            await tx.insert(customSkills).values(preparedSkills);
+          }
+          nonSessionMutated = true;
         }
-        nonSessionMutated = true;
       }
 
-      // Explicit session deletions (user-scoped, allowed even without fullSync)
-      if (explicitDeletedIds.length > 0 && !isPartialWrite) {
+      // Explicit session deletions (R3-06 / DB13):
+      // Never delete on keepalive writes or ordinary partial writes without authoritativeDelete: true.
+      if (explicitDeletedIds.length > 0 && isAuthoritativeDelete) {
         await tx.delete(sessions).where(and(eq(sessions.userId, userId), inArray(sessions.id, explicitDeletedIds)));
         nonSessionMutated = true;
       }
@@ -862,31 +1254,38 @@ router.put('/user/state', async (req, res) => {
         const existingSessions = await tx.select({
           id: sessions.id,
           userId: sessions.userId,
+          title: sessions.title,
+          pinned: sessions.pinned,
           updatedAt: sessions.updatedAt,
         }).from(sessions).where(eq(sessions.userId, userId));
-        const existingUpdatedMap = new Map<string, number>();
+        const existingSessionMap = new Map<string, (typeof existingSessions)[number]>();
         for (const es of existingSessions) {
-          existingUpdatedMap.set(es.id, es.updatedAt ? new Date(es.updatedAt).getTime() : 0);
-        }
-
-        // Deduplicate sessions by ID in case client sent duplicate session objects
-        const uniqueSessionsMap = new Map<string, any>();
-        for (const s of newSessions) {
-          if (s && s.id && typeof s.id === 'string') {
-            uniqueSessionsMap.set(s.id, s);
-          }
+          existingSessionMap.set(es.id, es);
         }
 
         // Never delete unrelated sessions on partial/keepalive writes.
         // Only delete omitted sessions on explicit fullSync with non-stale client revision.
-        const incomingIds = new Set(uniqueSessionsMap.keys());
+        const incomingIds = Array.from(uniqueSessionsMap.keys());
+        const incomingIdSet = new Set(incomingIds);
         if (isExplicitFullSync && parsedClientRevision !== null && parsedClientRevision >= currentRevision) {
           const removedIds = existingSessions
             .map((es) => es.id)
-            .filter((id) => !incomingIds.has(id));
+            .filter((id) => !incomingIdSet.has(id));
           if (removedIds.length > 0) {
             await tx.delete(sessions).where(and(eq(sessions.userId, userId), inArray(sessions.id, removedIds)));
             nonSessionMutated = true;
+          }
+        }
+
+        // R3-04: Batch cross-user session ownership lookup in ONE query instead of per-session SELECTs.
+        const ownerBySessionId = new Map<string, string>();
+        if (incomingIds.length > 0) {
+          const ownerRows = await tx
+            .select({ id: sessions.id, userId: sessions.userId })
+            .from(sessions)
+            .where(inArray(sessions.id, incomingIds));
+          for (const row of ownerRows) {
+            ownerBySessionId.set(row.id, row.userId);
           }
         }
 
@@ -895,7 +1294,10 @@ router.put('/user/state', async (req, res) => {
 
         for (const s of uniqueSessionsMap.values()) {
           const incomingUpdatedMs = s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now();
-          const existingUpdatedMs = existingUpdatedMap.get(s.id);
+          const existingSession = existingSessionMap.get(s.id);
+          const existingUpdatedMs = existingSession
+            ? (existingSession.updatedAt ? new Date(existingSession.updatedAt).getTime() : 0)
+            : undefined;
 
           // Skip overwriting a session if the database already holds a strictly newer snapshot
           // (regardless of clientRevision, so an older snapshot with a bumped revision never clobbers newer edits).
@@ -910,31 +1312,37 @@ router.put('/user/state', async (req, res) => {
 
           // Cross-user session ownership check (defense in depth alongside RLS).
           // Do NOT echo foreign session IDs back in staleSessionIds/appliedSessionIds.
-          const existingOwnerRows = await tx
-            .select({ userId: sessions.userId })
-            .from(sessions)
-            .where(eq(sessions.id, s.id));
-          if (existingOwnerRows.length > 0 && existingOwnerRows[0].userId !== userId) {
+          const ownerId = ownerBySessionId.get(s.id);
+          if (ownerId && ownerId !== userId) {
             skippedForeignSessionCount += 1;
             continue;
           }
 
-          await tx.insert(sessions).values({
-            id: s.id,
-            userId,
-            title: s.title || 'Chat Session',
-            pinned: Boolean(s.pinned),
-            updatedAt: Number.isFinite(incomingUpdatedMs) ? new Date(incomingUpdatedMs) : new Date(),
-            createdAt: s.createdAt ? new Date(s.createdAt) : new Date(),
-          }).onConflictDoUpdate({
-            target: sessions.id,
-            set: {
-              title: sql`excluded.title`,
-              pinned: sql`excluded.pinned`,
-              updatedAt: sql`excluded.updated_at`,
-            },
-            setWhere: sql`${sessions.userId} = excluded.user_id`,
-          });
+          const effectiveTitle = s.title || 'Chat Session';
+          const effectivePinned = Boolean(s.pinned);
+          const sessionMetaChanged = !existingSession ||
+            existingSession.title !== effectiveTitle ||
+            Boolean(existingSession.pinned) !== effectivePinned ||
+            (Number.isFinite(incomingUpdatedMs) && existingUpdatedMs !== incomingUpdatedMs);
+
+          if (sessionMetaChanged) {
+            await tx.insert(sessions).values({
+              id: s.id,
+              userId,
+              title: effectiveTitle,
+              pinned: effectivePinned,
+              updatedAt: Number.isFinite(incomingUpdatedMs) ? new Date(incomingUpdatedMs) : new Date(),
+              createdAt: toSafeDate(s.createdAt, Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : Date.now()),
+            }).onConflictDoUpdate({
+              target: sessions.id,
+              set: {
+                title: sql`excluded.title`,
+                pinned: sql`excluded.pinned`,
+                updatedAt: sql`excluded.updated_at`,
+              },
+              setWhere: sql`${sessions.userId} = excluded.user_id`,
+            });
+          }
 
           if (s.messages && Array.isArray(s.messages)) {
             // Load existing messages for this session to preserve omitted fields/metadata on partial/keepalive writes.
@@ -998,7 +1406,7 @@ router.put('/user/state', async (req, res) => {
 
             const baseBatchTimestampMs = Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : Date.now();
 
-            const msgsToInsert = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }, idx) => {
+            const preparedMessages = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }, idx) => {
               const existingMsg = existingMsgById.get(msgId);
               const role = (m.role && validRoles.has(m.role)) ? (m.role as 'user' | 'model' | 'system' | 'tool') : 'user';
               const rawInteractionType = m.interactionType;
@@ -1036,8 +1444,8 @@ router.put('/user/state', async (req, res) => {
 
               // Guarantee strictly monotonic per-message timestamps when omitted so ordering is deterministic.
               const createdAt = m.createdAt
-                ? new Date(m.createdAt)
-                : (existingMsg?.createdAt ? new Date(existingMsg.createdAt) : new Date(baseBatchTimestampMs + idx));
+                ? toSafeDate(m.createdAt, baseBatchTimestampMs + idx)
+                : (existingMsg?.createdAt ? toSafeDate(existingMsg.createdAt, baseBatchTimestampMs + idx) : new Date(baseBatchTimestampMs + idx));
 
               return {
                 id: msgId,
@@ -1070,6 +1478,9 @@ router.put('/user/state', async (req, res) => {
               };
             });
 
+            // R3-04: Skip rewriting unchanged message rows (e.g., large historical responses).
+            const msgsToInsert = diffChangedMessageRows(existingMsgById, preparedMessages);
+
             if (msgsToInsert.length > 0) {
               await tx.insert(messages).values(msgsToInsert).onConflictDoUpdate({
                 target: messages.id,
@@ -1077,8 +1488,6 @@ router.put('/user/state', async (req, res) => {
                   // NEVER reassign sessionId on conflict (defense in depth against cross-session/user collision).
                   role: sql`excluded.role`,
                   content: sql`excluded.content`,
-                  // Because existingMsg is loaded inside the FOR UPDATE transaction,
-                  // omitted values are already merged and explicit null clears are honored.
                   modelUsed: sql`excluded.model_used`,
                   imageUrl: sql`excluded.image_url`,
                   videoUrl: sql`excluded.video_url`,
@@ -1173,7 +1582,7 @@ router.put('/user/state', async (req, res) => {
       return sendSanitizedError(res, 503, 'AUTH_CONFIG_UNAVAILABLE', e.message, correlationId);
     }
     const dbErr = classifyDbError(e);
-    logSanitizedControllerError('PUT /user/state', correlationId, e);
+    logSanitizedControllerError('PUT /user/state', correlationId, e, dbErr?.code);
     if (dbErr) {
       return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
     }

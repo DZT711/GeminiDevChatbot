@@ -5,6 +5,7 @@ import {
   type ModelPricingMetadata,
   type PricingClassification,
 } from '../../shared/pricingPolicy';
+import { isMaskedApiKey } from '../../shared/streamingProtocol';
 
 export type { PricingClassification };
 
@@ -404,7 +405,10 @@ export function captureRequestExecutionSnapshot(params: {
     userId: (params.userId || '').trim(),
     provider,
     keyId: params.activeKey?.id || '',
-    customKey: params.activeKey?.key || '',
+    customKey:
+      params.activeKey?.key && !isMaskedApiKey(params.activeKey.key)
+        ? params.activeKey.key
+        : '',
     customBaseUrl: params.activeKey?.baseUrl,
     model: resolvedModel,
     capturedAt: Date.now(),

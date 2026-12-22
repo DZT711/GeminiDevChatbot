@@ -140,3 +140,15 @@ type:: [[type/task]]
 - [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LIVE-DB-PW01–10`), independent review, and live production retest.
 - [ ] Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused.
 
+---
+
+## Batch A Urgent Production Database Corrections R3 (`R3-01`–`R3-07`) — 2026-12-21
+
+- [x] `R3-01`: Replaced `FOR UPDATE` with `FOR NO KEY UPDATE` on `users` in `PUT /api/user/state`; decoupled `POST /api/user/keys` `user_preferences` activation into a short separate post-commit tx.
+- [x] `R3-03` / `R3-04`: Upsert-only `api_keys`, pre-transaction encryption/normalization, batched session ownership lookup, unchanged-row diffing (`preferences`, `customSkills`, `sessions`, `messages`).
+- [x] `R3-05`: Separated `DB_LOCK_TIMEOUT` (`55P03`), `DB_TIMEOUT` (`57014`), and `DB_CONNECTION_TIMEOUT` + privacy-safe numeric `timingsMs`.
+- [x] `R3-06` / `R3-07`: `authoritativeDelete` + `DELETE /api/user/sessions/:id` (`DB13`), `authoritativeMessages: true` (`EDIT01`/`EDIT02`), dedicated encryption key enforcement (`KEY-DB10`), removed unreferenced `public/assets/aistudio/*`.
+- [x] Added `postgresLockContention.test.ts` (`LOCK01–LOCK08`) and `batchAR3.test.ts`, wired into `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml`.
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LOCK01–LOCK08`), independent review, and production credential registration retest.
+
+

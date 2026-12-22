@@ -5,6 +5,8 @@ import {
   isExactOpenRouterBaseUrl,
   validateTrustedGoogleEndpoint,
 } from '../lib/googleEndpointGuard.js';
+import { isMaskedApiKey } from '../../shared/streamingProtocol.js';
+import { validateApiKeyHeaderValue } from '../../shared/executionModes.js';
 
 export const SUPPORTED_SERVER_PROVIDERS = ['google', 'openai', 'openrouter'] as const;
 export type SupportedServerProvider = (typeof SUPPORTED_SERVER_PROVIDERS)[number];
@@ -36,6 +38,16 @@ export class LLMService {
 
   public getClient(apiKey: string, baseUrl?: string, provider?: string): any {
     ensureGenAiStreamPatched();
+    const keyValidation = validateApiKeyHeaderValue(apiKey);
+    const normalizedApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!keyValidation.valid || isMaskedApiKey(normalizedApiKey)) {
+      const err: any = new Error(
+        `Invalid API key format (${keyValidation.reason || 'masked_placeholder'}). Please re-select or re-enter your API key in Settings.`,
+      );
+      err.code = 'INVALID_API_KEY';
+      err.statusCode = 400;
+      throw err;
+    }
     const normalizedProvider = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
 
     // Reject explicit unsupported providers (e.g. nvidia, ollama, anthropic, unknown)
@@ -56,7 +68,7 @@ export class LLMService {
       const useOpenRouterHeaders =
         normalizedProvider === 'openrouter' || isExactOpenRouterBaseUrl(baseUrl);
       const openai = new OpenAI({
-        apiKey,
+        apiKey: normalizedApiKey,
         baseURL: baseUrl || (normalizedProvider === 'openrouter' ? 'https://openrouter.ai/api/v1' : undefined),
         defaultHeaders: useOpenRouterHeaders ? {
           'HTTP-Referer': 'https://aistudio.google.com',
@@ -155,7 +167,7 @@ export class LLMService {
       timeout: 300000,
     };
     return new GoogleGenAI({
-      apiKey,
+      apiKey: normalizedApiKey,
       httpOptions
     });
   }

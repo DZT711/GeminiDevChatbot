@@ -250,7 +250,13 @@ export function KeysView(props: any) {
     const controller = createCredentialRegistrationController({
       transport: {
         persistKey: (payload, signal) =>
-          apiClient.post<{ success: boolean; key: SafeMaskedApiKeyRecord; alreadyExists?: boolean }>(
+          apiClient.post<{
+            success: boolean;
+            key: SafeMaskedApiKeyRecord;
+            alreadyExists?: boolean;
+            activationSucceeded?: boolean;
+            activationWarning?: string;
+          }>(
             "/api/user/keys",
             payload,
             { signal },
@@ -293,7 +299,7 @@ export function KeysView(props: any) {
           setValidationStatus({ type: "info", message: snap.message });
         }
       },
-      onSaved: (savedKey) => {
+      onSaved: (savedKey, _alreadyExists, activation) => {
         // Functional update guarantees existing keys (e.g., key1) are never dropped when adding key2.
         setApiKeys((prev: any[]) => {
           const exists = Array.isArray(prev) && prev.some((ek) => ek?.id === savedKey.id);
@@ -302,7 +308,9 @@ export function KeysView(props: any) {
           }
           return [...(Array.isArray(prev) ? prev : []), savedKey];
         });
-        setActiveKeyId(savedKey.id);
+        if (activation?.succeeded !== false) {
+          setActiveKeyId(savedKey.id);
+        }
         markKeyLifecycle?.(savedKey.id, { status: "SAVED" });
         // Immediately clear plaintext secret from form state once persisted on server (R2-12).
         setNewKeyVal("");
@@ -419,7 +427,7 @@ export function KeysView(props: any) {
                 "p-3 rounded-xl border text-[10px] font-mono text-left",
                 regSnapshot.state === "verification_failed" || regSnapshot.state === "save_failed" || regSnapshot.state === "save_status_unknown"
                   ? "bg-red-500/10 border-red-500/20 text-red-400"
-                  : regSnapshot.state === "verification_pending"
+                  : regSnapshot.state === "verification_pending" || regSnapshot.activationSucceeded === false
                     ? "bg-amber-500/10 border-amber-500/20 text-amber-300"
                     : "bg-cyan-500/10 border-cyan-500/20 text-cyan-400",
               )}

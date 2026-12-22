@@ -55,6 +55,14 @@ export interface CredentialVerificationProbeResult {
   suggestedModels?: Array<{ id: string }>;
 }
 
+export interface CredentialRegistrationTimings {
+  submitToDispatchMs: number;
+  persistRequestMs: number;
+  reconcileMs?: number;
+  verifyMs?: number;
+  totalMs: number;
+}
+
 export interface CredentialRegistrationSnapshot {
   operationId: string | null;
   state: CredentialRegistrationState;
@@ -62,6 +70,9 @@ export interface CredentialRegistrationSnapshot {
   savedKey: SafeMaskedApiKeyRecord | null;
   message: string;
   errorCode?: string;
+  activationSucceeded?: boolean;
+  activationWarning?: string;
+  timingsMs?: CredentialRegistrationTimings;
   isBusySaving: boolean;
   canRetry: boolean;
   canReconcile: boolean;
@@ -92,6 +103,8 @@ export interface CredentialRegistrationTransport {
     success: boolean;
     key: SafeMaskedApiKeyRecord;
     alreadyExists?: boolean;
+    activationSucceeded?: boolean;
+    activationWarning?: string;
   }>;
   listKeys: (signal: AbortSignal) => Promise<{
     keys: SafeMaskedApiKeyRecord[];
@@ -150,6 +163,20 @@ export function classifySaveError(err: unknown): {
       state: 'save_failed',
       code: 'ENCRYPTION_UNAVAILABLE',
       message: 'Credential storage encryption is temporarily unavailable.',
+    };
+  }
+  if (e?.code === 'DB_LOCK_TIMEOUT') {
+    return {
+      state: 'save_failed',
+      code: 'DB_LOCK_TIMEOUT',
+      message: 'Database lock contention timed out while saving the credential. Please try again.',
+    };
+  }
+  if (e?.code === 'DB_CONNECTION_TIMEOUT') {
+    return {
+      state: 'save_failed',
+      code: 'DB_CONNECTION_TIMEOUT',
+      message: 'Timed out connecting to the credential database. Please try again.',
     };
   }
   if (e?.code === 'DB_TIMEOUT') {
@@ -301,7 +328,11 @@ export interface CredentialRegistrationControllerOptions {
   transport: CredentialRegistrationTransport;
   timeouts?: Partial<Record<keyof typeof CREDENTIAL_TIMEOUTS_MS, number>>;
   onStateChange?: (snapshot: CredentialRegistrationSnapshot) => void;
-  onSaved?: (savedKey: SafeMaskedApiKeyRecord, alreadyExists: boolean) => void;
+  onSaved?: (
+    savedKey: SafeMaskedApiKeyRecord,
+    alreadyExists: boolean,
+    activation?: { succeeded: boolean; warning?: string },
+  ) => void;
   onModelsUpdated?: (keyId: string, models: string[]) => void;
 }
 
@@ -489,8 +520,23 @@ export function createCredentialRegistrationController(
         opId,
       );
 
+      const submitStartedAt = typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+      const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now());
+      const elapsedMs = (start: number) => Math.max(0, Math.round(nowMs() - start));
+
       let savedKey: SafeMaskedApiKeyRecord | null = null;
       let alreadyExists = false;
+      let activationSucceeded = true;
+      let activationWarning: string | undefined;
+      let persistRequestMs = 0;
+      let reconcileMs: number | undefined;
+      let verifyMs: number | undefined;
+      const dispatchStartedAt = nowMs();
+      const submitToDispatchMs = Math.max(0, Math.round(dispatchStartedAt - submitStartedAt));
 
       try {
         const persisted = await runWithTimeout(
@@ -510,6 +556,7 @@ export function createCredentialRegistrationController(
           timeouts.persist,
           abortCtrl.signal,
         );
+        persistRequestMs = elapsedMs(dispatchStartedAt);
 
         if (disposed || activeOperationId !== opId) {
           return snapshot;
@@ -523,14 +570,23 @@ export function createCredentialRegistrationController(
 
         savedKey = persisted.key;
         alreadyExists = Boolean(persisted.alreadyExists);
+        if (persisted.activationSucceeded === false) {
+          activationSucceeded = false;
+          activationWarning =
+            persisted.activationWarning ||
+            'Key saved, but activating it timed out. Select it manually or refresh.';
+        }
       } catch (err) {
+        persistRequestMs = elapsedMs(dispatchStartedAt);
         if (disposed || activeOperationId !== opId) {
           return snapshot;
         }
 
         const classified = classifySaveError(err);
         if (classified.state === 'save_status_unknown') {
+          const recStart = nowMs();
           const reconciled = await reconcileById(keyId, opId);
+          reconcileMs = elapsedMs(recStart);
           if (disposed || activeOperationId !== opId) {
             return snapshot;
           }
@@ -545,6 +601,12 @@ export function createCredentialRegistrationController(
               savedKey: null,
               message: classified.message,
               errorCode: classified.code,
+              timingsMs: {
+                submitToDispatchMs,
+                persistRequestMs,
+                reconcileMs,
+                totalMs: elapsedMs(submitStartedAt),
+              },
               isBusySaving: false,
               canRetry: true,
               canReconcile: true,
@@ -563,6 +625,11 @@ export function createCredentialRegistrationController(
             savedKey: null,
             message: classified.message,
             errorCode: classified.code,
+            timingsMs: {
+              submitToDispatchMs,
+              persistRequestMs,
+              totalMs: elapsedMs(submitStartedAt),
+            },
             isBusySaving: false,
             canRetry: true,
             canReconcile: false,
@@ -575,16 +642,31 @@ export function createCredentialRegistrationController(
         }
       }
 
+      const savedBaseMessage = activationSucceeded
+        ? 'Key saved successfully.'
+        : activationWarning!;
+
       // Stage 1 complete: persistence committed! Immediately EXIT `saving`.
       if (!disposed && activeOperationId === opId) {
-        options.onSaved?.(savedKey, alreadyExists);
+        options.onSaved?.(savedKey, alreadyExists, {
+          succeeded: activationSucceeded,
+          ...(activationWarning ? { warning: activationWarning } : {}),
+        });
         emit(
           {
             operationId: opId,
             state: 'saved',
             keyId: savedKey.id,
             savedKey,
-            message: 'Key saved successfully.',
+            message: savedBaseMessage,
+            activationSucceeded,
+            ...(activationWarning ? { activationWarning } : {}),
+            timingsMs: {
+              submitToDispatchMs,
+              persistRequestMs,
+              ...(reconcileMs !== undefined ? { reconcileMs } : {}),
+              totalMs: elapsedMs(submitStartedAt),
+            },
             isBusySaving: false,
             canRetry: false,
             canReconcile: false,
@@ -609,7 +691,17 @@ export function createCredentialRegistrationController(
           state: 'verifying',
           keyId: savedKey.id,
           savedKey,
-          message: 'Key saved. Verifying connection...',
+          message: activationSucceeded
+            ? 'Key saved. Verifying connection...'
+            : `${activationWarning} Verifying connection...`,
+          activationSucceeded,
+          ...(activationWarning ? { activationWarning } : {}),
+          timingsMs: {
+            submitToDispatchMs,
+            persistRequestMs,
+            ...(reconcileMs !== undefined ? { reconcileMs } : {}),
+            totalMs: elapsedMs(submitStartedAt),
+          },
           isBusySaving: false,
           canRetry: false,
           canReconcile: false,
@@ -618,6 +710,7 @@ export function createCredentialRegistrationController(
       );
 
       let probeResult: CredentialVerificationProbeResult;
+      const verifyStartedAt = nowMs();
       try {
         probeResult = await runWithTimeout(
           (signal) => options.transport.verifyKey!(savedKey!, signal),
@@ -633,6 +726,7 @@ export function createCredentialRegistrationController(
           error: isTimeout ? 'Provider verification timed out.' : 'Provider temporarily unavailable.',
         };
       }
+      verifyMs = elapsedMs(verifyStartedAt);
 
       if (disposed || activeOperationId !== opId) {
         return snapshot;
@@ -666,12 +760,25 @@ export function createCredentialRegistrationController(
         return snapshot;
       }
 
+      const finalMessage = activationSucceeded
+        ? verifiedOutcome.message
+        : `${verifiedOutcome.message} ${activationWarning}`;
+
       const finalSnap: CredentialRegistrationSnapshot = {
         operationId: opId,
         state: verifiedOutcome.state,
         keyId: finalSavedKey.id,
         savedKey: finalSavedKey,
-        message: verifiedOutcome.message,
+        message: finalMessage,
+        activationSucceeded,
+        ...(activationWarning ? { activationWarning } : {}),
+        timingsMs: {
+          submitToDispatchMs,
+          persistRequestMs,
+          ...(reconcileMs !== undefined ? { reconcileMs } : {}),
+          verifyMs,
+          totalMs: elapsedMs(submitStartedAt),
+        },
         isBusySaving: false,
         canRetry: false,
         canReconcile: false,

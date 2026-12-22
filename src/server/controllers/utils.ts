@@ -4,13 +4,23 @@ import { db } from '../db/index.js';
 import { eq, sql } from 'drizzle-orm';
 import { decryptKeyStrict, CredentialDecryptionError } from '../lib/encryption.js';
 import { di } from '../di.js';
-import { CLASSIFICATION_MODEL, DEFAULT_CHAT_MODEL } from '../agent/agent.config.js';
+import { CLASSIFICATION_MODEL } from '../agent/agent.config.js';
 import { isSupportedServerProvider } from '../services/llmService.js';
 import {
   AuthConfigUnavailableError,
   resolveStrictJwtSecret,
   type JwtSecretResolution,
 } from '../lib/jwtConfig.js';
+import { isMaskedApiKey } from '../../shared/streamingProtocol.js';
+import {
+  type ExecutionMode,
+  normalizeExecutionMode,
+  classifyProviderError,
+} from '../../shared/executionModes.js';
+import {
+  routeIntentLocally,
+  type LocalRouteReason,
+} from '../services/routing/intentRouter.js';
 
 export { AuthConfigUnavailableError };
 
@@ -38,7 +48,8 @@ function matchesRequestedProvider(storedProvider: string | null | undefined, req
 }
 
 export async function resolveGoogleApiKey(userId: string, customKey?: string, provider?: string, keyId?: string): Promise<string | undefined> {
-  if (customKey) return customKey;
+  const normalizedCustomKey = typeof customKey === 'string' ? customKey.trim() : '';
+  if (normalizedCustomKey && !isMaskedApiKey(normalizedCustomKey)) return normalizedCustomKey;
 
   const normalizedProvider = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : undefined;
   const normalizedKeyId = typeof keyId === 'string' && keyId.trim() ? keyId.trim() : undefined;
@@ -164,79 +175,183 @@ export async function resolveFallbackGoogleApiKey(failedKey?: string): Promise<s
   return undefined;
 }
 
-export async function determineRoutingStrategy(userQuery: string, apiKey: string, provider?: string, customBaseUrl?: string, userId?: string): Promise<'USE_RAG' | 'DIRECT_CHAT'> {
-  try {
-    if (provider && !isSupportedServerProvider(provider)) {
-      return 'DIRECT_CHAT';
-    }
+export interface RoutingStrategyOptions {
+  executionMode?: ExecutionMode | string;
+  timeoutMs?: number;
+  allowRemoteClassifier?: boolean;
+}
 
-    let routeApiKey = apiKey;
-    let routeProvider = provider;
-    let routeBaseUrl = customBaseUrl;
+export interface DetailedRoutingResult {
+  strategy: 'USE_RAG' | 'DIRECT_CHAT' | 'USE_SANDBOX';
+  reason: LocalRouteReason | 'remote_classifier_rag' | 'remote_classifier_direct' | 'remote_classifier_timeout' | 'remote_classifier_error' | 'unsupported_provider';
+  classifierCalled: boolean;
+  classifierDurationMs: number;
+  routingDurationMs: number;
+  hasExplicitToolCue: boolean;
+  executionMode: ExecutionMode;
+}
 
-    if (provider && provider.trim().toLowerCase() !== 'google') {
-      const googleKey = userId ? await resolveGoogleApiKey(userId, undefined, 'google').catch(() => undefined) : undefined;
-      if (googleKey) {
-        routeApiKey = googleKey;
-        routeProvider = 'google';
-        routeBaseUrl = undefined;
-      } else {
-        return 'DIRECT_CHAT';
-      }
-    }
+const DEFAULT_CLASSIFIER_TIMEOUT_MS = 1200;
 
-    const aiInstance = di.llmService.getClient(routeApiKey, routeBaseUrl, routeProvider);
-    const systemPrompt = `You are an elite AI Router designed to analyze developer queries and routing them accurately to either RAG or DIRECT chat paths.
-Determine whether the user query is specific to this codebase/repository context, or if it is a general coding question/normal conversation.
-- Classify as 'USE_RAG' if the query explicitly or implicitly mentions project source code, file paths, structural logic, database schemas, or verified solutions previously stored in the database. E.g., queries asking about "how is the login structured", "where are user accounts stored", "show me schema.ts implementation", "how to build/start the app", "db connections", "RAG function logic".
-- Classify as 'DIRECT_CHAT' if it's a generic coding question (e.g., "how to write a for-loop in typescript", "explain closure in javascript"), general greeting, conversational filler, or a generic logical puzzle.
-You MUST follow these rules strictly:
-1. Return ONLY the string literal 'USE_RAG' or 'DIRECT_CHAT' in plain text.
-2. Absolutely NO markdown block (such as \`\`\`), no punctuation, and no conversational padding.
-3. Be highly decisive and favor 'USE_RAG' if there is any doubt or context clues pointing to the local repository files/structure.`;
-    let responseText: string | undefined;
-    const modelsToTry: string[] = Array.from(new Set([CLASSIFICATION_MODEL, DEFAULT_CHAT_MODEL]));
-    for (let i = 0; i < modelsToTry.length; i++) {
-      const modelCandidate = modelsToTry[i];
-      try {
-        const response = await aiInstance.models.generateContent({
-          model: modelCandidate,
-          contents: userQuery,
-          config: {
-            systemInstruction: systemPrompt,
-            temperature: 0.0,
-          }
-        });
-        if (response?.text) {
-          responseText = response.text;
-          break;
-        }
-      } catch (classifyErr: unknown) {
-        if (i < modelsToTry.length - 1) {
-          console.warn(`[AI Query Router] Classifier model '${modelCandidate}' hit limits, trying fallback '${modelsToTry[i + 1]}'`);
-          continue;
-        }
-        throw classifyErr;
-      }
-    }
+function getMonotonicMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
 
-    const result = responseText?.trim() || 'DIRECT_CHAT';
-    console.log(`[AI Query Router] Query classified as: "${result}" for query: "${userQuery}"`);
-    if (result.includes('USE_RAG')) {
-      return 'USE_RAG';
-    }
-    return 'DIRECT_CHAT';
-  } catch (e: unknown) {
-    const errorMsg = (e as Error)?.message || String(e);
-    const isRateLimitOrQuota = errorMsg.includes('429') || errorMsg.includes('RESOURCE_EXHAUSTED') || errorMsg.toLowerCase().includes('quota');
-    const is503 = errorMsg.includes('503') || errorMsg.includes('UNAVAILABLE');
-    if (is503 || isRateLimitOrQuota) {
-      console.info(`[AI Query Router] Classifier temporarily rate-limited or congested, clean fallback to DIRECT_CHAT`);
-    } else {
-      console.warn('[AI Query Router] Classifier fallback to DIRECT_CHAT:', errorMsg.slice(0, 120));
-    }
-    return 'DIRECT_CHAT';
+export async function determineRoutingStrategyDetailed(
+  userQuery: string,
+  apiKey: string,
+  provider?: string,
+  customBaseUrl?: string,
+  userId?: string,
+  options: RoutingStrategyOptions = {}
+): Promise<DetailedRoutingResult> {
+  const routingStarted = getMonotonicMs();
+  const executionMode = normalizeExecutionMode(options.executionMode);
+  const local = routeIntentLocally(userQuery, { executionMode });
+
+  if (provider && !isSupportedServerProvider(provider)) {
+    return {
+      strategy: 'DIRECT_CHAT',
+      reason: 'unsupported_provider',
+      classifierCalled: false,
+      classifierDurationMs: 0,
+      routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+      hasExplicitToolCue: false,
+      executionMode,
+    };
   }
+
+  // Deterministic local decision: ZERO remote LLM calls!
+  if (!local.needsRemoteClassifier || options.allowRemoteClassifier === false) {
+    const mapped: 'USE_RAG' | 'DIRECT_CHAT' | 'USE_SANDBOX' =
+      local.strategy === 'RAG_KNOWLEDGE'
+        ? 'USE_RAG'
+        : local.strategy === 'CODE_SANDBOX'
+          ? 'USE_SANDBOX'
+          : 'DIRECT_CHAT';
+    return {
+      strategy: mapped,
+      reason: local.reason,
+      classifierCalled: false,
+      classifierDurationMs: 0,
+      routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+      hasExplicitToolCue: local.hasExplicitToolCue,
+      executionMode,
+    };
+  }
+
+  // Only reached for genuinely ambiguous AUTO-mode prompts when remote classification is permitted.
+  const rawTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+    ? options.timeoutMs
+    : Number(process.env.CLASSIFIER_TIMEOUT_MS || DEFAULT_CLASSIFIER_TIMEOUT_MS);
+  const timeoutMs = Math.min(2500, Math.max(500, Math.round(rawTimeout || DEFAULT_CLASSIFIER_TIMEOUT_MS)));
+
+  let routeApiKey = apiKey;
+  let routeProvider = provider;
+  let routeBaseUrl = customBaseUrl;
+
+  if (provider && provider.trim().toLowerCase() !== 'google') {
+    const googleKey = userId ? await resolveGoogleApiKey(userId, undefined, 'google').catch(() => undefined) : undefined;
+    if (googleKey) {
+      routeApiKey = googleKey;
+      routeProvider = 'google';
+      routeBaseUrl = undefined;
+    } else {
+      return {
+        strategy: 'DIRECT_CHAT',
+        reason: local.reason,
+        classifierCalled: false,
+        classifierDurationMs: 0,
+        routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+        hasExplicitToolCue: local.hasExplicitToolCue,
+        executionMode,
+      };
+    }
+  }
+
+  const classifierStarted = getMonotonicMs();
+  const controller = new AbortController();
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const aiInstance = di.llmService.getClient(routeApiKey, routeBaseUrl, routeProvider);
+    const systemPrompt = `Classify whether the query requires repository/knowledge-base retrieval (USE_RAG) or general direct chat (DIRECT_CHAT). Reply ONLY with USE_RAG or DIRECT_CHAT.`;
+
+    const classifyPromise = aiInstance.models.generateContent({
+      model: CLASSIFICATION_MODEL,
+      contents: userQuery,
+      config: {
+        systemInstruction: systemPrompt,
+        temperature: 0.0,
+        abortSignal: controller.signal,
+      },
+    });
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        controller.abort();
+        const err: any = new Error(`Classifier timed out after ${timeoutMs}ms`);
+        err.code = 'ETIMEDOUT';
+        reject(err);
+      }, timeoutMs);
+    });
+
+    // Single bounded classifier call — NEVER chain fallback models during classification (R4-03).
+    const response = await Promise.race([classifyPromise, timeoutPromise]);
+    const classifierDurationMs = Math.max(0, Math.round((getMonotonicMs() - classifierStarted) * 100) / 100);
+    const result = response?.text?.trim() || 'DIRECT_CHAT';
+    const isRag = result.includes('USE_RAG');
+
+    return {
+      strategy: isRag ? 'USE_RAG' : 'DIRECT_CHAT',
+      reason: isRag ? 'remote_classifier_rag' : 'remote_classifier_direct',
+      classifierCalled: true,
+      classifierDurationMs,
+      routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+      hasExplicitToolCue: isRag || local.hasExplicitToolCue,
+      executionMode,
+    };
+  } catch (e: unknown) {
+    const classifierDurationMs = Math.max(0, Math.round((getMonotonicMs() - classifierStarted) * 100) / 100);
+    const classified = classifyProviderError(e, { source: 'classifier', model: CLASSIFICATION_MODEL });
+    const isTimeout = classified.category === 'PROVIDER_TIMEOUT' || classified.category === 'CLIENT_CANCELLED';
+    // Never log prompts/secrets and never invalidate user credentials on classifier failure.
+    console.info(`[AI Query Router] Classifier skipped (${classified.category}, ${classifierDurationMs}ms); continuing with DIRECT_CHAT.`);
+    return {
+      strategy: 'DIRECT_CHAT',
+      reason: isTimeout ? 'remote_classifier_timeout' : 'remote_classifier_error',
+      classifierCalled: true,
+      classifierDurationMs,
+      routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+      hasExplicitToolCue: local.hasExplicitToolCue,
+      executionMode,
+    };
+  } finally {
+    if (timeoutHandle !== undefined) {
+      clearTimeout(timeoutHandle);
+    }
+  }
+}
+
+export async function determineRoutingStrategy(
+  userQuery: string,
+  apiKey: string,
+  provider?: string,
+  customBaseUrl?: string,
+  userId?: string,
+  options: RoutingStrategyOptions = {}
+): Promise<'USE_RAG' | 'DIRECT_CHAT'> {
+  const detailed = await determineRoutingStrategyDetailed(
+    userQuery,
+    apiKey,
+    provider,
+    customBaseUrl,
+    userId,
+    options
+  );
+  return detailed.strategy === 'USE_RAG' ? 'USE_RAG' : 'DIRECT_CHAT';
 }
 
 export function getControllerJwtSecret(): JwtSecretResolution {

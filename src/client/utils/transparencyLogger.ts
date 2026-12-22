@@ -42,15 +42,31 @@ class TransparencyLogger {
 
   public updateAction(id: string, updates: Partial<Pick<ModelAction, 'status' | 'outputPayload' | 'durationMs' | 'metadata' | 'description'>>) {
     const index = this.actions.findIndex(a => a.id === id);
-    if (index !== -1) {
-      if (updates.status === 'completed' || updates.status === 'failed') {
-         updates.durationMs = updates.durationMs || (Date.now() - this.actions[index].timestamp);
+    if (index === -1) return;
+    const current = this.actions[index];
+    const currentIsTerminal = current.status === 'completed' || current.status === 'failed';
+    const nextUpdates = { ...updates };
+
+    // R4-11: Terminal states are idempotent and irreversible. Never allow a failed action
+    // to be overwritten as completed (or vice versa) in a finally block.
+    if (currentIsTerminal && nextUpdates.status && nextUpdates.status !== current.status) {
+      delete nextUpdates.status;
+      if (Object.keys(nextUpdates).length === 0) {
+        return;
       }
-      this.actions[index] = { ...this.actions[index], ...updates };
-      // create a new array ref to trigger react renders
-      this.actions = [...this.actions];
-      this.listeners.forEach(l => l(this.actions));
     }
+
+    if (
+      !currentIsTerminal &&
+      (nextUpdates.status === 'completed' || nextUpdates.status === 'failed')
+    ) {
+      nextUpdates.durationMs = nextUpdates.durationMs || (Date.now() - current.timestamp);
+    }
+
+    this.actions[index] = { ...current, ...nextUpdates };
+    // create a new array ref to trigger react renders
+    this.actions = [...this.actions];
+    this.listeners.forEach(l => l(this.actions));
   }
 
   public getActions() {

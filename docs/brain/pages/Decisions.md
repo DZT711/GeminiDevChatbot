@@ -112,3 +112,13 @@ type:: [[type/adr]]
 - **Decoupled Masked-Only Credential Lifecycle (`R2-11` / `R2-12`)**: Persist API keys exclusively via dedicated idempotent `POST/PATCH/DELETE /api/user/keys` endpoints using bounded timeouts (`15s` persist, `10s` verify, `15s` discovery), strict save-before-verify separation, and lost-ack reconciliation via `GET /api/user/keys`. Never return decrypted plaintext or `enc::` ciphertext to the browser, omit `apiKeys` from routine session `PUT /api/user/state`, and fail closed (`503 ENCRYPTION_UNAVAILABLE`) when encryption configuration is absent.
 - **Separate Real-DB Browser Suite (`R2-10`)**: Keep mocked browser tests (`playwright.config.ts`) cleanly separated from `playwright.db.config.ts` (`LIVE-DB-PW01–10`) so CI validates real Express + `UserController` + disposable PostgreSQL end-to-end without intercepting persistence routes.
 
+---
+
+## Batch A Urgent Production Database Corrections R3 Decisions (`R3-01`–`R3-07`, 2026-12-21)
+
+- **`FOR NO KEY UPDATE` Over `FOR UPDATE` on `users` (`R3-01`)**: Serialize concurrent `PUT /api/user/state` writers per user with `FOR NO KEY UPDATE` instead of `FOR UPDATE` so PostgreSQL FK checks (`FOR KEY SHARE`) on concurrent `INSERT INTO api_keys` never block with `SQLSTATE 55P03`.
+- **Decoupled Post-Commit Key Activation (`R3-01` / `LOCK06`)**: Commit `api_keys` INSERT first; update `user_preferences.activeKeyId` in a separate short bounded transaction so preference-row contention never rolls back or masks a saved credential.
+- **Dedicated Encryption Key for New Writes (`R3-06` / `KEY-DB10`)**: `encryptKey()` requires `ENCRYPTION_MASTER_KEY` or `ENCRYPTION_KEY` and never falls back to `JWT_SECRET`. Keep `JWT_SECRET` strictly as a read-only legacy decryption fallback inside `decryptKeyStrict` (ignored when explicit `keyMaterial` is supplied).
+- **Explicit Authoritative Deletion/Truncation Intent (`R3-06` / `DB13` / `EDIT01`)**: Never allow `keepalive` writes or ordinary `partial: true` writes to delete sessions or prune messages; require explicit `authoritativeDelete: true` (or `DELETE /api/user/sessions/:id`) and `authoritativeMessages: true`.
+
+

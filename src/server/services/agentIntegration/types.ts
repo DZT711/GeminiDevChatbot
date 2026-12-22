@@ -1,4 +1,5 @@
 import { InteractivePlanContext } from '../../../agent/context/InteractivePlanContext.js';
+import { type ExecutionMode, type GenerationTimingReport } from '../../../shared/executionModes.js';
 
 export enum AgentExecutionMode {
     DIRECT_CHAT = 'DIRECT_CHAT',
@@ -21,6 +22,14 @@ export interface CodingRequestContext {
     planContext?: InteractivePlanContext;
 }
 
+export interface AgentRoutingMeta {
+    routingMode: string;
+    routingReason: string;
+    classifierCalled: boolean;
+    classifierDurationMs: number;
+    hasExplicitToolCue?: boolean;
+}
+
 export interface AgentRequest {
     prompt: string;
     cleanPrompt: string;
@@ -37,6 +46,12 @@ export interface AgentRequest {
     customBaseUrl?: string;
     customInstructions?: string;
     routingStrategy: AgentExecutionMode;
+    executionMode?: ExecutionMode;
+    allowFallback?: boolean;
+    costPolicy?: string;
+    strictFreeOnly?: boolean;
+    routingMeta?: AgentRoutingMeta;
+    serverTimings?: GenerationTimingReport;
     sessionId?: string;
     workspaceId?: string;
     codingContext?: CodingRequestContext;

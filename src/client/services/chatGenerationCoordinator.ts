@@ -558,19 +558,50 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
   let chain: Promise<void> = Promise.resolve();
   let syncedRevision = opts.initialSyncedRevision ?? 0;
   let epoch = 0;
+  let inFlightCount = 0;
+  let pendingCount = 0;
+  let activeAbortCtrl: AbortController | null = null;
+  const latestByCoalesceKey = new Map<string, number>();
   const defaultTimeoutMs = opts.timeoutMs ?? DEFAULT_STATE_SYNC_TIMEOUT_MS;
 
   return {
     enqueue(
       payload: TPayload,
-      enqueueOptions?: { targetSessionIds?: string[]; timeoutMs?: number },
+      enqueueOptions?: { targetSessionIds?: string[]; timeoutMs?: number; coalesceKey?: string },
     ): Promise<StateSyncResult> {
       const enqueuedEpoch = epoch;
       const targetSessionIds = enqueueOptions?.targetSessionIds || [];
       const timeoutMs = enqueueOptions?.timeoutMs ?? defaultTimeoutMs;
+      const coalesceKey = enqueueOptions?.coalesceKey;
+      const coalesceToken = coalesceKey ? payload.clientRevision : undefined;
+      if (coalesceKey && coalesceToken !== undefined) {
+        latestByCoalesceKey.set(coalesceKey, coalesceToken);
+      }
+      pendingCount += 1;
 
       return new Promise<StateSyncResult>((resolve) => {
         const nextTask = async () => {
+          pendingCount = Math.max(0, pendingCount - 1);
+
+          // Skip superseded queued snapshots with the same coalesceKey (R4-07/R4-08)
+          if (
+            coalesceKey &&
+            coalesceToken !== undefined &&
+            latestByCoalesceKey.get(coalesceKey) !== coalesceToken
+          ) {
+            resolve({
+              accepted: false,
+              staleIgnored: false,
+              partial: false,
+              noOp: true,
+              timedOut: false,
+              revision: syncedRevision,
+              appliedSessionIds: [],
+              staleSessionIds: [],
+            });
+            return;
+          }
+
           if (enqueuedEpoch !== epoch) {
             resolve({
               accepted: false,
@@ -587,6 +618,8 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
           }
 
           const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          activeAbortCtrl = abortCtrl;
+          inFlightCount += 1;
           let timedOut = false;
           let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -701,6 +734,10 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               error,
             });
           } finally {
+            inFlightCount = Math.max(0, inFlightCount - 1);
+            if (activeAbortCtrl === abortCtrl) {
+              activeAbortCtrl = null;
+            }
             if (timer !== undefined) {
               clearTimeout(timer);
             }
@@ -714,6 +751,12 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
     getSyncedRevision(): number {
       return syncedRevision;
     },
+    getInFlightCount(): number {
+      return inFlightCount;
+    },
+    getPendingCount(): number {
+      return pendingCount;
+    },
     syncFromServer(serverRevision: number): void {
       if (Number.isFinite(serverRevision) && serverRevision > syncedRevision) {
         syncedRevision = Math.floor(serverRevision);
@@ -722,6 +765,9 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
     resetForAccountSwitch(): void {
       epoch += 1;
       syncedRevision = 0;
+      latestByCoalesceKey.clear();
+      activeAbortCtrl?.abort();
+      activeAbortCtrl = null;
     },
   };
 }

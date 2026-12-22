@@ -168,3 +168,32 @@ last-updated:: 2026-12-18
 - **Blocked / Not Executed**: `test:persistence-integration` (`DB01–DB20`, `EDIT01–03`, `KEY-DB01–10`, `DB-FRESH-PROC`) and `test:persistence-browser` (`LIVE-DB-PW01–10`) **BLOCKED locally** (`DATABASE_URL`/PostgreSQL/Docker absent; wired to CI); hosted CI (`HAS_DOT_GIT=false`); live production retest.
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` paused; `package-lock.json` untouched.
 
+---
+
+## Post-P01-A-02 Batch A — Urgent Production Database Corrections R3 (`R3-01`–`R3-07`) — 2026-12-21
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW, HOSTED POSTGRESQL CI AND PRODUCTION CREDENTIAL REGISTRATION RETEST PENDING`
+- **Reviewed Baseline**: `d3d3aefdcd69dedade9ca3dc4dfdb7bab4ebf4d8` (hosted CI **`50858922250`** — FAILURE: `30/34` PostgreSQL tests passed; `DB13`, `EDIT01`, `EDIT02`, `KEY-DB10` failed; security CI failed on `public/assets/aistudio/image_*.png`)
+- **Key Changes**: `.for('no key update')` on `users` in `PUT /api/user/state`, decoupled `POST /api/user/keys` activation transaction, upsert-only `api_keys`, pre-transaction encryption & unchanged-row diffing (`diffChangedMessageRows`), `DB_LOCK_TIMEOUT`/`DB_CONNECTION_TIMEOUT` separation + `timingsMs`, `authoritativeDelete` + `DELETE /api/user/sessions/:id`, `authoritativeMessages: true` on edits, dedicated encryption key enforcement (read-only legacy JWT decrypt fallback preserved), and removal of unreferenced `public/assets/aistudio/*`.
+- **Blocked / Not Executed Locally**: `test:persistence-integration`, `test:persistence-browser`, and `test:pg-locks` (`LOCK01–LOCK08`) require PostgreSQL (`DATABASE_URL`/`psql` absent locally; wired to CI `persistence-integration` job).
+
+---
+
+## Post-P01-A-02 Emergency Corrections R4 (`R4-01`–`R4-11`) — 2026-12-22
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT SOURCE REVIEW, HOSTED CI, POSTGRESQL VERIFICATION AND PRODUCTION PERFORMANCE RETEST PENDING`
+- **Independently Observed Baseline**: `d3d3aefdcd69dedade9ca3dc4dfdb7bab4ebf4d8` (preserves local Batch A R3 and masked API key hotfixes)
+- **Key Changes**:
+  - **Model Fidelity & Header Guard (`R4-01`)**: `normalizeConfigModel` / `sanitizeModel` perform syntactic cleanup only; explicit selected models are preserved unless `hybrid` or `allowFallback === true`; `validateApiKeyHeaderValue()` checks raw API key headers (rejecting empty, masked, control chars, `\r`/`\n`, non-Latin1) before `.trim()`.
+  - **Local-First EN+VI Routing & Execution Modes (`R4-02`–`R4-04`)**: Added `src/shared/executionModes.ts` and `src/server/services/routing/intentRouter.ts` (zero remote classifier calls for ordinary chat, Unicode-safe Vietnamese boundaries, bounded `CLASSIFIER_TIMEOUT_MS` default `1200ms` clamped `500–2500ms` only for ambiguous `AUTO`-mode prompts, zero classifier fallback chain); added tool-capable `FAST` (default) / `AUTO` / `DEEP` toggle persisted in user-scoped `localStorage`.
+  - **Error Taxonomy & Bounded Retries (`R4-05`–`R4-06`)**: 17-category `ProviderErrorCategory` (`429`/`503`/timeout/model/DB/classifier never invalidate credentials), max `1` pre-token transient retry via abortable `waitWithAbort()`, clamped `Retry-After` (`250–8000ms`), and `abortSignal` forwarded on thought-signature retry.
+  - **Dirty-Only Sync & Resource Cleanup (`R4-07`–`R4-08`)**: Fingerprinted incremental `partial: true` sync with `apiKeys` excluded from debounced auto-sync deps, coalescing queue metrics + abort-on-account-switch, `UserController.ts` gating `preferences`/`customSkills`/`preparedSkills` on `!isKeepaliveWrite` (keeping `apiKeys` and destructive-delete guards strict), and `EventSource` cleanup in `useChatSessions.ts`.
+  - **Truthful Telemetry & Terminal Diagnostics (`R4-09`–`R4-11`)**: Monotonic timing/routing/fallback/retry metadata emitted on SSE without raw prompts/secrets; idempotent terminal states in `transparencyLogger.ts`, `finally` outcome guards in `useChatSessions.ts`, and `failExecution()` / skipped `completeExecution()` on failed or cancelled runs.
+  - **Suites & Docs**: Added `test:r4-routing` (`ROUTE01–ROUTE25`), `test:r4-performance` (`PERF01–PERF10`), `test:r4-sync` (`SYNC01–SYNC10`), wired into `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml`; documented in `docs/engineering/BATCH_A_CORRECTIONS_R4.md`.
+- **Verified Locally**:
+  - `npm run verify:ci` (`bootstrap:skills`, `verify:skills`, `verify:portability`, `typecheck`, all unit/security/regression/R4 suites, sentinel `build`, `test:build-security -- --require-sentinels`, `verify:bundle`, `verify:serverless-smoke`): **PASS (exit 0)**
+  - `compile_applet` / `lint_applet` / `restart_dev_server`: **PASS**
+  - `node scripts/report-npm-audit.mjs`: **PASS** (`32` historical advisories unchanged, `TD-07`)
+  - Transient Playwright/report dirs absent; `HAS_DOT_GIT=false`; sentinel `src/server/tests/agentActivityPersistence.test.ts` untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+- **Blocked / Not Executed Locally**: `test:persistence-integration`, `test:pg-locks`, and `test:persistence-browser` (`DATABASE_URL` unset; wired to CI `persistence-integration` job); independent source review, hosted CI, and live production performance retest remain pending.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched.

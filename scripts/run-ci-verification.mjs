@@ -122,6 +122,14 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
+  runStep('Batch A Round 3 lock, encryption, diff, and contract suite (R3-01–R3-07)', npmCmd, ['run', 'test:batch-a-r3'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
   runStep('Credential registration lifecycle & masking suite (R2-11/R2-12)', npmCmd, ['run', 'test:credential-registration'], {
     NODE_ENV: 'test',
     JWT_SECRET: syntheticJwtSecret,
@@ -131,6 +139,30 @@ export function runCiVerification() {
   });
 
   runStep('Real ChatController SSE streaming integration suite (R54.3)', npmCmd, ['run', 'test:streaming-integration'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('R4 routing, model fidelity & header safety suite (ROUTE01–ROUTE25)', npmCmd, ['run', 'test:r4-routing'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('R4 performance & latency budget suite (PERF01–PERF10)', npmCmd, ['run', 'test:r4-performance'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('R4 sync queue, EventSource leak & diagnostic truthfulness suite (SYNC01–SYNC10)', npmCmd, ['run', 'test:r4-sync'], {
     NODE_ENV: 'test',
     JWT_SECRET: syntheticJwtSecret,
     ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,

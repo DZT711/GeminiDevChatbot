@@ -322,25 +322,46 @@ var init_schema = __esm({
 
 // src/server/lib/encryption.ts
 import crypto2 from "crypto";
-function resolveRawEncryptionSecret(explicitSecret) {
+function isValidEncryptionSecret(candidate) {
+  if (typeof candidate !== "string") return false;
+  const trimmed = candidate.trim();
+  return trimmed.length > 0 && !KNOWN_INSECURE_ENCRYPTION_VALUES.has(trimmed.toLowerCase());
+}
+function resolveDedicatedEncryptionSecret(explicitSecret) {
   if (typeof explicitSecret === "string") {
     const trimmed = explicitSecret.trim();
     return trimmed.length > 0 ? trimmed : null;
   }
   const candidates = [
     process.env.ENCRYPTION_MASTER_KEY,
-    process.env.ENCRYPTION_KEY,
-    process.env.JWT_SECRET
+    process.env.ENCRYPTION_KEY
   ];
   for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim().length > 0) {
-      const trimmed = candidate.trim();
-      if (!KNOWN_INSECURE_ENCRYPTION_VALUES.has(trimmed.toLowerCase())) {
-        return trimmed;
-      }
+    if (isValidEncryptionSecret(candidate)) {
+      return candidate.trim();
     }
   }
   return null;
+}
+function resolveLegacyDecryptionSecrets(explicitSecret, allowLegacyJwtFallback = true) {
+  if (typeof explicitSecret === "string") {
+    const trimmed = explicitSecret.trim();
+    return trimmed.length > 0 ? [trimmed] : [];
+  }
+  const secrets = [];
+  const pushUnique = (value) => {
+    if (!isValidEncryptionSecret(value)) return;
+    const trimmed = value.trim();
+    if (!secrets.includes(trimmed)) {
+      secrets.push(trimmed);
+    }
+  };
+  pushUnique(process.env.ENCRYPTION_MASTER_KEY);
+  pushUnique(process.env.ENCRYPTION_KEY);
+  if (allowLegacyJwtFallback) {
+    pushUnique(process.env.JWT_SECRET);
+  }
+  return secrets;
 }
 function deriveAes256Key(rawSecret) {
   return crypto2.createHash("sha256").update(rawSecret, "utf8").digest();
@@ -357,10 +378,10 @@ function containsInvalidCredentialChars(value) {
 function encryptKey(text2, keyMaterial) {
   if (!text2) return "";
   if (text2.startsWith("enc::")) return text2;
-  const secret = resolveRawEncryptionSecret(keyMaterial);
+  const secret = resolveDedicatedEncryptionSecret(keyMaterial);
   if (!secret) {
     throw new CredentialDecryptionError(
-      "Encryption key configuration is missing or insecure (ENCRYPTION_MASTER_KEY / ENCRYPTION_KEY / JWT_SECRET)."
+      "Dedicated encryption key configuration is missing or insecure (ENCRYPTION_MASTER_KEY / ENCRYPTION_KEY)."
     );
   }
   const key = deriveAes256Key(secret);
@@ -376,6 +397,7 @@ function decryptKeyStrict(encryptedText, options = {}) {
   }
   const trimmedInput = encryptedText.trim();
   const allowLegacyPlaintext = options.allowLegacyPlaintext !== false;
+  const allowLegacyJwtFallback = options.allowLegacyJwtFallback !== false;
   if (!trimmedInput.startsWith("enc::")) {
     if (trimmedInput.startsWith("enc:") || !allowLegacyPlaintext) {
       throw new CredentialDecryptionError("Malformed encrypted credential prefix.");
@@ -391,24 +413,27 @@ function decryptKeyStrict(encryptedText, options = {}) {
   if (!/^[0-9a-fA-F]{32}$/.test(ivHex) || !cipherHex || cipherHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(cipherHex)) {
     throw new CredentialDecryptionError("Malformed encrypted credential encoding.");
   }
-  const secret = resolveRawEncryptionSecret(options.keyMaterial);
-  if (!secret) {
+  const secrets = resolveLegacyDecryptionSecrets(options.keyMaterial, allowLegacyJwtFallback);
+  if (secrets.length === 0) {
     throw new CredentialDecryptionError("Encryption key configuration is missing or insecure.");
   }
-  let decrypted;
-  try {
-    const key = deriveAes256Key(secret);
-    const iv = Buffer.from(ivHex, "hex");
-    const decipher = crypto2.createDecipheriv(ALGORITHM, key, iv);
-    decrypted = decipher.update(cipherHex, "hex", "utf8");
-    decrypted += decipher.final("utf8");
-  } catch {
-    throw new CredentialDecryptionError("Stored credential could not be decrypted.");
+  const iv = Buffer.from(ivHex, "hex");
+  for (const secret of secrets) {
+    let decrypted;
+    try {
+      const key = deriveAes256Key(secret);
+      const decipher = crypto2.createDecipheriv(ALGORITHM, key, iv);
+      decrypted = decipher.update(cipherHex, "hex", "utf8");
+      decrypted += decipher.final("utf8");
+    } catch {
+      continue;
+    }
+    if (!decrypted || decrypted.trim().length === 0 || containsInvalidCredentialChars(decrypted)) {
+      continue;
+    }
+    return decrypted;
   }
-  if (!decrypted || decrypted.trim().length === 0 || containsInvalidCredentialChars(decrypted)) {
-    throw new CredentialDecryptionError("Decrypted credential value is empty or corrupted.");
-  }
-  return decrypted;
+  throw new CredentialDecryptionError("Stored credential could not be decrypted.");
 }
 function decryptKey(encryptedText) {
   if (!encryptedText) return "";
@@ -441,19 +466,18 @@ var init_encryption = __esm({
 // src/agent/agent.config.ts
 function normalizeConfigModel(model) {
   if (!model) return DEFAULT_CHAT_MODEL;
-  const clean = model.replace(/^(google\/|models\/)/i, "").trim();
-  if (clean === "gemini-2.5-pro" || clean === "gemini-2.0-pro-exp-02-05" || clean === "gemini-2.0-pro") {
-    return PRO_CHAT_MODEL;
-  }
-  if (clean === "gemini-2.5-flash" || clean === "gemini-2.0-flash" || clean === "gemini-2.0-flash-exp") {
-    return DEFAULT_CHAT_MODEL;
-  }
+  let clean = model.replace(/^(google\/|models\/)/i, "").trim();
+  clean = clean.replace(/:\s*(?:batch|free)$/i, "").trim();
+  clean = clean.replace(/\s*\((?:TEST|BETA|FREE)\)\s*$/i, "").trim();
   return clean || DEFAULT_CHAT_MODEL;
 }
-function resolveExecutionCandidateModels(userRequestedModel) {
+function resolveExecutionCandidateModels(userRequestedModel, options) {
   const requested = (userRequestedModel || "").trim();
   const isHybrid = !requested || requested.toLowerCase() === "hybrid";
   const primaryModel = !isHybrid ? normalizeConfigModel(requested) : void 0;
+  if (primaryModel && options?.allowFallback !== true) {
+    return [primaryModel];
+  }
   const candidates = [
     primaryModel,
     DEFAULT_CHAT_MODEL,
@@ -497,17 +521,22 @@ function getSupportedThinkingLevelsForModel(model) {
   }
   return options;
 }
-function getThinkingConfigForModel(model, userLevel) {
+function getThinkingConfigForModel(model, userLevel, executionMode) {
   if (!model) return void 0;
   if (!isGeminiThinkingConfigSupported(model)) return void 0;
   const m = model.toLowerCase().replace("models/", "").replace("google/", "").split(":")[0];
   const isGemini3 = m.includes("3.8") || m.includes("3.7") || m.includes("3.5") || m.includes("3.1");
   const isPro = m.includes("3.1-pro") || m.includes("2.5-pro");
+  const explicitRaw = typeof userLevel === "string" && userLevel.trim() ? userLevel.trim().toUpperCase() : void 0;
+  const effectiveMode = executionMode || "AUTO";
+  const userRequestedDeep = explicitRaw === "HIGH" || explicitRaw === "EXTRA_HIGH" || explicitRaw === "XHIGH";
+  const applyFastDefault = effectiveMode === "FAST" && !userRequestedDeep && (!explicitRaw || explicitRaw === "LOW" || explicitRaw === "NONE" || explicitRaw === "OFF" || explicitRaw === "MINIMAL");
+  const applyDeepDefault = effectiveMode === "DEEP" && (!explicitRaw || explicitRaw === "LOW" || explicitRaw === "MEDIUM" || explicitRaw === "NORMAL");
   if (isGemini3) {
-    const rawLevel = (userLevel || "LOW").toUpperCase();
+    const rawLevel = applyFastDefault ? isPro ? "LOW" : "MINIMAL" : applyDeepDefault ? "HIGH" : explicitRaw || "LOW";
     let level = "LOW";
     let budget = void 0;
-    const isOff = rawLevel === "NONE" || rawLevel === "OFF";
+    const isOff = explicitRaw === "NONE" || explicitRaw === "OFF";
     if (rawLevel === "MINIMAL") {
       level = isPro ? "LOW" : "MINIMAL";
     } else if (rawLevel === "LOW") {
@@ -534,14 +563,14 @@ function getThinkingConfigForModel(model, userLevel) {
     return {
       thinkingLevel: level,
       ...budget ? { thinkingBudget: budget } : {},
-      includeThoughts: !isOff
+      includeThoughts: !isOff && !(applyFastDefault && !explicitRaw)
     };
   }
   if (m.includes("thinking") || m.includes("2.5") || m.includes("2.0")) {
-    const rawLevel = (userLevel || "LOW").toUpperCase();
-    const isOff = rawLevel === "NONE" || rawLevel === "OFF";
+    const isOff = explicitRaw === "NONE" || explicitRaw === "OFF";
+    const rawLevel = applyFastDefault && !isPro ? "NONE" : applyDeepDefault ? "HIGH" : explicitRaw || "LOW";
     let budget = void 0;
-    if (isOff) {
+    if (rawLevel === "NONE" || rawLevel === "OFF") {
       budget = 0;
     } else if (rawLevel === "EXTRA_HIGH" || rawLevel === "XHIGH") {
       budget = 32768;
@@ -552,11 +581,11 @@ function getThinkingConfigForModel(model, userLevel) {
     } else if (rawLevel === "LOW") {
       budget = 2048;
     } else if (rawLevel === "MINIMAL") {
-      budget = 1024;
+      budget = isPro ? 1024 : 0;
     }
     return {
       ...budget !== void 0 ? { thinkingBudget: budget } : {},
-      includeThoughts: !isOff
+      includeThoughts: !isOff && budget !== 0
     };
   }
   return void 0;
@@ -779,6 +808,669 @@ var init_googleEndpointGuard = __esm({
   }
 });
 
+// src/shared/streamingProtocol.ts
+function isValidGenerationPhase(value) {
+  return typeof value === "string" && VALID_GENERATION_PHASES.has(value);
+}
+function isInternalMetaAttachment(item) {
+  return typeof item === "object" && item !== null && item[INTERNAL_MESSAGE_META_MARKER] === INTERNAL_MESSAGE_META_VERSION;
+}
+function stripInternalMetaAttachments(attachments) {
+  if (!Array.isArray(attachments)) return [];
+  return attachments.filter((item) => !isInternalMetaAttachment(item));
+}
+function sanitizeEditHistory(rawHistory) {
+  if (!Array.isArray(rawHistory)) return void 0;
+  const validVersions = [];
+  for (const v of rawHistory) {
+    if (typeof v === "string") {
+      validVersions.push(v);
+    } else if (v && typeof v === "object" && typeof v.content === "string" && typeof v.timestamp === "number" && Number.isFinite(v.timestamp)) {
+      const entry = {
+        content: v.content,
+        timestamp: v.timestamp
+      };
+      if (Array.isArray(v.attachments)) {
+        entry.attachments = stripInternalMetaAttachments(v.attachments);
+      }
+      validVersions.push(entry);
+    }
+  }
+  if (validVersions.length === 0) return void 0;
+  return validVersions.length > MAX_EDIT_HISTORY_ENTRIES ? validVersions.slice(validVersions.length - MAX_EDIT_HISTORY_ENTRIES) : validVersions;
+}
+function measureUtf8Bytes(text2) {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text2).byteLength;
+  }
+  return text2.length;
+}
+function decodeMessageMetaFromAttachments(attachments) {
+  if (!Array.isArray(attachments)) return {};
+  const found = attachments.find((item) => isInternalMetaAttachment(item));
+  if (!found || typeof found !== "object") return {};
+  const raw = found;
+  const meta = {};
+  const editHistory = sanitizeEditHistory(raw.editHistory);
+  if (editHistory) {
+    meta.editHistory = editHistory;
+  }
+  if (typeof raw.activeVersionIndex === "number" && Number.isInteger(raw.activeVersionIndex) && raw.activeVersionIndex >= 0) {
+    meta.activeVersionIndex = raw.activeVersionIndex;
+  }
+  if (typeof raw.stopped === "boolean") {
+    meta.stopped = raw.stopped;
+  }
+  if (raw.stoppedReason === "user_before_text" || raw.stoppedReason === "user_partial" || raw.stoppedReason === "interrupted") {
+    meta.stoppedReason = raw.stoppedReason;
+  }
+  if (typeof raw.error === "string" && raw.error.length > 0) {
+    meta.error = raw.error.slice(0, MAX_ERROR_LENGTH);
+  }
+  if (typeof raw.errorStatus === "number" && Number.isInteger(raw.errorStatus) && raw.errorStatus >= 100 && raw.errorStatus <= 599) {
+    meta.errorStatus = raw.errorStatus;
+  }
+  if (typeof raw.thoughtDurationSeconds === "number" && Number.isFinite(raw.thoughtDurationSeconds) && raw.thoughtDurationSeconds >= 0) {
+    meta.thoughtDurationSeconds = raw.thoughtDurationSeconds;
+  }
+  if (typeof raw.isFallback === "boolean") {
+    meta.isFallback = raw.isFallback;
+  }
+  if (typeof raw.generationId === "string" && raw.generationId.length > 0) {
+    meta.generationId = raw.generationId.slice(0, MAX_GENERATION_ID_LENGTH);
+  }
+  if (isValidGenerationPhase(raw.generationPhase)) {
+    meta.generationPhase = raw.generationPhase;
+  }
+  return meta;
+}
+function encodeMessageMetaIntoAttachments(attachments, meta) {
+  const userAttachments = stripInternalMetaAttachments(attachments);
+  const envelope = {
+    [INTERNAL_MESSAGE_META_MARKER]: INTERNAL_MESSAGE_META_VERSION
+  };
+  let hasMeta = false;
+  const editHistory = sanitizeEditHistory(meta.editHistory);
+  if (editHistory) {
+    envelope.editHistory = editHistory;
+    hasMeta = true;
+  }
+  if (typeof meta.activeVersionIndex === "number" && Number.isInteger(meta.activeVersionIndex) && meta.activeVersionIndex >= 0) {
+    envelope.activeVersionIndex = meta.activeVersionIndex;
+    hasMeta = true;
+  }
+  if (meta.stopped === true) {
+    envelope.stopped = true;
+    hasMeta = true;
+  }
+  if (meta.stoppedReason === "user_before_text" || meta.stoppedReason === "user_partial" || meta.stoppedReason === "interrupted") {
+    envelope.stoppedReason = meta.stoppedReason;
+    hasMeta = true;
+  }
+  if (typeof meta.error === "string" && meta.error.length > 0) {
+    envelope.error = meta.error.slice(0, MAX_ERROR_LENGTH);
+    hasMeta = true;
+  }
+  if (typeof meta.errorStatus === "number" && Number.isInteger(meta.errorStatus) && meta.errorStatus >= 100 && meta.errorStatus <= 599) {
+    envelope.errorStatus = meta.errorStatus;
+    hasMeta = true;
+  }
+  if (typeof meta.thoughtDurationSeconds === "number" && Number.isFinite(meta.thoughtDurationSeconds) && meta.thoughtDurationSeconds >= 0) {
+    envelope.thoughtDurationSeconds = meta.thoughtDurationSeconds;
+    hasMeta = true;
+  }
+  if (meta.isFallback === true) {
+    envelope.isFallback = true;
+    hasMeta = true;
+  }
+  if (typeof meta.generationId === "string" && meta.generationId.length > 0) {
+    envelope.generationId = meta.generationId.slice(0, MAX_GENERATION_ID_LENGTH);
+    hasMeta = true;
+  }
+  if (isValidGenerationPhase(meta.generationPhase)) {
+    envelope.generationPhase = meta.generationPhase;
+    hasMeta = true;
+  }
+  if (!hasMeta) {
+    return userAttachments;
+  }
+  if (Array.isArray(envelope.editHistory)) {
+    while (envelope.editHistory.length > 1 && measureUtf8Bytes(JSON.stringify(envelope)) > MAX_META_ENVELOPE_BYTES) {
+      envelope.editHistory = envelope.editHistory.slice(1);
+    }
+    if (typeof envelope.activeVersionIndex === "number" && envelope.activeVersionIndex > envelope.editHistory.length) {
+      envelope.activeVersionIndex = envelope.editHistory.length;
+    }
+  }
+  return [...userAttachments, envelope];
+}
+function mergePersistedMessageMeta(existingMeta, incomingRaw, options) {
+  const base = options.preserveOmitted && existingMeta ? { ...existingMeta } : {};
+  if (!incomingRaw || typeof incomingRaw !== "object") {
+    return base;
+  }
+  const rawClearList = Array.isArray(incomingRaw.clearMetaFields) ? incomingRaw.clearMetaFields.filter(
+    (k) => typeof k === "string"
+  ) : [];
+  const clearSet = new Set(rawClearList);
+  if (options.clearKeys) {
+    for (const k of options.clearKeys) clearSet.add(k);
+  }
+  for (const key of PERSISTED_META_KEYS) {
+    if (clearSet.has(key)) {
+      delete base[key];
+      continue;
+    }
+    const isPresent = options.presentKeys ? options.presentKeys.has(key) : Object.prototype.hasOwnProperty.call(incomingRaw, key);
+    if (!isPresent) {
+      continue;
+    }
+    const value = incomingRaw[key];
+    if (value === null) {
+      delete base[key];
+      continue;
+    }
+    if (value === void 0) {
+      continue;
+    }
+    switch (key) {
+      case "editHistory": {
+        const sanitized = sanitizeEditHistory(value);
+        if (sanitized) {
+          base.editHistory = sanitized;
+        } else if (Array.isArray(value) && value.length === 0) {
+          delete base.editHistory;
+        }
+        break;
+      }
+      case "activeVersionIndex":
+        if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
+          base.activeVersionIndex = value;
+        }
+        break;
+      case "stopped":
+        if (value === true) {
+          base.stopped = true;
+        } else if (value === false) {
+          delete base.stopped;
+        }
+        break;
+      case "stoppedReason":
+        if (value === "user_before_text" || value === "user_partial" || value === "interrupted") {
+          base.stoppedReason = value;
+        } else if (value === "") {
+          delete base.stoppedReason;
+        }
+        break;
+      case "error":
+        if (typeof value === "string" && value.length > 0) {
+          base.error = value.slice(0, MAX_ERROR_LENGTH);
+        } else if (value === "") {
+          delete base.error;
+        }
+        break;
+      case "errorStatus":
+        if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) {
+          base.errorStatus = value;
+        }
+        break;
+      case "thoughtDurationSeconds":
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+          base.thoughtDurationSeconds = value;
+        }
+        break;
+      case "isFallback":
+        if (value === true) {
+          base.isFallback = true;
+        } else if (value === false) {
+          delete base.isFallback;
+        }
+        break;
+      case "generationId":
+        if (typeof value === "string" && value.length > 0) {
+          base.generationId = value.slice(0, MAX_GENERATION_ID_LENGTH);
+        } else if (value === "") {
+          delete base.generationId;
+        }
+        break;
+      case "generationPhase":
+        if (isValidGenerationPhase(value)) {
+          base.generationPhase = value;
+        }
+        break;
+    }
+  }
+  return base;
+}
+function sortMessagesDeterministically(items) {
+  return [...items].sort((a, b) => {
+    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    const safeA = Number.isFinite(tA) ? tA : 0;
+    const safeB = Number.isFinite(tB) ? tB : 0;
+    if (safeA !== safeB) return safeA - safeB;
+    const rA = ROLE_SORT_ORDER[String(a.role || "").toLowerCase()] ?? 9;
+    const rB = ROLE_SORT_ORDER[String(b.role || "").toLowerCase()] ?? 9;
+    if (rA !== rB) return rA - rB;
+    return String(a.id || "").localeCompare(String(b.id || ""));
+  });
+}
+function isMaskedApiKey(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.startsWith(MASK_PREFIX) || trimmed.startsWith("****");
+}
+function maskApiKey(value) {
+  if (typeof value !== "string") return `${MASK_PREFIX}\u2022\u2022\u2022\u2022`;
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (isMaskedApiKey(trimmed)) {
+    const tail2 = trimmed.replace(/^[•*]+/, "").slice(-4);
+    return `${MASK_PREFIX}${tail2 || "\u2022\u2022\u2022\u2022"}`;
+  }
+  const tail = trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
+  return `${MASK_PREFIX}${tail || "\u2022\u2022\u2022\u2022"}`;
+}
+function extractKeyLastFour(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (isMaskedApiKey(trimmed)) {
+    return trimmed.replace(/^[•*]+/, "").slice(-4);
+  }
+  return trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
+}
+var INTERNAL_MESSAGE_META_MARKER, INTERNAL_MESSAGE_META_VERSION, MAX_EDIT_HISTORY_ENTRIES, MAX_ERROR_LENGTH, MAX_GENERATION_ID_LENGTH, MAX_META_ENVELOPE_BYTES, VALID_GENERATION_PHASES, PERSISTED_META_KEYS, ROLE_SORT_ORDER, MASK_PREFIX;
+var init_streamingProtocol = __esm({
+  "src/shared/streamingProtocol.ts"() {
+    INTERNAL_MESSAGE_META_MARKER = "__dgMeta";
+    INTERNAL_MESSAGE_META_VERSION = 1;
+    MAX_EDIT_HISTORY_ENTRIES = 50;
+    MAX_ERROR_LENGTH = 2e3;
+    MAX_GENERATION_ID_LENGTH = 128;
+    MAX_META_ENVELOPE_BYTES = 64e3;
+    VALID_GENERATION_PHASES = /* @__PURE__ */ new Set([
+      "connecting",
+      "waiting",
+      "thinking",
+      "streaming",
+      "tool",
+      "stopping",
+      "transport_complete",
+      "draining",
+      "done",
+      "stopped",
+      "interrupted",
+      "failed",
+      "error"
+    ]);
+    PERSISTED_META_KEYS = [
+      "editHistory",
+      "activeVersionIndex",
+      "stopped",
+      "stoppedReason",
+      "error",
+      "errorStatus",
+      "thoughtDurationSeconds",
+      "isFallback",
+      "generationId",
+      "generationPhase"
+    ];
+    ROLE_SORT_ORDER = {
+      user: 0,
+      system: 1,
+      tool: 2,
+      model: 3
+    };
+    MASK_PREFIX = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  }
+});
+
+// src/shared/executionModes.ts
+function isValidExecutionMode(value) {
+  return value === "FAST" || value === "AUTO" || value === "DEEP";
+}
+function normalizeExecutionMode(value) {
+  if (typeof value === "string") {
+    const upper = value.trim().toUpperCase();
+    if (isValidExecutionMode(upper)) {
+      return upper;
+    }
+  }
+  return DEFAULT_EXECUTION_MODE;
+}
+function parseRetryAfterMs(headerValue) {
+  if (headerValue === null || headerValue === void 0) return void 0;
+  if (typeof headerValue === "number" && Number.isFinite(headerValue) && headerValue >= 0) {
+    const ms = headerValue <= 120 ? headerValue * 1e3 : headerValue;
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(ms)));
+  }
+  if (typeof headerValue === "string") {
+    const trimmed = headerValue.trim();
+    if (!trimmed) return void 0;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const seconds = Number(trimmed);
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(seconds * 1e3)));
+      }
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      const deltaMs = parsedDate - Date.now();
+      if (deltaMs > 0) {
+        return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(deltaMs)));
+      }
+    }
+  }
+  return void 0;
+}
+function computeBoundedRetryDelayMs(attempt, retryAfterMs, randomFactor = Math.random()) {
+  const safeRandom = Math.min(1, Math.max(0, Number.isFinite(randomFactor) ? randomFactor : 0.5));
+  if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.round(retryAfterMs)));
+  }
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const base = Math.min(MAX_TRANSIENT_RETRY_DELAY_MS, DEFAULT_TRANSIENT_RETRY_DELAY_MS * Math.pow(2, safeAttempt));
+  const jitter = Math.round(base * 0.2 * safeRandom);
+  return Math.min(MAX_TRANSIENT_RETRY_DELAY_MS, Math.max(MIN_RETRY_AFTER_MS, base + jitter));
+}
+function validateApiKeyHeaderValue(rawKey) {
+  if (typeof rawKey !== "string") {
+    return { valid: false, reason: "missing_or_non_string" };
+  }
+  for (let i = 0; i < rawKey.length; i++) {
+    const code = rawKey.charCodeAt(i);
+    if (code === 10 || code === 13) {
+      return { valid: false, reason: "contains_newline" };
+    }
+    if (code < 32 || code === 127) {
+      return { valid: false, reason: "contains_control_char" };
+    }
+    if (code > 255) {
+      return { valid: false, reason: "non_latin1_bytestring" };
+    }
+  }
+  const trimmed = rawKey.trim();
+  if (!trimmed) {
+    return { valid: false, reason: "empty" };
+  }
+  if (/^[•*]+$/.test(trimmed) || trimmed.includes("\u2022\u2022") || trimmed.includes("****")) {
+    return { valid: false, reason: "masked_placeholder" };
+  }
+  return { valid: true };
+}
+function extractStatusCode(error) {
+  const candidates = [
+    error?.status,
+    error?.statusCode,
+    error?.httpStatus,
+    error?.code,
+    error?.error?.code,
+    error?.response?.status,
+    error?.cause?.status,
+    error?.cause?.statusCode
+  ];
+  for (const c of candidates) {
+    const num = typeof c === "number" ? c : typeof c === "string" && /^\d{3}$/.test(c.trim()) ? Number(c) : NaN;
+    if (Number.isInteger(num) && num >= 100 && num <= 599) {
+      return num;
+    }
+  }
+  return void 0;
+}
+function extractRetryAfterHeader(error, explicit) {
+  if (explicit !== void 0 && explicit !== null) return explicit;
+  const headers = error?.headers || error?.response?.headers;
+  if (headers) {
+    if (typeof headers.get === "function") {
+      return headers.get("retry-after") ?? headers.get("Retry-After");
+    }
+    return headers["retry-after"] ?? headers["Retry-After"];
+  }
+  return error?.retryAfter ?? error?.retryAfterMs;
+}
+function extractErrorMessage(error) {
+  if (!error) return "";
+  if (typeof error === "string") return error;
+  if (typeof error === "object") {
+    const e = error;
+    const parts = [];
+    if (typeof e.message === "string") parts.push(e.message);
+    if (typeof e.error?.message === "string") parts.push(e.error.message);
+    if (typeof e.cause?.message === "string") parts.push(e.cause.message);
+    if (typeof e.code === "string") parts.push(e.code);
+    if (typeof e.name === "string") parts.push(e.name);
+    return parts.join(" ");
+  }
+  return String(error);
+}
+function classifyProviderError(error, options = {}) {
+  const source = options.source || "chat";
+  const rawMessage = extractErrorMessage(error);
+  const msg = rawMessage.toLowerCase();
+  const status = extractStatusCode(error);
+  const errCode = typeof error?.code === "string" ? String(error.code).toUpperCase() : "";
+  const errName = typeof error?.name === "string" ? String(error.name) : "";
+  const retryAfterMs = parseRetryAfterMs(extractRetryAfterHeader(error, options.retryAfterHeader));
+  if (options.aborted === true || errName === "AbortError" || errCode === "ABORT_ERR" || msg.includes("client cancelled") || msg.includes("request aborted") || msg.includes("user cancelled") || msg.includes("generation stopped")) {
+    return {
+      category: "CLIENT_CANCELLED",
+      httpStatus: 499,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: "Generation was stopped before completion.",
+      suggestedAction: "Send another prompt whenever you are ready.",
+      source
+    };
+  }
+  if (source === "database" || /^08|^22|^23|^40|^42|^53|^55|^57/.test(errCode) || msg.includes("database") || msg.includes("postgres") || msg.includes("lock timeout") || msg.includes("connection terminated") || msg.includes('relation "')) {
+    return {
+      category: "DATABASE_FAILURE",
+      httpStatus: 503,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: "A temporary storage error prevented saving or loading this data.",
+      suggestedAction: "Please retry in a moment. Your selected model and API key are unaffected.",
+      source
+    };
+  }
+  if (errCode === "INVALID_API_KEY" || msg.includes("bytestring") || msg.includes("value of 8226") || msg.includes("masked_placeholder") || msg.includes("non_latin1") || msg.includes("contains_control_char") || msg.includes("contains_newline") || msg.includes("invalid api key format")) {
+    return {
+      category: "INVALID_KEY_FORMAT",
+      httpStatus: 400,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: "The supplied API key format is invalid or contains unsupported characters.",
+      suggestedAction: "Re-enter your API key in Settings or select an already saved key.",
+      source
+    };
+  }
+  if (errCode === "NO_ELIGIBLE_FALLBACK" || msg.includes("no eligible fallback")) {
+    return {
+      category: "NO_ELIGIBLE_FALLBACK",
+      httpStatus: 503,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: "No eligible fallback model is permitted under your current model and cost policy.",
+      suggestedAction: "Retry the selected model or choose a different authorized model.",
+      source
+    };
+  }
+  if (source === "tool" || msg.includes("sandboxexecutionerror") || msg.includes("tool execution failed")) {
+    return {
+      category: "TOOL_FAILURE",
+      httpStatus: 502,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: "A workspace or repository tool encountered an error while executing.",
+      suggestedAction: "Retry without the tool or check workspace permissions.",
+      source
+    };
+  }
+  if (status === 403 || msg.includes("permission_denied") || msg.includes("permission denied") || msg.includes("access denied") || msg.includes("forbidden") || msg.includes("not allowed for this key")) {
+    return {
+      category: "AUTHORIZATION_DENIED",
+      httpStatus: 403,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: "Access was denied by the provider or key policy for this request.",
+      suggestedAction: "Verify the API key permissions and model allowlist.",
+      source
+    };
+  }
+  if (status === 401 || msg.includes("unauthenticated") || msg.includes("unauthorized") || msg.includes("api_key_invalid") || msg.includes("api key not valid") || msg.includes("invalid api key") || msg.includes("invalid_api_key") || msg.includes("incorrect api key")) {
+    return {
+      category: "AUTHENTICATION_ERROR",
+      httpStatus: 401,
+      retryable: false,
+      // Classifier failures must never invalidate user credentials
+      invalidatesCredential: source === "chat",
+      fallbackEligible: false,
+      userMessage: "The provider rejected the API key credentials.",
+      suggestedAction: "Update or replace the selected API key in Settings.",
+      source
+    };
+  }
+  if (msg.includes("quota") || msg.includes("insufficient_quota") || msg.includes("billing") || msg.includes("credit") || msg.includes("exceeded your current quota")) {
+    return {
+      category: "PROVIDER_QUOTA_EXCEEDED",
+      httpStatus: 429,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: true,
+      retryAfterMs,
+      userMessage: "The provider quota for this API key has been exceeded.",
+      suggestedAction: "Wait for quota reset, switch to another authorized key, or pick a lighter model.",
+      source
+    };
+  }
+  if (status === 429 || msg.includes("rate limit") || msg.includes("rate_limit") || msg.includes("too many requests") || msg.includes("resource_exhausted") || msg.includes("resource exhausted")) {
+    return {
+      category: "PROVIDER_RATE_LIMITED",
+      httpStatus: 429,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: true,
+      retryAfterMs,
+      userMessage: "The provider is rate-limiting requests right now.",
+      suggestedAction: retryAfterMs ? `Please wait about ${Math.ceil(retryAfterMs / 1e3)}s and retry.` : "Please wait a moment and retry your message.",
+      source
+    };
+  }
+  if (msg.includes("context length") || msg.includes("context_length") || msg.includes("token limit") || msg.includes("maximum context") || msg.includes("input is too long") || msg.includes("too many tokens")) {
+    return {
+      category: "CONTEXT_LIMIT_EXCEEDED",
+      httpStatus: 400,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: "This prompt or conversation exceeds the model context limit.",
+      suggestedAction: "Shorten your message or start a new conversation.",
+      source
+    };
+  }
+  if (status === 408 || status === 504 || errCode === "ETIMEDOUT" || errCode === "UND_ERR_HEADERS_TIMEOUT" || errCode === "UND_ERR_BODY_TIMEOUT" || msg.includes("timeout") || msg.includes("timed out") || msg.includes("deadline exceeded") || msg.includes("deadline_exceeded")) {
+    return {
+      category: "PROVIDER_TIMEOUT",
+      httpStatus: 504,
+      retryable: source === "chat",
+      invalidatesCredential: false,
+      fallbackEligible: true,
+      retryAfterMs,
+      userMessage: "The provider took too long to respond.",
+      suggestedAction: "Retry the request or switch to FAST mode.",
+      source
+    };
+  }
+  if (status === 503 || status === 502 || status === 529 || msg.includes("unavailable") || msg.includes("overloaded") || msg.includes("high demand") || msg.includes("temporarily") || msg.includes("service_unavailable") || msg.includes("service unavailable") || msg.includes("capacity")) {
+    return {
+      category: "PROVIDER_OVERLOADED",
+      httpStatus: 503,
+      retryable: source === "chat",
+      invalidatesCredential: false,
+      fallbackEligible: true,
+      retryAfterMs,
+      userMessage: "The selected model is experiencing temporary high demand.",
+      suggestedAction: "Retry in a few seconds or choose another authorized model.",
+      source
+    };
+  }
+  if (status === 400 && msg.includes("model") || msg.includes("unsupported model") || msg.includes("unknown model") || msg.includes("model is not supported") || msg.includes("invalid model") || msg.includes("deprecated")) {
+    return {
+      category: "UNSUPPORTED_MODEL",
+      httpStatus: 400,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: options.model ? `The model "${options.model}" is not supported for this request.` : "The selected model is not supported for this request.",
+      suggestedAction: "Select a different model supported by your provider.",
+      source
+    };
+  }
+  if (status === 404 || msg.includes("not_found") || msg.includes("model not found") || msg.includes("does not exist")) {
+    return {
+      category: "MODEL_UNAVAILABLE",
+      httpStatus: 404,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: true,
+      userMessage: options.model ? `The model "${options.model}" is currently unavailable or was not found.` : "The selected model is currently unavailable.",
+      suggestedAction: "Choose another available model in the model selector.",
+      source
+    };
+  }
+  if (msg.includes("unexpected token") || msg.includes("invalid json") || msg.includes("malformed") || msg.includes("empty stream") || msg.includes("missing candidates")) {
+    return {
+      category: "MALFORMED_PROVIDER_RESPONSE",
+      httpStatus: 502,
+      retryable: false,
+      invalidatesCredential: false,
+      fallbackEligible: true,
+      userMessage: "The provider returned an incomplete or unreadable response.",
+      suggestedAction: "Please retry your message.",
+      source
+    };
+  }
+  if (errCode === "ECONNRESET" || errCode === "ECONNREFUSED" || errCode === "ENOTFOUND" || errCode === "EPIPE" || msg.includes("network") || msg.includes("fetch failed") || msg.includes("socket hang up") || msg.includes("econnreset")) {
+    return {
+      category: "NETWORK_INTERRUPTION",
+      httpStatus: 502,
+      retryable: source === "chat",
+      invalidatesCredential: false,
+      fallbackEligible: false,
+      userMessage: "The connection to the provider was interrupted.",
+      suggestedAction: "Check your connection and retry your message.",
+      source
+    };
+  }
+  return {
+    category: "UNKNOWN_ERROR",
+    httpStatus: status && status >= 400 && status <= 599 ? status : 500,
+    retryable: false,
+    invalidatesCredential: false,
+    fallbackEligible: false,
+    userMessage: "The request could not be completed due to an unexpected error.",
+    suggestedAction: "Retry your message or try selecting another model.",
+    source
+  };
+}
+var DEFAULT_EXECUTION_MODE, MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS, DEFAULT_TRANSIENT_RETRY_DELAY_MS, MAX_TRANSIENT_RETRY_DELAY_MS;
+var init_executionModes = __esm({
+  "src/shared/executionModes.ts"() {
+    DEFAULT_EXECUTION_MODE = "FAST";
+    MIN_RETRY_AFTER_MS = 250;
+    MAX_RETRY_AFTER_MS = 8e3;
+    DEFAULT_TRANSIENT_RETRY_DELAY_MS = 650;
+    MAX_TRANSIENT_RETRY_DELAY_MS = 3e3;
+  }
+});
+
 // src/server/services/llmService.ts
 import { GoogleGenAI as GoogleGenAI2, Type } from "@google/genai";
 import OpenAI from "openai";
@@ -791,6 +1483,8 @@ var init_llmService = __esm({
   "src/server/services/llmService.ts"() {
     init_genAiStreamPatch();
     init_googleEndpointGuard();
+    init_streamingProtocol();
+    init_executionModes();
     SUPPORTED_SERVER_PROVIDERS = ["google", "openai", "openrouter"];
     UnsupportedProviderError = class extends Error {
       constructor(provider, message) {
@@ -809,6 +1503,16 @@ var init_llmService = __esm({
       }
       getClient(apiKey, baseUrl, provider) {
         ensureGenAiStreamPatched();
+        const keyValidation = validateApiKeyHeaderValue(apiKey);
+        const normalizedApiKey = typeof apiKey === "string" ? apiKey.trim() : "";
+        if (!keyValidation.valid || isMaskedApiKey(normalizedApiKey)) {
+          const err = new Error(
+            `Invalid API key format (${keyValidation.reason || "masked_placeholder"}). Please re-select or re-enter your API key in Settings.`
+          );
+          err.code = "INVALID_API_KEY";
+          err.statusCode = 400;
+          throw err;
+        }
         const normalizedProvider = typeof provider === "string" ? provider.trim().toLowerCase() : "";
         if (normalizedProvider && !SUPPORTED_SERVER_PROVIDERS.includes(normalizedProvider)) {
           throw new UnsupportedProviderError(normalizedProvider);
@@ -817,7 +1521,7 @@ var init_llmService = __esm({
         if (isExplicitOpenAiOrOpenRouter) {
           const useOpenRouterHeaders = normalizedProvider === "openrouter" || isExactOpenRouterBaseUrl(baseUrl);
           const openai = new OpenAI({
-            apiKey,
+            apiKey: normalizedApiKey,
             baseURL: baseUrl || (normalizedProvider === "openrouter" ? "https://openrouter.ai/api/v1" : void 0),
             defaultHeaders: useOpenRouterHeaders ? {
               "HTTP-Referer": "https://aistudio.google.com",
@@ -908,7 +1612,7 @@ var init_llmService = __esm({
           timeout: 3e5
         };
         return new GoogleGenAI2({
-          apiKey,
+          apiKey: normalizedApiKey,
           httpOptions
         });
       }
@@ -1041,7 +1745,8 @@ var init_db = __esm({
       ssl: isLocal ? void 0 : { rejectUnauthorized: false },
       max: 10,
       idleTimeoutMillis: 3e4,
-      connectionTimeoutMillis: 1500
+      connectionTimeoutMillis: 3e3,
+      query_timeout: 1e4
     });
     pool.on("error", (err, client) => {
       console.error("Unexpected error on idle client", err);
@@ -5109,11 +5814,104 @@ var init_jwtConfig = __esm({
   }
 });
 
+// src/server/services/routing/intentRouter.ts
+function nowMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+function finalize(startedAt, executionMode, strategy, reason, confidence, needsRemoteClassifier, hasExplicitToolCue) {
+  const durationMs = Math.max(0, Math.round((nowMs() - startedAt) * 100) / 100);
+  return {
+    strategy,
+    reason,
+    confidence,
+    needsRemoteClassifier,
+    executionMode,
+    durationMs,
+    hasExplicitToolCue
+  };
+}
+function routeIntentLocally(rawPrompt, options = {}) {
+  const startedAt = nowMs();
+  const executionMode = normalizeExecutionMode(options.executionMode);
+  const prompt = (rawPrompt || "").trim();
+  if (!prompt) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "empty_or_whitespace", "high", false, false);
+  }
+  if (SLASH_RAG_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "RAG_KNOWLEDGE", "slash_command_rag", "high", false, true);
+  }
+  if (SLASH_SANDBOX_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "CODE_SANDBOX", "slash_command_sandbox", "high", false, true);
+  }
+  if (EXPLICIT_SANDBOX_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "CODE_SANDBOX", "explicit_sandbox_or_execution_cue", "high", false, true);
+  }
+  if (MULTI_STEP_AGENT_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "CODE_SANDBOX", "multi_step_agent_cue", "medium", false, true);
+  }
+  if (EXPLICIT_KB_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "RAG_KNOWLEDGE", "explicit_knowledge_cue", "high", false, true);
+  }
+  if (EXPLICIT_REPO_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "explicit_repo_or_workspace_cue", "high", false, true);
+  }
+  if (GREETING_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "greeting_or_smalltalk", "high", false, false);
+  }
+  if (ARITHMETIC_RE.test(prompt) && /\d/.test(prompt) && /[+\-*/^%]/.test(prompt)) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "simple_arithmetic", "high", false, false);
+  }
+  if (TRANSLATION_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "translation_request", "high", false, false);
+  }
+  if (SUMMARIZATION_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "summarization_request", "high", false, false);
+  }
+  if (ORDINARY_CODE_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "ordinary_code_question", "high", false, false);
+  }
+  if (EXPLANATION_RE.test(prompt)) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "general_explanation", "high", false, false);
+  }
+  if (executionMode === "FAST") {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "fast_mode_default", "medium", false, false);
+  }
+  if (executionMode === "DEEP") {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "deep_mode_default", "medium", false, false);
+  }
+  const ambiguousToolHint = /\b(?:document|docs?|spec|architecture|guideline|policy|workspace|file|folder|project|pipeline|database|migration|deploy|build|test|debug|error|issue|log|trace|endpoint|api|tài\s+liệu|dự\s+án|lỗi|kiểm\s+tra|phân\s+tích)\b/i.test(
+    prompt
+  );
+  if (prompt.length >= 24 && ambiguousToolHint) {
+    return finalize(startedAt, executionMode, "DIRECT_CHAT", "ambiguous_auto_candidate", "low", true, false);
+  }
+  return finalize(startedAt, executionMode, "DIRECT_CHAT", "fast_mode_default", "medium", false, false);
+}
+var SLASH_RAG_RE, SLASH_SANDBOX_RE, GREETING_RE, ARITHMETIC_RE, TRANSLATION_RE, SUMMARIZATION_RE, EXPLICIT_KB_RE, EXPLICIT_REPO_RE, EXPLICIT_SANDBOX_RE, MULTI_STEP_AGENT_RE, EXPLANATION_RE, ORDINARY_CODE_RE;
+var init_intentRouter = __esm({
+  "src/server/services/routing/intentRouter.ts"() {
+    init_executionModes();
+    SLASH_RAG_RE = /^\/(?:rag|kb|docs|memory)\b/i;
+    SLASH_SANDBOX_RE = /^\/(?:sandbox|run|exec|test|verify|code)\b/i;
+    GREETING_RE = /^(?:hi|hello|hey|yo|sup|hiya|good\s+(?:morning|afternoon|evening|night)|how\s+are\s+you|who\s+are\s+you|what\s+can\s+you\s+do|thanks?|thank\s+you|bye|goodbye|ok|okay|cool|nice|great|awesome|xin\s+chào(?:\s+bạn|\s+anh|\s+chị|\s+em|\s+mọi\s+người)?|chào(?:\s+bạn|\s+anh|\s+chị|\s+em)?|cảm\s+ơn(?:\s+bạn)?|tạm\s+biệt|bạn\s+là\s+ai|bạn\s+có\s+thể\s+làm\s+gì|khỏe\s+không|ổn\s+chứ)[!?.…\s]*$/i;
+    ARITHMETIC_RE = /^(?:what\s+is\s+|calculate\s+|compute\s+|tính(?:\s+giúp)?\s+|bằng\s+bao\s+nhiêu\s+)?[\d\s.,()+\-*/^%]+(?:\s*(?:=|là\s+bao\s+nhiêu|bằng\s+mấy|\?))?\s*$/i;
+    TRANSLATION_RE = /^(?:translate|dịch(?:\s+giúp|\s+câu|\s+đoạn|\s+sang)?|convert\s+to\s+(?:english|vietnamese|japanese|french|spanish|german|chinese|korean))(?:\s|$|:)/i;
+    SUMMARIZATION_RE = /^(?:summarize|summarise|summary|tldr|tl;dr|give\s+(?:me\s+)?a\s+summary|tóm\s+tắt(?:\s+giúp|\s+lại|\s+ngắn)?)(?:\s|$|:)/i;
+    EXPLICIT_KB_RE = /(?:knowledge\s+base|our\s+docs?|internal\s+docs?|my\s+notes?|my\s+memory|stored\s+memory|saved\s+memory|recall\s+from|according\s+to\s+(?:our|my|the)\s+(?:docs?|notes?|knowledge|kb|spec|policy|guidelines?)|search\s+(?:my|our|the)\s+(?:docs?|notes?|kb|knowledge|memory)|tài\s+liệu\s+(?:của\s+tôi|nội\s+bộ|đã\s+lưu)|bộ\s+nhớ|kho\s+tri\s+thức|trong\s+ghi\s+chú\s+của\s+tôi|theo\s+tài\s+liệu\s+nội\s+bộ)/i;
+    EXPLICIT_REPO_RE = /(?:github\.com\/|read_github_repo|inspect\s+(?:the\s+|this\s+|my\s+)?repo(?:sitory)?|check\s+(?:the\s+|my\s+)?repo(?:sitory)?|search\s+(?:the\s+|my\s+)?codebase|in\s+this\s+repository|my\s+github|our\s+repo(?:sitory)?|kiểm\s+tra\s+repo|đọc\s+repo|mã\s+nguồn\s+trong\s+repo)/i;
+    EXPLICIT_SANDBOX_RE = /(?:run\s+(?:this|the|my|these)\s+(?:code|script|command|tests?|build|snippet)|execute\s+(?:this|the|my)\s+(?:code|script|command)|verify\s+in\s+(?:the\s+)?sandbox|test\s+(?:this|it)\s+in\s+(?:a\s+)?sandbox|in\s+the\s+sandbox|chạy\s+(?:code|mã|script|lệnh|test|thử)|thực\s+thi\s+(?:code|mã|lệnh)|kiểm\s+chứng\s+trong\s+sandbox)/i;
+    MULTI_STEP_AGENT_RE = /(?:end[- ]to[- ]end\s+refactor|multi[- ]step\s+plan|audit\s+and\s+fix\s+(?:the\s+)?repo|implement\s+and\s+verify|build\s+and\s+test\s+in\s+workspace|refactor\s+across\s+multiple\s+files)/i;
+    EXPLANATION_RE = /^(?:what\s+is|what\s+are|how\s+does|how\s+do|how\s+to|why\s+is|why\s+does|why\s+do|explain|define|compare|difference\s+between|pros?\s+and\s+cons?|list\s+|give\s+me\s+(?:an?\s+)?example|tell\s+me\s+about|can\s+you\s+explain|giải\s+thích|là\s+gì|tại\s+sao|như\s+thế\s+nào|so\s+sánh|khác\s+nhau\s+giữa|ví\s+dụ\s+về|cho\s+tôi\s+biết)(?:\s|$|:)/i;
+    ORDINARY_CODE_RE = /\b(?:write\s+(?:a|an|me)\s+(?:function|script|class|component|regex|sql\s+query|loop|snippet|program|code)|create\s+(?:a|an)\s+(?:function|component|class|regex|snippet)|debug\s+this\s+snippet|fix\s+this\s+code|explain\s+this\s+code|review\s+this\s+snippet|convert\s+this\s+code|in\s+(?:typescript|javascript|python|java|go|rust|c\+\+|sql|html|css|react)|viết\s+(?:hàm|code|mã|đoạn\s+mã|script|component|truy\s+vấn)|giải\s+thích\s+đoạn\s+code|sửa\s+lỗi\s+đoạn\s+code)\b/i;
+  }
+});
+
 // src/server/controllers/utils.ts
 var utils_exports = {};
 __export(utils_exports, {
   AuthConfigUnavailableError: () => AuthConfigUnavailableError,
   determineRoutingStrategy: () => determineRoutingStrategy,
+  determineRoutingStrategyDetailed: () => determineRoutingStrategyDetailed,
   getBaseUrl: () => getBaseUrl,
   getControllerJwtSecret: () => getControllerJwtSecret,
   isAuthConfigError: () => isAuthConfigError,
@@ -5142,7 +5940,8 @@ function matchesRequestedProvider(storedProvider, requestedProvider) {
   return normalizedStored === normalizedReq;
 }
 async function resolveGoogleApiKey(userId, customKey, provider, keyId) {
-  if (customKey) return customKey;
+  const normalizedCustomKey = typeof customKey === "string" ? customKey.trim() : "";
+  if (normalizedCustomKey && !isMaskedApiKey(normalizedCustomKey)) return normalizedCustomKey;
   const normalizedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
   const normalizedKeyId = typeof keyId === "string" && keyId.trim() ? keyId.trim() : void 0;
   const isGoogleTarget = !normalizedProvider || normalizedProvider === "google";
@@ -5245,75 +6044,125 @@ async function resolveFallbackGoogleApiKey(failedKey) {
   }
   return void 0;
 }
-async function determineRoutingStrategy(userQuery, apiKey, provider, customBaseUrl, userId) {
-  try {
-    if (provider && !isSupportedServerProvider(provider)) {
-      return "DIRECT_CHAT";
-    }
-    let routeApiKey = apiKey;
-    let routeProvider = provider;
-    let routeBaseUrl = customBaseUrl;
-    if (provider && provider.trim().toLowerCase() !== "google") {
-      const googleKey = userId ? await resolveGoogleApiKey(userId, void 0, "google").catch(() => void 0) : void 0;
-      if (googleKey) {
-        routeApiKey = googleKey;
-        routeProvider = "google";
-        routeBaseUrl = void 0;
-      } else {
-        return "DIRECT_CHAT";
-      }
-    }
-    const aiInstance = di.llmService.getClient(routeApiKey, routeBaseUrl, routeProvider);
-    const systemPrompt = `You are an elite AI Router designed to analyze developer queries and routing them accurately to either RAG or DIRECT chat paths.
-Determine whether the user query is specific to this codebase/repository context, or if it is a general coding question/normal conversation.
-- Classify as 'USE_RAG' if the query explicitly or implicitly mentions project source code, file paths, structural logic, database schemas, or verified solutions previously stored in the database. E.g., queries asking about "how is the login structured", "where are user accounts stored", "show me schema.ts implementation", "how to build/start the app", "db connections", "RAG function logic".
-- Classify as 'DIRECT_CHAT' if it's a generic coding question (e.g., "how to write a for-loop in typescript", "explain closure in javascript"), general greeting, conversational filler, or a generic logical puzzle.
-You MUST follow these rules strictly:
-1. Return ONLY the string literal 'USE_RAG' or 'DIRECT_CHAT' in plain text.
-2. Absolutely NO markdown block (such as \`\`\`), no punctuation, and no conversational padding.
-3. Be highly decisive and favor 'USE_RAG' if there is any doubt or context clues pointing to the local repository files/structure.`;
-    let responseText;
-    const modelsToTry = Array.from(/* @__PURE__ */ new Set([CLASSIFICATION_MODEL, DEFAULT_CHAT_MODEL]));
-    for (let i = 0; i < modelsToTry.length; i++) {
-      const modelCandidate = modelsToTry[i];
-      try {
-        const response = await aiInstance.models.generateContent({
-          model: modelCandidate,
-          contents: userQuery,
-          config: {
-            systemInstruction: systemPrompt,
-            temperature: 0
-          }
-        });
-        if (response?.text) {
-          responseText = response.text;
-          break;
-        }
-      } catch (classifyErr) {
-        if (i < modelsToTry.length - 1) {
-          console.warn(`[AI Query Router] Classifier model '${modelCandidate}' hit limits, trying fallback '${modelsToTry[i + 1]}'`);
-          continue;
-        }
-        throw classifyErr;
-      }
-    }
-    const result = responseText?.trim() || "DIRECT_CHAT";
-    console.log(`[AI Query Router] Query classified as: "${result}" for query: "${userQuery}"`);
-    if (result.includes("USE_RAG")) {
-      return "USE_RAG";
-    }
-    return "DIRECT_CHAT";
-  } catch (e) {
-    const errorMsg = e?.message || String(e);
-    const isRateLimitOrQuota = errorMsg.includes("429") || errorMsg.includes("RESOURCE_EXHAUSTED") || errorMsg.toLowerCase().includes("quota");
-    const is503 = errorMsg.includes("503") || errorMsg.includes("UNAVAILABLE");
-    if (is503 || isRateLimitOrQuota) {
-      console.info(`[AI Query Router] Classifier temporarily rate-limited or congested, clean fallback to DIRECT_CHAT`);
-    } else {
-      console.warn("[AI Query Router] Classifier fallback to DIRECT_CHAT:", errorMsg.slice(0, 120));
-    }
-    return "DIRECT_CHAT";
+function getMonotonicMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+async function determineRoutingStrategyDetailed(userQuery, apiKey, provider, customBaseUrl, userId, options = {}) {
+  const routingStarted = getMonotonicMs();
+  const executionMode = normalizeExecutionMode(options.executionMode);
+  const local = routeIntentLocally(userQuery, { executionMode });
+  if (provider && !isSupportedServerProvider(provider)) {
+    return {
+      strategy: "DIRECT_CHAT",
+      reason: "unsupported_provider",
+      classifierCalled: false,
+      classifierDurationMs: 0,
+      routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+      hasExplicitToolCue: false,
+      executionMode
+    };
   }
+  if (!local.needsRemoteClassifier || options.allowRemoteClassifier === false) {
+    const mapped = local.strategy === "RAG_KNOWLEDGE" ? "USE_RAG" : local.strategy === "CODE_SANDBOX" ? "USE_SANDBOX" : "DIRECT_CHAT";
+    return {
+      strategy: mapped,
+      reason: local.reason,
+      classifierCalled: false,
+      classifierDurationMs: 0,
+      routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+      hasExplicitToolCue: local.hasExplicitToolCue,
+      executionMode
+    };
+  }
+  const rawTimeout = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) ? options.timeoutMs : Number(process.env.CLASSIFIER_TIMEOUT_MS || DEFAULT_CLASSIFIER_TIMEOUT_MS);
+  const timeoutMs = Math.min(2500, Math.max(500, Math.round(rawTimeout || DEFAULT_CLASSIFIER_TIMEOUT_MS)));
+  let routeApiKey = apiKey;
+  let routeProvider = provider;
+  let routeBaseUrl = customBaseUrl;
+  if (provider && provider.trim().toLowerCase() !== "google") {
+    const googleKey = userId ? await resolveGoogleApiKey(userId, void 0, "google").catch(() => void 0) : void 0;
+    if (googleKey) {
+      routeApiKey = googleKey;
+      routeProvider = "google";
+      routeBaseUrl = void 0;
+    } else {
+      return {
+        strategy: "DIRECT_CHAT",
+        reason: local.reason,
+        classifierCalled: false,
+        classifierDurationMs: 0,
+        routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+        hasExplicitToolCue: local.hasExplicitToolCue,
+        executionMode
+      };
+    }
+  }
+  const classifierStarted = getMonotonicMs();
+  const controller = new AbortController();
+  let timeoutHandle;
+  try {
+    const aiInstance = di.llmService.getClient(routeApiKey, routeBaseUrl, routeProvider);
+    const systemPrompt = `Classify whether the query requires repository/knowledge-base retrieval (USE_RAG) or general direct chat (DIRECT_CHAT). Reply ONLY with USE_RAG or DIRECT_CHAT.`;
+    const classifyPromise = aiInstance.models.generateContent({
+      model: CLASSIFICATION_MODEL,
+      contents: userQuery,
+      config: {
+        systemInstruction: systemPrompt,
+        temperature: 0,
+        abortSignal: controller.signal
+      }
+    });
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        controller.abort();
+        const err = new Error(`Classifier timed out after ${timeoutMs}ms`);
+        err.code = "ETIMEDOUT";
+        reject(err);
+      }, timeoutMs);
+    });
+    const response = await Promise.race([classifyPromise, timeoutPromise]);
+    const classifierDurationMs = Math.max(0, Math.round((getMonotonicMs() - classifierStarted) * 100) / 100);
+    const result = response?.text?.trim() || "DIRECT_CHAT";
+    const isRag = result.includes("USE_RAG");
+    return {
+      strategy: isRag ? "USE_RAG" : "DIRECT_CHAT",
+      reason: isRag ? "remote_classifier_rag" : "remote_classifier_direct",
+      classifierCalled: true,
+      classifierDurationMs,
+      routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+      hasExplicitToolCue: isRag || local.hasExplicitToolCue,
+      executionMode
+    };
+  } catch (e) {
+    const classifierDurationMs = Math.max(0, Math.round((getMonotonicMs() - classifierStarted) * 100) / 100);
+    const classified = classifyProviderError(e, { source: "classifier", model: CLASSIFICATION_MODEL });
+    const isTimeout = classified.category === "PROVIDER_TIMEOUT" || classified.category === "CLIENT_CANCELLED";
+    console.info(`[AI Query Router] Classifier skipped (${classified.category}, ${classifierDurationMs}ms); continuing with DIRECT_CHAT.`);
+    return {
+      strategy: "DIRECT_CHAT",
+      reason: isTimeout ? "remote_classifier_timeout" : "remote_classifier_error",
+      classifierCalled: true,
+      classifierDurationMs,
+      routingDurationMs: Math.max(0, Math.round((getMonotonicMs() - routingStarted) * 100) / 100),
+      hasExplicitToolCue: local.hasExplicitToolCue,
+      executionMode
+    };
+  } finally {
+    if (timeoutHandle !== void 0) {
+      clearTimeout(timeoutHandle);
+    }
+  }
+}
+async function determineRoutingStrategy(userQuery, apiKey, provider, customBaseUrl, userId, options = {}) {
+  const detailed = await determineRoutingStrategyDetailed(
+    userQuery,
+    apiKey,
+    provider,
+    customBaseUrl,
+    userId,
+    options
+  );
+  return detailed.strategy === "USE_RAG" ? "USE_RAG" : "DIRECT_CHAT";
 }
 function getControllerJwtSecret() {
   return resolveStrictJwtSecret();
@@ -5333,7 +6182,7 @@ async function verifyControllerJwt(token) {
   const secret = requireControllerJwtSecret();
   return await jose2.jwtVerify(token, secret, { algorithms: ["HS256"] });
 }
-var getBaseUrl;
+var DEFAULT_CLASSIFIER_TIMEOUT_MS, getBaseUrl;
 var init_utils = __esm({
   "src/server/controllers/utils.ts"() {
     init_db();
@@ -5342,6 +6191,10 @@ var init_utils = __esm({
     init_agent_config2();
     init_llmService();
     init_jwtConfig();
+    init_streamingProtocol();
+    init_executionModes();
+    init_intentRouter();
+    DEFAULT_CLASSIFIER_TIMEOUT_MS = 1200;
     getBaseUrl = (req) => {
       if (process.env.APP_URL) {
         return process.env.APP_URL.replace(/\/+$/, "");
@@ -12016,14 +12869,86 @@ function formatAgentError(err) {
       raw: cleanRaw
     };
   }
+  if (errCodeStr === "NO_ELIGIBLE_FALLBACK" || lowerStr.includes("no eligible fallback")) {
+    return {
+      code: "NO_ELIGIBLE_FALLBACK",
+      category: "NO_ELIGIBLE_FALLBACK",
+      statusCode: 503,
+      title: "No Eligible Fallback Model",
+      message: "No fallback model is permitted under your current model selection and cost policy.",
+      suggestion: "Retry the selected model or choose a different authorized model.",
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+  if (/^08|^22|^23|^40|^42|^53|^55|^57/.test(errCodeStr || "") || lowerMsg.includes("lock timeout") || lowerMsg.includes('relation "') || lowerMsg.includes("connection terminated")) {
+    return {
+      code: "DATABASE_FAILURE",
+      category: "DATABASE_FAILURE",
+      statusCode: 503,
+      title: "Storage Temporarily Unavailable",
+      message: "A temporary database error prevented completing this operation.",
+      suggestion: "Please retry shortly. Your API key and model selection are unaffected.",
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+  if (lowerMsg.includes("context length") || lowerMsg.includes("maximum context") || lowerMsg.includes("too many tokens") || lowerMsg.includes("token limit")) {
+    return {
+      code: "CONTEXT_LIMIT_EXCEEDED",
+      category: "CONTEXT_LIMIT_EXCEEDED",
+      statusCode: 400,
+      title: "Context Limit Exceeded",
+      message: "This prompt or conversation exceeds the model context window.",
+      suggestion: "Shorten your prompt or start a new chat session.",
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+  if (rawCode === 404 || rawStatus === "NOT_FOUND" || lowerMsg.includes("model not found") || lowerMsg.includes("does not exist")) {
+    return {
+      code: "MODEL_UNAVAILABLE",
+      category: "MODEL_UNAVAILABLE",
+      statusCode: 404,
+      title: "Model Unavailable (404)",
+      message: "The requested model is currently unavailable or was not found for this provider.",
+      suggestion: "Select a different model supported by your active provider.",
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+  if (rawCode === 400 && lowerMsg.includes("model") || lowerMsg.includes("unsupported model") || lowerMsg.includes("unknown model") || lowerMsg.includes("invalid model")) {
+    return {
+      code: "UNSUPPORTED_MODEL",
+      category: "UNSUPPORTED_MODEL",
+      statusCode: 400,
+      title: "Unsupported Model",
+      message: "The selected model is not supported for this request.",
+      suggestion: "Select a supported model from the model picker.",
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
   if (rawCode === 503 || rawStatus === "UNAVAILABLE" || lowerMsg.includes("high demand") || lowerMsg.includes("spikes in demand") || lowerMsg.includes("unavailable") || lowerStr.includes("503") || lowerStr.includes("temporarily unavailable")) {
     return {
       code: "MODEL_HIGH_DEMAND_503",
+      category: "PROVIDER_OVERLOADED",
       statusCode: 503,
       title: "AI Model High Demand (503)",
       message: "The AI provider is currently experiencing temporary high demand spikes. Please try again shortly or choose another model.",
       suggestion: "Wait a moment and click Retry, or select a lighter model in Settings.",
       isRetryable: true,
+      invalidatesCredential: false,
       correlationId,
       raw: cleanRaw
     };
@@ -12044,11 +12969,13 @@ function formatAgentError(err) {
   if (rawCode === 429 || rawStatus === "RESOURCE_EXHAUSTED" || lowerMsg.includes("resource_exhausted") || lowerMsg.includes("rate limit") || lowerMsg.includes("rate_limit") || lowerMsg.includes("too many requests") || lowerStr.includes("429")) {
     return {
       code: "RATE_LIMIT_EXCEEDED_429",
+      category: "PROVIDER_RATE_LIMITED",
       statusCode: 429,
       title: "Rate Limited",
       message: cleanMessage && cleanMessage.length < 200 && !cleanMessage.includes("{") ? cleanMessage : "Too many requests were sent in a short timeframe. Rate limit ceiling reached.",
-      suggestion: "Please wait 60 seconds before retrying, or configure a custom API key in Key Settings.",
-      isRetryable: true,
+      suggestion: "Please wait a moment before retrying, or select another authorized model.",
+      isRetryable: false,
+      invalidatesCredential: false,
       correlationId,
       raw: cleanRaw
     };
@@ -13633,6 +14560,39 @@ var init_WorkspaceService = __esm({
             "Access denied: execution not found or not owned by caller.",
             { statusCode: 403 }
           );
+        }
+        return authedUser;
+      }
+      registerExecutionOwner(userId, executionId, workspaceId) {
+        const authedUser = this.assertAuthenticatedUser(userId);
+        const trimmedExecId = typeof executionId === "string" ? executionId.trim() : "";
+        if (!trimmedExecId) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Access denied: execution identifier is required.",
+            { statusCode: 403 }
+          );
+        }
+        const existingOwner = this.executionOwners.get(trimmedExecId);
+        if (existingOwner && existingOwner !== authedUser) {
+          throw new SandboxExecutionError(
+            "WORKSPACE_ACCESS_DENIED",
+            "Access denied: execution identifier is owned by another user.",
+            { statusCode: 403 }
+          );
+        }
+        this.executionOwners.set(trimmedExecId, authedUser);
+        if (workspaceId && typeof workspaceId === "string" && workspaceId.trim()) {
+          const validWsId = assertValidWorkspaceId(workspaceId);
+          const wsOwner = this.workspaceOwners.get(validWsId);
+          if (wsOwner && wsOwner !== authedUser) {
+            throw new SandboxExecutionError(
+              "WORKSPACE_ACCESS_DENIED",
+              "Access denied: workspace belongs to another user.",
+              { statusCode: 403 }
+            );
+          }
+          this.executionWorkspaces.set(trimmedExecId, validWsId);
         }
         return authedUser;
       }
@@ -16183,6 +17143,7 @@ init_llmService();
 init_agentErrorFormatter();
 init_publicError();
 init_utils();
+init_executionModes();
 init_AgentFeatureFlags();
 init_SandboxContract();
 init_sandboxConfig();
@@ -17276,6 +18237,29 @@ function buildNoEligibleFallbackOutcome(resolution, failureReason) {
 init_agentErrorFormatter();
 init_SandboxContract();
 init_sandboxConfig();
+init_WorkspaceService();
+init_executionModes();
+function monotonicNowMs() {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+function waitWithAbort(delayMs, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
+  const ms = Math.max(0, Math.round(delayMs));
+  if (ms === 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
 function sanitizeModel(model, provider) {
   const normalizedProvider = typeof provider === "string" ? provider.trim().toLowerCase() : "";
   if (normalizedProvider === "openrouter") {
@@ -17286,13 +18270,8 @@ function sanitizeModel(model, provider) {
   }
   if (!model) return DEFAULT_CHAT_MODEL;
   let clean = model.replace(/^(google\/|models\/)/i, "").trim();
-  clean = clean.replace(/:(batch|free)$/i, "");
-  clean = clean.replace(/\s*\((TEST|BETA|FREE)\)$/i, "");
-  if (clean === "gemini-2.5-pro" || clean === "gemini-2.0-pro-exp-02-05" || clean === "gemini-2.0-pro") {
-    clean = PRO_CHAT_MODEL;
-  } else if (clean === "gemini-2.5-flash" || clean === "gemini-2.0-flash" || clean === "gemini-2.0-flash-exp") {
-    clean = DEFAULT_CHAT_MODEL;
-  }
+  clean = clean.replace(/:(batch|free)$/i, "").trim();
+  clean = clean.replace(/\s*\((TEST|BETA|FREE)\)\s*$/i, "").trim();
   return clean || DEFAULT_CHAT_MODEL;
 }
 function adaptContentsForModelSwitch(contents, targetModel) {
@@ -17570,6 +18549,16 @@ var AgentIntegrationService = class _AgentIntegrationService {
     const requestedProvider = typeof request.provider === "string" && request.provider.trim() ? request.provider.trim().toLowerCase() : void 0;
     let activeModel = sanitizeModel(request.model || request.rawModel, requestedProvider);
     let accumulatedFinalText = "";
+    const effectiveExecutionMode = normalizeExecutionMode(request.executionMode);
+    const serviceStartedMs = monotonicNowMs();
+    let executionFailed = false;
+    let hasEmittedPublicText = false;
+    let totalRetryCount = 0;
+    let fallbackOccurred = false;
+    let fallbackReason = void 0;
+    let toolInvocationStatus = "available";
+    let providerConnectMs = void 0;
+    let firstTokenMs = void 0;
     try {
       if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
         throw new UnsupportedProviderError(requestedProvider);
@@ -17722,6 +18711,9 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             workspaceId: request.workspaceId,
             activeModel: { modelId: activeModel, provider: request.provider }
           });
+          if (request.userId && request.userId !== "default_user") {
+            globalWorkspaceService.registerExecutionOwner(request.userId, executionId, request.workspaceId);
+          }
           await di.agentSessionService.associateExecution(request.sessionId, executionId, request.userId);
           await di.agentSessionService.setStatus(request.sessionId, "BUSY", request.userId);
         } catch (sessionErr) {
@@ -17939,21 +18931,24 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           });
         }
         const isGoogleProvider = !requestedProvider || requestedProvider === "google";
-        const candidateFallbacks = isGoogleProvider ? [FLASH_3_8_CHAT_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL] : [];
+        const normalizedOriginalRequested = sanitizeModel(originalRequestedModel, requestedProvider);
+        const isHybridRequest = normalizedOriginalRequested.toLowerCase() === "hybrid" || typeof request.costPolicy === "string" && request.costPolicy.toLowerCase() === "hybrid";
+        const fallbackPermitted = isHybridRequest || request.allowFallback === true;
+        const candidateFallbacks = isGoogleProvider && fallbackPermitted ? [FLASH_3_8_CHAT_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL] : [];
         const requestedKeyId = typeof request.keyId === "string" && request.keyId.trim() ? request.keyId.trim() : void 0;
         const keyAuthorization = resolveKeyModelAuthorization({
           requestedKeyId,
           dbAvailable: false,
           ownedKey: null
         });
-        const fallbackResolution = resolveEligibleFallbackCandidates({
+        const fallbackResolution = fallbackPermitted ? resolveEligibleFallbackCandidates({
           provider: requestedProvider || "google",
           requestedModel: activeModel,
           candidateModels: candidateFallbacks,
           keyAuthorization,
-          costPolicy: typeof request.costPolicy === "string" ? request.costPolicy : originalRequestedModel === "hybrid" ? "hybrid" : void 0,
+          costPolicy: typeof request.costPolicy === "string" ? request.costPolicy : isHybridRequest ? "hybrid" : void 0,
           strictFreeOnly: request.strictFreeOnly === true
-        });
+        }) : { eligibleCandidates: [], rejectedCandidates: [] };
         const modelsToTry = [
           activeModel,
           ...fallbackResolution.eligibleCandidates.map((c) => c.modelId)
@@ -17961,13 +18956,17 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         const uniqueModels = Array.from(new Set(modelsToTry.filter(Boolean)));
         let responseStream = null;
         let lastStreamError = null;
-        const candidate503Retries = /* @__PURE__ */ new Set();
-        const candidateTimeoutRetries = /* @__PURE__ */ new Set();
+        const candidateTransientRetries = /* @__PURE__ */ new Set();
+        const thinkingLevelStr = typeof request.thinkingLevel === "string" ? request.thinkingLevel : void 0;
         for (let mIdx = 0; mIdx < uniqueModels.length; mIdx++) {
+          if (activeExecution.cancelled || abortController.signal.aborted) {
+            break;
+          }
           const candidateModel = uniqueModels[mIdx];
+          const connectStartedMs = monotonicNowMs();
           try {
             const callConfig = { ...config };
-            const thinkingConfig = getThinkingConfigForModel(candidateModel, typeof request.thinkingLevel === "string" ? request.thinkingLevel : void 0);
+            const thinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
             if (thinkingConfig) {
               callConfig.thinkingConfig = thinkingConfig;
             } else {
@@ -17984,23 +18983,34 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             const iterator = initialStream[Symbol.asyncIterator]();
             const firstResult = await iterator.next();
             const firstChunk = !firstResult.done ? firstResult.value : null;
+            if (providerConnectMs === void 0) {
+              providerConnectMs = Math.max(0, Math.round((monotonicNowMs() - connectStartedMs) * 100) / 100);
+            }
             async function* wrappedStream() {
               if (firstChunk) yield firstChunk;
               for await (const chunk of iterator) yield chunk;
             }
             responseStream = wrappedStream();
             activeModel = candidateModel;
-            if (activeModel !== originalRequestedModel) {
-              if (!hasEmittedInitialNormalization || activeModel !== candidateModel) {
-                console.log(`[MODEL FALLBACK SUCCESS] Successfully recovered and streaming with fallback model '${activeModel}' (requested: '${originalRequestedModel}')`);
-                sendEvent("model_switch", { model: activeModel, isFallback: true, previousModel: originalRequestedModel });
-                sendEvent("status", { message: `\u26A1 Model failover active: streaming response with '${activeModel}'.` });
-              }
+            const isRealFallback = candidateModel !== normalizedOriginalRequested && mIdx > 0;
+            if (isRealFallback) {
+              fallbackOccurred = true;
+              console.log(`[MODEL FALLBACK SUCCESS] Streaming with eligible fallback '${activeModel}' (requested: '${normalizedOriginalRequested}', reason: ${fallbackReason || "provider_error"})`);
+              sendEvent("model_switch", {
+                model: activeModel,
+                isFallback: true,
+                previousModel: normalizedOriginalRequested,
+                reason: fallbackReason || "provider_error"
+              });
+              sendEvent("status", { message: `Using eligible fallback model '${activeModel}' (${fallbackReason || "temporary unavailability"}).` });
             }
             break;
           } catch (streamErr) {
             if (streamErr instanceof UnsupportedProviderError || streamErr?.code === "UNSUPPORTED_PROVIDER") {
               throw streamErr;
+            }
+            if (activeExecution.cancelled || abortController.signal.aborted) {
+              break;
             }
             lastStreamError = streamErr;
             const errText = streamErr?.message || String(streamErr);
@@ -18008,21 +19018,25 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             const combinedErrText = `${errText} ${causeText}`;
             const errLower = combinedErrText.toLowerCase();
             const isThoughtSigError = isGoogleProvider && (errLower.includes("thought_signature") || errLower.includes("thoughtsignature") || errLower.includes("thought signature") || errLower.includes("missing thought") || errLower.includes("invalid thought") || errLower.includes("thought_context"));
-            if (isThoughtSigError) {
+            if (isThoughtSigError && !hasEmittedPublicText) {
               console.warn(`[AgentRuntime] Detected thought_signature mismatch on model '${candidateModel}'. Converting history tool turns into context transcripts and retrying '${candidateModel}'...`);
               formattedContents = sanitizeAllToolTurnsToText(formattedContents);
               try {
                 const callConfig = { ...config };
-                const retryThinkingConfig = getThinkingConfigForModel(candidateModel, typeof request.thinkingLevel === "string" ? request.thinkingLevel : void 0);
+                const retryThinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
                 if (retryThinkingConfig) {
                   callConfig.thinkingConfig = retryThinkingConfig;
                 } else {
                   delete callConfig.thinkingConfig;
                 }
+                totalRetryCount++;
                 const retryStream = await aiInstance.models.generateContentStream({
                   model: candidateModel,
                   contents: formattedContents,
-                  config: callConfig
+                  config: {
+                    ...callConfig,
+                    abortSignal: abortController.signal
+                  }
                 });
                 const rIter = retryStream[Symbol.asyncIterator]();
                 const rRes = await rIter.next();
@@ -18035,37 +19049,46 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
                 activeModel = candidateModel;
                 break;
               } catch (retryErr) {
+                if (activeExecution.cancelled || abortController.signal.aborted) {
+                  break;
+                }
                 console.warn(`[AgentRuntime] Retry with sanitized transcripts on '${candidateModel}' also failed:`, retryErr?.message || retryErr);
               }
             }
-            const isTimeoutOrNetwork = errLower.includes("fetch failed") || errLower.includes("headers timeout") || errLower.includes("headerstimeouterror") || errLower.includes("connecttimeout") || errLower.includes("timeout") || errLower.includes("socket") || errLower.includes("econnreset") || errLower.includes("etimedout") || errLower.includes("und_err") || errLower.includes("network");
-            const isRecoverable = errText.includes("404") || errText.includes("503") || errText.includes("429") || errText.includes("Not Found") || errText.includes("UNAVAILABLE") || errText.includes("RESOURCE_EXHAUSTED") || errText.includes("Quota exceeded") || errText.includes("no longer available") || errText.includes("contents are required") || errText.includes("Incomplete JSON segment") || isThoughtSigError || isTimeoutOrNetwork;
+            const classified = classifyProviderError(streamErr, {
+              source: "chat",
+              model: candidateModel,
+              provider: requestedProvider || "google",
+              aborted: activeExecution.cancelled || abortController.signal.aborted
+            });
             const nextModel = uniqueModels[mIdx + 1];
-            const failureReason = isTimeoutOrNetwork ? "Network / Headers Timeout" : errText.includes("404") || errText.includes("Not Found") ? "404 Not Found" : errText.includes("503") || errText.includes("UNAVAILABLE") ? "503 High Demand" : errText.includes("429") || errText.includes("RESOURCE_EXHAUSTED") || errText.includes("Quota exceeded") ? "429 Quota Exceeded" : isThoughtSigError ? "Thought Signature Mismatch" : "Service Error";
-            const is503 = errText.includes("503") || errText.includes("UNAVAILABLE") || errText.includes("High Demand");
-            if (is503 && !candidate503Retries.has(candidateModel)) {
-              candidate503Retries.add(candidateModel);
-              console.log(`[AgentRuntime] Model '${candidateModel}' encountered 503 High Demand. Retrying once after 750ms backoff...`);
-              await new Promise((r) => setTimeout(r, 750));
+            const allowTransientRetry = !hasEmittedPublicText && classified.retryable && (classified.category === "PROVIDER_OVERLOADED" || classified.category === "PROVIDER_TIMEOUT" || classified.category === "NETWORK_INTERRUPTION") && !candidateTransientRetries.has(candidateModel) && totalRetryCount < 1;
+            if (allowTransientRetry) {
+              candidateTransientRetries.add(candidateModel);
+              totalRetryCount++;
+              const delayMs = computeBoundedRetryDelayMs(0, classified.retryAfterMs);
+              console.info(`[AgentRuntime] Transient ${classified.category} on '${candidateModel}'. Bounded retry #${totalRetryCount} in ${delayMs}ms...`);
+              sendEvent("status", { message: `Model '${candidateModel}' is temporarily busy (${classified.category}). Retrying once...` });
+              const completedSleep = await waitWithAbort(delayMs, abortController.signal);
+              if (!completedSleep || activeExecution.cancelled || abortController.signal.aborted) {
+                break;
+              }
               mIdx--;
               continue;
             }
-            if (isTimeoutOrNetwork && !candidateTimeoutRetries.has(candidateModel)) {
-              candidateTimeoutRetries.add(candidateModel);
-              console.log(`[AgentRuntime] Model '${candidateModel}' encountered timeout / network failure (${combinedErrText}). Retrying once after 1s backoff...`);
-              await new Promise((r) => setTimeout(r, 1e3));
-              mIdx--;
+            if (classified.fallbackEligible && nextModel) {
+              fallbackReason = classified.category;
+              console.info(`[MODEL FALLBACK] Model '${candidateModel}' hit ${classified.category}. Switching to eligible fallback '${nextModel}'.`);
+              sendEvent("status", { message: `Model '${candidateModel}' unavailable (${classified.category}). Trying eligible fallback '${nextModel}'...` });
               continue;
             }
-            if (isRecoverable && nextModel) {
-              console.log(`[MODEL FALLBACK] Model '${candidateModel}' encountered error (${failureReason}). Cascading to fallback model '${nextModel}'...`);
-              sendEvent("status", { message: `\u26A0\uFE0F Connection to '${candidateModel}' timed out or hit high demand. Cascading to fallback model '${nextModel}'...` });
-              continue;
-            } else {
-              console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel}:`, combinedErrText);
-              throw streamErr;
-            }
+            console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel} (${classified.category})`);
+            throw streamErr;
           }
+        }
+        if (activeExecution.cancelled || abortController.signal.aborted) {
+          sendEvent("status", { message: "Execution cancelled by user." });
+          break;
         }
         if (!responseStream) {
           throw lastStreamError || new Error("Failed to obtain streaming response from model");
@@ -18125,6 +19148,10 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               }
             }
             if (chunk.text) {
+              if (!hasEmittedPublicText) {
+                hasEmittedPublicText = true;
+                firstTokenMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+              }
               currentModelText += chunk.text;
               sendEvent("text", chunk.text);
             }
@@ -18169,6 +19196,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               });
             }
             if (execIntegration) {
+              toolInvocationStatus = "invoked";
               try {
                 const result = await execIntegration.executeTool(fc.name, fc.args, {
                   executionId,
@@ -18213,6 +19241,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
                 } else if (errorMessage.includes("EXECUTION_DISABLED") || errorMessage.includes("SANDBOX_CONFIGURATION_INVALID") || errorMessage.includes("SANDBOX_PROVIDER_UNSUPPORTED")) {
                   hitNonRetryableToolFailure = true;
                 }
+                toolInvocationStatus = "failed";
                 appendSystemLog("AGENT_TOOL_ERROR", `Tool '${fc.name}' failed: ${errorMessage}`);
                 if (request.sessionId) {
                   di.agentSessionService.emitSessionEvent({
@@ -18295,18 +19324,34 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           break;
         }
       }
-      if (lastUsageMetadata) {
-        sendEvent("metadata", {
-          ...lastUsageMetadata,
-          model: activeModel,
-          isFallback: activeModel !== originalRequestedModel
-        });
-      } else {
-        sendEvent("metadata", {
-          model: activeModel,
-          isFallback: activeModel !== originalRequestedModel
-        });
-      }
+      const totalDurationMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+      const timingsMs = {
+        ...request.serverTimings || {},
+        providerConnectMs,
+        firstTokenMs,
+        totalDurationMs
+      };
+      const effectiveProvider = requestedProvider || "google";
+      const telemetryPayload = {
+        ...lastUsageMetadata || {},
+        model: activeModel,
+        isFallback: fallbackOccurred,
+        requestedProvider: effectiveProvider,
+        requestedModel: originalRequestedModel,
+        effectiveProvider,
+        effectiveModel: activeModel,
+        executionMode: effectiveExecutionMode,
+        routingMode: request.routingMeta?.routingMode || request.routingStrategy,
+        routingReason: request.routingMeta?.routingReason || "direct",
+        fallbackOccurred,
+        ...fallbackReason ? { fallbackReason } : {},
+        retryCount: totalRetryCount,
+        classifierCalled: request.routingMeta?.classifierCalled === true,
+        classifierDurationMs: request.routingMeta?.classifierDurationMs || 0,
+        toolInvocationStatus,
+        timingsMs
+      };
+      sendEvent("metadata", telemetryPayload);
       if (request.sessionId && !activeExecution.cancelled) {
         try {
           const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
@@ -18343,12 +19388,24 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
       }
       AgentAdapter.handleAgentResponse(res, { type: "end", data: {} });
     } catch (e) {
+      executionFailed = true;
       const errStr = e?.message || String(e) || "";
       const isIncompleteJson = errStr.includes("Incomplete JSON segment at the end");
+      const classified = classifyProviderError(e, {
+        source: "chat",
+        model: activeModel,
+        provider: requestedProvider || "google",
+        aborted: activeExecution.cancelled || abortController.signal.aborted
+      });
       if (isIncompleteJson) {
-        console.warn("[AgentRuntime] Handled stream completion error gracefully:", errStr);
+        console.warn("[AgentRuntime] Handled stream completion error gracefully:", classified.category);
       } else {
-        console.error("[AgentRuntime ERROR]:", e);
+        console.error(`[AgentRuntime ERROR]: ${classified.category} on model '${activeModel}'`);
+      }
+      if (!activeExecution.cancelled) {
+        const errObj = e instanceof Error ? e : new Error(classified.userMessage);
+        await runtime.failExecution(executionId, errObj).catch(() => {
+        });
       }
       if (request.sessionId && !activeExecution.cancelled) {
         try {
@@ -18358,7 +19415,27 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         }
       }
       const diag = formatAgentError(e);
-      const friendlyError = e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER" || e?.code === "MODEL_PROVIDER_MISMATCH" ? e.message || diag.message : isIncompleteJson ? "The model streaming connection closed prematurely or encountered a network drop. Please retry your request." : diag.message || e?.message || "An unexpected error occurred in backend chat pipeline.";
+      const friendlyError = e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER" || e?.code === "MODEL_PROVIDER_MISMATCH" || e?.code === "INVALID_API_KEY" ? e.message || diag.message : isIncompleteJson ? "The model streaming connection closed prematurely or encountered a network drop. Please retry your request." : classified.userMessage || diag.message || "An unexpected error occurred in backend chat pipeline.";
+      sendEvent("metadata", {
+        model: activeModel,
+        isFallback: fallbackOccurred,
+        requestedProvider: requestedProvider || "google",
+        requestedModel: request.rawModel || request.model || DEFAULT_CHAT_MODEL,
+        effectiveProvider: requestedProvider || "google",
+        effectiveModel: activeModel,
+        executionMode: effectiveExecutionMode,
+        routingMode: request.routingMeta?.routingMode || request.routingStrategy,
+        routingReason: request.routingMeta?.routingReason || "direct",
+        fallbackOccurred,
+        ...fallbackReason ? { fallbackReason } : {},
+        retryCount: totalRetryCount,
+        classifierCalled: request.routingMeta?.classifierCalled === true,
+        classifierDurationMs: request.routingMeta?.classifierDurationMs || 0,
+        toolInvocationStatus,
+        errorCategory: classified.category,
+        invalidatesCredential: classified.invalidatesCredential,
+        terminalOutcome: activeExecution.cancelled ? "stopped" : classified.category === "PROVIDER_TIMEOUT" ? "timed_out" : "failed"
+      });
       if (request.sessionId && !activeExecution.cancelled) {
         try {
           const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
@@ -18393,7 +19470,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         externalSignal.removeEventListener("abort", onExternalAbort);
       }
       _AgentIntegrationService.activeExecutions.delete(executionId);
-      if (!activeExecution.cancelled) {
+      if (!activeExecution.cancelled && !executionFailed) {
         await runtime.completeExecution(executionId).catch(() => {
         });
       }
@@ -18405,16 +19482,18 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
 };
 
 // src/server/services/agentIntegration/AgentAdapter.ts
+init_executionModes();
 var AgentAdapter = class _AgentAdapter {
-  static toAgentRequest(reqBody, cleanPrompt, routingStrategy, userId, apiKey) {
+  static toAgentRequest(reqBody, cleanPrompt, routingStrategy, userId, apiKey, extras) {
     let mode = "DIRECT_CHAT" /* DIRECT_CHAT */;
     if (routingStrategy === "USE_RAG") {
       mode = "USE_RAG" /* USE_RAG */;
-    } else if (reqBody.prompt && reqBody.prompt.match(/^\/sandbox\s+/i)) {
+    } else if (routingStrategy === "USE_SANDBOX" || reqBody.prompt && reqBody.prompt.match(/^\/sandbox\s+/i)) {
       mode = "USE_SANDBOX" /* USE_SANDBOX */;
     }
     const rawProvider = reqBody.provider || "google";
     const normalizedModel = sanitizeModel(reqBody.model, rawProvider);
+    const executionMode = normalizeExecutionMode(extras?.executionMode ?? reqBody.executionMode);
     const interactionType = reqBody.interactionType === "AGENT" || reqBody.interactionType === "CHAT" ? reqBody.interactionType : reqBody.workspaceId || reqBody.codingContext ? "AGENT" : "CHAT";
     const surface = reqBody.surface || (interactionType === "AGENT" ? "AGENT" : "CHAT");
     return {
@@ -18433,6 +19512,12 @@ var AgentAdapter = class _AgentAdapter {
       customBaseUrl: reqBody.customBaseUrl,
       customInstructions: reqBody.customInstructions,
       routingStrategy: mode,
+      executionMode,
+      allowFallback: extras?.allowFallback ?? reqBody.allowFallback === true,
+      costPolicy: typeof reqBody.costPolicy === "string" ? reqBody.costPolicy : void 0,
+      strictFreeOnly: reqBody.strictFreeOnly === true,
+      routingMeta: extras?.routingMeta,
+      serverTimings: extras?.serverTimings,
       sessionId: reqBody.sessionId,
       workspaceId: reqBody.workspaceId,
       codingContext: reqBody.codingContext || (reqBody.currentFile || reqBody.selectedCode || reqBody.selection ? {
@@ -18632,6 +19717,7 @@ router.post("/chat", async (req, res) => {
   let cleanupStreamLifecycle = () => {
   };
   try {
+    const reqStartedMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
       return res.status(401).json({ error: "No token" });
@@ -18649,10 +19735,12 @@ router.post("/chat", async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: "Invalid token" });
     }
-    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider, keyId, costPolicy, strictFreeOnly } = req.body;
+    const authDoneMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider, keyId, costPolicy, strictFreeOnly, executionMode: rawExecutionMode, allowFallback } = req.body;
+    const executionMode = normalizeExecutionMode(rawExecutionMode);
     const requestedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
     const requestedKeyId = typeof keyId === "string" && keyId.trim() ? keyId.trim() : void 0;
-    console.log("[CHAT_REQ] provider:", requestedProvider || "default", "keyId:", requestedKeyId || "auto", "model:", model, "customKey:", !!customKey);
+    console.log("[CHAT_REQ] provider:", requestedProvider || "default", "keyId:", requestedKeyId || "auto", "model:", model, "mode:", executionMode, "customKey:", !!customKey);
     if (!prompt) {
       return res.status(400).json({ error: "Prompt is required" });
     }
@@ -18674,6 +19762,7 @@ router.post("/chat", async (req, res) => {
       });
     }
     const userId = payload.id;
+    const credStartMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     let apiKey;
     try {
       apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider, requestedKeyId);
@@ -18686,6 +19775,7 @@ router.post("/chat", async (req, res) => {
       }
       throw credErr;
     }
+    const credDoneMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     if (!apiKey) {
       return res.status(400).json({
         code: "NO_API_KEY",
@@ -18743,23 +19833,91 @@ router.post("/chat", async (req, res) => {
     let cleanPrompt = prompt;
     let isForcedRAG = false;
     let isForcedSandbox = false;
+    let routingReason = "fast_mode_default";
+    let classifierCalled = false;
+    let classifierDurationMs = 0;
+    let routingMs = 0;
+    let hasExplicitToolCue = false;
+    const routingStartedMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     if (/^\/sandbox\s+/i.test(prompt)) {
       routingStrategy = "DIRECT_CHAT";
       cleanPrompt = prompt.replace(/^\/sandbox\s+/i, "").trim();
       isForcedSandbox = true;
-      sendEvent("routing", { strategy: "USE_SANDBOX", forced: true, message: "Forced Sandbox mode activated via /SANDBOX command." });
+      routingReason = "slash_command_sandbox";
+      hasExplicitToolCue = true;
+      routingMs = Math.max(0, Math.round(((typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) - routingStartedMs) * 100) / 100);
+      sendEvent("routing", {
+        strategy: "USE_SANDBOX",
+        forced: true,
+        executionMode,
+        routingReason,
+        classifierCalled: false,
+        classifierDurationMs: 0,
+        message: "Forced Sandbox mode activated via /SANDBOX command."
+      });
     } else if (/^\/rag\s+/i.test(prompt)) {
       routingStrategy = "USE_RAG";
       cleanPrompt = prompt.replace(/^\/rag\s+/i, "").trim();
       isForcedRAG = true;
-      sendEvent("routing", { strategy: "USE_RAG", forced: true, message: "Forced memory indexing mode activated via /RAG command." });
+      routingReason = "slash_command_rag";
+      hasExplicitToolCue = true;
+      routingMs = Math.max(0, Math.round(((typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) - routingStartedMs) * 100) / 100);
+      sendEvent("routing", {
+        strategy: "USE_RAG",
+        forced: true,
+        executionMode,
+        routingReason,
+        classifierCalled: false,
+        classifierDurationMs: 0,
+        message: "Forced memory indexing mode activated via /RAG command."
+      });
     } else {
-      routingStrategy = await determineRoutingStrategy(cleanPrompt, apiKey, provider, customBaseUrl, userId);
-      sendEvent("routing", { strategy: routingStrategy, forced: false });
+      const detailed = await determineRoutingStrategyDetailed(cleanPrompt, apiKey, provider, customBaseUrl, userId, {
+        executionMode,
+        allowRemoteClassifier: executionMode === "AUTO"
+      });
+      routingStrategy = detailed.strategy;
+      routingReason = detailed.reason;
+      classifierCalled = detailed.classifierCalled;
+      classifierDurationMs = detailed.classifierDurationMs;
+      routingMs = detailed.routingDurationMs;
+      hasExplicitToolCue = detailed.hasExplicitToolCue;
+      sendEvent("routing", {
+        strategy: routingStrategy,
+        forced: false,
+        executionMode,
+        routingReason,
+        classifierCalled,
+        classifierDurationMs
+      });
     }
+    const serverTimings = {
+      authMs: Math.max(0, Math.round((authDoneMs - reqStartedMs) * 100) / 100),
+      credResolveMs: Math.max(0, Math.round((credDoneMs - credStartMs) * 100) / 100),
+      routingMs,
+      classifierDurationMs
+    };
     if (AgentFeatureFlags.USE_AGENT_RUNTIME) {
       try {
-        const agentRequest = AgentAdapter.toAgentRequest(req.body, cleanPrompt, routingStrategy, userId, apiKey);
+        const agentRequest = AgentAdapter.toAgentRequest(
+          req.body,
+          cleanPrompt,
+          isForcedSandbox ? "USE_SANDBOX" : routingStrategy,
+          userId,
+          apiKey,
+          {
+            executionMode,
+            allowFallback: allowFallback === true,
+            routingMeta: {
+              routingMode: isForcedSandbox ? "USE_SANDBOX" : routingStrategy,
+              routingReason,
+              classifierCalled,
+              classifierDurationMs,
+              hasExplicitToolCue
+            },
+            serverTimings
+          }
+        );
         const integrationService = new AgentIntegrationService();
         await integrationService.handleRequest(agentRequest, res, clientAbortController.signal);
       } finally {
@@ -21562,325 +22720,11 @@ init_db();
 init_schema();
 init_encryption();
 init_utils();
+init_streamingProtocol();
+init_errorSanitizer();
 import crypto5 from "node:crypto";
 import express6 from "express";
 import { and as and3, eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
-
-// src/shared/streamingProtocol.ts
-var INTERNAL_MESSAGE_META_MARKER = "__dgMeta";
-var INTERNAL_MESSAGE_META_VERSION = 1;
-var MAX_EDIT_HISTORY_ENTRIES = 50;
-var MAX_ERROR_LENGTH = 2e3;
-var MAX_GENERATION_ID_LENGTH = 128;
-var MAX_META_ENVELOPE_BYTES = 64e3;
-var VALID_GENERATION_PHASES = /* @__PURE__ */ new Set([
-  "connecting",
-  "waiting",
-  "thinking",
-  "streaming",
-  "tool",
-  "stopping",
-  "transport_complete",
-  "draining",
-  "done",
-  "stopped",
-  "interrupted",
-  "failed",
-  "error"
-]);
-function isValidGenerationPhase(value) {
-  return typeof value === "string" && VALID_GENERATION_PHASES.has(value);
-}
-function isInternalMetaAttachment(item) {
-  return typeof item === "object" && item !== null && item[INTERNAL_MESSAGE_META_MARKER] === INTERNAL_MESSAGE_META_VERSION;
-}
-function stripInternalMetaAttachments(attachments) {
-  if (!Array.isArray(attachments)) return [];
-  return attachments.filter((item) => !isInternalMetaAttachment(item));
-}
-function sanitizeEditHistory(rawHistory) {
-  if (!Array.isArray(rawHistory)) return void 0;
-  const validVersions = [];
-  for (const v of rawHistory) {
-    if (typeof v === "string") {
-      validVersions.push(v);
-    } else if (v && typeof v === "object" && typeof v.content === "string" && typeof v.timestamp === "number" && Number.isFinite(v.timestamp)) {
-      const entry = {
-        content: v.content,
-        timestamp: v.timestamp
-      };
-      if (Array.isArray(v.attachments)) {
-        entry.attachments = stripInternalMetaAttachments(v.attachments);
-      }
-      validVersions.push(entry);
-    }
-  }
-  if (validVersions.length === 0) return void 0;
-  return validVersions.length > MAX_EDIT_HISTORY_ENTRIES ? validVersions.slice(validVersions.length - MAX_EDIT_HISTORY_ENTRIES) : validVersions;
-}
-function measureUtf8Bytes(text2) {
-  if (typeof TextEncoder !== "undefined") {
-    return new TextEncoder().encode(text2).byteLength;
-  }
-  return text2.length;
-}
-function decodeMessageMetaFromAttachments(attachments) {
-  if (!Array.isArray(attachments)) return {};
-  const found = attachments.find((item) => isInternalMetaAttachment(item));
-  if (!found || typeof found !== "object") return {};
-  const raw = found;
-  const meta = {};
-  const editHistory = sanitizeEditHistory(raw.editHistory);
-  if (editHistory) {
-    meta.editHistory = editHistory;
-  }
-  if (typeof raw.activeVersionIndex === "number" && Number.isInteger(raw.activeVersionIndex) && raw.activeVersionIndex >= 0) {
-    meta.activeVersionIndex = raw.activeVersionIndex;
-  }
-  if (typeof raw.stopped === "boolean") {
-    meta.stopped = raw.stopped;
-  }
-  if (raw.stoppedReason === "user_before_text" || raw.stoppedReason === "user_partial" || raw.stoppedReason === "interrupted") {
-    meta.stoppedReason = raw.stoppedReason;
-  }
-  if (typeof raw.error === "string" && raw.error.length > 0) {
-    meta.error = raw.error.slice(0, MAX_ERROR_LENGTH);
-  }
-  if (typeof raw.errorStatus === "number" && Number.isInteger(raw.errorStatus) && raw.errorStatus >= 100 && raw.errorStatus <= 599) {
-    meta.errorStatus = raw.errorStatus;
-  }
-  if (typeof raw.thoughtDurationSeconds === "number" && Number.isFinite(raw.thoughtDurationSeconds) && raw.thoughtDurationSeconds >= 0) {
-    meta.thoughtDurationSeconds = raw.thoughtDurationSeconds;
-  }
-  if (typeof raw.isFallback === "boolean") {
-    meta.isFallback = raw.isFallback;
-  }
-  if (typeof raw.generationId === "string" && raw.generationId.length > 0) {
-    meta.generationId = raw.generationId.slice(0, MAX_GENERATION_ID_LENGTH);
-  }
-  if (isValidGenerationPhase(raw.generationPhase)) {
-    meta.generationPhase = raw.generationPhase;
-  }
-  return meta;
-}
-function encodeMessageMetaIntoAttachments(attachments, meta) {
-  const userAttachments = stripInternalMetaAttachments(attachments);
-  const envelope = {
-    [INTERNAL_MESSAGE_META_MARKER]: INTERNAL_MESSAGE_META_VERSION
-  };
-  let hasMeta = false;
-  const editHistory = sanitizeEditHistory(meta.editHistory);
-  if (editHistory) {
-    envelope.editHistory = editHistory;
-    hasMeta = true;
-  }
-  if (typeof meta.activeVersionIndex === "number" && Number.isInteger(meta.activeVersionIndex) && meta.activeVersionIndex >= 0) {
-    envelope.activeVersionIndex = meta.activeVersionIndex;
-    hasMeta = true;
-  }
-  if (meta.stopped === true) {
-    envelope.stopped = true;
-    hasMeta = true;
-  }
-  if (meta.stoppedReason === "user_before_text" || meta.stoppedReason === "user_partial" || meta.stoppedReason === "interrupted") {
-    envelope.stoppedReason = meta.stoppedReason;
-    hasMeta = true;
-  }
-  if (typeof meta.error === "string" && meta.error.length > 0) {
-    envelope.error = meta.error.slice(0, MAX_ERROR_LENGTH);
-    hasMeta = true;
-  }
-  if (typeof meta.errorStatus === "number" && Number.isInteger(meta.errorStatus) && meta.errorStatus >= 100 && meta.errorStatus <= 599) {
-    envelope.errorStatus = meta.errorStatus;
-    hasMeta = true;
-  }
-  if (typeof meta.thoughtDurationSeconds === "number" && Number.isFinite(meta.thoughtDurationSeconds) && meta.thoughtDurationSeconds >= 0) {
-    envelope.thoughtDurationSeconds = meta.thoughtDurationSeconds;
-    hasMeta = true;
-  }
-  if (meta.isFallback === true) {
-    envelope.isFallback = true;
-    hasMeta = true;
-  }
-  if (typeof meta.generationId === "string" && meta.generationId.length > 0) {
-    envelope.generationId = meta.generationId.slice(0, MAX_GENERATION_ID_LENGTH);
-    hasMeta = true;
-  }
-  if (isValidGenerationPhase(meta.generationPhase)) {
-    envelope.generationPhase = meta.generationPhase;
-    hasMeta = true;
-  }
-  if (!hasMeta) {
-    return userAttachments;
-  }
-  if (Array.isArray(envelope.editHistory)) {
-    while (envelope.editHistory.length > 1 && measureUtf8Bytes(JSON.stringify(envelope)) > MAX_META_ENVELOPE_BYTES) {
-      envelope.editHistory = envelope.editHistory.slice(1);
-    }
-    if (typeof envelope.activeVersionIndex === "number" && envelope.activeVersionIndex > envelope.editHistory.length) {
-      envelope.activeVersionIndex = envelope.editHistory.length;
-    }
-  }
-  return [...userAttachments, envelope];
-}
-var PERSISTED_META_KEYS = [
-  "editHistory",
-  "activeVersionIndex",
-  "stopped",
-  "stoppedReason",
-  "error",
-  "errorStatus",
-  "thoughtDurationSeconds",
-  "isFallback",
-  "generationId",
-  "generationPhase"
-];
-function mergePersistedMessageMeta(existingMeta, incomingRaw, options) {
-  const base = options.preserveOmitted && existingMeta ? { ...existingMeta } : {};
-  if (!incomingRaw || typeof incomingRaw !== "object") {
-    return base;
-  }
-  const rawClearList = Array.isArray(incomingRaw.clearMetaFields) ? incomingRaw.clearMetaFields.filter(
-    (k) => typeof k === "string"
-  ) : [];
-  const clearSet = new Set(rawClearList);
-  if (options.clearKeys) {
-    for (const k of options.clearKeys) clearSet.add(k);
-  }
-  for (const key of PERSISTED_META_KEYS) {
-    if (clearSet.has(key)) {
-      delete base[key];
-      continue;
-    }
-    const isPresent = options.presentKeys ? options.presentKeys.has(key) : Object.prototype.hasOwnProperty.call(incomingRaw, key);
-    if (!isPresent) {
-      continue;
-    }
-    const value = incomingRaw[key];
-    if (value === null) {
-      delete base[key];
-      continue;
-    }
-    if (value === void 0) {
-      continue;
-    }
-    switch (key) {
-      case "editHistory": {
-        const sanitized = sanitizeEditHistory(value);
-        if (sanitized) {
-          base.editHistory = sanitized;
-        } else if (Array.isArray(value) && value.length === 0) {
-          delete base.editHistory;
-        }
-        break;
-      }
-      case "activeVersionIndex":
-        if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
-          base.activeVersionIndex = value;
-        }
-        break;
-      case "stopped":
-        if (value === true) {
-          base.stopped = true;
-        } else if (value === false) {
-          delete base.stopped;
-        }
-        break;
-      case "stoppedReason":
-        if (value === "user_before_text" || value === "user_partial" || value === "interrupted") {
-          base.stoppedReason = value;
-        } else if (value === "") {
-          delete base.stoppedReason;
-        }
-        break;
-      case "error":
-        if (typeof value === "string" && value.length > 0) {
-          base.error = value.slice(0, MAX_ERROR_LENGTH);
-        } else if (value === "") {
-          delete base.error;
-        }
-        break;
-      case "errorStatus":
-        if (typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599) {
-          base.errorStatus = value;
-        }
-        break;
-      case "thoughtDurationSeconds":
-        if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-          base.thoughtDurationSeconds = value;
-        }
-        break;
-      case "isFallback":
-        if (value === true) {
-          base.isFallback = true;
-        } else if (value === false) {
-          delete base.isFallback;
-        }
-        break;
-      case "generationId":
-        if (typeof value === "string" && value.length > 0) {
-          base.generationId = value.slice(0, MAX_GENERATION_ID_LENGTH);
-        } else if (value === "") {
-          delete base.generationId;
-        }
-        break;
-      case "generationPhase":
-        if (isValidGenerationPhase(value)) {
-          base.generationPhase = value;
-        }
-        break;
-    }
-  }
-  return base;
-}
-var ROLE_SORT_ORDER = {
-  user: 0,
-  system: 1,
-  tool: 2,
-  model: 3
-};
-function sortMessagesDeterministically(items) {
-  return [...items].sort((a, b) => {
-    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-    const safeA = Number.isFinite(tA) ? tA : 0;
-    const safeB = Number.isFinite(tB) ? tB : 0;
-    if (safeA !== safeB) return safeA - safeB;
-    const rA = ROLE_SORT_ORDER[String(a.role || "").toLowerCase()] ?? 9;
-    const rB = ROLE_SORT_ORDER[String(b.role || "").toLowerCase()] ?? 9;
-    if (rA !== rB) return rA - rB;
-    return String(a.id || "").localeCompare(String(b.id || ""));
-  });
-}
-var MASK_PREFIX = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
-function isMaskedApiKey(value) {
-  if (typeof value !== "string") return false;
-  const trimmed = value.trim();
-  return trimmed.startsWith(MASK_PREFIX) || trimmed.startsWith("****");
-}
-function maskApiKey(value) {
-  if (typeof value !== "string") return `${MASK_PREFIX}\u2022\u2022\u2022\u2022`;
-  const trimmed = value.trim();
-  if (!trimmed) return "";
-  if (isMaskedApiKey(trimmed)) {
-    const tail2 = trimmed.replace(/^[•*]+/, "").slice(-4);
-    return `${MASK_PREFIX}${tail2 || "\u2022\u2022\u2022\u2022"}`;
-  }
-  const tail = trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
-  return `${MASK_PREFIX}${tail || "\u2022\u2022\u2022\u2022"}`;
-}
-function extractKeyLastFour(value) {
-  if (typeof value !== "string") return "";
-  const trimmed = value.trim();
-  if (!trimmed) return "";
-  if (isMaskedApiKey(trimmed)) {
-    return trimmed.replace(/^[•*]+/, "").slice(-4);
-  }
-  return trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
-}
-
-// src/server/controllers/UserController.ts
-init_errorSanitizer();
 var router6 = express6.Router();
 var userStateRevisions = /* @__PURE__ */ new Map();
 var VALID_CREDENTIAL_PROVIDERS = /* @__PURE__ */ new Set([
@@ -21982,12 +22826,176 @@ function isJwtAuthError(err) {
   const code = err?.code || "";
   return name === "JWTExpired" || name === "JWSInvalid" || name === "JWSSignatureVerificationFailed" || name === "JWTClaimValidationFailed" || code.startsWith("ERR_JWT") || code.startsWith("ERR_JWS");
 }
+function extractPgErrorCode(err) {
+  const direct = err?.code;
+  if (typeof direct === "string" && direct) return direct;
+  const cause = err?.cause;
+  if (typeof cause?.code === "string" && cause.code) return cause.code;
+  const nestedErrors = err?.errors;
+  if (Array.isArray(nestedErrors)) {
+    const found = nestedErrors.find((e) => typeof e?.code === "string" && e.code);
+    if (found && typeof found.code === "string") return found.code;
+  }
+  if (Array.isArray(cause?.errors)) {
+    const found = cause.errors.find((e) => typeof e?.code === "string" && e.code);
+    if (found && typeof found.code === "string") return found.code;
+  }
+  return "";
+}
+function classifyDbError(err) {
+  const pgCode = extractPgErrorCode(err);
+  const cause = err?.cause;
+  const messageParts = [
+    String(err?.message || ""),
+    String(cause?.message || ""),
+    ...Array.isArray(err?.errors) ? err.errors.map((e) => String(e?.message || "")) : [],
+    ...Array.isArray(cause?.errors) ? cause.errors.map((e) => String(e?.message || "")) : []
+  ];
+  const rawMessage = messageParts.join(" ").toLowerCase();
+  if (pgCode === "55P03" || // lock_not_available / lock_timeout
+  rawMessage.includes("lock timeout") || rawMessage.includes("canceling statement due to lock timeout")) {
+    return {
+      status: 503,
+      code: "DB_LOCK_TIMEOUT",
+      message: "Database lock timed out while processing the request. Please try again."
+    };
+  }
+  if (pgCode === "57014" || // query_canceled / statement_timeout
+  rawMessage.includes("query read timeout") || rawMessage.includes("statement timeout")) {
+    return {
+      status: 503,
+      code: "DB_TIMEOUT",
+      message: "Database timed out while processing the request. Please try again."
+    };
+  }
+  if (pgCode === "ETIMEDOUT" || rawMessage.includes("connection timeout") || rawMessage.includes("timeout exceeded when trying to connect")) {
+    return {
+      status: 503,
+      code: "DB_CONNECTION_TIMEOUT",
+      message: "Timed out connecting to the database. Please try again."
+    };
+  }
+  if (pgCode === "ECONNREFUSED" || pgCode === "ENOTFOUND" || pgCode === "ECONNRESET" || pgCode === "53300" || // too_many_connections
+  pgCode === "08000" || pgCode === "08001" || pgCode === "08006" || rawMessage.includes("connection terminated")) {
+    return {
+      status: 503,
+      code: "DB_UNAVAILABLE",
+      message: "Database is temporarily unavailable. Please try again."
+    };
+  }
+  if (pgCode === "23503") {
+    return {
+      status: 401,
+      code: "ACCOUNT_NOT_FOUND",
+      message: "Your session account could not be found. Please sign in again."
+    };
+  }
+  return null;
+}
+function nowPerfMs() {
+  return Number(process.hrtime.bigint() / 1000000n);
+}
+function elapsedPerfMs(startedAt) {
+  return Math.max(0, nowPerfMs() - startedAt);
+}
+function stableJsonEqual(a, b) {
+  if (a === b) return true;
+  if (a == null && b == null) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+function areStringArraysEqual(a, b) {
+  const arrA = Array.isArray(a) ? a : [];
+  const arrB = Array.isArray(b) ? b : [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i++) {
+    if (arrA[i] !== arrB[i]) return false;
+  }
+  return true;
+}
+function toTimestampMs(value) {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  if (typeof value === "string") {
+    const parsed = new Date(value).getTime();
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+function isPersistedMessageRowEqual(existing, candidate) {
+  return existing.id === candidate.id && existing.sessionId === candidate.sessionId && existing.role === candidate.role && existing.content === candidate.content && (existing.modelUsed ?? null) === (candidate.modelUsed ?? null) && (existing.imageUrl ?? null) === (candidate.imageUrl ?? null) && (existing.videoUrl ?? null) === (candidate.videoUrl ?? null) && (existing.rating ?? 0) === (candidate.rating ?? 0) && (existing.interactionType ?? "UNKNOWN") === (candidate.interactionType ?? "UNKNOWN") && (existing.messageRole ?? "UNKNOWN") === (candidate.messageRole ?? "UNKNOWN") && (existing.messageKind ?? "UNKNOWN") === (candidate.messageKind ?? "UNKNOWN") && (existing.responseCode ?? "UNKNOWN") === (candidate.responseCode ?? "UNKNOWN") && (existing.surface ?? "UNKNOWN") === (candidate.surface ?? "UNKNOWN") && (existing.executionId ?? null) === (candidate.executionId ?? null) && (existing.planId ?? null) === (candidate.planId ?? null) && (existing.toolCallId ?? null) === (candidate.toolCallId ?? null) && (existing.parentMessageId ?? null) === (candidate.parentMessageId ?? null) && toTimestampMs(existing.createdAt) === toTimestampMs(candidate.createdAt) && stableJsonEqual(existing.attachments ?? [], candidate.attachments ?? []);
+}
+function diffChangedMessageRows(existingById, candidates) {
+  const changed = [];
+  for (const candidate of candidates) {
+    const existing = existingById.get(candidate.id);
+    if (!existing || !isPersistedMessageRowEqual(existing, candidate)) {
+      changed.push(candidate);
+    }
+  }
+  return changed;
+}
+function sanitizePreferencesPatch(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const input = raw;
+  const patch = {};
+  if (typeof input.theme === "string") patch.theme = input.theme;
+  if (typeof input.currentModel === "string") {
+    patch.currentModel = input.currentModel;
+  } else if (input.currentModel === null) {
+    patch.currentModel = null;
+  }
+  if (typeof input.activeKeyId === "string") {
+    patch.activeKeyId = input.activeKeyId;
+  } else if (input.activeKeyId === null) {
+    patch.activeKeyId = null;
+  }
+  if (typeof input.showSkillSuggestions === "boolean") {
+    patch.showSkillSuggestions = input.showSkillSuggestions;
+  }
+  if (Array.isArray(input.enabledModels)) {
+    patch.enabledModels = input.enabledModels.filter((m) => typeof m === "string");
+  } else if (input.enabledModels === null) {
+    patch.enabledModels = null;
+  }
+  return patch;
+}
+function toSafeDate(value, fallbackMs) {
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value;
+  if (typeof value === "string" || typeof value === "number") {
+    const ms = new Date(value).getTime();
+    if (Number.isFinite(ms)) return new Date(ms);
+  }
+  return new Date(fallbackMs);
+}
+function logSanitizedControllerError(routeLabel, correlationId, err, dbErrorCode) {
+  const e = err;
+  console.error(`[UserController] ${routeLabel} failed`, {
+    correlationId,
+    name: typeof e?.name === "string" ? e.name : "Error",
+    code: typeof e?.code === "string" ? e.code : void 0,
+    pgCode: extractPgErrorCode(err) || void 0,
+    ...typeof e?.cause?.name === "string" ? { causeName: e.cause.name } : {},
+    ...typeof e?.cause?.code === "string" ? { causeCode: e.cause.code } : {},
+    ...dbErrorCode ? { dbErrorCode } : {}
+  });
+}
+async function applyTransactionTimeouts(tx, lockTimeoutMs = 3e3, statementTimeoutMs = 8e3) {
+  const lockSql = `${Math.max(500, Math.min(1e4, Math.floor(lockTimeoutMs)))}ms`;
+  const stmtSql = `${Math.max(1e3, Math.min(2e4, Math.floor(statementTimeoutMs)))}ms`;
+  await tx.execute(sql10.raw(`SET LOCAL lock_timeout = '${lockSql}'`));
+  await tx.execute(sql10.raw(`SET LOCAL statement_timeout = '${stmtSql}'`));
+}
 router6.get("/user/state", async (req, res) => {
   const correlationId = makeCorrelationId(req);
   try {
     const userId = await requireAuthenticatedUser(req, res, correlationId);
     if (!userId) return;
     const { userPrefs, userKeys, userSkills, formattedSessions } = await txWithUser(userId, async (tx) => {
+      await applyTransactionTimeouts(tx, 4e3, 1e4);
       const [prefs] = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
       const keys = await tx.select().from(apiKeys).where(eq11(apiKeys.userId, userId));
       const skills = await tx.select().from(customSkills).where(eq11(customSkills.userId, userId));
@@ -22050,6 +23058,11 @@ router6.get("/user/state", async (req, res) => {
     if (isAuthConfigError(e)) {
       return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
     }
+    const dbErr = classifyDbError(e);
+    logSanitizedControllerError("GET /user/state", correlationId, e);
+    if (dbErr) {
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
+    }
     return sendSanitizedError(res, 500, "STATE_READ_FAILED", "Unable to load account state.", correlationId);
   }
 });
@@ -22059,6 +23072,7 @@ router6.get("/user/keys", async (req, res) => {
     const userId = await requireAuthenticatedUser(req, res, correlationId);
     if (!userId) return;
     const result = await txWithUser(userId, async (tx) => {
+      await applyTransactionTimeouts(tx, 3e3, 8e3);
       const rows = await tx.select().from(apiKeys).where(eq11(apiKeys.userId, userId));
       const [prefs] = await tx.select({ activeKeyId: userPreferences.activeKeyId }).from(userPreferences).where(eq11(userPreferences.userId, userId));
       return { rows, activeKeyId: prefs?.activeKeyId || "" };
@@ -22075,13 +23089,27 @@ router6.get("/user/keys", async (req, res) => {
     if (isAuthConfigError(e)) {
       return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
     }
+    const dbErr = classifyDbError(e);
+    logSanitizedControllerError("GET /user/keys", correlationId, e);
+    if (dbErr) {
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
+    }
     return sendSanitizedError(res, 500, "KEYS_READ_FAILED", "Credential storage is temporarily unavailable.", correlationId);
   }
 });
 router6.post("/user/keys", async (req, res) => {
   const correlationId = makeCorrelationId(req);
+  const reqStartedAt = nowPerfMs();
+  let authMs = 0;
+  let encryptMs = 0;
+  let txConnectMs = 0;
+  let insertMs = 0;
+  let activateMs = 0;
+  let commitMs = 0;
   try {
+    const authStartedAt = nowPerfMs();
     const userId = await requireAuthenticatedUser(req, res, correlationId);
+    authMs = elapsedPerfMs(authStartedAt);
     if (!userId) return;
     const body = req.body || {};
     const rawKey = typeof body.key === "string" ? body.key.trim() : "";
@@ -22103,10 +23131,12 @@ router6.post("/user/keys", async (req, res) => {
     }
     const provider = normalizeProvider(rawProvider);
     const name = (rawName || `${provider.toUpperCase()} Key`).slice(0, 200);
+    const encryptStartedAt = nowPerfMs();
     let encryptedValue;
     try {
       encryptedValue = encryptKey(rawKey);
     } catch (encErr) {
+      encryptMs = elapsedPerfMs(encryptStartedAt);
       if (encErr instanceof CredentialDecryptionError) {
         return sendSanitizedError(
           res,
@@ -22118,26 +23148,15 @@ router6.post("/user/keys", async (req, res) => {
       }
       throw encErr;
     }
+    encryptMs = elapsedPerfMs(encryptStartedAt);
+    const txStartedAt = nowPerfMs();
+    let commitStartedAt = txStartedAt;
     const savedResult = await db.transaction(async (tx) => {
+      txConnectMs = elapsedPerfMs(txStartedAt);
+      await applyTransactionTimeouts(tx, 3e3, 8e3);
       await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
-      await tx.select({ id: users.id }).from(users).where(eq11(users.id, userId)).for("update");
-      const existingRows = await tx.select().from(apiKeys).where(eq11(apiKeys.id, rawId));
-      if (existingRows.length > 0) {
-        const existing = existingRows[0];
-        if (existing.userId !== userId) {
-          throw new CredentialConflictError();
-        }
-        if (setActive) {
-          const prefs = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
-          if (prefs.length > 0) {
-            await tx.update(userPreferences).set({ activeKeyId: existing.id, updatedAt: /* @__PURE__ */ new Date() }).where(eq11(userPreferences.userId, userId));
-          } else {
-            await tx.insert(userPreferences).values({ userId, activeKeyId: existing.id });
-          }
-        }
-        return { row: existing, alreadyExists: true };
-      }
-      const [inserted] = await tx.insert(apiKeys).values({
+      const insertStartedAt = nowPerfMs();
+      const insertedRows = await tx.insert(apiKeys).values({
         id: rawId,
         userId,
         name,
@@ -22145,24 +23164,80 @@ router6.post("/user/keys", async (req, res) => {
         provider,
         baseUrl: rawBaseUrl,
         models: rawModels
-      }).returning();
-      if (setActive && inserted) {
-        const prefs = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
-        if (prefs.length > 0) {
-          await tx.update(userPreferences).set({ activeKeyId: inserted.id, updatedAt: /* @__PURE__ */ new Date() }).where(eq11(userPreferences.userId, userId));
-        } else {
-          await tx.insert(userPreferences).values({ userId, activeKeyId: inserted.id });
+      }).onConflictDoNothing({ target: apiKeys.id }).returning();
+      let targetRow = insertedRows[0];
+      let alreadyExists = false;
+      if (!targetRow) {
+        const existingRows = await tx.select().from(apiKeys).where(eq11(apiKeys.id, rawId));
+        if (existingRows.length === 0) {
+          throw new Error("Failed to persist credential record.");
         }
+        const existing = existingRows[0];
+        if (existing.userId !== userId) {
+          throw new CredentialConflictError();
+        }
+        targetRow = existing;
+        alreadyExists = true;
       }
-      return { row: inserted, alreadyExists: false };
+      insertMs = elapsedPerfMs(insertStartedAt);
+      commitStartedAt = nowPerfMs();
+      return { row: targetRow, alreadyExists };
+    });
+    commitMs = elapsedPerfMs(commitStartedAt);
+    let activationSucceeded = true;
+    let activationWarning;
+    if (setActive && savedResult.row) {
+      const activateStartedAt = nowPerfMs();
+      try {
+        await db.transaction(async (tx) => {
+          await applyTransactionTimeouts(tx, 1500, 3e3);
+          await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
+          await tx.insert(userPreferences).values({ userId, activeKeyId: savedResult.row.id }).onConflictDoUpdate({
+            target: userPreferences.userId,
+            set: { activeKeyId: savedResult.row.id, updatedAt: /* @__PURE__ */ new Date() }
+          });
+        });
+      } catch (actErr) {
+        activationSucceeded = false;
+        activationWarning = "Key was saved, but setting it as active timed out. Select it manually or refresh.";
+        console.warn("[UserController] POST /user/keys activation skipped", {
+          correlationId,
+          pgCode: extractPgErrorCode(actErr) || void 0,
+          activateMs: elapsedPerfMs(activateStartedAt)
+        });
+      }
+      activateMs = elapsedPerfMs(activateStartedAt);
+    }
+    const totalMs = elapsedPerfMs(reqStartedAt);
+    const timingsMs = {
+      authMs,
+      encryptMs,
+      txConnectMs,
+      insertMs,
+      activateMs,
+      commitMs,
+      totalMs
+    };
+    const status = savedResult.alreadyExists ? 200 : 201;
+    console.info("[UserController] POST /user/keys timing", {
+      correlationId,
+      status,
+      alreadyExists: savedResult.alreadyExists,
+      activationSucceeded: setActive ? activationSucceeded : void 0,
+      timingsMs
     });
     const safeKey = toSafeMaskedKeyDto(savedResult.row);
-    return res.status(savedResult.alreadyExists ? 200 : 201).json({
+    return res.status(status).json({
       success: true,
       alreadyExists: savedResult.alreadyExists,
       key: safeKey,
-      activeKeyId: setActive ? safeKey.id : void 0,
-      correlationId
+      activeKeyId: setActive && activationSucceeded ? safeKey.id : void 0,
+      ...setActive ? {
+        activationSucceeded,
+        ...activationWarning ? { activationWarning } : {}
+      } : {},
+      correlationId,
+      timingsMs
     });
   } catch (e) {
     if (e instanceof CredentialConflictError) {
@@ -22173,6 +23248,11 @@ router6.post("/user/keys", async (req, res) => {
     }
     if (isAuthConfigError(e)) {
       return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    const dbErr = classifyDbError(e);
+    logSanitizedControllerError("POST /user/keys", correlationId, e);
+    if (dbErr) {
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
     }
     return sendSanitizedError(res, 500, "KEY_SAVE_FAILED", "Credential storage is temporarily unavailable.", correlationId);
   }
@@ -22217,6 +23297,7 @@ router6.patch("/user/keys/:id", async (req, res) => {
       }
     }
     const updated = await db.transaction(async (tx) => {
+      await applyTransactionTimeouts(tx, 3e3, 8e3);
       await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
       const [existing] = await tx.select().from(apiKeys).where(and3(eq11(apiKeys.id, targetId), eq11(apiKeys.userId, userId)));
       if (!existing) return null;
@@ -22241,6 +23322,11 @@ router6.patch("/user/keys/:id", async (req, res) => {
     if (isAuthConfigError(e)) {
       return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
     }
+    const dbErr = classifyDbError(e);
+    logSanitizedControllerError("PATCH /user/keys/:id", correlationId, e);
+    if (dbErr) {
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
+    }
     return sendSanitizedError(res, 500, "KEY_UPDATE_FAILED", "Credential storage is temporarily unavailable.", correlationId);
   }
 });
@@ -22254,6 +23340,7 @@ router6.delete("/user/keys/:id", async (req, res) => {
       return sendSanitizedError(res, 400, "INVALID_KEY_ID", "Credential identifier is required.", correlationId);
     }
     const deletedRows = await db.transaction(async (tx) => {
+      await applyTransactionTimeouts(tx, 3e3, 8e3);
       await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
       return await tx.delete(apiKeys).where(and3(eq11(apiKeys.id, targetId), eq11(apiKeys.userId, userId))).returning({ id: apiKeys.id });
     });
@@ -22272,7 +23359,49 @@ router6.delete("/user/keys/:id", async (req, res) => {
     if (isAuthConfigError(e)) {
       return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
     }
+    const dbErr = classifyDbError(e);
+    logSanitizedControllerError("DELETE /user/keys/:id", correlationId, e);
+    if (dbErr) {
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
+    }
     return sendSanitizedError(res, 500, "KEY_DELETE_FAILED", "Credential storage is temporarily unavailable.", correlationId);
+  }
+});
+router6.delete("/user/sessions/:id", async (req, res) => {
+  const correlationId = makeCorrelationId(req);
+  try {
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
+    const targetId = typeof req.params.id === "string" ? req.params.id.trim() : "";
+    if (!targetId) {
+      return sendSanitizedError(res, 400, "INVALID_SESSION_ID", "Session identifier is required.", correlationId);
+    }
+    const deletedRows = await db.transaction(async (tx) => {
+      await applyTransactionTimeouts(tx, 3e3, 8e3);
+      await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
+      return await tx.delete(sessions).where(and3(eq11(sessions.id, targetId), eq11(sessions.userId, userId))).returning({ id: sessions.id });
+    });
+    if (deletedRows.length === 0) {
+      return sendSanitizedError(res, 404, "SESSION_NOT_FOUND", "Session not found.", correlationId);
+    }
+    return res.json({
+      success: true,
+      deletedId: targetId,
+      correlationId
+    });
+  } catch (e) {
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
+    }
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    const dbErr = classifyDbError(e);
+    logSanitizedControllerError("DELETE /user/sessions/:id", correlationId, e);
+    if (dbErr) {
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, "SESSION_DELETE_FAILED", "Unable to delete session.", correlationId);
   }
 });
 router6.put("/user/state", async (req, res) => {
@@ -22289,18 +23418,65 @@ router6.put("/user/state", async (req, res) => {
       partial,
       keepalive,
       fullSync,
-      deletedSessionIds
+      deletedSessionIds,
+      authoritativeDelete
     } = req.body || {};
-    const isPartialWrite = partial === true || keepalive === true;
+    const isKeepaliveWrite = keepalive === true;
+    const isPartialWrite = partial === true || isKeepaliveWrite;
     const isExplicitFullSync = fullSync === true && !isPartialWrite;
+    const isAuthoritativeDelete = !isKeepaliveWrite && (!isPartialWrite || authoritativeDelete === true);
     const explicitDeletedIds = Array.isArray(deletedSessionIds) ? deletedSessionIds.filter((id) => typeof id === "string" && id.trim().length > 0) : [];
     const parsedClientRevision = typeof clientRevision === "number" && Number.isFinite(clientRevision) && clientRevision >= 0 ? Math.floor(clientRevision) : null;
+    const preparedKeys = [];
+    if (newKeys && Array.isArray(newKeys) && !isPartialWrite) {
+      const seenKeyIds = /* @__PURE__ */ new Set();
+      for (const k of newKeys) {
+        if (!k || typeof k.id !== "string" || !k.id.trim()) continue;
+        const id = k.id.trim();
+        if (seenKeyIds.has(id)) continue;
+        seenKeyIds.add(id);
+        let encryptedNewSecret;
+        if (typeof k.key === "string" && k.key.trim() && !isMaskedApiKey(k.key)) {
+          encryptedNewSecret = encryptKey(k.key.trim());
+        }
+        const hasProvider = Object.prototype.hasOwnProperty.call(k, "provider") && k.provider !== void 0;
+        const hasBaseUrl = Object.prototype.hasOwnProperty.call(k, "baseUrl") && k.baseUrl !== void 0;
+        preparedKeys.push({
+          id,
+          name: typeof k.name === "string" && k.name.trim() ? k.name.trim().slice(0, 200) : void 0,
+          encryptedNewSecret,
+          provider: hasProvider ? normalizeProvider(k.provider) : void 0,
+          hasProvider,
+          baseUrl: hasBaseUrl ? typeof k.baseUrl === "string" && k.baseUrl.trim() ? k.baseUrl.trim() : null : void 0,
+          hasBaseUrl,
+          models: sanitizeModelsList(k.models)
+        });
+      }
+    }
+    const preparedSkills = newSkills && Array.isArray(newSkills) && !isKeepaliveWrite ? newSkills.filter((s) => s && typeof s.id === "string" && s.id.trim()).map((s) => ({
+      id: s.id,
+      userId,
+      name: s.name,
+      description: s.description,
+      systemPrompt: s.systemPrompt,
+      model: s.model || null,
+      isCustom: true
+    })) : null;
+    const uniqueSessionsMap = /* @__PURE__ */ new Map();
+    if (newSessions && Array.isArray(newSessions)) {
+      for (const s of newSessions) {
+        if (s && s.id && typeof s.id === "string") {
+          uniqueSessionsMap.set(s.id, s);
+        }
+      }
+    }
     const txResult = await db.transaction(async (tx) => {
+      await applyTransactionTimeouts(tx, 4e3, 1e4);
       await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
-      await tx.select({ id: users.id }).from(users).where(eq11(users.id, userId)).for("update");
+      await tx.select({ id: users.id }).from(users).where(eq11(users.id, userId)).for("no key update");
       const currentRevision = userStateRevisions.get(userId) || 0;
       if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
-        const attemptedIds = Array.isArray(newSessions) ? newSessions.filter((s) => s && typeof s.id === "string").map((s) => s.id) : [];
+        const attemptedIds = Array.from(uniqueSessionsMap.keys());
         return {
           status: 200,
           commitRevision: null,
@@ -22319,74 +23495,100 @@ router6.put("/user/state", async (req, res) => {
       }
       const acceptedRevision = parsedClientRevision !== null ? Math.max(currentRevision, parsedClientRevision) : currentRevision;
       let nonSessionMutated = false;
-      if (preferences && !isPartialWrite) {
-        const exist = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
-        if (exist.length > 0) {
-          await tx.update(userPreferences).set(preferences).where(eq11(userPreferences.userId, userId));
-        } else {
-          await tx.insert(userPreferences).values({ userId, ...preferences });
-        }
-        nonSessionMutated = true;
-      }
-      if (newKeys && Array.isArray(newKeys) && !isPartialWrite) {
-        const existingKeyRows = await tx.select().from(apiKeys).where(eq11(apiKeys.userId, userId));
-        const existingById = new Map(existingKeyRows.map((k) => [k.id, k]));
-        const incomingIds = /* @__PURE__ */ new Set();
-        const rowsToUpsert = [];
-        for (const k of newKeys) {
-          if (!k || typeof k.id !== "string" || !k.id.trim()) continue;
-          const id = k.id.trim();
-          incomingIds.add(id);
-          const existingOwned = existingById.get(id);
-          let encryptedVal = "";
-          if (typeof k.key === "string" && k.key.trim() && !isMaskedApiKey(k.key)) {
-            encryptedVal = encryptKey(k.key.trim());
-          } else if (existingOwned?.key) {
-            encryptedVal = existingOwned.key;
+      if (preferences && typeof preferences === "object" && !isKeepaliveWrite) {
+        const sanitizedPrefs = sanitizePreferencesPatch(preferences);
+        const prefKeys = Object.keys(sanitizedPrefs);
+        if (prefKeys.length > 0) {
+          const exist = await tx.select().from(userPreferences).where(eq11(userPreferences.userId, userId));
+          if (exist.length > 0) {
+            const currentPrefs = exist[0];
+            const hasPrefDiff = prefKeys.some((key) => !stableJsonEqual(currentPrefs[key], sanitizedPrefs[key]));
+            if (hasPrefDiff) {
+              await tx.update(userPreferences).set(sanitizedPrefs).where(eq11(userPreferences.userId, userId));
+              nonSessionMutated = true;
+            }
           } else {
-            continue;
+            await tx.insert(userPreferences).values({ userId, ...sanitizedPrefs });
+            nonSessionMutated = true;
           }
+        }
+      }
+      if (preparedKeys.length > 0 && !isPartialWrite) {
+        const incomingIds = preparedKeys.map((k) => k.id);
+        const allMatching = await tx.select().from(apiKeys).where(inArray7(apiKeys.id, incomingIds));
+        const existingById = /* @__PURE__ */ new Map();
+        for (const row of allMatching) {
+          if (row.userId !== userId) {
+            throw new CredentialConflictError();
+          }
+          existingById.set(row.id, row);
+        }
+        const rowsToUpsert = [];
+        for (const k of preparedKeys) {
+          const existingOwned = existingById.get(k.id);
+          const effectiveKey = k.encryptedNewSecret ?? existingOwned?.key ?? "";
+          if (!effectiveKey) continue;
+          const effectiveName = k.name ?? existingOwned?.name ?? "API Key";
+          const effectiveProvider = k.hasProvider ? k.provider : existingOwned?.provider || "custom";
+          const effectiveBaseUrl = k.hasBaseUrl ? k.baseUrl ?? null : existingOwned?.baseUrl ?? null;
+          const effectiveModels = k.models ?? existingOwned?.models ?? [];
+          const isUnchanged = Boolean(
+            existingOwned && existingOwned.name === effectiveName && existingOwned.key === effectiveKey && existingOwned.provider === effectiveProvider && (existingOwned.baseUrl ?? null) === effectiveBaseUrl && areStringArraysEqual(existingOwned.models, effectiveModels)
+          );
+          if (isUnchanged) continue;
           rowsToUpsert.push({
-            id,
+            id: k.id,
             userId,
-            name: typeof k.name === "string" && k.name.trim() ? k.name.trim().slice(0, 200) : existingOwned?.name || "API Key",
-            key: encryptedVal,
-            provider: normalizeProvider(k.provider ?? existingOwned?.provider),
-            baseUrl: k.baseUrl ?? existingOwned?.baseUrl ?? null,
-            models: sanitizeModelsList(k.models) ?? existingOwned?.models ?? []
+            name: effectiveName,
+            key: effectiveKey,
+            provider: effectiveProvider,
+            baseUrl: effectiveBaseUrl,
+            models: effectiveModels
           });
         }
-        const upsertIds = rowsToUpsert.map((r) => r.id);
-        if (upsertIds.length > 0) {
-          const allMatching = await tx.select({ id: apiKeys.id, userId: apiKeys.userId }).from(apiKeys).where(inArray7(apiKeys.id, upsertIds));
-          for (const row of allMatching) {
-            if (row.userId !== userId) {
-              throw new CredentialConflictError();
-            }
-          }
-        }
-        await tx.delete(apiKeys).where(eq11(apiKeys.userId, userId));
         if (rowsToUpsert.length > 0) {
-          await tx.insert(apiKeys).values(rowsToUpsert);
+          await tx.insert(apiKeys).values(rowsToUpsert).onConflictDoUpdate({
+            target: apiKeys.id,
+            set: {
+              name: sql10`excluded.name`,
+              key: sql10`excluded.api_key_value`,
+              provider: sql10`excluded.provider`,
+              baseUrl: sql10`excluded.base_url`,
+              models: sql10`excluded.models`
+            },
+            setWhere: sql10`${apiKeys.userId} = excluded.user_id`
+          });
+          nonSessionMutated = true;
         }
-        nonSessionMutated = true;
       }
-      if (newSkills && Array.isArray(newSkills) && !isPartialWrite) {
-        await tx.delete(customSkills).where(eq11(customSkills.userId, userId));
-        if (newSkills.length > 0) {
-          await tx.insert(customSkills).values(newSkills.map((s) => ({
-            id: s.id,
-            userId,
-            name: s.name,
-            description: s.description,
-            systemPrompt: s.systemPrompt,
-            model: s.model || null,
-            isCustom: true
-          })));
+      if (preparedSkills !== null && !isKeepaliveWrite) {
+        const existingSkills = await tx.select().from(customSkills).where(eq11(customSkills.userId, userId));
+        const sortById = (a, b) => a.id.localeCompare(b.id);
+        const normExisting = existingSkills.map((s) => ({
+          id: s.id,
+          name: s.name,
+          description: s.description,
+          systemPrompt: s.systemPrompt,
+          model: s.model || null,
+          isCustom: Boolean(s.isCustom)
+        })).sort(sortById);
+        const normIncoming = preparedSkills.map((s) => ({
+          id: s.id,
+          name: s.name,
+          description: s.description,
+          systemPrompt: s.systemPrompt,
+          model: s.model || null,
+          isCustom: true
+        })).sort(sortById);
+        if (!stableJsonEqual(normExisting, normIncoming)) {
+          await tx.delete(customSkills).where(eq11(customSkills.userId, userId));
+          if (preparedSkills.length > 0) {
+            await tx.insert(customSkills).values(preparedSkills);
+          }
+          nonSessionMutated = true;
         }
-        nonSessionMutated = true;
       }
-      if (explicitDeletedIds.length > 0 && !isPartialWrite) {
+      if (explicitDeletedIds.length > 0 && isAuthoritativeDelete) {
         await tx.delete(sessions).where(and3(eq11(sessions.userId, userId), inArray7(sessions.id, explicitDeletedIds)));
         nonSessionMutated = true;
       }
@@ -22397,56 +23599,66 @@ router6.put("/user/state", async (req, res) => {
         const existingSessions = await tx.select({
           id: sessions.id,
           userId: sessions.userId,
+          title: sessions.title,
+          pinned: sessions.pinned,
           updatedAt: sessions.updatedAt
         }).from(sessions).where(eq11(sessions.userId, userId));
-        const existingUpdatedMap = /* @__PURE__ */ new Map();
+        const existingSessionMap = /* @__PURE__ */ new Map();
         for (const es of existingSessions) {
-          existingUpdatedMap.set(es.id, es.updatedAt ? new Date(es.updatedAt).getTime() : 0);
+          existingSessionMap.set(es.id, es);
         }
-        const uniqueSessionsMap = /* @__PURE__ */ new Map();
-        for (const s of newSessions) {
-          if (s && s.id && typeof s.id === "string") {
-            uniqueSessionsMap.set(s.id, s);
-          }
-        }
-        const incomingIds = new Set(uniqueSessionsMap.keys());
+        const incomingIds = Array.from(uniqueSessionsMap.keys());
+        const incomingIdSet = new Set(incomingIds);
         if (isExplicitFullSync && parsedClientRevision !== null && parsedClientRevision >= currentRevision) {
-          const removedIds = existingSessions.map((es) => es.id).filter((id) => !incomingIds.has(id));
+          const removedIds = existingSessions.map((es) => es.id).filter((id) => !incomingIdSet.has(id));
           if (removedIds.length > 0) {
             await tx.delete(sessions).where(and3(eq11(sessions.userId, userId), inArray7(sessions.id, removedIds)));
             nonSessionMutated = true;
+          }
+        }
+        const ownerBySessionId = /* @__PURE__ */ new Map();
+        if (incomingIds.length > 0) {
+          const ownerRows = await tx.select({ id: sessions.id, userId: sessions.userId }).from(sessions).where(inArray7(sessions.id, incomingIds));
+          for (const row of ownerRows) {
+            ownerBySessionId.set(row.id, row.userId);
           }
         }
         const validRoles = /* @__PURE__ */ new Set(["user", "model", "system", "tool"]);
         const seenMessageIds = /* @__PURE__ */ new Set();
         for (const s of uniqueSessionsMap.values()) {
           const incomingUpdatedMs = s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now();
-          const existingUpdatedMs = existingUpdatedMap.get(s.id);
+          const existingSession = existingSessionMap.get(s.id);
+          const existingUpdatedMs = existingSession ? existingSession.updatedAt ? new Date(existingSession.updatedAt).getTime() : 0 : void 0;
           if (typeof existingUpdatedMs === "number" && Number.isFinite(incomingUpdatedMs) && incomingUpdatedMs < existingUpdatedMs) {
             staleSessionIds.push(s.id);
             continue;
           }
-          const existingOwnerRows = await tx.select({ userId: sessions.userId }).from(sessions).where(eq11(sessions.id, s.id));
-          if (existingOwnerRows.length > 0 && existingOwnerRows[0].userId !== userId) {
+          const ownerId = ownerBySessionId.get(s.id);
+          if (ownerId && ownerId !== userId) {
             skippedForeignSessionCount += 1;
             continue;
           }
-          await tx.insert(sessions).values({
-            id: s.id,
-            userId,
-            title: s.title || "Chat Session",
-            pinned: Boolean(s.pinned),
-            updatedAt: Number.isFinite(incomingUpdatedMs) ? new Date(incomingUpdatedMs) : /* @__PURE__ */ new Date(),
-            createdAt: s.createdAt ? new Date(s.createdAt) : /* @__PURE__ */ new Date()
-          }).onConflictDoUpdate({
-            target: sessions.id,
-            set: {
-              title: sql10`excluded.title`,
-              pinned: sql10`excluded.pinned`,
-              updatedAt: sql10`excluded.updated_at`
-            },
-            setWhere: sql10`${sessions.userId} = excluded.user_id`
-          });
+          const effectiveTitle = s.title || "Chat Session";
+          const effectivePinned = Boolean(s.pinned);
+          const sessionMetaChanged = !existingSession || existingSession.title !== effectiveTitle || Boolean(existingSession.pinned) !== effectivePinned || Number.isFinite(incomingUpdatedMs) && existingUpdatedMs !== incomingUpdatedMs;
+          if (sessionMetaChanged) {
+            await tx.insert(sessions).values({
+              id: s.id,
+              userId,
+              title: effectiveTitle,
+              pinned: effectivePinned,
+              updatedAt: Number.isFinite(incomingUpdatedMs) ? new Date(incomingUpdatedMs) : /* @__PURE__ */ new Date(),
+              createdAt: toSafeDate(s.createdAt, Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : Date.now())
+            }).onConflictDoUpdate({
+              target: sessions.id,
+              set: {
+                title: sql10`excluded.title`,
+                pinned: sql10`excluded.pinned`,
+                updatedAt: sql10`excluded.updated_at`
+              },
+              setWhere: sql10`${sessions.userId} = excluded.user_id`
+            });
+          }
           if (s.messages && Array.isArray(s.messages)) {
             const existingMsgs = await tx.select().from(messages).where(eq11(messages.sessionId, s.id));
             const existingMsgById = /* @__PURE__ */ new Map();
@@ -22483,7 +23695,7 @@ router6.put("/user/state", async (req, res) => {
               }
             }
             const baseBatchTimestampMs = Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : Date.now();
-            const msgsToInsert = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }, idx) => {
+            const preparedMessages = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }, idx) => {
               const existingMsg = existingMsgById.get(msgId);
               const role = m.role && validRoles.has(m.role) ? m.role : "user";
               const rawInteractionType = m.interactionType;
@@ -22506,7 +23718,7 @@ router6.put("/user/state", async (req, res) => {
                 { preserveOmitted: isPartialWrite }
               );
               const encodedAttachments = encodeMessageMetaIntoAttachments(effectiveUserAttachments, mergedMeta);
-              const createdAt = m.createdAt ? new Date(m.createdAt) : existingMsg?.createdAt ? new Date(existingMsg.createdAt) : new Date(baseBatchTimestampMs + idx);
+              const createdAt = m.createdAt ? toSafeDate(m.createdAt, baseBatchTimestampMs + idx) : existingMsg?.createdAt ? toSafeDate(existingMsg.createdAt, baseBatchTimestampMs + idx) : new Date(baseBatchTimestampMs + idx);
               return {
                 id: msgId,
                 sessionId: s.id,
@@ -22529,6 +23741,7 @@ router6.put("/user/state", async (req, res) => {
                 createdAt
               };
             });
+            const msgsToInsert = diffChangedMessageRows(existingMsgById, preparedMessages);
             if (msgsToInsert.length > 0) {
               await tx.insert(messages).values(msgsToInsert).onConflictDoUpdate({
                 target: messages.id,
@@ -22536,8 +23749,6 @@ router6.put("/user/state", async (req, res) => {
                   // NEVER reassign sessionId on conflict (defense in depth against cross-session/user collision).
                   role: sql10`excluded.role`,
                   content: sql10`excluded.content`,
-                  // Because existingMsg is loaded inside the FOR UPDATE transaction,
-                  // omitted values are already merged and explicit null clears are honored.
                   modelUsed: sql10`excluded.model_used`,
                   imageUrl: sql10`excluded.image_url`,
                   videoUrl: sql10`excluded.video_url`,
@@ -22621,6 +23832,11 @@ router6.put("/user/state", async (req, res) => {
     }
     if (isAuthConfigError(e)) {
       return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    const dbErr = classifyDbError(e);
+    logSanitizedControllerError("PUT /user/state", correlationId, e, dbErr?.code);
+    if (dbErr) {
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
     }
     return sendSanitizedError(res, 500, "STATE_WRITE_FAILED", "Unable to save state changes.", correlationId);
   }
@@ -23677,6 +24893,7 @@ init_encryption();
 init_googleEndpointGuard();
 init_llmService();
 init_errorSanitizer();
+init_streamingProtocol();
 import express9 from "express";
 import { and as and4, eq as eq12 } from "drizzle-orm";
 var SUGGESTED_GOOGLE_MODELS = [
@@ -23804,7 +25021,7 @@ async function defaultResolveCallerGoogleKeyRecord(userId) {
     return { status: "db_error", error: "Credential store lookup failed" };
   }
 }
-function extractStatusCode(err) {
+function extractStatusCode2(err) {
   const candidates = [err?.status, err?.statusCode, err?.code, err?.response?.status];
   for (const c of candidates) {
     if (typeof c === "number" && Number.isFinite(c) && c >= 100 && c < 600) {
@@ -23826,7 +25043,7 @@ function isCancelledError(err) {
 }
 function isTimeoutError(err) {
   if (isCancelledError(err)) return false;
-  const status = extractStatusCode(err);
+  const status = extractStatusCode2(err);
   const name = String(err?.name || "");
   const code = String(err?.code || "");
   const msg = String(err?.message || "").toLowerCase();
@@ -23838,7 +25055,7 @@ function isNetworkError(err) {
   return code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ECONNRESET" || code === "EAI_AGAIN" || msg.includes("fetch failed") || msg.includes("network error") || msg.includes("socket hang up");
 }
 function isUnsupportedListProbeError(err) {
-  const status = extractStatusCode(err);
+  const status = extractStatusCode2(err);
   const rawMsg = String(err?.message || "");
   const lower = rawMsg.toLowerCase();
   if (typeof err === "object" && err !== null && err?.code === "ERR_UNSUPPORTED_PROBE") {
@@ -23861,7 +25078,7 @@ function classifyValidationError(err) {
       message: "Network connectivity to Google API failed. Credential status is temporarily unverified."
     };
   }
-  const statusCode = extractStatusCode(err);
+  const statusCode = extractStatusCode2(err);
   const rawMsg = typeof err === "string" ? err : err?.message || JSON.stringify(err || "");
   const lower = rawMsg.toLowerCase();
   if (statusCode === 429 || rawMsg.includes("RESOURCE_EXHAUSTED") || lower.includes("rate limit") || lower.includes("quota exceeded")) {
@@ -24042,7 +25259,8 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
     return { ok: true, caller: verified.caller };
   };
   const resolveKeyForAiRequest = async (caller, customKey) => {
-    const explicitKey = typeof customKey === "string" && customKey.trim() !== "" ? customKey.trim() : void 0;
+    const trimmedCustomKey = typeof customKey === "string" ? customKey.trim() : "";
+    const explicitKey = trimmedCustomKey && !isMaskedApiKey(trimmedCustomKey) ? trimmedCustomKey : void 0;
     if (explicitKey) {
       return { ok: true, apiKey: explicitKey, source: "caller_supplied" };
     }

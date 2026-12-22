@@ -12,7 +12,8 @@ import { di } from "../di.js";
 import { UnsupportedProviderError, isSupportedServerProvider } from '../services/llmService.js';
 import { formatAgentError } from '../utils/agentErrorFormatter.js';
 import { generateSafeCorrelationId, sanitizeServerErrorMessage } from '../utils/publicError.js';
-import { getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategy, verifyControllerJwt, isAuthConfigError } from './utils.js';
+import { getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategyDetailed, verifyControllerJwt, isAuthConfigError } from './utils.js';
+import { normalizeExecutionMode, type GenerationTimingReport } from '../../shared/executionModes.js';
 import { AgentFeatureFlags } from '../services/agentIntegration/AgentFeatureFlags.js';
 import { isSandboxExecutionError } from '../../agent/workspace/SandboxContract.js';
 import { resolveSandboxConfig } from '../config/sandboxConfig.js';
@@ -173,6 +174,7 @@ router.post('/execute', async (req, res) => {
 router.post('/chat', async (req, res) => {
   let cleanupStreamLifecycle = () => {};
   try {
+    const reqStartedMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
       return res.status(401).json({ error: 'No token' });
@@ -191,11 +193,13 @@ router.post('/chat', async (req, res) => {
     if (!payload || !payload.id) {
       return res.status(401).json({ error: 'Invalid token' });
     }
+    const authDoneMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
 
-    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider, keyId, costPolicy, strictFreeOnly } = req.body;
+    const { prompt, history, model, activeSkillIds, useSearch, thinkingLevel, customKey, customInstructions, customBaseUrl, provider, keyId, costPolicy, strictFreeOnly, executionMode: rawExecutionMode, allowFallback } = req.body;
+    const executionMode = normalizeExecutionMode(rawExecutionMode);
     const requestedProvider = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : undefined;
     const requestedKeyId = typeof keyId === 'string' && keyId.trim() ? keyId.trim() : undefined;
-    console.log("[CHAT_REQ] provider:", requestedProvider || 'default', "keyId:", requestedKeyId || 'auto', "model:", model, "customKey:", !!customKey);
+    console.log("[CHAT_REQ] provider:", requestedProvider || 'default', "keyId:", requestedKeyId || 'auto', "model:", model, "mode:", executionMode, "customKey:", !!customKey);
 
     if (!prompt) {
       return res.status(400).json({ error: 'Prompt is required' });
@@ -228,6 +232,7 @@ router.post('/chat', async (req, res) => {
     }
 
     const userId = payload.id as string;
+    const credStartMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     let apiKey: string | undefined;
     try {
       apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider, requestedKeyId);
@@ -240,6 +245,7 @@ router.post('/chat', async (req, res) => {
       }
       throw credErr;
     }
+    const credDoneMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     if (!apiKey) {
       return res.status(400).json({
         code: 'NO_API_KEY',
@@ -301,33 +307,100 @@ router.post('/chat', async (req, res) => {
       flushSse();
     };
 
-    // 1. Determine routing strategy
-    // Check if the prompt begins with "/RAG" command (case-insensitive) to force RAG
-    let routingStrategy: 'USE_RAG' | 'DIRECT_CHAT' = 'DIRECT_CHAT';
+    // 1. Determine routing strategy (R4-02/R4-03: local-first, bounded remote classifier only if ambiguous in AUTO mode)
+    let routingStrategy: 'USE_RAG' | 'DIRECT_CHAT' | 'USE_SANDBOX' = 'DIRECT_CHAT';
     let cleanPrompt = prompt;
     let isForcedRAG = false;
-
     let isForcedSandbox = false;
+    let routingReason = 'fast_mode_default';
+    let classifierCalled = false;
+    let classifierDurationMs = 0;
+    let routingMs = 0;
+    let hasExplicitToolCue = false;
 
+    const routingStartedMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     if (/^\/sandbox\s+/i.test(prompt)) {
       routingStrategy = 'DIRECT_CHAT';
       cleanPrompt = prompt.replace(/^\/sandbox\s+/i, '').trim();
       isForcedSandbox = true;
-      sendEvent('routing', { strategy: 'USE_SANDBOX', forced: true, message: 'Forced Sandbox mode activated via /SANDBOX command.' });
+      routingReason = 'slash_command_sandbox';
+      hasExplicitToolCue = true;
+      routingMs = Math.max(0, Math.round((((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - routingStartedMs) * 100) / 100);
+      sendEvent('routing', {
+        strategy: 'USE_SANDBOX',
+        forced: true,
+        executionMode,
+        routingReason,
+        classifierCalled: false,
+        classifierDurationMs: 0,
+        message: 'Forced Sandbox mode activated via /SANDBOX command.',
+      });
     } else if (/^\/rag\s+/i.test(prompt)) {
       routingStrategy = 'USE_RAG';
       cleanPrompt = prompt.replace(/^\/rag\s+/i, '').trim();
       isForcedRAG = true;
-      sendEvent('routing', { strategy: 'USE_RAG', forced: true, message: 'Forced memory indexing mode activated via /RAG command.' });
+      routingReason = 'slash_command_rag';
+      hasExplicitToolCue = true;
+      routingMs = Math.max(0, Math.round((((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - routingStartedMs) * 100) / 100);
+      sendEvent('routing', {
+        strategy: 'USE_RAG',
+        forced: true,
+        executionMode,
+        routingReason,
+        classifierCalled: false,
+        classifierDurationMs: 0,
+        message: 'Forced memory indexing mode activated via /RAG command.',
+      });
     } else {
-      routingStrategy = await determineRoutingStrategy(cleanPrompt, apiKey, provider, customBaseUrl, userId);
-      sendEvent('routing', { strategy: routingStrategy, forced: false });
+      const detailed = await determineRoutingStrategyDetailed(cleanPrompt, apiKey, provider, customBaseUrl, userId, {
+        executionMode,
+        allowRemoteClassifier: executionMode === 'AUTO',
+      });
+      routingStrategy = detailed.strategy;
+      routingReason = detailed.reason;
+      classifierCalled = detailed.classifierCalled;
+      classifierDurationMs = detailed.classifierDurationMs;
+      routingMs = detailed.routingDurationMs;
+      hasExplicitToolCue = detailed.hasExplicitToolCue;
+      sendEvent('routing', {
+        strategy: routingStrategy,
+        forced: false,
+        executionMode,
+        routingReason,
+        classifierCalled,
+        classifierDurationMs,
+      });
     }
+
+    const serverTimings: GenerationTimingReport = {
+      authMs: Math.max(0, Math.round((authDoneMs - reqStartedMs) * 100) / 100),
+      credResolveMs: Math.max(0, Math.round((credDoneMs - credStartMs) * 100) / 100),
+      routingMs,
+      classifierDurationMs,
+    };
 
     // --- M04-01 AGENT INTEGRATION BOUNDARY ---
     if (AgentFeatureFlags.USE_AGENT_RUNTIME) {
         try {
-          const agentRequest = AgentAdapter.toAgentRequest(req.body, cleanPrompt, routingStrategy, userId, apiKey);
+          const agentRequest = AgentAdapter.toAgentRequest(
+            req.body,
+            cleanPrompt,
+            isForcedSandbox ? 'USE_SANDBOX' : routingStrategy,
+            userId,
+            apiKey,
+            {
+              executionMode,
+              allowFallback: allowFallback === true,
+              routingMeta: {
+                routingMode: isForcedSandbox ? 'USE_SANDBOX' : routingStrategy,
+                routingReason,
+                classifierCalled,
+                classifierDurationMs,
+                hasExplicitToolCue,
+              },
+              serverTimings,
+            }
+          );
           const integrationService = new AgentIntegrationService();
           await integrationService.handleRequest(agentRequest, res, clientAbortController.signal);
         } finally {

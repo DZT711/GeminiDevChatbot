@@ -586,13 +586,34 @@ async function main() {
     assert.ok(all.some((s: any) => s.id === sId('dga54')), 'Unrelated session dga54 must survive keepalive');
   });
 
-  register('DB13', 'explicit deletedSessionIds removes targeted owned session only', async () => {
+  register('DB13', 'explicit authoritativeDelete removes targeted owned session only (never ordinary partial/keepalive)', async () => {
+    // Ordinary partial without authoritativeDelete must NOT delete
     await putState(tokenA, {
       partial: true,
       deletedSessionIds: [sId('conc-1')],
       sessions: [],
     });
-    const all = (await getState(tokenA)).body.sessions;
+    let all = (await getState(tokenA)).body.sessions;
+    assert.equal(all.some((s: any) => s.id === sId('conc-1')), true, 'Partial write without authoritativeDelete must not delete');
+
+    // Keepalive write even with authoritativeDelete must NOT delete
+    await putState(tokenA, {
+      keepalive: true,
+      authoritativeDelete: true,
+      deletedSessionIds: [sId('conc-1')],
+      sessions: [],
+    });
+    all = (await getState(tokenA)).body.sessions;
+    assert.equal(all.some((s: any) => s.id === sId('conc-1')), true, 'Keepalive write must never delete sessions');
+
+    // Explicit authoritativeDelete deletes targeted owned session only
+    await putState(tokenA, {
+      partial: true,
+      authoritativeDelete: true,
+      deletedSessionIds: [sId('conc-1')],
+      sessions: [],
+    });
+    all = (await getState(tokenA)).body.sessions;
     assert.equal(all.some((s: any) => s.id === sId('conc-1')), false);
     assert.ok(all.some((s: any) => s.id === sId('conc-2')));
   });
@@ -751,6 +772,21 @@ async function main() {
         ],
       }],
     });
+    // Ordinary partial without authoritativeMessages must NOT prune existing assistant answer
+    await putState(tokenA, {
+      partial: true,
+      targetSessionIds: [sId('edit-matrix')],
+      sessions: [{
+        id: sId('edit-matrix'),
+        title: 'Edit Matrix',
+        updatedAt: 20200,
+        messages: [{ id: mId('em-u'), role: 'user', content: '2+4', editHistory: ['2+3'], activeVersionIndex: 1 }],
+      }],
+    });
+    const beforeAuthRows = await pool.query(`SELECT id, content FROM messages WHERE session_id = $1`, [sId('edit-matrix')]);
+    assert.equal(beforeAuthRows.rows.length, 2, 'Ordinary partial write without authoritativeMessages must not prune');
+
+    // Authoritative edit snapshot commits 2+4 and prunes 5 in SQL before continuation answer
     const editAck = await putState(tokenA, {
       partial: true,
       targetSessionIds: [sId('edit-matrix')],
@@ -758,6 +794,7 @@ async function main() {
         id: sId('edit-matrix'),
         title: 'Edit Matrix',
         updatedAt: 20500,
+        authoritativeMessages: true,
         messages: [{ id: mId('em-u'), role: 'user', content: '2+4', editHistory: ['2+3'], activeVersionIndex: 1 }],
       }],
     });
@@ -935,10 +972,15 @@ async function main() {
     assert.equal(deleted.rows.length, 0);
   });
 
-  register('KEY-DB10', 'missing ENCRYPTION_MASTER_KEY fails closed with 503 ENCRYPTION_UNAVAILABLE and zero partial row', async () => {
+  register('KEY-DB10', 'missing ENCRYPTION_MASTER_KEY fails closed with 503 ENCRYPTION_UNAVAILABLE even when JWT_SECRET is set', async () => {
     const savedMaster = process.env.ENCRYPTION_MASTER_KEY;
+    const savedAlt = process.env.ENCRYPTION_KEY;
+    const { encryptKey, decryptKeyStrict } = await import('../lib/encryption.js');
+    const legacyCipher = encryptKey('synth_legacy_jwt_row', process.env.JWT_SECRET!);
     delete process.env.ENCRYPTION_MASTER_KEY;
+    delete process.env.ENCRYPTION_KEY;
     try {
+      assert.equal(decryptKeyStrict(legacyCipher), 'synth_legacy_jwt_row');
       const fail = await apiJson(baseUrl, tokenA, 'POST', USER_KEYS_ROUTE, {
         id: kId('noenc'),
         name: 'No Enc Key',
@@ -950,7 +992,10 @@ async function main() {
       const row = await pool.query(`SELECT id FROM api_keys WHERE id = $1`, [kId('noenc')]);
       assert.equal(row.rows.length, 0);
     } finally {
-      process.env.ENCRYPTION_MASTER_KEY = savedMaster;
+      if (savedMaster === undefined) delete process.env.ENCRYPTION_MASTER_KEY;
+      else process.env.ENCRYPTION_MASTER_KEY = savedMaster;
+      if (savedAlt === undefined) delete process.env.ENCRYPTION_KEY;
+      else process.env.ENCRYPTION_KEY = savedAlt;
     }
   });
 

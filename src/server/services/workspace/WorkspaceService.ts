@@ -162,6 +162,40 @@ export class WorkspaceService {
     return authedUser;
   }
 
+  public registerExecutionOwner(userId: string, executionId: string, workspaceId?: string): string {
+    const authedUser = this.assertAuthenticatedUser(userId);
+    const trimmedExecId = typeof executionId === 'string' ? executionId.trim() : '';
+    if (!trimmedExecId) {
+      throw new SandboxExecutionError(
+        'WORKSPACE_ACCESS_DENIED',
+        'Access denied: execution identifier is required.',
+        { statusCode: 403 }
+      );
+    }
+    const existingOwner = this.executionOwners.get(trimmedExecId);
+    if (existingOwner && existingOwner !== authedUser) {
+      throw new SandboxExecutionError(
+        'WORKSPACE_ACCESS_DENIED',
+        'Access denied: execution identifier is owned by another user.',
+        { statusCode: 403 }
+      );
+    }
+    this.executionOwners.set(trimmedExecId, authedUser);
+    if (workspaceId && typeof workspaceId === 'string' && workspaceId.trim()) {
+      const validWsId = assertValidWorkspaceId(workspaceId);
+      const wsOwner = this.workspaceOwners.get(validWsId);
+      if (wsOwner && wsOwner !== authedUser) {
+        throw new SandboxExecutionError(
+          'WORKSPACE_ACCESS_DENIED',
+          'Access denied: workspace belongs to another user.',
+          { statusCode: 403 }
+        );
+      }
+      this.executionWorkspaces.set(trimmedExecId, validWsId);
+    }
+    return authedUser;
+  }
+
   private detectLanguage(filePath: string): string {
     const ext = filePath.split('.').pop()?.toLowerCase() || '';
     switch (ext) {

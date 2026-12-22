@@ -460,6 +460,8 @@ class GeminiService {
         recentErrors?: string[];
         planContext?: any;
       };
+      executionMode?: 'FAST' | 'AUTO' | 'DEEP';
+      allowFallback?: boolean;
       isAutoCompact?: boolean;
       onModelSwitch?: (model: string, isFallback?: boolean, meta?: { provider?: string; reason?: string; policy?: string; previousModel?: string }) => void;
       onTokenUpdate?: (tokens: number) => void;
@@ -468,6 +470,8 @@ class GeminiService {
       onPhase?: (phase: GenerationPhase) => void;
       onHeartbeat?: () => void;
       onTelemetry?: (metrics: StreamTelemetryMetrics) => void;
+      onRouting?: (routing: any) => void;
+      onMetadata?: (metadata: any) => void;
     } = {},
     onChunk?: (chunk: string) => void
   ) {
@@ -495,7 +499,9 @@ class GeminiService {
       assistantMessageId: config.assistantMessageId,
       parentMessageId: config.parentMessageId,
       interactionType: config.interactionType,
-      surface: config.surface
+      surface: config.surface,
+      executionMode: config.executionMode || 'FAST',
+      allowFallback: config.allowFallback === true
     };
 
     thinkingStore.reset();
@@ -691,6 +697,8 @@ export interface ConsumeChatSseConfig {
   onPhase?: (phase: GenerationPhase) => void;
   onHeartbeat?: () => void;
   onTelemetry?: (metrics: StreamTelemetryMetrics) => void;
+  onRouting?: (routing: any) => void;
+  onMetadata?: (metadata: any) => void;
 }
 
 /**
@@ -748,11 +756,19 @@ export async function consumeChatSseStream(
       if (parsed.type === 'routing') {
         const strat = parsed.data?.strategy;
         const isForced = parsed.data?.forced;
-        console.log(`[AI Query Router] Response Routed: ${strat} (Forced: ${isForced})`);
+        console.log(`[AI Query Router] Response Routed: ${strat} (Forced: ${isForced}, Mode: ${parsed.data?.executionMode || 'FAST'}, Classifier: ${parsed.data?.classifierCalled ? 'yes' : 'no'})`);
+        config.onRouting?.(parsed.data);
         transparencyLogger.log(
           'Network',
           parsed.data?.message || `Response Routed: ${strat}`,
-          { strategy: strat, forced: isForced },
+          {
+            strategy: strat,
+            forced: isForced,
+            executionMode: parsed.data?.executionMode,
+            routingReason: parsed.data?.routingReason,
+            classifierCalled: parsed.data?.classifierCalled === true,
+            classifierDurationMs: parsed.data?.classifierDurationMs || 0,
+          },
           'completed',
         );
       } else if (parsed.type === 'status') {
@@ -777,11 +793,15 @@ export async function consumeChatSseStream(
       } else if (parsed.type === 'thinking_done') {
         thinkingStore.finish();
       } else if (parsed.type === 'metadata') {
+        config.onMetadata?.(parsed.data);
         if (config.onTokenUpdate && parsed.data?.totalTokenCount) {
           config.onTokenUpdate(parsed.data.totalTokenCount);
         }
         if (parsed.data?.model && config.onModelSwitch) {
-          config.onModelSwitch(parsed.data.model, parsed.data.isFallback);
+          config.onModelSwitch(parsed.data.model, parsed.data.isFallback === true, {
+            reason: parsed.data?.fallbackReason,
+            previousModel: parsed.data?.requestedModel,
+          });
         }
       } else if (parsed.type === 'system_event') {
         if (parsed.data && parsed.data.type === 'knowledge_proposal_created') {

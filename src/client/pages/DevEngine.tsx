@@ -14,6 +14,7 @@ import { SettingsModal } from "../components/SettingsModal";
 import { WorkspaceLoadingSkeleton } from "../components/WorkspaceLoadingSkeleton";
 import { apiClient } from '../services/apiClient.js';
 import { storageService } from '../services/storageService.js';
+import { isMaskedApiKey } from '../../shared/streamingProtocol';
 import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
 import { TransparencyDashboard } from "../components/TransparencyDashboard";
 import { transparencyLogger } from "../utils/transparencyLogger";
@@ -281,6 +282,30 @@ export default function DevEngine() {
     editingSessionId, setEditingSessionId,
     editingSessionTitle, setEditingSessionTitle,
   } = useChatInput();
+  const [executionMode, setExecutionModeState] = React.useState<'FAST' | 'AUTO' | 'DEEP'>('FAST');
+  const execModeStorageKey = user?.id ? `devgenie_execution_mode_${user.id}` : 'devgenie_execution_mode_guest';
+  React.useEffect(() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(execModeStorageKey) : null;
+      if (saved === 'FAST' || saved === 'AUTO' || saved === 'DEEP') {
+        setExecutionModeState(saved);
+      } else {
+        setExecutionModeState('FAST');
+      }
+    } catch {
+      setExecutionModeState('FAST');
+    }
+  }, [execModeStorageKey]);
+  const setExecutionMode = useCallback((mode: 'FAST' | 'AUTO' | 'DEEP') => {
+    setExecutionModeState(mode);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(execModeStorageKey, mode);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [execModeStorageKey]);
   const { loadSession: baseLoadSession, createNewSession: baseCreateNewSession, saveCurrentSession, deleteSession, handleTogglePinSession } = useChatSessions({ sessions, setSessions, currentSessionId, setCurrentSessionId, setMessages, setView, setShowHistory });
 
   const createNewSession = useCallback((): void => {
@@ -947,7 +972,7 @@ export default function DevEngine() {
     try {
       const newSkill = await geminiService.createSkillFromPrompt(
         newSkillPrompt,
-        activeApiKey,
+        activeApiKey && !isMaskedApiKey(activeApiKey) ? activeApiKey : undefined,
       );
       setCustomSkills((prev) => [...prev, newSkill]);
       setNewSkillPrompt("");
@@ -1261,7 +1286,7 @@ export default function DevEngine() {
     editingSessionTitle, setEditingSessionTitle, saveCurrentSession,
     sessions, messages, setMessages, isLoading, user, handleEditMessage,
     handleRevertMessage, messagesEndRef: null, useSearch, setUseSearch,
-    thinkingMode, setThinkingMode, isEnhancingPrompt, isInputMaximized,
+    thinkingMode, setThinkingMode, executionMode, setExecutionMode, isEnhancingPrompt, isInputMaximized,
     setIsInputMaximized, onDrop: () => {}, getRootProps, getInputProps, isDragActive,
     attachments, setAttachments, input, setInput, handleKeyDown: () => {},
     handleSend: handleSubmit, isCommandListDismissed, setIsCommandListDismissed,
@@ -1301,7 +1326,7 @@ export default function DevEngine() {
     selectedCommandIndex, setSelectedCommandIndex, isImportingGithub, setIsImportingGithub, githubUrl, setGithubUrl, repoUrl, setRepoUrl,
     addNotification, notifications, setNotifications, validationStatus, setValidationStatus, showSettings, setShowSettings,
     settingsTab, setSettingsTab, showInputBox, setShowInputBox, showTransparency, setShowTransparency, view, setView, showHistory, setShowHistory,
-    input, setInput, isInputMaximized, setIsInputMaximized, isLoading, setIsLoading, attachments, setAttachments, thinkingMode, setThinkingMode,
+    input, setInput, isInputMaximized, setIsInputMaximized, isLoading, setIsLoading, attachments, setAttachments, thinkingMode, setThinkingMode, executionMode, setExecutionMode,
     useSearch, setUseSearch, isEnhancingPrompt, setIsEnhancingPrompt, uploadedFileName, setUploadedFileName, editingSessionId, setEditingSessionId,
     editingSessionTitle, setEditingSessionTitle, adminLogs, setAdminLogs, adminCliInput, setAdminCliInput, isStateLoaded, setIsStateLoaded,
     loadSession, createNewSession, saveCurrentSession, deleteSession, handleTogglePinSession, apiKeyWarning, setApiKeyWarning,

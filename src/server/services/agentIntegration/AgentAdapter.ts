@@ -2,23 +2,34 @@ import { AgentRequest, AgentExecutionMode, AgentResponse, CodingRequestContext }
 import { DEFAULT_CHAT_MODEL } from '../../../agent/agent.config.js';
 import { sanitizeModel } from './AgentIntegrationService.js';
 
+import { normalizeExecutionMode } from '../../../shared/executionModes.js';
+import type { AgentRoutingMeta } from './types.js';
+import type { GenerationTimingReport } from '../../../shared/executionModes.js';
+
 export class AgentAdapter {
     static toAgentRequest(
         reqBody: any, 
         cleanPrompt: string, 
         routingStrategy: string, 
         userId: string, 
-        apiKey: string
+        apiKey: string,
+        extras?: {
+            executionMode?: string;
+            allowFallback?: boolean;
+            routingMeta?: AgentRoutingMeta;
+            serverTimings?: GenerationTimingReport;
+        }
     ): AgentRequest {
         let mode = AgentExecutionMode.DIRECT_CHAT;
         if (routingStrategy === 'USE_RAG') {
             mode = AgentExecutionMode.USE_RAG;
-        } else if (reqBody.prompt && reqBody.prompt.match(/^\/sandbox\s+/i)) {
+        } else if (routingStrategy === 'USE_SANDBOX' || (reqBody.prompt && reqBody.prompt.match(/^\/sandbox\s+/i))) {
             mode = AgentExecutionMode.USE_SANDBOX;
         }
 
         const rawProvider = reqBody.provider || 'google';
         const normalizedModel = sanitizeModel(reqBody.model, rawProvider);
+        const executionMode = normalizeExecutionMode(extras?.executionMode ?? reqBody.executionMode);
         const interactionType = (reqBody.interactionType === 'AGENT' || reqBody.interactionType === 'CHAT')
             ? reqBody.interactionType
             : (reqBody.workspaceId || reqBody.codingContext ? 'AGENT' : 'CHAT');
@@ -40,6 +51,12 @@ export class AgentAdapter {
             customBaseUrl: reqBody.customBaseUrl,
             customInstructions: reqBody.customInstructions,
             routingStrategy: mode,
+            executionMode,
+            allowFallback: extras?.allowFallback ?? (reqBody.allowFallback === true),
+            costPolicy: typeof reqBody.costPolicy === 'string' ? reqBody.costPolicy : undefined,
+            strictFreeOnly: reqBody.strictFreeOnly === true,
+            routingMeta: extras?.routingMeta,
+            serverTimings: extras?.serverTimings,
             sessionId: reqBody.sessionId,
             workspaceId: reqBody.workspaceId,
             codingContext: reqBody.codingContext || (reqBody.currentFile || reqBody.selectedCode || reqBody.selection ? {

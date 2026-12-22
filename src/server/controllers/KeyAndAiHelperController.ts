@@ -11,6 +11,7 @@ import { CredentialDecryptionError, decryptKeyStrict } from '../lib/encryption.j
 import { validateTrustedGoogleEndpoint } from '../lib/googleEndpointGuard.js';
 import { LLMService } from '../services/llmService.js';
 import { generateSafeCorrelationId, sanitizePublicErrorMessage } from '../../shared/errorSanitizer.js';
+import { isMaskedApiKey } from '../../shared/streamingProtocol.js';
 
 export type ValidationStatus = 'VALID' | 'INVALID' | 'UNVERIFIED';
 
@@ -584,7 +585,8 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
     code?: string;
     error?: string;
   }> => {
-    const explicitKey = typeof customKey === 'string' && customKey.trim() !== '' ? customKey.trim() : undefined;
+    const trimmedCustomKey = typeof customKey === 'string' ? customKey.trim() : '';
+    const explicitKey = trimmedCustomKey && !isMaskedApiKey(trimmedCustomKey) ? trimmedCustomKey : undefined;
     if (explicitKey) {
       return { ok: true, apiKey: explicitKey, source: 'caller_supplied' };
     }

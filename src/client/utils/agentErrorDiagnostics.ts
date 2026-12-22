@@ -22,6 +22,12 @@ export type AgentErrorCategory =
   | 'SANDBOX_UNAVAILABLE'
   | 'WORKSPACE_ACCESS_DENIED'
   | 'WORKSPACE_PATH_INVALID'
+  | 'MODEL_UNAVAILABLE'
+  | 'UNSUPPORTED_MODEL'
+  | 'CONTEXT_LIMIT_EXCEEDED'
+  | 'DATABASE_FAILURE'
+  | 'NO_ELIGIBLE_FALLBACK'
+  | 'INVALID_KEY_FORMAT'
   | 'CODE_SYNTAX_PARSE'
   | 'ABORTED_BY_USER'
   | 'GENERAL_AGENT_ERROR';
@@ -52,6 +58,12 @@ const NON_RETRYABLE_CATEGORIES = new Set<string>([
   'BAD_REQUEST',
   'PERMISSION_DENIED_403',
   'CREDENTIAL_DECRYPT_FAILED',
+  'MODEL_UNAVAILABLE',
+  'UNSUPPORTED_MODEL',
+  'CONTEXT_LIMIT_EXCEEDED',
+  'DATABASE_FAILURE',
+  'NO_ELIGIBLE_FALLBACK',
+  'INVALID_KEY_FORMAT',
 ]);
 
 export function formatDiagnosticReport(diag: AgentErrorDiagnosis): string {
@@ -115,6 +127,12 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
                codeStr === 'SANDBOX_PROVIDER_UNSUPPORTED' ? 'SANDBOX UNSUPPORTED' :
                codeStr === 'SANDBOX_UNAVAILABLE' ? 'SANDBOX UNAVAILABLE' :
                codeStr === 'WORKSPACE_ACCESS_DENIED' ? '403 WORKSPACE DENIED' :
+               codeStr === 'MODEL_UNAVAILABLE' ? 'MODEL UNAVAILABLE' :
+               codeStr === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED MODEL' :
+               codeStr === 'CONTEXT_LIMIT_EXCEEDED' ? 'CONTEXT LIMIT' :
+               codeStr === 'DATABASE_FAILURE' ? 'STORAGE ERROR' :
+               codeStr === 'NO_ELIGIBLE_FALLBACK' ? 'NO FALLBACK' :
+               codeStr === 'INVALID_KEY_FORMAT' ? 'KEY FORMAT' :
                codeStr === 'WORKSPACE_PATH_INVALID' || codeStr === 'WORKSPACE_INVALID' ? 'INVALID PATH' : 'DEFECT',
         title: (d.title as string) || 'Execution Error',
         description: safeMsg,

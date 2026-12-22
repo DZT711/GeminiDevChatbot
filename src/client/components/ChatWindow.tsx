@@ -25,7 +25,7 @@ export function ChatWindow(props: any) {
     editingSessionTitle, setEditingSessionTitle, saveCurrentSession,
     sessions, messages, setMessages, isLoading, user, handleEditMessage,
     handleRevertMessage, messagesEndRef, useSearch, setUseSearch,
-    thinkingMode, setThinkingMode, isEnhancingPrompt, isInputMaximized,
+    thinkingMode, setThinkingMode, executionMode = 'FAST', setExecutionMode, isEnhancingPrompt, isInputMaximized,
     setIsInputMaximized, onDrop, getRootProps, getInputProps, isDragActive,
     attachments, setAttachments, input, setInput, handleKeyDown,
     handleSend, isCommandListDismissed, setIsCommandListDismissed,
@@ -1267,6 +1267,48 @@ export function ChatWindow(props: any) {
 
                             {/* Right: Controls with popups, meters & send button (outside horizontal overflow) */}
                             <div className="flex items-center gap-1 shrink-0 pb-1">
+                              {/* R4-04 Execution Mode Selector (FAST default / AUTO / DEEP) */}
+                              {setExecutionMode && (
+                                <div
+                                  role="group"
+                                  aria-label="Execution mode"
+                                  className={cn(
+                                    "flex items-center rounded-xl border p-0.5 shrink-0 select-none text-[10px] font-bold uppercase tracking-wider",
+                                    theme === "light"
+                                      ? "bg-slate-100/80 border-slate-200"
+                                      : "bg-zinc-900/70 border-white/10"
+                                  )}
+                                >
+                                  {(['FAST', 'AUTO', 'DEEP'] as const).map((m) => (
+                                    <button
+                                      key={m}
+                                      type="button"
+                                      data-testid={`execution-mode-${m.toLowerCase()}`}
+                                      aria-pressed={executionMode === m}
+                                      onClick={() => setExecutionMode(m)}
+                                      title={
+                                        m === 'FAST'
+                                          ? 'Fast mode: immediate local routing with tools available'
+                                          : m === 'AUTO'
+                                            ? 'Auto mode: balanced routing for ambiguous queries'
+                                            : 'Deep mode: deeper reasoning effort'
+                                      }
+                                      className={cn(
+                                        "px-2 py-1 rounded-lg transition-colors cursor-pointer",
+                                        executionMode === m
+                                          ? (theme === "light"
+                                              ? "bg-white text-slate-900 shadow-xs"
+                                              : "bg-zinc-800 text-cyan-300")
+                                          : (theme === "light"
+                                              ? "text-slate-500 hover:text-slate-800"
+                                              : "text-zinc-500 hover:text-zinc-200")
+                                      )}
+                                    >
+                                      {m}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
                               {/* Deep Thinking Popover */}
                               <div
                                 ref={deepMenuRef}

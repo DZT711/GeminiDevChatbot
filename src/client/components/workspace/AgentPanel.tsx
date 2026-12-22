@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { STOPPED_BEFORE_TEXT_MESSAGE } from '../../../shared/streamingProtocol';
+import { isMaskedApiKey, STOPPED_BEFORE_TEXT_MESSAGE } from '../../../shared/streamingProtocol';
 import {
   Bot,
   Send,
@@ -2009,7 +2009,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({
             : undefined,
           provider: activeProvider,
           keyId: activeKeyObj?.id,
-          customKey: activeKeyObj?.key,
+          customKey: activeKeyObj?.key && !isMaskedApiKey(activeKeyObj.key) ? activeKeyObj.key : undefined,
           customBaseUrl: activeKeyObj?.baseUrl,
           signal: abortCtrl.signal,
           thinkingLevel: thinkingMode !== 'none' ? (thinkingMode as any) : undefined,

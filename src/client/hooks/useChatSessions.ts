@@ -35,8 +35,15 @@ import {
   type AdaptiveRevealController,
 } from "../../shared/adaptiveReveal";
 import {
+  isMaskedApiKey,
   stripInternalMetaAttachments,
 } from "../../shared/streamingProtocol";
+
+function toUsableCustomKey(key?: string): string | undefined {
+  if (typeof key !== "string") return undefined;
+  const trimmed = key.trim();
+  return trimmed && !isMaskedApiKey(trimmed) ? trimmed : undefined;
+}
 
 
 
@@ -174,7 +181,7 @@ export function useChatInteractions(options: any) {
     isRepoModalOpen, setIsRepoModalOpen, repoUrl, setRepoUrl,
     editingSessionId, setEditingSessionId, editingSessionTitle, setEditingSessionTitle,
     setSessions, sessions, isEnhancingPrompt, setIsEnhancingPrompt, thinkingMode, user, setCurrentModel, isAutoCompact,
-    setView, syncUserStateImmediate
+    setView, syncUserStateImmediate, executionMode = 'FAST'
 } = options;
 
   const activeStreamRunIdRef = useRef(0);
@@ -280,7 +287,7 @@ export function useChatInteractions(options: any) {
     targetSessionId: string,
     msgs: Message[],
     forcedTitle?: string,
-    options?: { writeRecovery?: boolean },
+    options?: { writeRecovery?: boolean; authoritativeMessages?: boolean },
   ): Promise<boolean> => {
     const nextSessions = mergeMessagesIntoSessionList(
       sessionsRef.current,
@@ -298,8 +305,13 @@ export function useChatInteractions(options: any) {
       writeRecoverySnapshot(targetSessionId, msgs);
     }
     if (syncUserStateImmediate) {
+      const payloadSessions = options?.authoritativeMessages
+        ? nextSessions.map((s) =>
+            s.id === targetSessionId ? { ...s, authoritativeMessages: true } : s,
+          )
+        : nextSessions;
       const ok = await syncUserStateImmediate({
-        sessions: nextSessions,
+        sessions: payloadSessions,
         targetSessionIds: [targetSessionId],
       });
       if (ok) {
@@ -685,8 +697,11 @@ export function useChatInteractions(options: any) {
       setCurrentSessionId(sessionId);
     }
 
-    // R2-04: Persist edit as an independent durable user action before starting generation.
-    const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, { writeRecovery: true });
+    // R2-04 / R3-06: Persist edit as an independent durable authoritative snapshot before starting generation.
+    const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, {
+      writeRecovery: true,
+      authoritativeMessages: true,
+    });
     if (!saved) {
       setValidationStatus?.({
         type: "error",
@@ -750,7 +765,10 @@ export function useChatInteractions(options: any) {
       setCurrentSessionId(sessionId);
     }
 
-    const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, { writeRecovery: true });
+    const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, {
+      writeRecovery: true,
+      authoritativeMessages: true,
+    });
     if (!saved) {
       setValidationStatus?.({
         type: "error",
@@ -799,7 +817,10 @@ export function useChatInteractions(options: any) {
     setMessages(baseMessages);
     const activeSid = currentSessionIdRef.current || currentSessionId;
     if (activeSid) {
-      const saved = await persistSessionSnapshot(activeSid, baseMessages, undefined, { writeRecovery: true });
+      const saved = await persistSessionSnapshot(activeSid, baseMessages, undefined, {
+        writeRecovery: true,
+        authoritativeMessages: true,
+      });
       if (!saved) {
         setValidationStatus?.({
           type: "error",
@@ -902,7 +923,7 @@ export function useChatInteractions(options: any) {
         { prompt },
       );
 
-      const imageUrl = await geminiService.generateImage(prompt, (activeKey?.key || ''));
+      const imageUrl = await geminiService.generateImage(prompt, toUsableCustomKey(activeKey?.key));
       const finalMsg: Message = {
         id: `img-${Date.now()}`,
         role: "model",
@@ -960,7 +981,7 @@ export function useChatInteractions(options: any) {
 
       const videoUrl = await geminiService.generateVideo(
         prompt,
-        (activeKey?.key || ''),
+        toUsableCustomKey(activeKey?.key),
       );
       const finalMsg: Message = {
         id: `vid-${Date.now()}`,
@@ -1264,7 +1285,7 @@ export function useChatInteractions(options: any) {
         `Enhancing prompt complexity and structure`,
         { originalLength: input.length },
       );
-      const enhanced = await geminiService.enhancePrompt(input, (activeKey?.key || ''));
+      const enhanced = await geminiService.enhancePrompt(input, toUsableCustomKey(activeKey?.key));
       setInput(enhanced);
     } catch (err) {
       console.error("Failed to enhance prompt:", err);
@@ -1329,7 +1350,8 @@ export function useChatInteractions(options: any) {
         history,
         {
           model: currentModel,
-          customKey: activeKey?.key,
+          keyId: activeKey?.id,
+          customKey: toUsableCustomKey(activeKey?.key),
           provider: activeKey?.provider,
           customBaseUrl: activeKey?.baseUrl,
           thinkingLevel:
@@ -1583,6 +1605,7 @@ export function useChatInteractions(options: any) {
       activeStreamRunIdRef.current = binding.runId;
       currentSessionIdRef.current = sessionId;
 
+      let mainTerminalOutcome: 'completed' | 'stopped' | 'interrupted' | 'failed' | null = null;
       try {
         transparencyLogger.clear();
         mainActionId = transparencyLogger.log(
@@ -1654,6 +1677,7 @@ export function useChatInteractions(options: any) {
             useSearch,
             session: sessionsRef.current.find((s) => s.id === binding.sessionId),
             isAutoCompact,
+            executionMode,
             thinkingLevel:
               thinkingMode !== "none"
                 ? (thinkingMode as any)
@@ -1742,11 +1766,13 @@ export function useChatInteractions(options: any) {
           },
         );
 
-        if (!coordinatorRef.current.isActive(binding.runId)) return;
+        if (!coordinatorRef.current.isActive(binding.runId)) {
+          mainTerminalOutcome = 'stopped';
+          return;
+        }
+        mainTerminalOutcome = 'completed';
         finalizeGenerationRun(binding.runId, 'completed');
       } catch (error: any) {
-        if (mainActionId)
-          transparencyLogger.updateAction(mainActionId, { status: "failed" });
         const isAborted =
           localAbortCtrl.signal.aborted ||
           error?.name === "AbortError" ||
@@ -1754,6 +1780,10 @@ export function useChatInteractions(options: any) {
         const isInterrupted =
           error instanceof ChatStreamInterruptedError ||
           error?.name === "ChatStreamInterruptedError";
+        mainTerminalOutcome = isAborted ? 'stopped' : isInterrupted ? 'interrupted' : 'failed';
+        if (mainActionId && !isAborted) {
+          transparencyLogger.updateAction(mainActionId, { status: "failed" });
+        }
         if (isAborted) {
           const activeReveal = revealControllersByRunRef.current.get(binding.runId);
           const frozenVisible = activeReveal
@@ -1794,10 +1824,12 @@ export function useChatInteractions(options: any) {
           }
         }
       } finally {
-        if (mainActionId)
+        // R4-11: Only mark completed when the run actually succeeded.
+        if (mainActionId && mainTerminalOutcome === 'completed') {
           transparencyLogger.updateAction(mainActionId, {
             status: "completed",
           });
+        }
         if (abortControllersBySessionRef.current.get(binding.sessionId) === localAbortCtrl) {
           abortControllersBySessionRef.current.delete(binding.sessionId);
         }
@@ -1869,6 +1901,7 @@ export function useChatInteractions(options: any) {
       activeStreamRunIdRef.current = retryBinding.runId;
       currentSessionIdRef.current = sessionId;
 
+      let retryTerminalOutcome: 'completed' | 'stopped' | 'interrupted' | 'failed' | null = null;
       try {
         mainRetryActionId = transparencyLogger.log(
           "Analysis",
@@ -1919,6 +1952,7 @@ export function useChatInteractions(options: any) {
             useSearch,
             session: sessionsRef.current.find((s) => s.id === retryBinding.sessionId),
             isAutoCompact,
+            executionMode,
             thinkingLevel:
               thinkingMode !== "none"
                 ? (thinkingMode as any)
@@ -2005,13 +2039,13 @@ export function useChatInteractions(options: any) {
           },
         );
 
-        if (!coordinatorRef.current.isActive(retryBinding.runId)) return;
+        if (!coordinatorRef.current.isActive(retryBinding.runId)) {
+          retryTerminalOutcome = 'stopped';
+          return;
+        }
+        retryTerminalOutcome = 'completed';
         finalizeGenerationRun(retryBinding.runId, 'completed');
       } catch (error: any) {
-        if (mainRetryActionId)
-          transparencyLogger.updateAction(mainRetryActionId, {
-            status: "failed",
-          });
         const isAborted =
           localAbortCtrl.signal.aborted ||
           error?.name === "AbortError" ||
@@ -2019,6 +2053,12 @@ export function useChatInteractions(options: any) {
         const isInterrupted =
           error instanceof ChatStreamInterruptedError ||
           error?.name === "ChatStreamInterruptedError";
+        retryTerminalOutcome = isAborted ? 'stopped' : isInterrupted ? 'interrupted' : 'failed';
+        if (mainRetryActionId && !isAborted) {
+          transparencyLogger.updateAction(mainRetryActionId, {
+            status: "failed",
+          });
+        }
         if (isAborted) {
           const activeReveal = revealControllersByRunRef.current.get(retryBinding.runId);
           const frozenVisible = activeReveal
@@ -2059,10 +2099,12 @@ export function useChatInteractions(options: any) {
           }
         }
       } finally {
-        if (mainRetryActionId)
+        // R4-11: Only mark completed when retry actually succeeded.
+        if (mainRetryActionId && retryTerminalOutcome === 'completed') {
           transparencyLogger.updateAction(mainRetryActionId, {
             status: "completed",
           });
+        }
         if (abortControllersBySessionRef.current.get(retryBinding.sessionId) === localAbortCtrl) {
           abortControllersBySessionRef.current.delete(retryBinding.sessionId);
         }
@@ -2154,6 +2196,10 @@ export function useDevEngineEffects(options: any) {
   ]);
 
   const lastKeepaliveRevisionRef = React.useRef(-1);
+  const lastSyncedPrefsHashRef = React.useRef<string>('');
+  const lastSyncedSkillsHashRef = React.useRef<string>('');
+  const lastSyncedSessionHashesRef = React.useRef<Map<string, string>>(new Map());
+  const syncBaselineSeededRef = React.useRef(false);
   const syncQueueRef = React.useRef(
     createSerializedStateSyncQueue<Record<string, any> & { clientRevision: number }>(
       (payload, signal) => apiClient.put<StateSyncResponse>("/api/user/state", payload, { signal }),
@@ -2167,6 +2213,7 @@ export function useDevEngineEffects(options: any) {
     sessions: any[];
     activeKeyId: string;
     deletedSessionIds: string[];
+    authoritativeDelete: boolean;
     targetSessionIds: string[];
     timeoutMs: number;
   }>): Promise<boolean> => {
@@ -2190,7 +2237,10 @@ export function useDevEngineEffects(options: any) {
       // can never erase or race with credentials registered via /api/user/keys.
       ...(override?.apiKeys !== undefined ? { apiKeys: override.apiKeys } : {}),
       ...(override?.deletedSessionIds && override.deletedSessionIds.length > 0
-        ? { deletedSessionIds: override.deletedSessionIds }
+        ? {
+            deletedSessionIds: override.deletedSessionIds,
+            ...(override.authoritativeDelete === true ? { authoritativeDelete: true } : {}),
+          }
         : {}),
     };
     const targetSessionIds =
@@ -2222,6 +2272,7 @@ export function useDevEngineEffects(options: any) {
       if (detail?.sessionId) {
         void flushUserState({
           deletedSessionIds: [detail.sessionId],
+          authoritativeDelete: true,
           ...(detail.sessions ? { sessions: detail.sessions } : {}),
         });
       }
@@ -2507,6 +2558,10 @@ useEffect(() => {
     window.addEventListener("unhandledrejection", handleUnhandledRejection);
 
     return () => {
+      if (evtSource) {
+        evtSource.close();
+        evtSource = null;
+      }
       console.log = origLog;
       console.info = origInfo;
       console.warn = origWarn;
@@ -2585,30 +2640,95 @@ useEffect(() => {
     const token = storageService.getItem("session");
     if (!token) return;
 
+    const hashString = (input: string): string => {
+      let h = 2166136261;
+      for (let i = 0; i < input.length; i++) {
+        h ^= input.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0).toString(36);
+    };
+
+    const fingerprintSession = (s: any): string => {
+      const msgs = Array.isArray(s?.messages) ? s.messages : [];
+      const last = msgs[msgs.length - 1];
+      const lastContent = typeof last?.content === 'string' ? last.content : '';
+      return [
+        s?.title || '',
+        s?.updatedAt || '',
+        s?.isPinned ? '1' : '0',
+        msgs.length,
+        last?.id || '',
+        last?.role || '',
+        lastContent.length,
+        hashString(lastContent.slice(-256)),
+        last?.error ? 'e' : '',
+        last?.stopped ? 's' : '',
+      ].join('|');
+    };
+
+    const prefsSnapshot = {
+      theme,
+      currentModel,
+      activeKeyId,
+      showSkillSuggestions,
+      enabledModels: globalEnabledModels,
+    };
+    const prefsHash = hashString(JSON.stringify(prefsSnapshot));
+    const skillsHash = hashString(JSON.stringify(customSkills || []));
+    const currentSessionHashes = new Map<string, string>();
+    for (const s of (sessions || [])) {
+      if (s?.id) currentSessionHashes.set(s.id, fingerprintSession(s));
+    }
+
+    // Seed baselines on initial hydration so loading state never triggers a redundant full PUT (R4-07/R4-08).
+    if (!syncBaselineSeededRef.current) {
+      syncBaselineSeededRef.current = true;
+      lastSyncedPrefsHashRef.current = prefsHash;
+      lastSyncedSkillsHashRef.current = skillsHash;
+      lastSyncedSessionHashesRef.current = currentSessionHashes;
+      return;
+    }
+
+    const prefsDirty = prefsHash !== lastSyncedPrefsHashRef.current;
+    const skillsDirty = skillsHash !== lastSyncedSkillsHashRef.current;
+    const dirtySessions = (sessions || []).filter((s: any) => {
+      if (!s?.id) return false;
+      return lastSyncedSessionHashesRef.current.get(s.id) !== currentSessionHashes.get(s.id);
+    });
+
+    // Skip network PUT completely when nothing changed (0 redundant writes!).
+    if (!prefsDirty && !skillsDirty && dirtySessions.length === 0) {
+      return;
+    }
+
     const scheduledAtRevision = pendingSyncRevisionRef.current;
     const timer = setTimeout(async () => {
-      // If a newer immediate write already started/succeeded since scheduling, skip stale debounced flush.
       if (pendingSyncRevisionRef.current > scheduledAtRevision) {
         return;
       }
-      const snap = latestSyncPayloadRef.current;
       const myRevision = ++pendingSyncRevisionRef.current;
-      const result = await syncQueueRef.current.enqueue({
+      const body: Record<string, any> & { clientRevision: number } = {
         clientRevision: myRevision,
-        preferences: {
-          theme: snap.theme,
-          currentModel: snap.currentModel,
-          activeKeyId: snap.activeKeyId,
-          showSkillSuggestions: snap.showSkillSuggestions,
-          enabledModels: snap.globalEnabledModels,
-        },
-        // R2-11.4 / R2-12: Omit apiKeys from debounced session/preferences sync so it never
-        // races with or erases credentials persisted via /api/user/keys.
-        customSkills: snap.customSkills,
-        sessions: snap.sessions,
+        partial: true,
+        ...(prefsDirty ? { preferences: prefsSnapshot } : {}),
+        ...(skillsDirty ? { customSkills } : {}),
+        ...(dirtySessions.length > 0 ? { sessions: dirtySessions } : {}),
+      };
+      // R2-11.4 / R2-12: Omit apiKeys from debounced session/preferences sync so it never
+      // races with or erases credentials persisted via /api/user/keys.
+      const result = await syncQueueRef.current.enqueue(body, {
+        targetSessionIds: dirtySessions.map((s: any) => s.id),
+        coalesceKey: 'debounced-auto-sync',
       });
       if (result.accepted) {
         syncedRevisionRef.current = Math.max(syncedRevisionRef.current, syncQueueRef.current.getSyncedRevision());
+        if (prefsDirty) lastSyncedPrefsHashRef.current = prefsHash;
+        if (skillsDirty) lastSyncedSkillsHashRef.current = skillsHash;
+        for (const s of dirtySessions) {
+          const fp = currentSessionHashes.get(s.id);
+          if (fp !== undefined) lastSyncedSessionHashesRef.current.set(s.id, fp);
+        }
       } else if (result.staleIgnored && typeof result.revision === 'number' && Number.isFinite(result.revision)) {
         pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
       } else if (result.error) {
@@ -2619,7 +2739,6 @@ useEffect(() => {
   }, [
     sessions,
     customSkills,
-    apiKeys,
     activeKeyId,
     theme,
     currentModel,
@@ -2717,7 +2836,7 @@ useEffect(() => {
         const activeKey = apiKeys.find((k) => k.id === activeKeyId);
         const suggestion = await geminiService.generateAutocomplete(
           input,
-          activeKey?.key,
+          toUsableCustomKey(activeKey?.key),
         );
         if (isMounted) {
           setAutocompleteSuggestion(suggestion);

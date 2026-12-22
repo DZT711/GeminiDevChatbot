@@ -7,11 +7,13 @@ import { generateSafeCorrelationId, sanitizeServerErrorMessage } from './publicE
 
 export interface FormattedAgentError {
   code: string;
+  category?: string;
   statusCode?: number;
   title: string;
   message: string;
   suggestion: string;
   isRetryable: boolean;
+  invalidatesCredential?: boolean;
   correlationId?: string;
   raw?: string;
 }
@@ -153,6 +155,102 @@ export function formatAgentError(err: unknown): FormattedAgentError {
     };
   }
 
+  // 0d. R4-05 Specific Categories: No eligible fallback, DB failure, Context limit, Unsupported/Unavailable model
+  if (errCodeStr === 'NO_ELIGIBLE_FALLBACK' || lowerStr.includes('no eligible fallback')) {
+    return {
+      code: 'NO_ELIGIBLE_FALLBACK',
+      category: 'NO_ELIGIBLE_FALLBACK',
+      statusCode: 503,
+      title: 'No Eligible Fallback Model',
+      message: 'No fallback model is permitted under your current model selection and cost policy.',
+      suggestion: 'Retry the selected model or choose a different authorized model.',
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+
+  if (
+    /^08|^22|^23|^40|^42|^53|^55|^57/.test(errCodeStr || '') ||
+    lowerMsg.includes('lock timeout') ||
+    lowerMsg.includes('relation "') ||
+    lowerMsg.includes('connection terminated')
+  ) {
+    return {
+      code: 'DATABASE_FAILURE',
+      category: 'DATABASE_FAILURE',
+      statusCode: 503,
+      title: 'Storage Temporarily Unavailable',
+      message: 'A temporary database error prevented completing this operation.',
+      suggestion: 'Please retry shortly. Your API key and model selection are unaffected.',
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+
+  if (
+    lowerMsg.includes('context length') ||
+    lowerMsg.includes('maximum context') ||
+    lowerMsg.includes('too many tokens') ||
+    lowerMsg.includes('token limit')
+  ) {
+    return {
+      code: 'CONTEXT_LIMIT_EXCEEDED',
+      category: 'CONTEXT_LIMIT_EXCEEDED',
+      statusCode: 400,
+      title: 'Context Limit Exceeded',
+      message: 'This prompt or conversation exceeds the model context window.',
+      suggestion: 'Shorten your prompt or start a new chat session.',
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+
+  if (
+    rawCode === 404 ||
+    rawStatus === 'NOT_FOUND' ||
+    lowerMsg.includes('model not found') ||
+    lowerMsg.includes('does not exist')
+  ) {
+    return {
+      code: 'MODEL_UNAVAILABLE',
+      category: 'MODEL_UNAVAILABLE',
+      statusCode: 404,
+      title: 'Model Unavailable (404)',
+      message: 'The requested model is currently unavailable or was not found for this provider.',
+      suggestion: 'Select a different model supported by your active provider.',
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+
+  if (
+    (rawCode === 400 && lowerMsg.includes('model')) ||
+    lowerMsg.includes('unsupported model') ||
+    lowerMsg.includes('unknown model') ||
+    lowerMsg.includes('invalid model')
+  ) {
+    return {
+      code: 'UNSUPPORTED_MODEL',
+      category: 'UNSUPPORTED_MODEL',
+      statusCode: 400,
+      title: 'Unsupported Model',
+      message: 'The selected model is not supported for this request.',
+      suggestion: 'Select a supported model from the model picker.',
+      isRetryable: false,
+      invalidatesCredential: false,
+      correlationId,
+      raw: cleanRaw
+    };
+  }
+
   // 1. Situation: 503 / High Demand / Service Unavailable
   if (
     rawCode === 503 ||
@@ -165,11 +263,13 @@ export function formatAgentError(err: unknown): FormattedAgentError {
   ) {
     return {
       code: 'MODEL_HIGH_DEMAND_503',
+      category: 'PROVIDER_OVERLOADED',
       statusCode: 503,
       title: 'AI Model High Demand (503)',
       message: 'The AI provider is currently experiencing temporary high demand spikes. Please try again shortly or choose another model.',
       suggestion: 'Wait a moment and click Retry, or select a lighter model in Settings.',
       isRetryable: true,
+      invalidatesCredential: false,
       correlationId,
       raw: cleanRaw
     };
@@ -211,13 +311,15 @@ export function formatAgentError(err: unknown): FormattedAgentError {
   ) {
     return {
       code: 'RATE_LIMIT_EXCEEDED_429',
+      category: 'PROVIDER_RATE_LIMITED',
       statusCode: 429,
       title: 'Rate Limited',
       message: (cleanMessage && cleanMessage.length < 200 && !cleanMessage.includes('{'))
         ? cleanMessage
         : 'Too many requests were sent in a short timeframe. Rate limit ceiling reached.',
-      suggestion: 'Please wait 60 seconds before retrying, or configure a custom API key in Key Settings.',
-      isRetryable: true,
+      suggestion: 'Please wait a moment before retrying, or select another authorized model.',
+      isRetryable: false,
+      invalidatesCredential: false,
       correlationId,
       raw: cleanRaw
     };

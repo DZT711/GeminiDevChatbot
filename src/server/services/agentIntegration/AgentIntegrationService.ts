@@ -28,6 +28,42 @@ import {
     type TerminationState,
 } from '../../../agent/workspace/SandboxContract.js';
 import { resolveSandboxConfig } from '../../config/sandboxConfig.js';
+import { globalWorkspaceService } from '../workspace/WorkspaceService.js';
+import {
+  classifyProviderError,
+  computeBoundedRetryDelayMs,
+  normalizeExecutionMode,
+  type GenerationTimingReport,
+} from '../../../shared/executionModes.js';
+
+function monotonicNowMs(): number {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+}
+
+/**
+ * Sleeps for up to `delayMs`, resolving immediately with `false` if `signal` aborts.
+ * Ensures Stop cancels retry backoff immediately (R4-06).
+ */
+export function waitWithAbort(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return Promise.resolve(false);
+    const ms = Math.max(0, Math.round(delayMs));
+    if (ms === 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve(true);
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve(false);
+        };
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+}
 
 export interface ActiveAgentExecution {
     executionId: string;
@@ -53,17 +89,12 @@ export function sanitizeModel(model?: string, provider?: string): string {
     // 1. Remove leading provider / path prefixes (e.g., 'google/', 'models/')
     let clean = model.replace(/^(google\/|models\/)/i, '').trim();
 
-    // 2. Remove batch / test / free / preview suffixes if present
-    clean = clean.replace(/:(batch|free)$/i, '');
-    clean = clean.replace(/\s*\((TEST|BETA|FREE)\)$/i, '');
+    // 2. Remove batch / test / free variant suffixes if present
+    clean = clean.replace(/:(batch|free)$/i, '').trim();
+    clean = clean.replace(/\s*\((TEST|BETA|FREE)\)\s*$/i, '').trim();
 
-    // 3. Remap discontinued or deprecated model versions to active models
-    if (clean === 'gemini-2.5-pro' || clean === 'gemini-2.0-pro-exp-02-05' || clean === 'gemini-2.0-pro') {
-        clean = PRO_CHAT_MODEL;
-    } else if (clean === 'gemini-2.5-flash' || clean === 'gemini-2.0-flash' || clean === 'gemini-2.0-flash-exp') {
-        clean = DEFAULT_CHAT_MODEL;
-    }
-
+    // R4-01 Model Fidelity: NEVER silently rewrite model families or generations
+    // (e.g. gemini-2.5-flash, gemini-2.0-flash, gemini-2.5-pro MUST remain exact).
     return clean || DEFAULT_CHAT_MODEL;
 }
 
@@ -421,6 +452,16 @@ export class AgentIntegrationService {
             : undefined;
         let activeModel = sanitizeModel(request.model || request.rawModel, requestedProvider);
         let accumulatedFinalText = '';
+        const effectiveExecutionMode = normalizeExecutionMode(request.executionMode);
+        const serviceStartedMs = monotonicNowMs();
+        let executionFailed = false;
+        let hasEmittedPublicText = false;
+        let totalRetryCount = 0;
+        let fallbackOccurred = false;
+        let fallbackReason: string | undefined = undefined;
+        let toolInvocationStatus: 'none' | 'available' | 'invoked' | 'failed' = 'available';
+        let providerConnectMs: number | undefined = undefined;
+        let firstTokenMs: number | undefined = undefined;
 
         try {
             if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
@@ -573,6 +614,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         workspaceId: request.workspaceId,
                         activeModel: { modelId: activeModel, provider: request.provider }
                     });
+                    if (request.userId && request.userId !== 'default_user') {
+                        globalWorkspaceService.registerExecutionOwner(request.userId, executionId, request.workspaceId);
+                    }
                     await di.agentSessionService.associateExecution(request.sessionId, executionId, request.userId);
                     await di.agentSessionService.setStatus(request.sessionId, 'BUSY', request.userId);
                 } catch (sessionErr) {
@@ -810,7 +854,12 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 }
 
                 const isGoogleProvider = !requestedProvider || requestedProvider === 'google';
-                const candidateFallbacks = isGoogleProvider
+                const normalizedOriginalRequested = sanitizeModel(originalRequestedModel, requestedProvider);
+                const isHybridRequest =
+                    normalizedOriginalRequested.toLowerCase() === 'hybrid' ||
+                    (typeof request.costPolicy === 'string' && request.costPolicy.toLowerCase() === 'hybrid');
+                const fallbackPermitted = isHybridRequest || request.allowFallback === true;
+                const candidateFallbacks = isGoogleProvider && fallbackPermitted
                     ? [FLASH_3_8_CHAT_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL]
                     : [];
                 const requestedKeyId =
@@ -822,16 +871,18 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     dbAvailable: false,
                     ownedKey: null,
                 });
-                const fallbackResolution = resolveEligibleFallbackCandidates({
-                    provider: requestedProvider || 'google',
-                    requestedModel: activeModel,
-                    candidateModels: candidateFallbacks,
-                    keyAuthorization,
-                    costPolicy: typeof (request as any).costPolicy === 'string'
-                        ? (request as any).costPolicy
-                        : (originalRequestedModel === 'hybrid' ? 'hybrid' : undefined),
-                    strictFreeOnly: (request as any).strictFreeOnly === true,
-                });
+                const fallbackResolution = fallbackPermitted
+                    ? resolveEligibleFallbackCandidates({
+                        provider: requestedProvider || 'google',
+                        requestedModel: activeModel,
+                        candidateModels: candidateFallbacks,
+                        keyAuthorization,
+                        costPolicy: typeof (request as any).costPolicy === 'string'
+                            ? (request as any).costPolicy
+                            : (isHybridRequest ? 'hybrid' : undefined),
+                        strictFreeOnly: (request as any).strictFreeOnly === true,
+                    })
+                    : { eligibleCandidates: [], rejectedCandidates: [] };
                 const modelsToTry = [
                     activeModel,
                     ...fallbackResolution.eligibleCandidates.map((c) => c.modelId),
@@ -839,14 +890,18 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 const uniqueModels = Array.from(new Set(modelsToTry.filter(Boolean)));
                 let responseStream: any = null;
                 let lastStreamError: any = null;
-                const candidate503Retries = new Set<string>();
-                const candidateTimeoutRetries = new Set<string>();
+                const candidateTransientRetries = new Set<string>();
+                const thinkingLevelStr = typeof request.thinkingLevel === 'string' ? request.thinkingLevel : undefined;
 
                 for (let mIdx = 0; mIdx < uniqueModels.length; mIdx++) {
+                    if (activeExecution.cancelled || abortController.signal.aborted) {
+                        break;
+                    }
                     const candidateModel = uniqueModels[mIdx];
+                    const connectStartedMs = monotonicNowMs();
                     try {
                         const callConfig: any = { ...config };
-                        const thinkingConfig = getThinkingConfigForModel(candidateModel, typeof request.thinkingLevel === 'string' ? request.thinkingLevel : undefined);
+                        const thinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
                         if (thinkingConfig) {
                             callConfig.thinkingConfig = thinkingConfig;
                         } else {
@@ -864,6 +919,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         const iterator = initialStream[Symbol.asyncIterator]();
                         const firstResult = await iterator.next();
                         const firstChunk = !firstResult.done ? firstResult.value : null;
+                        if (providerConnectMs === undefined) {
+                            providerConnectMs = Math.max(0, Math.round((monotonicNowMs() - connectStartedMs) * 100) / 100);
+                        }
 
                         async function* wrappedStream() {
                             if (firstChunk) yield firstChunk;
@@ -872,17 +930,27 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         responseStream = wrappedStream();
                         activeModel = candidateModel;
 
-                        if (activeModel !== originalRequestedModel) {
-                            if (!hasEmittedInitialNormalization || activeModel !== candidateModel) {
-                                console.log(`[MODEL FALLBACK SUCCESS] Successfully recovered and streaming with fallback model '${activeModel}' (requested: '${originalRequestedModel}')`);
-                                sendEvent('model_switch', { model: activeModel, isFallback: true, previousModel: originalRequestedModel });
-                                sendEvent('status', { message: `⚡ Model failover active: streaming response with '${activeModel}'.` });
-                            }
+                        const isRealFallback =
+                            candidateModel !== normalizedOriginalRequested &&
+                            mIdx > 0;
+                        if (isRealFallback) {
+                            fallbackOccurred = true;
+                            console.log(`[MODEL FALLBACK SUCCESS] Streaming with eligible fallback '${activeModel}' (requested: '${normalizedOriginalRequested}', reason: ${fallbackReason || 'provider_error'})`);
+                            sendEvent('model_switch', {
+                                model: activeModel,
+                                isFallback: true,
+                                previousModel: normalizedOriginalRequested,
+                                reason: fallbackReason || 'provider_error',
+                            });
+                            sendEvent('status', { message: `Using eligible fallback model '${activeModel}' (${fallbackReason || 'temporary unavailability'}).` });
                         }
                         break;
                     } catch (streamErr: any) {
                         if (streamErr instanceof UnsupportedProviderError || streamErr?.code === 'UNSUPPORTED_PROVIDER') {
                             throw streamErr;
+                        }
+                        if (activeExecution.cancelled || abortController.signal.aborted) {
+                            break;
                         }
                         lastStreamError = streamErr;
                         const errText = streamErr?.message || String(streamErr);
@@ -898,25 +966,28 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                 errLower.includes('invalid thought') ||
                                 errLower.includes('thought_context'));
 
-                        // If user switched models and hits a thought signature mismatch from earlier turns,
-                        // adapt previous tool turns into narrative context transcripts and retry immediately
-                        // on the exact same model selected by the user!
-                        if (isThoughtSigError) {
+                        // Sanitize previous tool turns and retry once on the exact selected model,
+                        // propagating abortSignal so Stop cancels immediately (R4-06).
+                        if (isThoughtSigError && !hasEmittedPublicText) {
                             console.warn(`[AgentRuntime] Detected thought_signature mismatch on model '${candidateModel}'. Converting history tool turns into context transcripts and retrying '${candidateModel}'...`);
                             formattedContents = sanitizeAllToolTurnsToText(formattedContents);
                             try {
                                 const callConfig: any = { ...config };
-                                const retryThinkingConfig = getThinkingConfigForModel(candidateModel, typeof request.thinkingLevel === 'string' ? request.thinkingLevel : undefined);
+                                const retryThinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
                                 if (retryThinkingConfig) {
                                     callConfig.thinkingConfig = retryThinkingConfig;
                                 } else {
                                     delete callConfig.thinkingConfig;
                                 }
 
+                                totalRetryCount++;
                                 const retryStream = await aiInstance.models.generateContentStream({
                                     model: candidateModel,
                                     contents: formattedContents,
-                                    config: callConfig
+                                    config: {
+                                        ...callConfig,
+                                        abortSignal: abortController.signal,
+                                    }
                                 });
                                 const rIter = retryStream[Symbol.asyncIterator]();
                                 const rRes = await rIter.next();
@@ -930,68 +1001,62 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                 activeModel = candidateModel;
                                 break;
                             } catch (retryErr: any) {
+                                if (activeExecution.cancelled || abortController.signal.aborted) {
+                                    break;
+                                }
                                 console.warn(`[AgentRuntime] Retry with sanitized transcripts on '${candidateModel}' also failed:`, retryErr?.message || retryErr);
                             }
                         }
 
-                        const isTimeoutOrNetwork =
-                            errLower.includes('fetch failed') ||
-                            errLower.includes('headers timeout') ||
-                            errLower.includes('headerstimeouterror') ||
-                            errLower.includes('connecttimeout') ||
-                            errLower.includes('timeout') ||
-                            errLower.includes('socket') ||
-                            errLower.includes('econnreset') ||
-                            errLower.includes('etimedout') ||
-                            errLower.includes('und_err') ||
-                            errLower.includes('network');
-
-                        const isRecoverable = errText.includes('404') || errText.includes('503') || errText.includes('429') || 
-                                              errText.includes('Not Found') || errText.includes('UNAVAILABLE') || 
-                                              errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded') ||
-                                              errText.includes('no longer available') || errText.includes('contents are required') ||
-                                              errText.includes('Incomplete JSON segment') ||
-                                              isThoughtSigError ||
-                                              isTimeoutOrNetwork;
+                        const classified = classifyProviderError(streamErr, {
+                            source: 'chat',
+                            model: candidateModel,
+                            provider: requestedProvider || 'google',
+                            aborted: activeExecution.cancelled || abortController.signal.aborted,
+                        });
                         const nextModel = uniqueModels[mIdx + 1];
-                        const failureReason = isTimeoutOrNetwork
-                            ? 'Network / Headers Timeout'
-                            : errText.includes('404') || errText.includes('Not Found')
-                            ? '404 Not Found'
-                            : errText.includes('503') || errText.includes('UNAVAILABLE')
-                            ? '503 High Demand'
-                            : errText.includes('429') || errText.includes('RESOURCE_EXHAUSTED') || errText.includes('Quota exceeded')
-                            ? '429 Quota Exceeded'
-                            : isThoughtSigError
-                            ? 'Thought Signature Mismatch'
-                            : 'Service Error';
 
-                        const is503 = errText.includes('503') || errText.includes('UNAVAILABLE') || errText.includes('High Demand');
-                        if (is503 && !candidate503Retries.has(candidateModel)) {
-                            candidate503Retries.add(candidateModel);
-                            console.log(`[AgentRuntime] Model '${candidateModel}' encountered 503 High Demand. Retrying once after 750ms backoff...`);
-                            await new Promise((r) => setTimeout(r, 750));
-                            mIdx--; // Retry this candidate model
+                        // R4-06: At most 1 bounded retry for transient 503/timeout/network errors BEFORE public text is emitted.
+                        // ZERO retries for 401/403/400/unsupported/context/DB/rate-limit/quota/cancelled.
+                        const allowTransientRetry =
+                            !hasEmittedPublicText &&
+                            classified.retryable &&
+                            (classified.category === 'PROVIDER_OVERLOADED' ||
+                                classified.category === 'PROVIDER_TIMEOUT' ||
+                                classified.category === 'NETWORK_INTERRUPTION') &&
+                            !candidateTransientRetries.has(candidateModel) &&
+                            totalRetryCount < 1;
+
+                        if (allowTransientRetry) {
+                            candidateTransientRetries.add(candidateModel);
+                            totalRetryCount++;
+                            const delayMs = computeBoundedRetryDelayMs(0, classified.retryAfterMs);
+                            console.info(`[AgentRuntime] Transient ${classified.category} on '${candidateModel}'. Bounded retry #${totalRetryCount} in ${delayMs}ms...`);
+                            sendEvent('status', { message: `Model '${candidateModel}' is temporarily busy (${classified.category}). Retrying once...` });
+                            const completedSleep = await waitWithAbort(delayMs, abortController.signal);
+                            if (!completedSleep || activeExecution.cancelled || abortController.signal.aborted) {
+                                break;
+                            }
+                            mIdx--;
                             continue;
                         }
 
-                        if (isTimeoutOrNetwork && !candidateTimeoutRetries.has(candidateModel)) {
-                            candidateTimeoutRetries.add(candidateModel);
-                            console.log(`[AgentRuntime] Model '${candidateModel}' encountered timeout / network failure (${combinedErrText}). Retrying once after 1s backoff...`);
-                            await new Promise((r) => setTimeout(r, 1000));
-                            mIdx--; // Retry this candidate model
+                        // R4-01 / R4-06: Fallback only occurs when policy permits eligible fallback candidates.
+                        if (classified.fallbackEligible && nextModel) {
+                            fallbackReason = classified.category;
+                            console.info(`[MODEL FALLBACK] Model '${candidateModel}' hit ${classified.category}. Switching to eligible fallback '${nextModel}'.`);
+                            sendEvent('status', { message: `Model '${candidateModel}' unavailable (${classified.category}). Trying eligible fallback '${nextModel}'...` });
                             continue;
                         }
 
-                        if (isRecoverable && nextModel) {
-                            console.log(`[MODEL FALLBACK] Model '${candidateModel}' encountered error (${failureReason}). Cascading to fallback model '${nextModel}'...`);
-                            sendEvent('status', { message: `⚠️ Connection to '${candidateModel}' timed out or hit high demand. Cascading to fallback model '${nextModel}'...` });
-                            continue;
-                        } else {
-                            console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel}:`, combinedErrText);
-                            throw streamErr;
-                        }
+                        console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel} (${classified.category})`);
+                        throw streamErr;
                     }
+                }
+
+                if (activeExecution.cancelled || abortController.signal.aborted) {
+                    sendEvent('status', { message: 'Execution cancelled by user.' });
+                    break;
                 }
 
                 if (!responseStream) {
@@ -1071,6 +1136,10 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         }
 
                         if (chunk.text) {
+                            if (!hasEmittedPublicText) {
+                                hasEmittedPublicText = true;
+                                firstTokenMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+                            }
                             currentModelText += chunk.text;
                             sendEvent('text', chunk.text);
                         }
@@ -1122,6 +1191,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             });
                         }
                         if (execIntegration) {
+                            toolInvocationStatus = 'invoked';
                             try {
                                 const result = await execIntegration.executeTool(fc.name, fc.args, {
                                     executionId,
@@ -1183,6 +1253,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                 ) {
                                     hitNonRetryableToolFailure = true;
                                 }
+                                toolInvocationStatus = 'failed';
                                 appendSystemLog('AGENT_TOOL_ERROR', `Tool '${fc.name}' failed: ${errorMessage}`);
                                 if (request.sessionId) {
                                     di.agentSessionService.emitSessionEvent({
@@ -1269,18 +1340,34 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 }
             }
 
-            if (lastUsageMetadata) {
-                sendEvent('metadata', {
-                    ...lastUsageMetadata,
-                    model: activeModel,
-                    isFallback: activeModel !== originalRequestedModel
-                });
-            } else {
-                sendEvent('metadata', {
-                    model: activeModel,
-                    isFallback: activeModel !== originalRequestedModel
-                });
-            }
+            const totalDurationMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+            const timingsMs: GenerationTimingReport = {
+                ...(request.serverTimings || {}),
+                providerConnectMs,
+                firstTokenMs,
+                totalDurationMs,
+            };
+            const effectiveProvider = requestedProvider || 'google';
+            const telemetryPayload = {
+                ...(lastUsageMetadata || {}),
+                model: activeModel,
+                isFallback: fallbackOccurred,
+                requestedProvider: effectiveProvider,
+                requestedModel: originalRequestedModel,
+                effectiveProvider,
+                effectiveModel: activeModel,
+                executionMode: effectiveExecutionMode,
+                routingMode: request.routingMeta?.routingMode || request.routingStrategy,
+                routingReason: request.routingMeta?.routingReason || 'direct',
+                fallbackOccurred,
+                ...(fallbackReason ? { fallbackReason } : {}),
+                retryCount: totalRetryCount,
+                classifierCalled: request.routingMeta?.classifierCalled === true,
+                classifierDurationMs: request.routingMeta?.classifierDurationMs || 0,
+                toolInvocationStatus,
+                timingsMs,
+            };
+            sendEvent('metadata', telemetryPayload);
 
             // Canonical persistence of assistant final message (ONE durable DB record)
             if (request.sessionId && !activeExecution.cancelled) {
@@ -1324,12 +1411,23 @@ DO NOT merely answer with speculative or assumed textual output without running 
 
             AgentAdapter.handleAgentResponse(res, { type: 'end', data: {} });
         } catch (e: any) {
+            executionFailed = true;
             const errStr = e?.message || String(e) || '';
             const isIncompleteJson = errStr.includes('Incomplete JSON segment at the end');
+            const classified = classifyProviderError(e, {
+                source: 'chat',
+                model: activeModel,
+                provider: requestedProvider || 'google',
+                aborted: activeExecution.cancelled || abortController.signal.aborted,
+            });
             if (isIncompleteJson) {
-                console.warn('[AgentRuntime] Handled stream completion error gracefully:', errStr);
+                console.warn('[AgentRuntime] Handled stream completion error gracefully:', classified.category);
             } else {
-                console.error('[AgentRuntime ERROR]:', e);
+                console.error(`[AgentRuntime ERROR]: ${classified.category} on model '${activeModel}'`);
+            }
+            if (!activeExecution.cancelled) {
+                const errObj = e instanceof Error ? e : new Error(classified.userMessage);
+                await runtime.failExecution(executionId, errObj).catch(() => {});
             }
             if (request.sessionId && !activeExecution.cancelled) {
                 try {
@@ -1342,11 +1440,34 @@ DO NOT merely answer with speculative or assumed textual output without running 
             const friendlyError =
                 e instanceof UnsupportedProviderError ||
                 e?.code === 'UNSUPPORTED_PROVIDER' ||
-                e?.code === 'MODEL_PROVIDER_MISMATCH'
+                e?.code === 'MODEL_PROVIDER_MISMATCH' ||
+                e?.code === 'INVALID_API_KEY'
                     ? (e.message || diag.message)
                     : isIncompleteJson
                     ? 'The model streaming connection closed prematurely or encountered a network drop. Please retry your request.'
-                    : diag.message || e?.message || 'An unexpected error occurred in backend chat pipeline.';
+                    : classified.userMessage || diag.message || 'An unexpected error occurred in backend chat pipeline.';
+
+            // Emit truthful metadata even on error (never mark completed/success after failure)
+            sendEvent('metadata', {
+                model: activeModel,
+                isFallback: fallbackOccurred,
+                requestedProvider: requestedProvider || 'google',
+                requestedModel: request.rawModel || request.model || DEFAULT_CHAT_MODEL,
+                effectiveProvider: requestedProvider || 'google',
+                effectiveModel: activeModel,
+                executionMode: effectiveExecutionMode,
+                routingMode: request.routingMeta?.routingMode || request.routingStrategy,
+                routingReason: request.routingMeta?.routingReason || 'direct',
+                fallbackOccurred,
+                ...(fallbackReason ? { fallbackReason } : {}),
+                retryCount: totalRetryCount,
+                classifierCalled: request.routingMeta?.classifierCalled === true,
+                classifierDurationMs: request.routingMeta?.classifierDurationMs || 0,
+                toolInvocationStatus,
+                errorCategory: classified.category,
+                invalidatesCredential: classified.invalidatesCredential,
+                terminalOutcome: activeExecution.cancelled ? 'stopped' : classified.category === 'PROVIDER_TIMEOUT' ? 'timed_out' : 'failed',
+            });
 
             // Canonical persistence of error assistant message
             if (request.sessionId && !activeExecution.cancelled) {
@@ -1387,7 +1508,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 externalSignal.removeEventListener('abort', onExternalAbort);
             }
             AgentIntegrationService.activeExecutions.delete(executionId);
-            if (!activeExecution.cancelled) {
+            if (!activeExecution.cancelled && !executionFailed) {
                 await runtime.completeExecution(executionId).catch(() => {});
             }
             if (res && !res.writableEnded && !res.destroyed) {

@@ -1003,3 +1003,18 @@ On **`2026-12-16`**, the user formally **approved**:
 - **Verification**: `verify:ci` **PASS** (incl. `test:batch-a-r2` `17/17`, `test:credential-registration` `20/20`, `test:streaming-integration` `7/7`), mocked Playwright **`45/45` PASS** (`8/8` `KEY-PW01–KEY-PW08` + `37/37` existing), `verify:portability` **PASS**, `npm audit` `32` advisories unchanged (`TD-07`), sentinel untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`). `test:persistence-integration` and `test:persistence-browser` are **BLOCKED locally** (`DATABASE_URL` absent) and wired into CI.
 - **Deferred Batch B (`R57`, `R59`, `R60`) & Owner Gemini Free-Model Priority**: Unchanged; Batch B remains deferred until explicit owner authorization.
 
+---
+
+## 34. Post-P01-A-02 Batch A — Urgent Production Database Corrections R3 (`R3-01`–`R3-07`, 2026-12-21)
+
+- **Reviewed Baseline**: `d3d3aefdcd69dedade9ca3dc4dfdb7bab4ebf4d8` (hosted GitHub Actions **`50858922250`** — FAILURE: `30/34` PostgreSQL tests passed; `DB13`, `EDIT01`, `EDIT02`, `KEY-DB10` failed; security CI failed on `public/assets/aistudio/image_*.png`).
+- **Production DB Evidence**: Supabase PostgreSQL 17 lock wait on `api_keys` insert (`SQLSTATE 55P03`, `users / FOR KEY SHARE`, PID `829768` blocked by PID `829746`). Blocking SQL finished before live inspection; `PUT /api/user/state` `.for('update')` is a strong candidate root cause (not independently proven as PID `829746`).
+- **Status**: **`IMPLEMENTED LOCALLY — INDEPENDENT REVIEW, HOSTED POSTGRESQL CI AND PRODUCTION CREDENTIAL REGISTRATION RETEST PENDING`** (not self-accepted; Batch B and `P01-A-03`–`P12` remain paused).
+- **Summary** (full report in [`docs/engineering/BATCH_A_CORRECTIONS_R3.md`](./docs/engineering/BATCH_A_CORRECTIONS_R3.md)):
+  - **`R3-01`**: Switched `PUT /api/user/state` `users` lock from `.for('update')` to `.for('no key update')`; decoupled `POST /api/user/keys` `user_preferences` activation into a short separate post-commit transaction (`activationSucceeded`/`activationWarning`).
+  - **`R3-03` / `R3-04`**: Replaced legacy `tx.delete(apiKeys)` + reinsert with targeted upsert-only; moved `encryptKey` and payload normalization pre-transaction; skipped unchanged `userPreferences`, `customSkills`, `sessions`, and `messages` rows (`diffChangedMessageRows`); batched session ownership lookups.
+  - **`R3-05`**: Separated `DB_LOCK_TIMEOUT` (`55P03`), `DB_TIMEOUT` (`57014`), and `DB_CONNECTION_TIMEOUT` server/client classifications; added privacy-safe `timingsMs`.
+  - **`R3-06` / `R3-07`**: Added `authoritativeDelete` guard + `DELETE /api/user/sessions/:id` (`DB13`), forwarded `authoritativeMessages: true` on edit/revert/truncate snapshots (`EDIT01`/`EDIT02`), removed `JWT_SECRET` fallback from `encryptKey()` while preserving read-only legacy decryption (`KEY-DB10`), and deleted unreferenced `public/assets/aistudio/*` files.
+- **New Suites & CI Wiring**: `src/server/tests/postgresLockContention.test.ts` (`LOCK01–LOCK08`, `test:pg-locks` in CI `persistence-integration`) and `src/server/tests/batchAR3.test.ts` (`test:batch-a-r3` in `verify:ci` and CI `verify`).
+
+

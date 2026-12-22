@@ -15,30 +15,36 @@ export const HYBRID_EXECUTION_MODELS: string[] = [
 ];
 
 /**
- * Normalizes legacy, discontinued, or aliased model IDs to active models.
+ * Performs syntactic cleanup only (strips provider/namespace prefixes and optional
+ * trailing variant suffixes like :batch/:free).
+ *
+ * R4-01 Model Fidelity: NEVER silently substitute one model family or generation
+ * for another (e.g. gemini-2.5-flash MUST remain gemini-2.5-flash).
  */
 export function normalizeConfigModel(model?: string): string {
   if (!model) return DEFAULT_CHAT_MODEL;
-  const clean = model.replace(/^(google\/|models\/)/i, '').trim();
-  if (clean === 'gemini-2.5-pro' || clean === 'gemini-2.0-pro-exp-02-05' || clean === 'gemini-2.0-pro') {
-    return PRO_CHAT_MODEL;
-  }
-  if (clean === 'gemini-2.5-flash' || clean === 'gemini-2.0-flash' || clean === 'gemini-2.0-flash-exp') {
-    return DEFAULT_CHAT_MODEL;
-  }
+  let clean = model.replace(/^(google\/|models\/)/i, '').trim();
+  clean = clean.replace(/:\s*(?:batch|free)$/i, '').trim();
+  clean = clean.replace(/\s*\((?:TEST|BETA|FREE)\)\s*$/i, '').trim();
   return clean || DEFAULT_CHAT_MODEL;
 }
 
 /**
  * Resolves an ordered list of candidate models for hybrid plan execution.
- * If userRequestedModel is specified (and not 'hybrid'), it is placed as the primary candidate.
- * The remainder consists of high-reasoning and high-availability fallback models to prevent
- * locking into a single model if troubles arise.
+ * If userRequestedModel is explicitly specified (and not 'hybrid'), it is returned
+ * alone unless allowFallback is explicitly true.
  */
-export function resolveExecutionCandidateModels(userRequestedModel?: string): string[] {
+export function resolveExecutionCandidateModels(
+  userRequestedModel?: string,
+  options?: { allowFallback?: boolean }
+): string[] {
   const requested = (userRequestedModel || '').trim();
   const isHybrid = !requested || requested.toLowerCase() === 'hybrid';
   const primaryModel = !isHybrid ? normalizeConfigModel(requested) : undefined;
+
+  if (primaryModel && options?.allowFallback !== true) {
+    return [primaryModel];
+  }
 
   const candidates: string[] = [
     primaryModel,
@@ -135,19 +141,32 @@ export interface ThinkingConfigResult {
   includeThoughts?: boolean;
 }
 
-export function getThinkingConfigForModel(model: string, userLevel?: string): ThinkingConfigResult | undefined {
+export function getThinkingConfigForModel(
+  model: string,
+  userLevel?: string,
+  executionMode?: 'FAST' | 'AUTO' | 'DEEP'
+): ThinkingConfigResult | undefined {
   if (!model) return undefined;
   if (!isGeminiThinkingConfigSupported(model)) return undefined;
 
   const m = model.toLowerCase().replace('models/', '').replace('google/', '').split(':')[0];
   const isGemini3 = m.includes('3.8') || m.includes('3.7') || m.includes('3.5') || m.includes('3.1');
   const isPro = m.includes('3.1-pro') || m.includes('2.5-pro');
-  
+  const explicitRaw = typeof userLevel === 'string' && userLevel.trim() ? userLevel.trim().toUpperCase() : undefined;
+  const effectiveMode = executionMode || 'AUTO';
+  const userRequestedDeep = explicitRaw === 'HIGH' || explicitRaw === 'EXTRA_HIGH' || explicitRaw === 'XHIGH';
+  const applyFastDefault = effectiveMode === 'FAST' && !userRequestedDeep && (!explicitRaw || explicitRaw === 'LOW' || explicitRaw === 'NONE' || explicitRaw === 'OFF' || explicitRaw === 'MINIMAL');
+  const applyDeepDefault = effectiveMode === 'DEEP' && (!explicitRaw || explicitRaw === 'LOW' || explicitRaw === 'MEDIUM' || explicitRaw === 'NORMAL');
+
   if (isGemini3) {
-    const rawLevel = (userLevel || 'LOW').toUpperCase();
+    const rawLevel = applyFastDefault
+      ? (isPro ? 'LOW' : 'MINIMAL')
+      : applyDeepDefault
+        ? 'HIGH'
+        : (explicitRaw || 'LOW');
     let level = 'LOW';
     let budget: number | undefined = undefined;
-    const isOff = rawLevel === 'NONE' || rawLevel === 'OFF';
+    const isOff = explicitRaw === 'NONE' || explicitRaw === 'OFF';
 
     if (rawLevel === 'MINIMAL') {
       level = isPro ? 'LOW' : 'MINIMAL';
@@ -177,15 +196,19 @@ export function getThinkingConfigForModel(model: string, userLevel?: string): Th
     return {
       thinkingLevel: level,
       ...(budget ? { thinkingBudget: budget } : {}),
-      includeThoughts: !isOff
+      includeThoughts: !isOff && !(applyFastDefault && !explicitRaw)
     };
   }
 
   if (m.includes('thinking') || m.includes('2.5') || m.includes('2.0')) {
-    const rawLevel = (userLevel || 'LOW').toUpperCase();
-    const isOff = rawLevel === 'NONE' || rawLevel === 'OFF';
+    const isOff = explicitRaw === 'NONE' || explicitRaw === 'OFF';
+    const rawLevel = applyFastDefault && !isPro
+      ? 'NONE'
+      : applyDeepDefault
+        ? 'HIGH'
+        : (explicitRaw || 'LOW');
     let budget: number | undefined = undefined;
-    if (isOff) {
+    if (rawLevel === 'NONE' || rawLevel === 'OFF') {
       budget = 0;
     } else if (rawLevel === 'EXTRA_HIGH' || rawLevel === 'XHIGH') {
       budget = 32768;
@@ -196,12 +219,12 @@ export function getThinkingConfigForModel(model: string, userLevel?: string): Th
     } else if (rawLevel === 'LOW') {
       budget = 2048;
     } else if (rawLevel === 'MINIMAL') {
-      budget = 1024;
+      budget = isPro ? 1024 : 0;
     }
 
     return {
       ...(budget !== undefined ? { thinkingBudget: budget } : {}),
-      includeThoughts: !isOff
+      includeThoughts: !isOff && budget !== 0
     };
   }
 
