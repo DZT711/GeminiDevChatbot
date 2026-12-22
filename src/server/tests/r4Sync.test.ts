@@ -41,10 +41,10 @@ const tests: TestCase[] = [
     name: 'Debounced auto-sync sends partial:true with dirty-only payloads',
     run: () => {
       const src = fs.readFileSync(path.resolve('src/client/hooks/useChatSessions.ts'), 'utf8');
-      assert.ok(src.includes('if (!prefsDirty && !skillsDirty && dirtySessions.length === 0)'));
-      assert.ok(src.includes('...(prefsDirty ? { preferences: prefsSnapshot } : {})'));
-      assert.ok(src.includes('...(skillsDirty ? { customSkills } : {})'));
-      assert.ok(src.includes('...(dirtySessions.length > 0 ? { sessions: dirtySessions } : {})'));
+      assert.ok(src.includes('if (!diff.hasChanges)'));
+      assert.ok(src.includes('...(diff.prefsDirty ? { preferences: prefsSnapshot } : {})'));
+      assert.ok(src.includes('...(diff.skillsDirty ? { customSkills } : {})'));
+      assert.ok(src.includes('...(diff.dirtySessions.length > 0 ? { sessions: diff.dirtySessions } : {})'));
     },
   },
   {

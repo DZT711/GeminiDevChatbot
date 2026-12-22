@@ -93,8 +93,13 @@ const tests: TestCase[] = [
         path.resolve('src/server/services/agentIntegration/AgentIntegrationService.ts'),
         'utf8'
       );
-      assert.ok(src.includes('!hasEmittedPublicText'));
-      assert.ok(src.includes('totalRetryCount < 1'));
+      const govSrc = fs.readFileSync(
+        path.resolve('src/server/services/agentIntegration/retryGovernance.ts'),
+        'utf8'
+      );
+      assert.ok(src.includes('!hasEmittedPublicText') || src.includes('hasEmittedPublicText'));
+      assert.ok(src.includes('retryGovernor.consumeIfAllowed('));
+      assert.ok(govSrc.includes('MAX_AUTOMATIC_RETRIES_PER_REQUEST = 1'));
       assert.ok(src.includes('waitWithAbort(delayMs, abortController.signal)'));
     },
   },

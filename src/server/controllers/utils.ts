@@ -47,15 +47,50 @@ function matchesRequestedProvider(storedProvider: string | null | undefined, req
   return normalizedStored === normalizedReq;
 }
 
-export async function resolveGoogleApiKey(userId: string, customKey?: string, provider?: string, keyId?: string): Promise<string | undefined> {
+export interface CredentialTimingBreakdown {
+  credentialLookupMs?: number;
+  credentialDecryptMs?: number;
+}
+
+export async function resolveGoogleApiKey(
+  userId: string,
+  customKey?: string,
+  provider?: string,
+  keyId?: string,
+  timingsOut?: CredentialTimingBreakdown,
+): Promise<string | undefined> {
   const normalizedCustomKey = typeof customKey === 'string' ? customKey.trim() : '';
-  if (normalizedCustomKey && !isMaskedApiKey(normalizedCustomKey)) return normalizedCustomKey;
+  if (normalizedCustomKey && !isMaskedApiKey(normalizedCustomKey)) {
+    if (timingsOut) {
+      timingsOut.credentialLookupMs = 0;
+      timingsOut.credentialDecryptMs = 0;
+    }
+    return normalizedCustomKey;
+  }
 
   const normalizedProvider = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : undefined;
   const normalizedKeyId = typeof keyId === 'string' && keyId.trim() ? keyId.trim() : undefined;
   const isGoogleTarget = !normalizedProvider || normalizedProvider === 'google';
 
+  let lookupMs = 0;
+  let decryptMs = 0;
+  const measureDecrypt = (ciphertext: string): string => {
+    const d0 = getMonotonicMs();
+    try {
+      return decryptKeyStrict(ciphertext);
+    } finally {
+      decryptMs += Math.max(0, getMonotonicMs() - d0);
+    }
+  };
+  const flushTimings = () => {
+    if (timingsOut) {
+      timingsOut.credentialLookupMs = Math.round(lookupMs * 100) / 100;
+      timingsOut.credentialDecryptMs = Math.round(decryptMs * 100) / 100;
+    }
+  };
+
   // Query database first for configured user-specific keys matching the requested provider
+  const dbStart = getMonotonicMs();
   try {
     const dbKey = await txWithUser(userId, async (tx) => {
       const { userPreferences, apiKeys } = await import('../db/schema.js');
@@ -64,7 +99,7 @@ export async function resolveGoogleApiKey(userId: string, customKey?: string, pr
       if (normalizedKeyId) {
         const explicitKey = userKeys.find((k) => k.id === normalizedKeyId);
         if (explicitKey && explicitKey.key && matchesRequestedProvider(explicitKey.provider, normalizedProvider)) {
-          return decryptKeyStrict(explicitKey.key);
+          return measureDecrypt(explicitKey.key);
         }
         return undefined;
       }
@@ -73,30 +108,34 @@ export async function resolveGoogleApiKey(userId: string, customKey?: string, pr
       if (prefs?.activeKeyId) {
         const userKey = userKeys.find((k) => k.id === prefs.activeKeyId);
         if (userKey && userKey.key && matchesRequestedProvider(userKey.provider, normalizedProvider)) {
-          return decryptKeyStrict(userKey.key);
+          return measureDecrypt(userKey.key);
         }
       }
 
       if (normalizedProvider) {
         const matchingKey = userKeys.find((k) => matchesRequestedProvider(k.provider, normalizedProvider));
         if (matchingKey && matchingKey.key) {
-          return decryptKeyStrict(matchingKey.key);
+          return measureDecrypt(matchingKey.key);
         }
         return undefined;
       }
 
       const anyGoogleKey = userKeys.find((k) => !k.provider || k.provider.toLowerCase() === 'google') ?? userKeys[0];
       if (anyGoogleKey && anyGoogleKey.key) {
-        return decryptKeyStrict(anyGoogleKey.key);
+        return measureDecrypt(anyGoogleKey.key);
       }
       return undefined;
     });
 
+    lookupMs += Math.max(0, getMonotonicMs() - dbStart - decryptMs);
     if (dbKey) {
+      flushTimings();
       return dbKey;
     }
   } catch (err) {
+    lookupMs += Math.max(0, getMonotonicMs() - dbStart - decryptMs);
     if (err instanceof CredentialDecryptionError) {
+      flushTimings();
       throw err;
     }
     // If user tx failed or RLS blocked, continue only when resolving Google system keys
@@ -104,10 +143,13 @@ export async function resolveGoogleApiKey(userId: string, customKey?: string, pr
 
   // Never hand out Google/Admin/env GEMINI_API_KEY credentials for non-Google providers
   if (!isGoogleTarget) {
+    flushTimings();
     return undefined;
   }
 
   // Query database for any active/admin configured Google key (fallback for Google paths)
+  const adminStart = getMonotonicMs();
+  const prevDecryptMs = decryptMs;
   try {
     const { apiKeys: apiKeysTable, users: usersTable, userPreferences: prefsTable } = await import('../db/schema.js');
     const adminUsers = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.role, 'ADMIN'));
@@ -117,8 +159,12 @@ export async function resolveGoogleApiKey(userId: string, customKey?: string, pr
         const [k] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, adminPref.activeKeyId));
         if (k?.key && matchesRequestedProvider(k.provider, 'google')) {
           try {
-            const dec = decryptKeyStrict(k.key);
-            if (dec && dec.trim() !== '') return dec;
+            const dec = measureDecrypt(k.key);
+            if (dec && dec.trim() !== '') {
+              lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
+              flushTimings();
+              return dec;
+            }
           } catch {
             // Skip unreadable admin key
           }
@@ -128,8 +174,12 @@ export async function resolveGoogleApiKey(userId: string, customKey?: string, pr
       const match = adminKeys.find((k) => matchesRequestedProvider(k.provider, 'google'));
       if (match?.key) {
         try {
-          const dec = decryptKeyStrict(match.key);
-          if (dec && dec.trim() !== '') return dec;
+          const dec = measureDecrypt(match.key);
+          if (dec && dec.trim() !== '') {
+            lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
+            flushTimings();
+            return dec;
+          }
         } catch {
           // Skip unreadable key
         }
@@ -140,16 +190,23 @@ export async function resolveGoogleApiKey(userId: string, customKey?: string, pr
     const candidate = allKeys.find((k) => matchesRequestedProvider(k.provider, 'google'));
     if (candidate?.key) {
       try {
-        const dec = decryptKeyStrict(candidate.key);
-        if (dec && dec.trim() !== '') return dec;
+        const dec = measureDecrypt(candidate.key);
+        if (dec && dec.trim() !== '') {
+          lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
+          flushTimings();
+          return dec;
+        }
       } catch {
         // Skip unreadable key
       }
     }
+    lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
   } catch {
+    lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
     // Continue to env fallback
   }
 
+  flushTimings();
   return process.env.GEMINI_API_KEY;
 }
 

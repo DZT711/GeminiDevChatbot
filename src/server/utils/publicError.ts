@@ -1,13 +1,26 @@
 import { redactSandboxSecrets } from '../workspace/workspacePolicy.js';
 import {
+  formatSafeLogError,
   generateSafeCorrelationId,
   sanitizePublicErrorMessage,
   sanitizePublicErrorPayload,
   type PublicErrorPayload,
+  type SafeLogErrorContext,
+  type SafeLogErrorEntry,
 } from '../../shared/errorSanitizer.js';
 
-export type { PublicErrorPayload };
+export type { PublicErrorPayload, SafeLogErrorContext, SafeLogErrorEntry };
 export { generateSafeCorrelationId };
+
+/**
+ * Formats an error into a flat, secret-free, circular-safe structured log entry (R5-03).
+ */
+export function sanitizeServerLogEntry(
+  err: unknown,
+  context: SafeLogErrorContext = {},
+): SafeLogErrorEntry {
+  return formatSafeLogError(err, context, (text) => redactSandboxSecrets(text));
+}
 
 /**
  * Server-side public error sanitizer:

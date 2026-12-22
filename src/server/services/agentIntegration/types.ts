@@ -52,6 +52,7 @@ export interface AgentRequest {
     strictFreeOnly?: boolean;
     routingMeta?: AgentRoutingMeta;
     serverTimings?: GenerationTimingReport;
+    requestId?: string;
     sessionId?: string;
     workspaceId?: string;
     codingContext?: CodingRequestContext;

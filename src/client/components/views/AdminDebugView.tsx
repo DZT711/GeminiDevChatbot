@@ -5,6 +5,11 @@ import { modelQueueManager } from '@/services/modelQueueManager';
 
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "motion/react";
+import {
+  getLatestChatDiagnostics,
+  subscribeChatDiagnostics,
+} from "@/services/latencyDiagnostics";
+import { formatLatencyValue, type ChatDiagnosticsSnapshot } from "../../../shared/executionModes";
 
 export function AdminDebugView(props: any) {
 
@@ -174,6 +179,14 @@ export function AdminDebugView(props: any) {
     }
   };
 
+  const [latestDiagnostics, setLatestDiagnostics] = React.useState<ChatDiagnosticsSnapshot | null>(() =>
+    getLatestChatDiagnostics(),
+  );
+
+  React.useEffect(() => {
+    return subscribeChatDiagnostics((snap) => setLatestDiagnostics(snap));
+  }, []);
+
   const handleClearLogs = () => {
     setAdminLogs([]);
   };
@@ -257,6 +270,61 @@ export function AdminDebugView(props: any) {
                   </div>
                 </div>
               </header>
+
+              {/* Privacy-Safe End-to-End Latency Diagnostics Card (R5-06) */}
+              <section
+                data-testid="latency-diagnostics-card"
+                className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-4 font-mono text-[11px] space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-900 pb-2">
+                  <div className="flex items-center gap-2 text-cyan-400 font-bold uppercase tracking-wider text-[10px]">
+                    <Activity size={13} />
+                    <span>Last Request Latency Breakdown</span>
+                  </div>
+                  <div className="text-[10px] text-zinc-500">
+                    {latestDiagnostics ? (
+                      <>
+                        <span>ID: <b className="text-zinc-300">{latestDiagnostics.requestId}</b></span>
+                        <span className="mx-2 text-zinc-700">|</span>
+                        <span>Mode: <b className="text-zinc-300">{latestDiagnostics.executionMode || 'unavailable'}</b></span>
+                        <span className="mx-2 text-zinc-700">|</span>
+                        <span>Model: <b className="text-zinc-300">{latestDiagnostics.effectiveModel || 'unavailable'}</b></span>
+                        <span className="mx-2 text-zinc-700">|</span>
+                        <span>Retries: <b className="text-zinc-300">{typeof latestDiagnostics.retryCount === 'number' ? latestDiagnostics.retryCount : 'unavailable'}</b></span>
+                        <span className="mx-2 text-zinc-700">|</span>
+                        <span>Outcome: <b className="text-zinc-300">{latestDiagnostics.terminalOutcome || 'unavailable'}</b></span>
+                      </>
+                    ) : (
+                      <span>No chat request recorded yet (all timings unavailable)</span>
+                    )}
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                  {[
+                    ['Client Headers', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToHeadersMs)],
+                    ['First SSE Event', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToFirstSseEventMs)],
+                    ['First Public Text', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToFirstPublicTextMs)],
+                    ['Text → Paint', formatLatencyValue(latestDiagnostics?.clientMetrics?.firstPublicTextToPaintMs)],
+                    ['Total Visible', formatLatencyValue(latestDiagnostics?.clientMetrics?.totalVisibleResponseMs)],
+                    ['Cancel Latency', formatLatencyValue(latestDiagnostics?.clientMetrics?.cancellationLatencyMs)],
+                    ['Server Auth', formatLatencyValue(latestDiagnostics?.serverMetrics?.authMs)],
+                    ['Cred Lookup', formatLatencyValue(latestDiagnostics?.serverMetrics?.credentialLookupMs)],
+                    ['Cred Decrypt', formatLatencyValue(latestDiagnostics?.serverMetrics?.credentialDecryptMs)],
+                    ['Routing / Class.', `${formatLatencyValue(latestDiagnostics?.serverMetrics?.routingMs)} / ${formatLatencyValue(latestDiagnostics?.serverMetrics?.classifierMs)}`],
+                    ['Pre-Gen Work', formatLatencyValue(latestDiagnostics?.serverMetrics?.optionalPreGenerationWorkMs)],
+                    ['Provider Dispatch', formatLatencyValue(latestDiagnostics?.serverMetrics?.providerDispatchMs)],
+                    ['First Chunk', formatLatencyValue(latestDiagnostics?.serverMetrics?.providerFirstChunkMs)],
+                    ['First Text SSE', formatLatencyValue(latestDiagnostics?.serverMetrics?.firstPublicSseWriteMs)],
+                    ['Persistence', formatLatencyValue(latestDiagnostics?.serverMetrics?.persistenceMs)],
+                    ['Server Total', formatLatencyValue(latestDiagnostics?.serverMetrics?.totalMs)],
+                  ].map(([label, val]) => (
+                    <div key={label} className="bg-black/40 border border-zinc-900 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+                      <span className="text-zinc-500 truncate">{label}</span>
+                      <span className={val === 'unavailable' ? 'text-zinc-600' : 'text-zinc-200 font-semibold'}>{val}</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
 
               {/* Filter & Search Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-950/60 border border-zinc-900 p-3 rounded-xl font-mono text-xs">

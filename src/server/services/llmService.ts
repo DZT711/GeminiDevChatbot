@@ -70,6 +70,7 @@ export class LLMService {
       const openai = new OpenAI({
         apiKey: normalizedApiKey,
         baseURL: baseUrl || (normalizedProvider === 'openrouter' ? 'https://openrouter.ai/api/v1' : undefined),
+        maxRetries: 0,
         defaultHeaders: useOpenRouterHeaders ? {
           'HTTP-Referer': 'https://aistudio.google.com',
           'X-Title': 'DevGenie',
@@ -165,6 +166,9 @@ export class LLMService {
         'User-Agent': 'aistudio-build',
       },
       timeout: 300000,
+      retryOptions: {
+        attempts: 1,
+      },
     };
     return new GoogleGenAI({
       apiKey: normalizedApiKey,

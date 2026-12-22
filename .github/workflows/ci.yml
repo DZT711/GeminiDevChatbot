@@ -17,8 +17,8 @@ concurrency:
 jobs:
   verify:
     name: Typecheck, Security Tests & Sentinel Build
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -242,6 +242,20 @@ jobs:
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:r4-sync
 
+      - name: Run R5 CI provisioning, retry governance, logging, sync & performance suites
+        timeout-minutes: 3
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: |
+          npm run test:r5-ci
+          npm run test:r5-retry
+          npm run test:r5-sync
+          npm run test:r5-performance
+
       - name: Clean and run production build with synthetic sentinel
         env:
           NODE_ENV: production
@@ -265,11 +279,21 @@ jobs:
       - name: Offline serverless artifact & E2B module smoke check
         run: npm run verify:serverless-smoke
 
-      - name: Install locked Playwright Chromium browser and system dependencies
-        timeout-minutes: 5
-        run: npx playwright install --with-deps chromium
+      - name: Configure bounded APT mirror retries for runner OS deps (R5-01)
+        timeout-minutes: 1
+        run: |
+          if [ -w /etc/apt/apt.conf.d ] || command -v sudo >/dev/null 2>&1; then
+            APT_CONF='Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::ForceIPv4 "true";\n'
+            printf '%b' "$APT_CONF" | sudo tee /etc/apt/apt.conf.d/99devgenie-ci >/dev/null
+          fi
+
+      - name: Install locked Playwright Chromium browser and OS dependencies (R5-01)
+        id: install_pw_mock
+        timeout-minutes: 8
+        run: node scripts/install-playwright-ci.mjs
 
       - name: Run Playwright browser regression suite (synthetic mocked backend)
+        id: test_pw_mock
         timeout-minutes: 5
         env:
           CI: 'true'
@@ -298,24 +322,27 @@ jobs:
           CI_COMMIT_SHA: ${{ github.sha }}
           CI_REF: ${{ github.ref }}
           CI_EVENT_NAME: ${{ github.event_name }}
+          INSTALL_OUTCOME: ${{ steps.install_pw_mock.outcome }}
+          TEST_OUTCOME: ${{ steps.test_pw_mock.outcome }}
         run: |
           {
             echo "### DevGenie CI Verification Summary"
             echo "- Commit: \`$CI_COMMIT_SHA\`"
             echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
-            echo "- Runtime: Node.js $(node -v) / npm $(npm -v)"
-            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, \`test:review-r54-batch-a\`, \`test:batch-a-corrections\`, \`test:batch-a-r2\`, \`test:batch-a-r3\`, \`test:credential-registration\`, \`test:streaming-integration\`, \`test:r4-routing\`, \`test:r4-performance\`, \`test:r4-sync\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
-            echo "- Browser E2E Checks: \`npx playwright test --reporter=list\` (locked Playwright Chromium against built \`vite preview\` with isolated synthetic mocked backend; includes KEY-PW01–KEY-PW09)"
+            echo "- Runner: \`ubuntu-24.04\` | Node.js $(node -v) / npm $(npm -v)"
+            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, \`test:review-r54-batch-a\`, \`test:batch-a-corrections\`, \`test:batch-a-r2\`, \`test:batch-a-r3\`, \`test:credential-registration\`, \`test:streaming-integration\`, \`test:r4-routing\`, \`test:r4-performance\`, \`test:r4-sync\`, \`test:r5-ci\`, \`test:r5-retry\`, \`test:r5-sync\`, \`test:r5-performance\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
+            echo "- Mocked Browser Install Outcome: \`$INSTALL_OUTCOME\`"
+            echo "- Mocked Browser E2E Outcome: \`$TEST_OUTCOME\` (\`npx playwright test --reporter=list\` against built \`vite preview\` with isolated synthetic mocked backend)"
             echo "- PostgreSQL Persistence Integration: Executed in dedicated \`persistence-integration\` CI job (\`postgres:16-alpine\`; DB01–DB20, EDIT01–EDIT03, KEY-DB01–KEY-DB10, DB-FRESH-PROC, LOCK01–LOCK08, and LIVE-DB-PW01–LIVE-DB-PW10)"
             echo "- Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live E2B key in CI; mocked E2B isolation covered by SEC-02)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   persistence-integration:
     name: PostgreSQL Persistence Integration (DB01–DB20 + Live Browser)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 15
+    timeout-minutes: 22
 
     services:
       postgres:
@@ -399,11 +426,21 @@ jobs:
           ENCRYPTION_MASTER_KEY: ${{ env.CI_DB_ENCRYPTION_KEY }}
         run: npm run clean && npm run build
 
-      - name: Install locked Playwright Chromium browser for real-DB browser suite
-        timeout-minutes: 5
-        run: npx playwright install --with-deps chromium
+      - name: Configure bounded APT mirror retries for runner OS deps (R5-01)
+        timeout-minutes: 1
+        run: |
+          if [ -w /etc/apt/apt.conf.d ] || command -v sudo >/dev/null 2>&1; then
+            APT_CONF='Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::ForceIPv4 "true";\n'
+            printf '%b' "$APT_CONF" | sudo tee /etc/apt/apt.conf.d/99devgenie-ci >/dev/null
+          fi
+
+      - name: Install locked Playwright Chromium browser for real-DB browser suite (R5-01)
+        id: install_pw_db
+        timeout-minutes: 8
+        run: node scripts/install-playwright-ci.mjs
 
       - name: Run real-backend PostgreSQL browser suite (LIVE-DB-PW01–LIVE-DB-PW10)
+        id: test_pw_db
         timeout-minutes: 5
         env:
           CI: 'true'
@@ -417,3 +454,17 @@ jobs:
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:persistence-browser
+
+      - name: Write persistence & live-DB browser outcome summary (R5-01)
+        if: always()
+        env:
+          INSTALL_OUTCOME: ${{ steps.install_pw_db.outcome }}
+          TEST_OUTCOME: ${{ steps.test_pw_db.outcome }}
+          RUNNER_LABEL: ${{ runner.os }} (${{ runner.arch }})
+        run: |
+          {
+            echo "### PostgreSQL Persistence Integration Outcome (R5-01)"
+            echo "- Runner: \`$RUNNER_LABEL\` (\`ubuntu-24.04\`)"
+            echo "- Real-DB Browser Install Outcome: \`$INSTALL_OUTCOME\`"
+            echo "- Real-DB Browser Test Execution Outcome (\`LIVE-DB-PW01–LIVE-DB-PW10\`): \`$TEST_OUTCOME\`"
+          } >> "$GITHUB_STEP_SUMMARY"

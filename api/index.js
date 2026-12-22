@@ -1523,6 +1523,7 @@ var init_llmService = __esm({
           const openai = new OpenAI({
             apiKey: normalizedApiKey,
             baseURL: baseUrl || (normalizedProvider === "openrouter" ? "https://openrouter.ai/api/v1" : void 0),
+            maxRetries: 0,
             defaultHeaders: useOpenRouterHeaders ? {
               "HTTP-Referer": "https://aistudio.google.com",
               "X-Title": "DevGenie"
@@ -1609,7 +1610,10 @@ var init_llmService = __esm({
           headers: {
             "User-Agent": "aistudio-build"
           },
-          timeout: 3e5
+          timeout: 3e5,
+          retryOptions: {
+            attempts: 1
+          }
         };
         return new GoogleGenAI2({
           apiKey: normalizedApiKey,
@@ -5939,12 +5943,35 @@ function matchesRequestedProvider(storedProvider, requestedProvider) {
   if (!normalizedReq) return true;
   return normalizedStored === normalizedReq;
 }
-async function resolveGoogleApiKey(userId, customKey, provider, keyId) {
+async function resolveGoogleApiKey(userId, customKey, provider, keyId, timingsOut) {
   const normalizedCustomKey = typeof customKey === "string" ? customKey.trim() : "";
-  if (normalizedCustomKey && !isMaskedApiKey(normalizedCustomKey)) return normalizedCustomKey;
+  if (normalizedCustomKey && !isMaskedApiKey(normalizedCustomKey)) {
+    if (timingsOut) {
+      timingsOut.credentialLookupMs = 0;
+      timingsOut.credentialDecryptMs = 0;
+    }
+    return normalizedCustomKey;
+  }
   const normalizedProvider = typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : void 0;
   const normalizedKeyId = typeof keyId === "string" && keyId.trim() ? keyId.trim() : void 0;
   const isGoogleTarget = !normalizedProvider || normalizedProvider === "google";
+  let lookupMs = 0;
+  let decryptMs = 0;
+  const measureDecrypt = (ciphertext) => {
+    const d0 = getMonotonicMs();
+    try {
+      return decryptKeyStrict(ciphertext);
+    } finally {
+      decryptMs += Math.max(0, getMonotonicMs() - d0);
+    }
+  };
+  const flushTimings = () => {
+    if (timingsOut) {
+      timingsOut.credentialLookupMs = Math.round(lookupMs * 100) / 100;
+      timingsOut.credentialDecryptMs = Math.round(decryptMs * 100) / 100;
+    }
+  };
+  const dbStart = getMonotonicMs();
   try {
     const dbKey = await txWithUser(userId, async (tx) => {
       const { userPreferences: userPreferences6, apiKeys: apiKeys5 } = await Promise.resolve().then(() => (init_schema(), schema_exports));
@@ -5952,7 +5979,7 @@ async function resolveGoogleApiKey(userId, customKey, provider, keyId) {
       if (normalizedKeyId) {
         const explicitKey = userKeys.find((k) => k.id === normalizedKeyId);
         if (explicitKey && explicitKey.key && matchesRequestedProvider(explicitKey.provider, normalizedProvider)) {
-          return decryptKeyStrict(explicitKey.key);
+          return measureDecrypt(explicitKey.key);
         }
         return void 0;
       }
@@ -5960,33 +5987,40 @@ async function resolveGoogleApiKey(userId, customKey, provider, keyId) {
       if (prefs?.activeKeyId) {
         const userKey = userKeys.find((k) => k.id === prefs.activeKeyId);
         if (userKey && userKey.key && matchesRequestedProvider(userKey.provider, normalizedProvider)) {
-          return decryptKeyStrict(userKey.key);
+          return measureDecrypt(userKey.key);
         }
       }
       if (normalizedProvider) {
         const matchingKey = userKeys.find((k) => matchesRequestedProvider(k.provider, normalizedProvider));
         if (matchingKey && matchingKey.key) {
-          return decryptKeyStrict(matchingKey.key);
+          return measureDecrypt(matchingKey.key);
         }
         return void 0;
       }
       const anyGoogleKey = userKeys.find((k) => !k.provider || k.provider.toLowerCase() === "google") ?? userKeys[0];
       if (anyGoogleKey && anyGoogleKey.key) {
-        return decryptKeyStrict(anyGoogleKey.key);
+        return measureDecrypt(anyGoogleKey.key);
       }
       return void 0;
     });
+    lookupMs += Math.max(0, getMonotonicMs() - dbStart - decryptMs);
     if (dbKey) {
+      flushTimings();
       return dbKey;
     }
   } catch (err) {
+    lookupMs += Math.max(0, getMonotonicMs() - dbStart - decryptMs);
     if (err instanceof CredentialDecryptionError) {
+      flushTimings();
       throw err;
     }
   }
   if (!isGoogleTarget) {
+    flushTimings();
     return void 0;
   }
+  const adminStart = getMonotonicMs();
+  const prevDecryptMs = decryptMs;
   try {
     const { apiKeys: apiKeysTable, users: usersTable, userPreferences: prefsTable } = await Promise.resolve().then(() => (init_schema(), schema_exports));
     const adminUsers = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.role, "ADMIN"));
@@ -5996,8 +6030,12 @@ async function resolveGoogleApiKey(userId, customKey, provider, keyId) {
         const [k] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, adminPref.activeKeyId));
         if (k?.key && matchesRequestedProvider(k.provider, "google")) {
           try {
-            const dec = decryptKeyStrict(k.key);
-            if (dec && dec.trim() !== "") return dec;
+            const dec = measureDecrypt(k.key);
+            if (dec && dec.trim() !== "") {
+              lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
+              flushTimings();
+              return dec;
+            }
           } catch {
           }
         }
@@ -6006,8 +6044,12 @@ async function resolveGoogleApiKey(userId, customKey, provider, keyId) {
       const match = adminKeys.find((k) => matchesRequestedProvider(k.provider, "google"));
       if (match?.key) {
         try {
-          const dec = decryptKeyStrict(match.key);
-          if (dec && dec.trim() !== "") return dec;
+          const dec = measureDecrypt(match.key);
+          if (dec && dec.trim() !== "") {
+            lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
+            flushTimings();
+            return dec;
+          }
         } catch {
         }
       }
@@ -6016,13 +6058,20 @@ async function resolveGoogleApiKey(userId, customKey, provider, keyId) {
     const candidate = allKeys.find((k) => matchesRequestedProvider(k.provider, "google"));
     if (candidate?.key) {
       try {
-        const dec = decryptKeyStrict(candidate.key);
-        if (dec && dec.trim() !== "") return dec;
+        const dec = measureDecrypt(candidate.key);
+        if (dec && dec.trim() !== "") {
+          lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
+          flushTimings();
+          return dec;
+        }
       } catch {
       }
     }
+    lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
   } catch {
+    lookupMs += Math.max(0, getMonotonicMs() - adminStart - (decryptMs - prevDecryptMs));
   }
+  flushTimings();
   return process.env.GEMINI_API_KEY;
 }
 async function resolveFallbackGoogleApiKey(failedKey) {
@@ -6208,6 +6257,40 @@ var init_utils = __esm({
 });
 
 // src/shared/errorSanitizer.ts
+function redactSensitiveUrls(input) {
+  return input.replace(/https?:\/\/[^\s"'`<>)]+/gi, (rawUrl) => {
+    try {
+      const parsed = new URL(rawUrl);
+      let changed = false;
+      if (parsed.username || parsed.password) {
+        parsed.username = parsed.username ? "[REDACTED]" : "";
+        parsed.password = parsed.password ? "[REDACTED]" : "";
+        changed = true;
+      }
+      const keys = Array.from(parsed.searchParams.keys());
+      for (const k of keys) {
+        if (SENSITIVE_QUERY_PARAMS.has(k.toLowerCase())) {
+          parsed.searchParams.set(k, "[REDACTED_SECRET]");
+          changed = true;
+        }
+      }
+      return changed ? parsed.toString().replace(/%5BREDACTED%5D/gi, "[REDACTED]").replace(/%5BREDACTED_SECRET%5D/gi, "[REDACTED_SECRET]") : rawUrl;
+    } catch {
+      return rawUrl.replace(/(\/\/)[^/@\s]+:[^/@\s]+@/g, "$1[REDACTED]:[REDACTED]@").replace(
+        /([?&](?:key|api_key|apikey|token|access_token|refresh_token|signature|sig|secret|client_secret|password|auth)=)[^&#\s"'`]+/gi,
+        "$1[REDACTED_SECRET]"
+      );
+    }
+  });
+}
+function redactInlineHeaderObjects(input) {
+  let out = input;
+  for (const headerName of SENSITIVE_HEADER_NAMES) {
+    const quotedRe = new RegExp(`(["']?${headerName}["']?\\s*[:=]\\s*)(["']?)[^"',}\\n\\r]+\\2`, "gi");
+    out = out.replace(quotedRe, "$1[REDACTED_SECRET]");
+  }
+  return out;
+}
 function generateSafeCorrelationId(prefix = "err") {
   const rand = Math.random().toString(36).slice(2, 8);
   const ts = Date.now().toString(36).slice(-5);
@@ -6243,28 +6326,57 @@ function stripRawSdkOrSqlDumps(input) {
   out = out.replace(/Failed query:\s*(?:select|insert|update|delete)\s+[\s\S]*?(?:params:\s*\[[^\]]*\])?/gi, "Database operation failed.");
   out = out.replace(/\s*(?:cause|response|headers|request|config|stack)\s*:\s*\{[\s\S]{80,}/i, "");
   out = out.replace(/\{\s*"error"\s*:\s*\{[\s\S]{100,}\}/g, "");
-  out = out.replace(/\b(?:user_id|userId|ownerUserId|session_id|execution_id)\s*[:=]\s*(['"]?)[A-Za-z0-9_-]{6,}\1/gi, "$&".split(/[:=]/)[0] + "=[REDACTED_ID]");
+  out = out.replace(/\b(?:user_id|userId|ownerUserId|session_id|execution_id)\s*[:=]\s*(['"]?)[A-Za-z0-9_-]{6,}\1/gi, (m) => m.split(/[:=]/)[0] + "=[REDACTED_ID]");
   return out;
 }
-function sanitizePublicErrorMessage(raw, fallbackMessage = DEFAULT_FALLBACK_MESSAGE) {
-  let msg = "";
-  if (typeof raw === "string") {
-    msg = raw;
-  } else if (raw instanceof Error) {
-    msg = raw.message || "";
-  } else if (raw && typeof raw === "object") {
-    const rec = raw;
-    if (typeof rec.message === "string") msg = rec.message;
-    else if (typeof rec.error === "string") msg = rec.error;
+function extractSafeRawText(raw, seen, depth) {
+  if (depth > 4) return "";
+  if (raw === null || raw === void 0) return "";
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
+  if (typeof raw !== "object") return "";
+  const obj = raw;
+  if (seen.has(obj)) return "[circular]";
+  seen.add(obj);
+  const rec = raw;
+  const parts = [];
+  if (typeof rec.message === "string" && rec.message.trim()) {
+    parts.push(rec.message);
+  } else if (typeof rec.error === "string" && rec.error.trim()) {
+    parts.push(rec.error);
+  } else if (rec.error && typeof rec.error === "object") {
+    const inner = extractSafeRawText(rec.error, seen, depth + 1);
+    if (inner) parts.push(inner);
   }
+  if (Array.isArray(rec.errors) && rec.errors.length > 0) {
+    const subParts = [];
+    for (const item of rec.errors.slice(0, 3)) {
+      const text2 = extractSafeRawText(item, seen, depth + 1);
+      if (text2) subParts.push(text2);
+    }
+    if (subParts.length > 0) {
+      parts.push(subParts.join("; "));
+    }
+  }
+  if (rec.cause !== void 0 && rec.cause !== null && parts.length === 0) {
+    const causeText = extractSafeRawText(rec.cause, seen, depth + 1);
+    if (causeText) parts.push(causeText);
+  }
+  return parts.join(" ").trim();
+}
+function sanitizePublicErrorMessage(raw, fallbackMessage = DEFAULT_FALLBACK_MESSAGE) {
+  const seen = /* @__PURE__ */ new WeakSet();
+  const msg = extractSafeRawText(raw, seen, 0);
   if (!msg || !msg.trim()) {
     return fallbackMessage;
   }
   let sanitized = stripStackTraces(msg);
   sanitized = stripRawSdkOrSqlDumps(sanitized);
+  sanitized = redactSensitiveUrls(sanitized);
+  sanitized = redactInlineHeaderObjects(sanitized);
   for (const pattern of CREDENTIAL_PATTERNS) {
     sanitized = sanitized.replace(pattern, (match) => {
-      if (/^(?:x-api-key|authorization|api_key|apiKey|password|secret|token)\s*[:=]/i.test(match)) {
+      if (/^(?:x-api-key|x-goog-api-key|proxy-authorization|authorization|set-cookie|cookie|api_key|apiKey|client_secret|access_token|refresh_token|password|secret|token|signature)\s*[:=]/i.test(match)) {
         const keyPart = match.split(/[:=]/)[0];
         return `${keyPart}=[REDACTED_SECRET]`;
       }
@@ -6303,7 +6415,78 @@ function sanitizePublicErrorPayload(err, opts) {
     correlationId
   };
 }
-var DEFAULT_FALLBACK_MESSAGE, MAX_PUBLIC_MESSAGE_LENGTH, CREDENTIAL_PATTERNS, SERVER_PATH_PATTERNS;
+function sanitizeSafeIdentifier(val) {
+  if (typeof val !== "string") return void 0;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 96) return void 0;
+  if (/^[A-Za-z0-9._:/-]+$/.test(trimmed)) return trimmed;
+  return void 0;
+}
+function extractHttpStatusFromUnknown(err) {
+  if (!err || typeof err !== "object") return void 0;
+  const rec = err;
+  const candidates = [
+    rec.httpStatus,
+    rec.statusCode,
+    rec.status,
+    rec.response?.status,
+    rec.cause?.status,
+    rec.cause?.statusCode
+  ];
+  for (const c of candidates) {
+    if (typeof c === "number" && Number.isInteger(c) && c >= 100 && c <= 599) {
+      return c;
+    }
+  }
+  return void 0;
+}
+function formatSafeLogError(err, context = {}, extraRedactor) {
+  const applyExtra = (text2) => extraRedactor ? extraRedactor(text2) : text2;
+  const correlationId = sanitizeSafeIdentifier(context.correlationId) || generateSafeCorrelationId("log");
+  let message = sanitizePublicErrorMessage(err, "Unexpected error.");
+  message = sanitizePublicErrorMessage(applyExtra(message), "Unexpected error.");
+  let causeSummary;
+  let aggregateCount;
+  const seen = /* @__PURE__ */ new WeakSet();
+  if (err && typeof err === "object") {
+    seen.add(err);
+    const rec = err;
+    if (Array.isArray(rec.errors)) {
+      aggregateCount = rec.errors.length;
+    }
+    if (rec.cause !== void 0 && rec.cause !== null) {
+      const rawCause = extractSafeRawText(rec.cause, seen, 1);
+      if (rawCause) {
+        const cleanCause = sanitizePublicErrorMessage(applyExtra(rawCause), "");
+        if (cleanCause && cleanCause !== message) {
+          causeSummary = cleanCause.slice(0, 180);
+        }
+      }
+    }
+  }
+  const detectedStatus = context.httpStatus ?? extractHttpStatusFromUnknown(err);
+  const entry = {
+    correlationId,
+    category: sanitizeSafeIdentifier(context.category) || "UNKNOWN_ERROR",
+    message
+  };
+  if (context.stage) entry.stage = sanitizeSafeIdentifier(context.stage);
+  if (context.provider) entry.provider = sanitizeSafeIdentifier(context.provider);
+  if (context.model) entry.model = sanitizeSafeIdentifier(context.model);
+  if (typeof detectedStatus === "number") entry.httpStatus = detectedStatus;
+  if (typeof context.retryAttempt === "number" && Number.isFinite(context.retryAttempt)) {
+    entry.retryAttempt = Math.max(0, Math.floor(context.retryAttempt));
+  }
+  if (typeof context.elapsedMs === "number" && Number.isFinite(context.elapsedMs)) {
+    entry.elapsedMs = Math.max(0, Math.round(context.elapsedMs * 100) / 100);
+  }
+  if (typeof context.cancelled === "boolean") entry.cancelled = context.cancelled;
+  if (context.terminalOutcome) entry.terminalOutcome = sanitizeSafeIdentifier(context.terminalOutcome);
+  if (causeSummary) entry.causeSummary = causeSummary;
+  if (typeof aggregateCount === "number" && aggregateCount > 0) entry.aggregateCount = aggregateCount;
+  return entry;
+}
+var DEFAULT_FALLBACK_MESSAGE, MAX_PUBLIC_MESSAGE_LENGTH, CREDENTIAL_PATTERNS, SENSITIVE_QUERY_PARAMS, SENSITIVE_HEADER_NAMES, SERVER_PATH_PATTERNS;
 var init_errorSanitizer = __esm({
   "src/shared/errorSanitizer.ts"() {
     DEFAULT_FALLBACK_MESSAGE = "An unexpected error occurred. Please try again.";
@@ -6318,10 +6501,40 @@ var init_errorSanitizer = __esm({
       /(?<![A-Za-z0-9_-])ntn_[0-9A-Za-z]{16,}/g,
       /(?<![A-Za-z0-9_-])e2b_[0-9A-Za-z_-]{12,}/gi,
       /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g,
-      /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi,
+      /\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi,
+      /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi,
       /\bpostgres(?:ql)?:\/\/[^\s"'`]+/gi,
-      /\b(?:x-api-key|authorization|api_key|apiKey|password|secret|token)\s*[:=]\s*(['"]?)[^\s"',;}]{8,}\1/gi
+      /\b(?:x-api-key|x-goog-api-key|proxy-authorization|authorization|set-cookie|cookie|api_key|apiKey|client_secret|access_token|refresh_token|password|secret|token|signature)\s*[:=]\s*(['"]?)[^\s"',;}&]{4,}\1/gi
     ];
+    SENSITIVE_QUERY_PARAMS = /* @__PURE__ */ new Set([
+      "key",
+      "api_key",
+      "apikey",
+      "x-goog-api-key",
+      "x-api-key",
+      "token",
+      "access_token",
+      "refresh_token",
+      "id_token",
+      "auth",
+      "authorization",
+      "signature",
+      "sig",
+      "secret",
+      "client_secret",
+      "password",
+      "passwd",
+      "cookie"
+    ]);
+    SENSITIVE_HEADER_NAMES = /* @__PURE__ */ new Set([
+      "authorization",
+      "proxy-authorization",
+      "x-api-key",
+      "x-goog-api-key",
+      "cookie",
+      "set-cookie",
+      "x-auth-token"
+    ]);
     SERVER_PATH_PATTERNS = [
       /file:\/\/\/[^\s"'`),]+/gi,
       /(?:[A-Za-z]:)?(?:\/|\\)[^\s"'`),]*(?:\/|\\)node_modules(?:\/|\\)[^\s"'`),]+/gi,
@@ -6334,6 +6547,9 @@ var init_errorSanitizer = __esm({
 });
 
 // src/server/utils/publicError.ts
+function sanitizeServerLogEntry(err, context = {}) {
+  return formatSafeLogError(err, context, (text2) => redactSandboxSecrets(text2));
+}
 function sanitizeServerErrorMessage(err, fallbackMessage = "An unexpected server error occurred. Please try again.") {
   const raw = typeof err === "string" ? err : err instanceof Error ? err.message : err && typeof err === "object" && typeof err.error === "string" ? String(err.error) : "";
   const secretRedacted = redactSandboxSecrets(raw);
@@ -18235,6 +18451,103 @@ function buildNoEligibleFallbackOutcome(resolution, failureReason) {
 
 // src/server/services/agentIntegration/AgentIntegrationService.ts
 init_agentErrorFormatter();
+init_publicError();
+
+// src/server/services/agentIntegration/retryGovernance.ts
+var MAX_AUTOMATIC_RETRIES_PER_REQUEST = 1;
+var SIDE_EFFECTING_TOOL_NAMES = /* @__PURE__ */ new Set([
+  "execute_code",
+  "create_file",
+  "edit_file",
+  "delete_file",
+  "run_command",
+  "proposeKnowledge"
+]);
+function isSideEffectingToolName(toolName) {
+  return typeof toolName === "string" && SIDE_EFFECTING_TOOL_NAMES.has(toolName.trim());
+}
+var RetryBudgetGovernor = class {
+  constructor(maxAutomaticRetries = MAX_AUTOMATIC_RETRIES_PER_REQUEST) {
+    this.automaticRetriesUsed = 0;
+    this.sideEffectExecuted = false;
+    this.fallbackTransitions = 0;
+    this.toolContinuations = 0;
+    this.history = [];
+    this.maxAutomaticRetries = Math.max(0, Math.floor(maxAutomaticRetries));
+  }
+  get usedRetries() {
+    return this.automaticRetriesUsed;
+  }
+  get remainingRetries() {
+    return Math.max(0, this.maxAutomaticRetries - this.automaticRetriesUsed);
+  }
+  get hasSideEffectingToolExecuted() {
+    return this.sideEffectExecuted;
+  }
+  get fallbackCount() {
+    return this.fallbackTransitions;
+  }
+  get toolContinuationCount() {
+    return this.toolContinuations;
+  }
+  get auditHistory() {
+    return this.history;
+  }
+  recordSideEffectingTool(toolName) {
+    if (isSideEffectingToolName(toolName)) {
+      this.sideEffectExecuted = true;
+    }
+  }
+  recordFallbackTransition() {
+    this.fallbackTransitions++;
+  }
+  recordToolContinuation() {
+    this.toolContinuations++;
+  }
+  checkEligibility(input) {
+    if (input.cancelled) {
+      return { allowed: false, reason: "cancelled" };
+    }
+    if (input.hasEmittedPublicText) {
+      return { allowed: false, reason: "public_text_emitted" };
+    }
+    if (this.sideEffectExecuted || input.sideEffectingToolExecuted === true) {
+      return { allowed: false, reason: "side_effect_executed" };
+    }
+    if (this.automaticRetriesUsed >= this.maxAutomaticRetries) {
+      return { allowed: false, reason: "budget_exhausted" };
+    }
+    return { allowed: true };
+  }
+  /**
+   * Atomically checks eligibility and consumes 1 retry budget unit BEFORE dispatch.
+   * Returns `true` if the retry dispatch is authorized, `false` otherwise.
+   * Counting happens before dispatch so even failed retry initialization consumes budget.
+   */
+  consumeIfAllowed(kind, model, reason, input) {
+    const decision = this.checkEligibility(input);
+    if (!decision.allowed) {
+      return {
+        allowed: false,
+        denialReason: decision.reason,
+        retryAttempt: this.automaticRetriesUsed
+      };
+    }
+    this.automaticRetriesUsed++;
+    this.history.push({
+      attemptNumber: this.automaticRetriesUsed,
+      kind,
+      model,
+      reason
+    });
+    return {
+      allowed: true,
+      retryAttempt: this.automaticRetriesUsed
+    };
+  }
+};
+
+// src/server/services/agentIntegration/AgentIntegrationService.ts
 init_SandboxContract();
 init_sandboxConfig();
 init_WorkspaceService();
@@ -18551,6 +18864,8 @@ var AgentIntegrationService = class _AgentIntegrationService {
     let accumulatedFinalText = "";
     const effectiveExecutionMode = normalizeExecutionMode(request.executionMode);
     const serviceStartedMs = monotonicNowMs();
+    const requestId = request.requestId || executionId;
+    const retryGovernor = new RetryBudgetGovernor(1);
     let executionFailed = false;
     let hasEmittedPublicText = false;
     let totalRetryCount = 0;
@@ -18558,7 +18873,18 @@ var AgentIntegrationService = class _AgentIntegrationService {
     let fallbackReason = void 0;
     let toolInvocationStatus = "available";
     let providerConnectMs = void 0;
+    let providerDispatchMs = void 0;
+    let providerFirstChunkMs = void 0;
+    let providerFirstPublicTextMs = void 0;
+    let firstPublicSseWriteMs = void 0;
     let firstTokenMs = void 0;
+    let modelAuthorizationMs = void 0;
+    let contextAssemblyMs = void 0;
+    let optionalPreGenerationWorkMs = void 0;
+    let toolExecutionMs = 0;
+    let retryBackoffMs = 0;
+    let persistenceMs = 0;
+    let preGenPersistencePromise = null;
     try {
       if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
         throw new UnsupportedProviderError(requestedProvider);
@@ -18595,6 +18921,7 @@ ${sandboxConfig.reason || "Cloud sandbox execution is disabled by server policy.
 Do NOT claim to have executed code or shell commands in a sandbox. Inform the user clearly that sandbox execution is currently disabled.`;
         }
       }
+      const contextAssemblyStartedMs = monotonicNowMs();
       let retrievedDocs = void 0;
       if (AgentFeatureFlags.USE_AGENT_RETRIEVER && request.routingStrategy === "USE_RAG") {
         const retriever = new RetrieverAdapter(request.userId, request.apiKey, request.provider, request.customBaseUrl);
@@ -18694,6 +19021,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           request.workspaceId
         );
       }
+      contextAssemblyMs = Math.max(0, Math.round((monotonicNowMs() - contextAssemblyStartedMs) * 100) / 100);
       const Type2 = di.llmService.getTypeEnum();
       const originalRequestedModel = request.rawModel || request.model || DEFAULT_CHAT_MODEL;
       activeModel = sanitizeModel(request.model || request.rawModel, requestedProvider);
@@ -18706,41 +19034,60 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
       }
       appendSystemLog("AGENT_STREAM_INIT", `Starting agent response generation for model '${activeModel}' (userId: ${request.userId || "anon"})`);
       if (request.sessionId) {
-        try {
-          await di.agentSessionService.getOrCreateSession(request.sessionId, request.userId, {
-            workspaceId: request.workspaceId,
-            activeModel: { modelId: activeModel, provider: request.provider }
-          });
-          if (request.userId && request.userId !== "default_user") {
-            globalWorkspaceService.registerExecutionOwner(request.userId, executionId, request.workspaceId);
+        if (request.userId && request.userId !== "default_user") {
+          globalWorkspaceService.registerExecutionOwner(request.userId, executionId, request.workspaceId);
+        }
+        const preGenStartMs = monotonicNowMs();
+        preGenPersistencePromise = (async () => {
+          try {
+            await di.agentSessionService.getOrCreateSession(request.sessionId, request.userId, {
+              workspaceId: request.workspaceId,
+              activeModel: { modelId: activeModel, provider: request.provider }
+            });
+            await di.agentSessionService.associateExecution(request.sessionId, executionId, request.userId);
+            await di.agentSessionService.setStatus(request.sessionId, "BUSY", request.userId);
+          } catch (sessionErr) {
+            console.warn("[AgentIntegrationService] Session association notice:", sanitizeServerLogEntry(sessionErr, {
+              correlationId: requestId,
+              stage: "session_association",
+              provider: requestedProvider || "google",
+              model: activeModel
+            }));
           }
-          await di.agentSessionService.associateExecution(request.sessionId, executionId, request.userId);
-          await di.agentSessionService.setStatus(request.sessionId, "BUSY", request.userId);
-        } catch (sessionErr) {
-          console.warn("[AgentIntegrationService] Session association notice:", sessionErr);
-        }
-        try {
-          const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
-          const userMsgId = request.userMessageId || `user-${executionId}`;
-          await di.conversationMessageService.saveMessage({
-            id: userMsgId,
-            sessionId: request.sessionId,
-            userId: request.userId,
-            role: "user",
-            messageRole: "USER",
-            interactionType: request.interactionType || (isAgent ? "AGENT" : "CHAT"),
-            messageKind: "USER_INPUT",
-            responseCode: "USER_INPUT",
-            surface: request.surface || (isAgent ? "AGENT" : "CHAT"),
-            content: request.cleanPrompt || request.prompt,
-            modelUsed: activeModel,
-            executionId,
-            planId: request.codingContext?.planContext?.planId,
-            parentMessageId: request.parentMessageId
-          });
-        } catch (userMsgErr) {
-          console.warn("[AgentIntegrationService] User message persistence notice:", userMsgErr);
-        }
+          try {
+            const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
+            const userMsgId = request.userMessageId || `user-${executionId}`;
+            const pStart = monotonicNowMs();
+            await di.conversationMessageService.saveMessage({
+              id: userMsgId,
+              sessionId: request.sessionId,
+              userId: request.userId,
+              role: "user",
+              messageRole: "USER",
+              interactionType: request.interactionType || (isAgent ? "AGENT" : "CHAT"),
+              messageKind: "USER_INPUT",
+              responseCode: "USER_INPUT",
+              surface: request.surface || (isAgent ? "AGENT" : "CHAT"),
+              content: request.cleanPrompt || request.prompt,
+              modelUsed: activeModel,
+              executionId,
+              planId: request.codingContext?.planContext?.planId,
+              parentMessageId: request.parentMessageId
+            });
+            persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
+          } catch (userMsgErr) {
+            console.warn("[AgentIntegrationService] User message persistence notice:", sanitizeServerLogEntry(userMsgErr, {
+              correlationId: requestId,
+              stage: "user_message_persist",
+              provider: requestedProvider || "google",
+              model: activeModel
+            }));
+          } finally {
+            optionalPreGenerationWorkMs = Math.max(0, Math.round((monotonicNowMs() - preGenStartMs) * 100) / 100);
+          }
+        })();
+      } else {
+        optionalPreGenerationWorkMs = 0;
       }
       const proposeKnowledgeTool = {
         functionDeclarations: [
@@ -18936,6 +19283,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         const fallbackPermitted = isHybridRequest || request.allowFallback === true;
         const candidateFallbacks = isGoogleProvider && fallbackPermitted ? [FLASH_3_8_CHAT_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL] : [];
         const requestedKeyId = typeof request.keyId === "string" && request.keyId.trim() ? request.keyId.trim() : void 0;
+        const authzStartedMs = monotonicNowMs();
         const keyAuthorization = resolveKeyModelAuthorization({
           requestedKeyId,
           dbAvailable: false,
@@ -18949,6 +19297,9 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           costPolicy: typeof request.costPolicy === "string" ? request.costPolicy : isHybridRequest ? "hybrid" : void 0,
           strictFreeOnly: request.strictFreeOnly === true
         }) : { eligibleCandidates: [], rejectedCandidates: [] };
+        if (modelAuthorizationMs === void 0) {
+          modelAuthorizationMs = Math.max(0, Math.round((monotonicNowMs() - authzStartedMs) * 100) / 100);
+        }
         const modelsToTry = [
           activeModel,
           ...fallbackResolution.eligibleCandidates.map((c) => c.modelId)
@@ -18964,6 +19315,9 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           }
           const candidateModel = uniqueModels[mIdx];
           const connectStartedMs = monotonicNowMs();
+          if (providerDispatchMs === void 0) {
+            providerDispatchMs = Math.max(0, Math.round((connectStartedMs - serviceStartedMs) * 100) / 100);
+          }
           try {
             const callConfig = { ...config };
             const thinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
@@ -18983,8 +19337,12 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             const iterator = initialStream[Symbol.asyncIterator]();
             const firstResult = await iterator.next();
             const firstChunk = !firstResult.done ? firstResult.value : null;
+            const firstChunkDoneMs = monotonicNowMs();
             if (providerConnectMs === void 0) {
-              providerConnectMs = Math.max(0, Math.round((monotonicNowMs() - connectStartedMs) * 100) / 100);
+              providerConnectMs = Math.max(0, Math.round((firstChunkDoneMs - connectStartedMs) * 100) / 100);
+            }
+            if (firstChunk && providerFirstChunkMs === void 0) {
+              providerFirstChunkMs = Math.max(0, Math.round((firstChunkDoneMs - serviceStartedMs) * 100) / 100);
             }
             async function* wrappedStream() {
               if (firstChunk) yield firstChunk;
@@ -18995,6 +19353,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             const isRealFallback = candidateModel !== normalizedOriginalRequested && mIdx > 0;
             if (isRealFallback) {
               fallbackOccurred = true;
+              retryGovernor.recordFallbackTransition();
               console.log(`[MODEL FALLBACK SUCCESS] Streaming with eligible fallback '${activeModel}' (requested: '${normalizedOriginalRequested}', reason: ${fallbackReason || "provider_error"})`);
               sendEvent("model_switch", {
                 model: activeModel,
@@ -19018,41 +19377,60 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             const combinedErrText = `${errText} ${causeText}`;
             const errLower = combinedErrText.toLowerCase();
             const isThoughtSigError = isGoogleProvider && (errLower.includes("thought_signature") || errLower.includes("thoughtsignature") || errLower.includes("thought signature") || errLower.includes("missing thought") || errLower.includes("invalid thought") || errLower.includes("thought_context"));
-            if (isThoughtSigError && !hasEmittedPublicText) {
-              console.warn(`[AgentRuntime] Detected thought_signature mismatch on model '${candidateModel}'. Converting history tool turns into context transcripts and retrying '${candidateModel}'...`);
-              formattedContents = sanitizeAllToolTurnsToText(formattedContents);
-              try {
-                const callConfig = { ...config };
-                const retryThinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
-                if (retryThinkingConfig) {
-                  callConfig.thinkingConfig = retryThinkingConfig;
-                } else {
-                  delete callConfig.thinkingConfig;
+            if (isThoughtSigError) {
+              const retryAuth = retryGovernor.consumeIfAllowed(
+                "thought_signature",
+                candidateModel,
+                "thought_signature_mismatch",
+                {
+                  hasEmittedPublicText,
+                  cancelled: activeExecution.cancelled || abortController.signal.aborted
                 }
-                totalRetryCount++;
-                const retryStream = await aiInstance.models.generateContentStream({
-                  model: candidateModel,
-                  contents: formattedContents,
-                  config: {
-                    ...callConfig,
-                    abortSignal: abortController.signal
+              );
+              if (retryAuth.allowed) {
+                totalRetryCount = retryGovernor.usedRetries;
+                console.warn(`[AgentRuntime] Detected thought_signature mismatch on model '${candidateModel}'. Converting history tool turns into context transcripts and retrying (attempt #${retryAuth.retryAttempt})...`);
+                formattedContents = sanitizeAllToolTurnsToText(formattedContents);
+                try {
+                  const callConfig = { ...config };
+                  const retryThinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
+                  if (retryThinkingConfig) {
+                    callConfig.thinkingConfig = retryThinkingConfig;
+                  } else {
+                    delete callConfig.thinkingConfig;
                   }
-                });
-                const rIter = retryStream[Symbol.asyncIterator]();
-                const rRes = await rIter.next();
-                const rChunk = !rRes.done ? rRes.value : null;
-                async function* wrappedRetryStream() {
-                  if (rChunk) yield rChunk;
-                  for await (const chunk of rIter) yield chunk;
-                }
-                responseStream = wrappedRetryStream();
-                activeModel = candidateModel;
-                break;
-              } catch (retryErr) {
-                if (activeExecution.cancelled || abortController.signal.aborted) {
+                  const retryStream = await aiInstance.models.generateContentStream({
+                    model: candidateModel,
+                    contents: formattedContents,
+                    config: {
+                      ...callConfig,
+                      abortSignal: abortController.signal
+                    }
+                  });
+                  const rIter = retryStream[Symbol.asyncIterator]();
+                  const rRes = await rIter.next();
+                  const rChunk = !rRes.done ? rRes.value : null;
+                  async function* wrappedRetryStream() {
+                    if (rChunk) yield rChunk;
+                    for await (const chunk of rIter) yield chunk;
+                  }
+                  responseStream = wrappedRetryStream();
+                  activeModel = candidateModel;
                   break;
+                } catch (retryErr) {
+                  if (activeExecution.cancelled || abortController.signal.aborted) {
+                    break;
+                  }
+                  console.warn("[AgentRuntime] Thought-signature retry failed:", sanitizeServerLogEntry(retryErr, {
+                    correlationId: requestId,
+                    stage: "thought_signature_retry",
+                    category: "MODEL_UNAVAILABLE",
+                    provider: requestedProvider || "google",
+                    model: candidateModel,
+                    retryAttempt: retryAuth.retryAttempt,
+                    elapsedMs: monotonicNowMs() - serviceStartedMs
+                  }));
                 }
-                console.warn(`[AgentRuntime] Retry with sanitized transcripts on '${candidateModel}' also failed:`, retryErr?.message || retryErr);
               }
             }
             const classified = classifyProviderError(streamErr, {
@@ -19062,19 +19440,32 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               aborted: activeExecution.cancelled || abortController.signal.aborted
             });
             const nextModel = uniqueModels[mIdx + 1];
-            const allowTransientRetry = !hasEmittedPublicText && classified.retryable && (classified.category === "PROVIDER_OVERLOADED" || classified.category === "PROVIDER_TIMEOUT" || classified.category === "NETWORK_INTERRUPTION") && !candidateTransientRetries.has(candidateModel) && totalRetryCount < 1;
-            if (allowTransientRetry) {
-              candidateTransientRetries.add(candidateModel);
-              totalRetryCount++;
-              const delayMs = computeBoundedRetryDelayMs(0, classified.retryAfterMs);
-              console.info(`[AgentRuntime] Transient ${classified.category} on '${candidateModel}'. Bounded retry #${totalRetryCount} in ${delayMs}ms...`);
-              sendEvent("status", { message: `Model '${candidateModel}' is temporarily busy (${classified.category}). Retrying once...` });
-              const completedSleep = await waitWithAbort(delayMs, abortController.signal);
-              if (!completedSleep || activeExecution.cancelled || abortController.signal.aborted) {
-                break;
+            const isRetryableTransient = classified.retryable && (classified.category === "PROVIDER_OVERLOADED" || classified.category === "PROVIDER_TIMEOUT" || classified.category === "NETWORK_INTERRUPTION") && !candidateTransientRetries.has(candidateModel);
+            if (isRetryableTransient) {
+              const retryAuth = retryGovernor.consumeIfAllowed(
+                "transient",
+                candidateModel,
+                classified.category,
+                {
+                  hasEmittedPublicText,
+                  cancelled: activeExecution.cancelled || abortController.signal.aborted
+                }
+              );
+              if (retryAuth.allowed) {
+                candidateTransientRetries.add(candidateModel);
+                totalRetryCount = retryGovernor.usedRetries;
+                const delayMs = computeBoundedRetryDelayMs(0, classified.retryAfterMs);
+                console.info(`[AgentRuntime] Transient ${classified.category} on '${candidateModel}'. Bounded retry #${retryAuth.retryAttempt} in ${delayMs}ms...`);
+                sendEvent("status", { message: `Model '${candidateModel}' is temporarily busy (${classified.category}). Retrying once...` });
+                const sleepStartedMs = monotonicNowMs();
+                const completedSleep = await waitWithAbort(delayMs, abortController.signal);
+                retryBackoffMs += Math.max(0, Math.round((monotonicNowMs() - sleepStartedMs) * 100) / 100);
+                if (!completedSleep || activeExecution.cancelled || abortController.signal.aborted) {
+                  break;
+                }
+                mIdx--;
+                continue;
               }
-              mIdx--;
-              continue;
             }
             if (classified.fallbackEligible && nextModel) {
               fallbackReason = classified.category;
@@ -19082,7 +19473,17 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               sendEvent("status", { message: `Model '${candidateModel}' unavailable (${classified.category}). Trying eligible fallback '${nextModel}'...` });
               continue;
             }
-            console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel} (${classified.category})`);
+            console.error("[AgentRuntime] generateContentStream failed:", sanitizeServerLogEntry(streamErr, {
+              correlationId: requestId,
+              stage: "generate_content_stream",
+              category: classified.category,
+              provider: requestedProvider || "google",
+              model: candidateModel,
+              httpStatus: classified.httpStatus,
+              retryAttempt: retryGovernor.usedRetries,
+              elapsedMs: monotonicNowMs() - serviceStartedMs,
+              cancelled: activeExecution.cancelled || abortController.signal.aborted
+            }));
             throw streamErr;
           }
         }
@@ -19150,17 +19551,31 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             if (chunk.text) {
               if (!hasEmittedPublicText) {
                 hasEmittedPublicText = true;
-                firstTokenMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+                const nowMs2 = monotonicNowMs();
+                const elapsed = Math.max(0, Math.round((nowMs2 - serviceStartedMs) * 100) / 100);
+                firstTokenMs = elapsed;
+                providerFirstPublicTextMs = elapsed;
               }
               currentModelText += chunk.text;
               sendEvent("text", chunk.text);
+              if (firstPublicSseWriteMs === void 0) {
+                firstPublicSseWriteMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+              }
             }
           }
         } catch (streamIterErr) {
           const iterErrStr = streamIterErr instanceof Error ? streamIterErr.message : String(streamIterErr);
           const isIncompleteJson = iterErrStr.includes("Incomplete JSON segment at the end");
           if (isIncompleteJson) {
-            console.warn(`[AgentRuntime] Handled trailing SSE stream completion artifact (${iterErrStr}).`);
+            console.warn("[AgentRuntime] Handled trailing SSE stream completion artifact:", sanitizeServerLogEntry(streamIterErr, {
+              correlationId: requestId,
+              stage: "stream_iteration",
+              category: "NETWORK_INTERRUPTION",
+              provider: requestedProvider || "google",
+              model: activeModel,
+              retryAttempt: retryGovernor.usedRetries,
+              elapsedMs: monotonicNowMs() - serviceStartedMs
+            }));
             if (currentModelText.trim().length > 0 || currentThoughtText.trim().length > 0 || currentFunctionCalls.length > 0) {
               console.log(`[AgentRuntime] Preserving generated output (${currentModelText.length} text chars, ${currentThoughtText.length} thought chars) prior to trailing SSE delimiter artifact.`);
             } else {
@@ -19169,7 +19584,15 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               sendEvent("text", currentModelText);
             }
           } else {
-            console.warn(`[AgentRuntime] Stream iteration failed (${iterErrStr}); propagating error after ${currentModelText.length} emitted chars.`);
+            console.warn("[AgentRuntime] Stream iteration failed:", sanitizeServerLogEntry(streamIterErr, {
+              correlationId: requestId,
+              stage: "stream_iteration",
+              category: "NETWORK_INTERRUPTION",
+              provider: requestedProvider || "google",
+              model: activeModel,
+              retryAttempt: retryGovernor.usedRetries,
+              elapsedMs: monotonicNowMs() - serviceStartedMs
+            }));
             throw streamIterErr;
           }
         }
@@ -19197,6 +19620,10 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             }
             if (execIntegration) {
               toolInvocationStatus = "invoked";
+              if (isSideEffectingToolName(fc.name)) {
+                retryGovernor.recordSideEffectingTool(fc.name);
+              }
+              const toolStartedMs = monotonicNowMs();
               try {
                 const result = await execIntegration.executeTool(fc.name, fc.args, {
                   executionId,
@@ -19204,6 +19631,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
                   sessionId: request.sessionId,
                   userId: request.userId
                 });
+                toolExecutionMs += Math.max(0, Math.round((monotonicNowMs() - toolStartedMs) * 100) / 100);
                 if (result && typeof result === "object" && result.retryable === false && (result.code === "EXECUTION_DISABLED" || result.code === "SANDBOX_CONFIGURATION_INVALID" || result.code === "SANDBOX_PROVIDER_UNSUPPORTED")) {
                   hitNonRetryableToolFailure = true;
                 }
@@ -19312,6 +19740,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           if (hitNonRetryableToolFailure) {
             break;
           }
+          retryGovernor.recordToolContinuation();
           toolLoops++;
         } else {
           if (currentModelText) {
@@ -19324,16 +19753,33 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           break;
         }
       }
+      if (preGenPersistencePromise) {
+        await preGenPersistencePromise;
+        preGenPersistencePromise = null;
+      }
       const totalDurationMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+      const effectiveProvider = requestedProvider || "google";
       const timingsMs = {
         ...request.serverTimings || {},
+        modelAuthorizationMs,
+        classifierMs: request.routingMeta?.classifierDurationMs ?? request.serverTimings?.classifierDurationMs,
+        contextAssemblyMs,
+        optionalPreGenerationWorkMs,
         providerConnectMs,
+        providerDispatchMs,
+        providerFirstChunkMs,
+        providerFirstPublicTextMs,
+        firstPublicSseWriteMs,
         firstTokenMs,
-        totalDurationMs
+        toolExecutionMs: toolExecutionMs > 0 ? Math.round(toolExecutionMs * 100) / 100 : void 0,
+        retryBackoffMs: retryBackoffMs > 0 ? Math.round(retryBackoffMs * 100) / 100 : void 0,
+        persistenceMs: persistenceMs > 0 ? Math.round(persistenceMs * 100) / 100 : void 0,
+        totalDurationMs,
+        totalMs: totalDurationMs
       };
-      const effectiveProvider = requestedProvider || "google";
       const telemetryPayload = {
         ...lastUsageMetadata || {},
+        requestId,
         model: activeModel,
         isFallback: fallbackOccurred,
         requestedProvider: effectiveProvider,
@@ -19349,6 +19795,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         classifierCalled: request.routingMeta?.classifierCalled === true,
         classifierDurationMs: request.routingMeta?.classifierDurationMs || 0,
         toolInvocationStatus,
+        terminalOutcome: activeExecution.cancelled ? "stopped" : "completed",
         timingsMs
       };
       sendEvent("metadata", telemetryPayload);
@@ -19358,6 +19805,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
           const targetInteractionType = request.interactionType === "AGENT" || request.interactionType === "CHAT" ? request.interactionType : isAgent ? "AGENT" : "CHAT";
           const targetResponseCode = targetInteractionType === "AGENT" ? "AGENT_FINAL" : "CHAT_FINAL";
+          const pStart = monotonicNowMs();
           const savedMessage = await di.conversationMessageService.saveMessage({
             id: asstMsgId,
             sessionId: request.sessionId,
@@ -19374,21 +19822,37 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             planId: request.codingContext?.planContext?.planId,
             parentMessageId: request.userMessageId || `user-${executionId}`
           });
+          persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
           sendEvent("message_saved", savedMessage);
         } catch (saveErr) {
-          console.warn("[AgentIntegrationService] Assistant message persistence notice:", saveErr);
+          console.warn("[AgentIntegrationService] Assistant message persistence notice:", sanitizeServerLogEntry(saveErr, {
+            correlationId: requestId,
+            stage: "assistant_message_persist",
+            provider: effectiveProvider,
+            model: activeModel
+          }));
         }
       }
       if (request.sessionId && !activeExecution.cancelled) {
         try {
           await di.agentSessionService.setStatus(request.sessionId, "IDLE", request.userId);
         } catch (statusErr) {
-          console.warn("[AgentIntegrationService] Failed to set IDLE status:", statusErr);
+          console.warn("[AgentIntegrationService] Failed to set IDLE status:", sanitizeServerLogEntry(statusErr, {
+            correlationId: requestId,
+            stage: "session_status_idle",
+            provider: effectiveProvider,
+            model: activeModel
+          }));
         }
       }
       AgentAdapter.handleAgentResponse(res, { type: "end", data: {} });
     } catch (e) {
       executionFailed = true;
+      if (preGenPersistencePromise) {
+        await preGenPersistencePromise.catch(() => {
+        });
+        preGenPersistencePromise = null;
+      }
       const errStr = e?.message || String(e) || "";
       const isIncompleteJson = errStr.includes("Incomplete JSON segment at the end");
       const classified = classifyProviderError(e, {
@@ -19397,10 +19861,34 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         provider: requestedProvider || "google",
         aborted: activeExecution.cancelled || abortController.signal.aborted
       });
+      const errTerminalOutcome = activeExecution.cancelled ? "stopped" : classified.category === "PROVIDER_TIMEOUT" ? "timed_out" : "failed";
+      const totalErrMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
       if (isIncompleteJson) {
-        console.warn("[AgentRuntime] Handled stream completion error gracefully:", classified.category);
+        console.warn("[AgentRuntime] Handled stream completion error gracefully:", sanitizeServerLogEntry(e, {
+          correlationId: requestId,
+          stage: "handle_request",
+          category: classified.category,
+          provider: requestedProvider || "google",
+          model: activeModel,
+          httpStatus: classified.httpStatus,
+          retryAttempt: retryGovernor.usedRetries,
+          elapsedMs: totalErrMs,
+          cancelled: activeExecution.cancelled,
+          terminalOutcome: errTerminalOutcome
+        }));
       } else {
-        console.error(`[AgentRuntime ERROR]: ${classified.category} on model '${activeModel}'`);
+        console.error("[AgentRuntime ERROR]:", sanitizeServerLogEntry(e, {
+          correlationId: requestId,
+          stage: "handle_request",
+          category: classified.category,
+          provider: requestedProvider || "google",
+          model: activeModel,
+          httpStatus: classified.httpStatus,
+          retryAttempt: retryGovernor.usedRetries,
+          elapsedMs: totalErrMs,
+          cancelled: activeExecution.cancelled,
+          terminalOutcome: errTerminalOutcome
+        }));
       }
       if (!activeExecution.cancelled) {
         const errObj = e instanceof Error ? e : new Error(classified.userMessage);
@@ -19411,12 +19899,18 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         try {
           await di.agentSessionService.setStatus(request.sessionId, "ERROR", request.userId);
         } catch (statusErr) {
-          console.warn("[AgentIntegrationService] Failed to set ERROR status:", statusErr);
+          console.warn("[AgentIntegrationService] Failed to set ERROR status:", sanitizeServerLogEntry(statusErr, {
+            correlationId: requestId,
+            stage: "session_status_error",
+            provider: requestedProvider || "google",
+            model: activeModel
+          }));
         }
       }
       const diag = formatAgentError(e);
       const friendlyError = e instanceof UnsupportedProviderError || e?.code === "UNSUPPORTED_PROVIDER" || e?.code === "MODEL_PROVIDER_MISMATCH" || e?.code === "INVALID_API_KEY" ? e.message || diag.message : isIncompleteJson ? "The model streaming connection closed prematurely or encountered a network drop. Please retry your request." : classified.userMessage || diag.message || "An unexpected error occurred in backend chat pipeline.";
       sendEvent("metadata", {
+        requestId,
         model: activeModel,
         isFallback: fallbackOccurred,
         requestedProvider: requestedProvider || "google",
@@ -19434,7 +19928,25 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         toolInvocationStatus,
         errorCategory: classified.category,
         invalidatesCredential: classified.invalidatesCredential,
-        terminalOutcome: activeExecution.cancelled ? "stopped" : classified.category === "PROVIDER_TIMEOUT" ? "timed_out" : "failed"
+        terminalOutcome: errTerminalOutcome,
+        timingsMs: {
+          ...request.serverTimings || {},
+          modelAuthorizationMs,
+          classifierMs: request.routingMeta?.classifierDurationMs ?? request.serverTimings?.classifierDurationMs,
+          contextAssemblyMs,
+          optionalPreGenerationWorkMs,
+          providerConnectMs,
+          providerDispatchMs,
+          providerFirstChunkMs,
+          providerFirstPublicTextMs,
+          firstPublicSseWriteMs,
+          firstTokenMs,
+          toolExecutionMs: toolExecutionMs > 0 ? Math.round(toolExecutionMs * 100) / 100 : void 0,
+          retryBackoffMs: retryBackoffMs > 0 ? Math.round(retryBackoffMs * 100) / 100 : void 0,
+          persistenceMs: persistenceMs > 0 ? Math.round(persistenceMs * 100) / 100 : void 0,
+          totalDurationMs: totalErrMs,
+          totalMs: totalErrMs
+        }
       });
       if (request.sessionId && !activeExecution.cancelled) {
         try {
@@ -19460,12 +19972,22 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           });
           sendEvent("message_saved", savedError);
         } catch (saveErr) {
-          console.warn("[AgentIntegrationService] Error message persistence notice:", saveErr);
+          console.warn("[AgentIntegrationService] Error message persistence notice:", sanitizeServerLogEntry(saveErr, {
+            correlationId: requestId,
+            stage: "error_message_persist",
+            provider: requestedProvider || "google",
+            model: activeModel
+          }));
         }
       }
       sendEvent("error", friendlyError);
       AgentAdapter.handleAgentResponse(res, { type: "end", data: {} });
     } finally {
+      if (preGenPersistencePromise) {
+        await preGenPersistencePromise.catch(() => {
+        });
+        preGenPersistencePromise = null;
+      }
       if (externalSignal) {
         externalSignal.removeEventListener("abort", onExternalAbort);
       }
@@ -19518,6 +20040,7 @@ var AgentAdapter = class _AgentAdapter {
       strictFreeOnly: reqBody.strictFreeOnly === true,
       routingMeta: extras?.routingMeta,
       serverTimings: extras?.serverTimings,
+      requestId: extras?.requestId,
       sessionId: reqBody.sessionId,
       workspaceId: reqBody.workspaceId,
       codingContext: reqBody.codingContext || (reqBody.currentFile || reqBody.selectedCode || reqBody.selection ? {
@@ -19641,7 +20164,7 @@ router.post("/summarize-memory", async (req, res) => {
     if (is503) {
       console.info("Compaction failed due to high demand (503). Retrying later.");
     } else {
-      console.error("Compaction failed:", err.message || err);
+      console.error("Compaction failed:", sanitizeServerLogEntry(err, { stage: "summarize_memory" }));
     }
     res.status(500).json({
       code: "COMPACTION_ERROR",
@@ -19716,6 +20239,7 @@ router.post("/execute", async (req, res) => {
 router.post("/chat", async (req, res) => {
   let cleanupStreamLifecycle = () => {
   };
+  const requestId = generateSafeCorrelationId("req");
   try {
     const reqStartedMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     const authHeader = req.headers.authorization;
@@ -19763,9 +20287,10 @@ router.post("/chat", async (req, res) => {
     }
     const userId = payload.id;
     const credStartMs = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+    const credTimings = {};
     let apiKey;
     try {
-      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider, requestedKeyId);
+      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider, requestedKeyId, credTimings);
     } catch (credErr) {
       if (credErr instanceof CredentialDecryptionError) {
         return res.status(422).json({
@@ -19786,6 +20311,7 @@ router.post("/chat", async (req, res) => {
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
     res.setHeader("X-Accel-Buffering", "no");
+    res.setHeader("X-DevGenie-Request-Id", requestId);
     if (typeof res.flushHeaders === "function") {
       res.flushHeaders();
     }
@@ -19847,6 +20373,7 @@ router.post("/chat", async (req, res) => {
       hasExplicitToolCue = true;
       routingMs = Math.max(0, Math.round(((typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) - routingStartedMs) * 100) / 100);
       sendEvent("routing", {
+        requestId,
         strategy: "USE_SANDBOX",
         forced: true,
         executionMode,
@@ -19863,6 +20390,7 @@ router.post("/chat", async (req, res) => {
       hasExplicitToolCue = true;
       routingMs = Math.max(0, Math.round(((typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) - routingStartedMs) * 100) / 100);
       sendEvent("routing", {
+        requestId,
         strategy: "USE_RAG",
         forced: true,
         executionMode,
@@ -19883,6 +20411,7 @@ router.post("/chat", async (req, res) => {
       routingMs = detailed.routingDurationMs;
       hasExplicitToolCue = detailed.hasExplicitToolCue;
       sendEvent("routing", {
+        requestId,
         strategy: routingStrategy,
         forced: false,
         executionMode,
@@ -19894,8 +20423,11 @@ router.post("/chat", async (req, res) => {
     const serverTimings = {
       authMs: Math.max(0, Math.round((authDoneMs - reqStartedMs) * 100) / 100),
       credResolveMs: Math.max(0, Math.round((credDoneMs - credStartMs) * 100) / 100),
+      credentialLookupMs: credTimings.credentialLookupMs,
+      credentialDecryptMs: credTimings.credentialDecryptMs,
       routingMs,
-      classifierDurationMs
+      classifierDurationMs,
+      classifierMs: classifierDurationMs
     };
     if (AgentFeatureFlags.USE_AGENT_RUNTIME) {
       try {
@@ -19915,7 +20447,8 @@ router.post("/chat", async (req, res) => {
               classifierDurationMs,
               hasExplicitToolCue
             },
-            serverTimings
+            serverTimings,
+            requestId
           }
         );
         const integrationService = new AgentIntegrationService();
@@ -20254,7 +20787,13 @@ ${customInstructions}`;
             throw streamError;
           }
           lastStreamError = streamError;
-          console.error("[CHAT_STREAM_ERROR]", streamError);
+          console.error("[CHAT_STREAM_ERROR]", sanitizeServerLogEntry(streamError, {
+            correlationId: requestId,
+            stage: "legacy_chat_stream",
+            provider: loopProvider,
+            model: finalModelUsed,
+            retryAttempt: attemptCount - 1
+          }));
           const errorMsg = streamError.message || streamError.toString() || "";
           const errLower = errorMsg.toLowerCase();
           if ((errorMsg.includes("401") || errorMsg.includes("Authentication")) && loopProvider === "openrouter") {
@@ -20298,7 +20837,12 @@ ${customInstructions}`;
               streamSuccess = true;
               break;
             } catch (retryErr) {
-              console.warn(`[CHAT] Direct retry on '${finalModelUsed}' after sanitizing history tool turns failed:`, retryErr?.message || retryErr);
+              console.warn("[CHAT] Direct retry after sanitizing history tool turns failed:", sanitizeServerLogEntry(retryErr, {
+                correlationId: requestId,
+                stage: "legacy_thought_signature_retry",
+                provider: loopProvider,
+                model: finalModelUsed
+              }));
             }
           }
           if (!isGoogleProvider && !isOpenRouterProvider) {
@@ -20426,8 +20970,11 @@ ${customInstructions}`;
                   });
                   toolResponses.push({ functionResponse: { name: fc.name, response: result } });
                 } catch (err) {
-                  console.error(`[ExecutionPipeline] Error executing ${fc.name}:`, err);
-                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+                  console.error(`[ExecutionPipeline] Error executing ${fc.name}:`, sanitizeServerLogEntry(err, {
+                    correlationId: requestId,
+                    stage: "legacy_tool_exec"
+                  }));
+                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: sanitizeServerErrorMessage(err, "Tool execution failed.") } } });
                 }
               } else {
                 if (fc.name === "proposeKnowledge") {
@@ -20447,9 +20994,12 @@ ${customInstructions}`;
                     sendEvent("system_event", { type: "knowledge_proposal_created" });
                     toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success" } } });
                   } catch (err) {
-                    console.error("Failed to create AI knowledge proposal:", err);
+                    console.error("Failed to create AI knowledge proposal:", sanitizeServerLogEntry(err, {
+                      correlationId: requestId,
+                      stage: "knowledge_proposal"
+                    }));
                     sendEvent("status", { message: `\u26A0\uFE0F Output failed to propose knowledge memory.` });
-                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+                    toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: sanitizeServerErrorMessage(err, "Failed to propose knowledge memory.") } } });
                   }
                 } else if (fc.name === "execute_code") {
                   const { code, language } = fc.args;
@@ -20694,14 +21244,23 @@ ${autoSave_aiOutputText.substring(0, 4e3)}${autoSave_aiOutputText.length > 4e3 ?
                   console.log("[Auto-RAG] Indexed user's chat context & executions.");
                 }
               }).catch((err) => {
-                console.error("[Auto-RAG] Embed fails:", err.message);
+                console.error("[Auto-RAG] Embed fails:", sanitizeServerLogEntry(err, {
+                  correlationId: requestId,
+                  stage: "auto_rag_embed"
+                }));
               });
             });
-          }).catch((err) => console.error("[Auto-RAG] key resolution fail:", err));
+          }).catch((err) => console.error("[Auto-RAG] key resolution fail:", sanitizeServerLogEntry(err, {
+            correlationId: requestId,
+            stage: "auto_rag_key_resolve"
+          })));
         }
       }
     } catch (err) {
-      console.error("Failed to construct auto-RAG context", err);
+      console.error("Failed to construct auto-RAG context:", sanitizeServerLogEntry(err, {
+        correlationId: requestId,
+        stage: "auto_rag_context"
+      }));
     }
     if (lastUsageMetadata) {
       console.log("[AI Query Router] Response Metrics (usageMetadata):", lastUsageMetadata);

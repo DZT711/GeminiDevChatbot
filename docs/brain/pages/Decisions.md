@@ -121,4 +121,12 @@ type:: [[type/adr]]
 - **Dedicated Encryption Key for New Writes (`R3-06` / `KEY-DB10`)**: `encryptKey()` requires `ENCRYPTION_MASTER_KEY` or `ENCRYPTION_KEY` and never falls back to `JWT_SECRET`. Keep `JWT_SECRET` strictly as a read-only legacy decryption fallback inside `decryptKeyStrict` (ignored when explicit `keyMaterial` is supplied).
 - **Explicit Authoritative Deletion/Truncation Intent (`R3-06` / `DB13` / `EDIT01`)**: Never allow `keepalive` writes or ordinary `partial: true` writes to delete sessions or prune messages; require explicit `authoritativeDelete: true` (or `DELETE /api/user/sessions/:id`) and `authoritativeMessages: true`.
 
+---
 
+## Post-P01-A-02 Emergency Corrections R5 Decisions (`R5-01`–`R5-06`, 2026-12-22)
+
+- **Separated Locked Playwright CI Provisioning (`R5-01`, Option A)**: Use `./node_modules/.bin/playwright` on pinned `ubuntu-24.04` with distinct OS-dep (`install-deps chromium`) and browser (`install chromium`) phases, bounded max-3 retries, 180s per-attempt timeouts, and sanitized `$GITHUB_STEP_SUMMARY` output so APT/download hangs never masquerade as test failures.
+- **Unified Single-Retry Budget & Disabled SDK Retries (`R5-02`)**: Disable silent retries in provider SDK clients (`openai`: `maxRetries: 0`, `GoogleGenAI`: `attempts: 1`) and enforce one shared `RetryBudgetGovernor` (`MAX_AUTOMATIC_RETRIES_PER_REQUEST = 1`) across transient and thought-signature recovery combined; forbid retries after public text emission, cancellation, or side-effecting tool execution.
+- **Content-Complete Incremental Sync & Epoch-Safe Acks (`R5-04`)**: Use a single shared `IncrementalSessionSyncTracker` (`WeakMap` per-message digest caching) with full content/attachment/metadata hashing, account-epoch resets, dispatched-fingerprint ack comparison, and preservation of pre-hydration local edits when transitioning from unseeded `null` `userId`.
+- **Concurrent Pre-Generation Persistence Awaited Before End (`R5-06`)**: Dispatch optional session/user-message DB writes concurrently with provider streaming to keep them off TTFT, while keeping execution ownership registration synchronous and strictly awaiting `preGenPersistencePromise` before `res.end()` so serverless invocations never drop writes.
+- **Non-Event `handleStop` Contract (Caught by `PW-R5-05`)**: Always guard `handleStop` against React `MouseEvent` arguments (`typeof targetSessionId === 'string'`) and pass `onClick={() => handleStop()}` so Stop Generation deterministically aborts the active SSE `AbortController` in addition to updating UI state.

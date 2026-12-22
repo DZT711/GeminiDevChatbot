@@ -6,6 +6,8 @@ import { storageService } from './storageService';
 import { transparencyLogger, thinkingStore } from '../utils/transparencyLogger';
 import { createSseStreamParser, type GenerationPhase } from '../../shared/streamingProtocol';
 import { createStreamTelemetry, type StreamTelemetryMetrics } from '../../shared/adaptiveReveal';
+import { ClientLatencyTracker, recordChatDiagnostics } from './latencyDiagnostics';
+import type { ChatDiagnosticsSnapshot } from '../../shared/executionModes';
 
 export const PROVIDER_CONFIGS: Record<string, { name: string, baseUrl?: string, isGoogle?: boolean }> = {
   [Provider.GOOGLE]: { name: "Google", isGoogle: true },
@@ -472,6 +474,7 @@ class GeminiService {
       onTelemetry?: (metrics: StreamTelemetryMetrics) => void;
       onRouting?: (routing: any) => void;
       onMetadata?: (metadata: any) => void;
+      onDiagnostics?: (snapshot: ChatDiagnosticsSnapshot) => void;
     } = {},
     onChunk?: (chunk: string) => void
   ) {
@@ -507,6 +510,8 @@ class GeminiService {
     thinkingStore.reset();
     config.onPhase?.('connecting');
     const telemetry = createStreamTelemetry();
+    const latencyTracker = new ClientLatencyTracker();
+    latencyTracker.markDispatch();
 
     let response: Response;
     try {
@@ -521,9 +526,20 @@ class GeminiService {
       });
     } catch (fetchErr: any) {
       if (config.signal?.aborted || fetchErr?.name === 'AbortError') {
+        latencyTracker.markCancelRequested();
+        latencyTracker.markCancelObserved();
+        const snap = latencyTracker.getSnapshot();
+        recordChatDiagnostics(snap);
+        config.onDiagnostics?.(snap);
         throw new ChatAbortedError('');
       }
       throw fetchErr;
+    }
+
+    latencyTracker.markHeaders();
+    const headerReqId = response.headers?.get?.('x-devgenie-request-id');
+    if (headerReqId) {
+      latencyTracker.setRequestId(headerReqId);
     }
 
     if (!response.ok) {
@@ -533,7 +549,7 @@ class GeminiService {
       throw new ChatHttpError(message, response.status, typeof errData?.code === 'string' ? errData.code : undefined, retryable);
     }
 
-    return consumeChatSseStream(response, config, onChunk, telemetry);
+    return consumeChatSseStream(response, config, onChunk, telemetry, latencyTracker);
   }
 
   private ensureAuthenticated(): string {
@@ -699,6 +715,7 @@ export interface ConsumeChatSseConfig {
   onTelemetry?: (metrics: StreamTelemetryMetrics) => void;
   onRouting?: (routing: any) => void;
   onMetadata?: (metadata: any) => void;
+  onDiagnostics?: (snapshot: ChatDiagnosticsSnapshot) => void;
 }
 
 /**
@@ -712,7 +729,13 @@ export async function consumeChatSseStream(
   config: ConsumeChatSseConfig = {},
   onChunk?: (accumulatedText: string) => void,
   telemetry: ReturnType<typeof createStreamTelemetry> = createStreamTelemetry(),
+  latencyTracker: ClientLatencyTracker = new ClientLatencyTracker(),
 ): Promise<string> {
+  latencyTracker.markHeaders();
+  const respReqId = response.headers?.get?.('x-devgenie-request-id');
+  if (respReqId) {
+    latencyTracker.setRequestId(respReqId);
+  }
   config.onPhase?.('waiting');
   const reader = response.body?.getReader();
   let accumulatedText = '';
@@ -754,6 +777,8 @@ export async function consumeChatSseStream(
       if (!parsed || typeof parsed !== 'object') return;
 
       if (parsed.type === 'routing') {
+        latencyTracker.markFirstSseEvent();
+        latencyTracker.recordRouting(parsed.data);
         const strat = parsed.data?.strategy;
         const isForced = parsed.data?.forced;
         console.log(`[AI Query Router] Response Routed: ${strat} (Forced: ${isForced}, Mode: ${parsed.data?.executionMode || 'FAST'}, Classifier: ${parsed.data?.classifierCalled ? 'yes' : 'no'})`);
@@ -772,27 +797,34 @@ export async function consumeChatSseStream(
           'completed',
         );
       } else if (parsed.type === 'status') {
+        latencyTracker.markFirstSseEvent();
         const statusMsg = String(parsed.data?.message || '');
         transparencyLogger.log('System', statusMsg, {}, 'completed');
         if (/executing|reading|search|tool|sandbox/i.test(statusMsg)) {
           config.onPhase?.('tool');
         }
       } else if (parsed.type === 'text') {
+        latencyTracker.markFirstSseEvent();
         if (typeof parsed.data === 'string' && parsed.data.length > 0) {
           if (!firstTokenSeen) {
             firstTokenSeen = true;
             telemetry.markFirstToken();
+            latencyTracker.markFirstPublicText();
             config.onPhase?.('streaming');
           }
           accumulatedText += parsed.data;
           onChunk?.(accumulatedText);
         }
       } else if (parsed.type === 'thinking') {
+        latencyTracker.markFirstSseEvent();
         config.onPhase?.('thinking');
         thinkingStore.append(parsed.data);
       } else if (parsed.type === 'thinking_done') {
+        latencyTracker.markFirstSseEvent();
         thinkingStore.finish();
       } else if (parsed.type === 'metadata') {
+        latencyTracker.markFirstSseEvent();
+        latencyTracker.recordMetadata(parsed.data);
         config.onMetadata?.(parsed.data);
         if (config.onTokenUpdate && parsed.data?.totalTokenCount) {
           config.onTokenUpdate(parsed.data.totalTokenCount);
@@ -839,7 +871,9 @@ export async function consumeChatSseStream(
   try {
     while (true) {
       if (config.signal?.aborted) {
+        latencyTracker.markCancelRequested();
         reader.cancel().catch(() => {});
+        latencyTracker.markCancelObserved();
         throw new ChatAbortedError(accumulatedText);
       }
 
@@ -848,7 +882,9 @@ export async function consumeChatSseStream(
         readResult = await reader.read();
       } catch (readErr: any) {
         if (config.signal?.aborted || readErr?.name === 'AbortError') {
+          latencyTracker.markCancelRequested();
           reader.cancel().catch(() => {});
+          latencyTracker.markCancelObserved();
           throw new ChatAbortedError(accumulatedText);
         }
         throw readErr;
@@ -872,6 +908,17 @@ export async function consumeChatSseStream(
   } finally {
     telemetry.markTransportDone();
     config.onTelemetry?.(telemetry.getMetrics());
+    const outcome = streamError
+      ? 'failed'
+      : config.signal?.aborted
+        ? 'stopped'
+        : invalidTerminalSeen || !terminalEventSeen
+          ? 'interrupted'
+          : 'completed';
+    latencyTracker.markComplete(outcome);
+    const snap = latencyTracker.getSnapshot();
+    recordChatDiagnostics(snap);
+    config.onDiagnostics?.(snap);
   }
 
   if (streamError) {

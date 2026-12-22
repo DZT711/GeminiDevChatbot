@@ -38,6 +38,7 @@ import {
   isMaskedApiKey,
   stripInternalMetaAttachments,
 } from "../../shared/streamingProtocol";
+import { getSharedSessionSyncTracker } from "@/services/incrementalSyncTracker";
 
 function toUsableCustomKey(key?: string): string | undefined {
   if (typeof key !== "string") return undefined;
@@ -233,6 +234,8 @@ export function useChatInteractions(options: any) {
     }
   };
 
+  const syncTrackerRef = React.useRef(getSharedSessionSyncTracker());
+
   const writeRecoverySnapshot = (sessionId: string, msgs: Message[]) => {
     const uid = user?.id;
     if (!uid || typeof window === 'undefined') return;
@@ -316,6 +319,10 @@ export function useChatInteractions(options: any) {
       });
       if (ok) {
         clearRecoverySnapshot(targetSessionId);
+        const syncedSession = payloadSessions.find((s) => s.id === targetSessionId);
+        if (syncedSession) {
+          syncTrackerRef.current.markSessionSynced(syncedSession, user?.id ?? null);
+        }
       }
       return ok;
     }
@@ -620,8 +627,12 @@ export function useChatInteractions(options: any) {
     };
   }, [setMessages, saveCurrentSession, addNotification, currentSessionId]);
 
-  const handleStop = (targetSessionId?: string) => {
-    const sessionId = targetSessionId || currentSessionIdRef.current;
+  const handleStop = (targetSessionId?: unknown) => {
+    const explicitSessionId =
+      typeof targetSessionId === 'string' && targetSessionId.trim().length > 0
+        ? targetSessionId
+        : undefined;
+    const sessionId = explicitSessionId || currentSessionIdRef.current;
     const sessionRunId = sessionId ? coordinatorRef.current.getRunForSession(sessionId) : undefined;
     const stoppingRunId = sessionRunId ?? activeStreamRunIdRef.current;
 
@@ -2196,10 +2207,7 @@ export function useDevEngineEffects(options: any) {
   ]);
 
   const lastKeepaliveRevisionRef = React.useRef(-1);
-  const lastSyncedPrefsHashRef = React.useRef<string>('');
-  const lastSyncedSkillsHashRef = React.useRef<string>('');
-  const lastSyncedSessionHashesRef = React.useRef<Map<string, string>>(new Map());
-  const syncBaselineSeededRef = React.useRef(false);
+  const syncTrackerRef = React.useRef(getSharedSessionSyncTracker());
   const syncQueueRef = React.useRef(
     createSerializedStateSyncQueue<Record<string, any> & { clientRevision: number }>(
       (payload, signal) => apiClient.put<StateSyncResponse>("/api/user/state", payload, { signal }),
@@ -2636,36 +2644,13 @@ useEffect(() => {
   }, [user]);
 
 useEffect(() => {
+    const activeUserId = user?.id ?? null;
+    const tracker = syncTrackerRef.current;
+    // Reset baseline cleanly on account change so stale/cross-account acks never apply (R5-04).
+    tracker.ensureUser(activeUserId);
     if (!isStateLoaded) return;
     const token = storageService.getItem("session");
     if (!token) return;
-
-    const hashString = (input: string): string => {
-      let h = 2166136261;
-      for (let i = 0; i < input.length; i++) {
-        h ^= input.charCodeAt(i);
-        h = Math.imul(h, 16777619);
-      }
-      return (h >>> 0).toString(36);
-    };
-
-    const fingerprintSession = (s: any): string => {
-      const msgs = Array.isArray(s?.messages) ? s.messages : [];
-      const last = msgs[msgs.length - 1];
-      const lastContent = typeof last?.content === 'string' ? last.content : '';
-      return [
-        s?.title || '',
-        s?.updatedAt || '',
-        s?.isPinned ? '1' : '0',
-        msgs.length,
-        last?.id || '',
-        last?.role || '',
-        lastContent.length,
-        hashString(lastContent.slice(-256)),
-        last?.error ? 'e' : '',
-        last?.stopped ? 's' : '',
-      ].join('|');
-    };
 
     const prefsSnapshot = {
       theme,
@@ -2674,31 +2659,19 @@ useEffect(() => {
       showSkillSuggestions,
       enabledModels: globalEnabledModels,
     };
-    const prefsHash = hashString(JSON.stringify(prefsSnapshot));
-    const skillsHash = hashString(JSON.stringify(customSkills || []));
-    const currentSessionHashes = new Map<string, string>();
-    for (const s of (sessions || [])) {
-      if (s?.id) currentSessionHashes.set(s.id, fingerprintSession(s));
-    }
+    const prefsHash = tracker.hashSnapshot(prefsSnapshot);
+    const skillsHash = tracker.hashSnapshot(customSkills || []);
 
-    // Seed baselines on initial hydration so loading state never triggers a redundant full PUT (R4-07/R4-08).
-    if (!syncBaselineSeededRef.current) {
-      syncBaselineSeededRef.current = true;
-      lastSyncedPrefsHashRef.current = prefsHash;
-      lastSyncedSkillsHashRef.current = skillsHash;
-      lastSyncedSessionHashesRef.current = currentSessionHashes;
+    // Seed baselines on initial hydration without triggering a redundant full PUT (R4-07/R4-08/R5-04).
+    if (!tracker.isSeeded()) {
+      tracker.seedBaseline(sessions || [], prefsHash, skillsHash, activeUserId);
       return;
     }
 
-    const prefsDirty = prefsHash !== lastSyncedPrefsHashRef.current;
-    const skillsDirty = skillsHash !== lastSyncedSkillsHashRef.current;
-    const dirtySessions = (sessions || []).filter((s: any) => {
-      if (!s?.id) return false;
-      return lastSyncedSessionHashesRef.current.get(s.id) !== currentSessionHashes.get(s.id);
-    });
+    const diff = tracker.computeDiff(sessions || [], prefsHash, skillsHash);
 
     // Skip network PUT completely when nothing changed (0 redundant writes!).
-    if (!prefsDirty && !skillsDirty && dirtySessions.length === 0) {
+    if (!diff.hasChanges) {
       return;
     }
 
@@ -2707,36 +2680,40 @@ useEffect(() => {
       if (pendingSyncRevisionRef.current > scheduledAtRevision) {
         return;
       }
+      const batch = tracker.beginDispatch(diff, prefsHash, skillsHash);
       const myRevision = ++pendingSyncRevisionRef.current;
       const body: Record<string, any> & { clientRevision: number } = {
         clientRevision: myRevision,
         partial: true,
-        ...(prefsDirty ? { preferences: prefsSnapshot } : {}),
-        ...(skillsDirty ? { customSkills } : {}),
-        ...(dirtySessions.length > 0 ? { sessions: dirtySessions } : {}),
+        ...(diff.prefsDirty ? { preferences: prefsSnapshot } : {}),
+        ...(diff.skillsDirty ? { customSkills } : {}),
+        ...(diff.dirtySessions.length > 0 ? { sessions: diff.dirtySessions } : {}),
       };
       // R2-11.4 / R2-12: Omit apiKeys from debounced session/preferences sync so it never
       // races with or erases credentials persisted via /api/user/keys.
       const result = await syncQueueRef.current.enqueue(body, {
-        targetSessionIds: dirtySessions.map((s: any) => s.id),
+        targetSessionIds: diff.dirtySessions.map((s: any) => s.id),
         coalesceKey: 'debounced-auto-sync',
       });
       if (result.accepted) {
         syncedRevisionRef.current = Math.max(syncedRevisionRef.current, syncQueueRef.current.getSyncedRevision());
-        if (prefsDirty) lastSyncedPrefsHashRef.current = prefsHash;
-        if (skillsDirty) lastSyncedSkillsHashRef.current = skillsHash;
-        for (const s of dirtySessions) {
-          const fp = currentSessionHashes.get(s.id);
-          if (fp !== undefined) lastSyncedSessionHashesRef.current.set(s.id, fp);
-        }
+        tracker.acknowledge(batch, {
+          accepted: true,
+          appliedSessionIds: (result as any).appliedSessionIds,
+        });
       } else if (result.staleIgnored && typeof result.revision === 'number' && Number.isFinite(result.revision)) {
+        tracker.acknowledge(batch, { accepted: false });
         pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
-      } else if (result.error) {
-        console.warn("Failed to sync state, will retry on next update", result.error);
+      } else {
+        tracker.acknowledge(batch, { accepted: false });
+        if (result.error) {
+          console.warn("Failed to sync state, will retry on next update", result.error);
+        }
       }
     }, 300); // Debounce
     return () => clearTimeout(timer);
   }, [
+    user?.id,
     sessions,
     customSkills,
     activeKeyId,

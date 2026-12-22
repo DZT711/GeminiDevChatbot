@@ -11,8 +11,8 @@ import { CLASSIFICATION_MODEL, EMBEDDING_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHA
 import { di } from "../di.js";
 import { UnsupportedProviderError, isSupportedServerProvider } from '../services/llmService.js';
 import { formatAgentError } from '../utils/agentErrorFormatter.js';
-import { generateSafeCorrelationId, sanitizeServerErrorMessage } from '../utils/publicError.js';
-import { getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategyDetailed, verifyControllerJwt, isAuthConfigError } from './utils.js';
+import { generateSafeCorrelationId, sanitizeServerErrorMessage, sanitizeServerLogEntry } from '../utils/publicError.js';
+import { getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategyDetailed, verifyControllerJwt, isAuthConfigError, type CredentialTimingBreakdown } from './utils.js';
 import { normalizeExecutionMode, type GenerationTimingReport } from '../../shared/executionModes.js';
 import { AgentFeatureFlags } from '../services/agentIntegration/AgentFeatureFlags.js';
 import { isSandboxExecutionError } from '../../agent/workspace/SandboxContract.js';
@@ -85,7 +85,7 @@ router.post('/summarize-memory', async (req, res) => {
     if (is503) {
       console.info('Compaction failed due to high demand (503). Retrying later.');
     } else {
-      console.error('Compaction failed:', err.message || err);
+      console.error('Compaction failed:', sanitizeServerLogEntry(err, { stage: 'summarize_memory' }));
     }
     res.status(500).json({
       code: 'COMPACTION_ERROR',
@@ -173,6 +173,7 @@ router.post('/execute', async (req, res) => {
 
 router.post('/chat', async (req, res) => {
   let cleanupStreamLifecycle = () => {};
+  const requestId = generateSafeCorrelationId('req');
   try {
     const reqStartedMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     const authHeader = req.headers.authorization;
@@ -233,9 +234,10 @@ router.post('/chat', async (req, res) => {
 
     const userId = payload.id as string;
     const credStartMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const credTimings: CredentialTimingBreakdown = {};
     let apiKey: string | undefined;
     try {
-      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider, requestedKeyId);
+      apiKey = await resolveGoogleApiKey(userId, customKey, requestedProvider, requestedKeyId, credTimings);
     } catch (credErr: any) {
       if (credErr instanceof CredentialDecryptionError) {
         return res.status(422).json({
@@ -258,6 +260,7 @@ router.post('/chat', async (req, res) => {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('X-DevGenie-Request-Id', requestId);
     if (typeof (res as any).flushHeaders === 'function') {
       (res as any).flushHeaders();
     }
@@ -327,6 +330,7 @@ router.post('/chat', async (req, res) => {
       hasExplicitToolCue = true;
       routingMs = Math.max(0, Math.round((((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - routingStartedMs) * 100) / 100);
       sendEvent('routing', {
+        requestId,
         strategy: 'USE_SANDBOX',
         forced: true,
         executionMode,
@@ -343,6 +347,7 @@ router.post('/chat', async (req, res) => {
       hasExplicitToolCue = true;
       routingMs = Math.max(0, Math.round((((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - routingStartedMs) * 100) / 100);
       sendEvent('routing', {
+        requestId,
         strategy: 'USE_RAG',
         forced: true,
         executionMode,
@@ -363,6 +368,7 @@ router.post('/chat', async (req, res) => {
       routingMs = detailed.routingDurationMs;
       hasExplicitToolCue = detailed.hasExplicitToolCue;
       sendEvent('routing', {
+        requestId,
         strategy: routingStrategy,
         forced: false,
         executionMode,
@@ -375,8 +381,11 @@ router.post('/chat', async (req, res) => {
     const serverTimings: GenerationTimingReport = {
       authMs: Math.max(0, Math.round((authDoneMs - reqStartedMs) * 100) / 100),
       credResolveMs: Math.max(0, Math.round((credDoneMs - credStartMs) * 100) / 100),
+      credentialLookupMs: credTimings.credentialLookupMs,
+      credentialDecryptMs: credTimings.credentialDecryptMs,
       routingMs,
       classifierDurationMs,
+      classifierMs: classifierDurationMs,
     };
 
     // --- M04-01 AGENT INTEGRATION BOUNDARY ---
@@ -399,6 +408,7 @@ router.post('/chat', async (req, res) => {
                 hasExplicitToolCue,
               },
               serverTimings,
+              requestId,
             }
           );
           const integrationService = new AgentIntegrationService();
@@ -762,7 +772,13 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
             throw streamError;
           }
           lastStreamError = streamError;
-          console.error("[CHAT_STREAM_ERROR]", streamError);
+          console.error('[CHAT_STREAM_ERROR]', sanitizeServerLogEntry(streamError, {
+            correlationId: requestId,
+            stage: 'legacy_chat_stream',
+            provider: loopProvider,
+            model: finalModelUsed,
+            retryAttempt: attemptCount - 1,
+          }));
           const errorMsg = streamError.message || streamError.toString() || '';
           const errLower = errorMsg.toLowerCase();
           
@@ -837,7 +853,12 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
               streamSuccess = true;
               break;
             } catch (retryErr: any) {
-              console.warn(`[CHAT] Direct retry on '${finalModelUsed}' after sanitizing history tool turns failed:`, retryErr?.message || retryErr);
+              console.warn('[CHAT] Direct retry after sanitizing history tool turns failed:', sanitizeServerLogEntry(retryErr, {
+                correlationId: requestId,
+                stage: 'legacy_thought_signature_retry',
+                provider: loopProvider,
+                model: finalModelUsed,
+              }));
             }
           }
 
@@ -1005,8 +1026,11 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
                   });
                   toolResponses.push({ functionResponse: { name: fc.name, response: result } });
               } catch (err: any) {
-                  console.error(`[ExecutionPipeline] Error executing ${fc.name}:`, err);
-                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+                  console.error(`[ExecutionPipeline] Error executing ${fc.name}:`, sanitizeServerLogEntry(err, {
+                    correlationId: requestId,
+                    stage: 'legacy_tool_exec',
+                  }));
+                  toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: sanitizeServerErrorMessage(err, 'Tool execution failed.') } } });
               }
             } else {
               if (fc.name === 'proposeKnowledge') {
@@ -1026,9 +1050,12 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
                 sendEvent('system_event', { type: 'knowledge_proposal_created' });
                 toolResponses.push({ functionResponse: { name: fc.name, response: { status: "success" } } });
               } catch (err: any) {
-                console.error('Failed to create AI knowledge proposal:', err);
+                console.error('Failed to create AI knowledge proposal:', sanitizeServerLogEntry(err, {
+                  correlationId: requestId,
+                  stage: 'knowledge_proposal',
+                }));
                 sendEvent('status', { message: `⚠️ Output failed to propose knowledge memory.` });
-                toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: err.message } } });
+                toolResponses.push({ functionResponse: { name: fc.name, response: { status: "failed", error: sanitizeServerErrorMessage(err, 'Failed to propose knowledge memory.') } } });
               }
             } else if (fc.name === 'execute_code') {
               const { code, language } = fc.args as any;
@@ -1270,14 +1297,23 @@ Always provide runnable code blocks/examples with Markdown syntax.`;
                        console.log("[Auto-RAG] Indexed user's chat context & executions.");
                    }
                }).catch(err => {
-                   console.error("[Auto-RAG] Embed fails:", err.message);
+                   console.error('[Auto-RAG] Embed fails:', sanitizeServerLogEntry(err, {
+                     correlationId: requestId,
+                     stage: 'auto_rag_embed',
+                   }));
                });
             });
-            }).catch(err => console.error("[Auto-RAG] key resolution fail:", err));
+            }).catch(err => console.error('[Auto-RAG] key resolution fail:', sanitizeServerLogEntry(err, {
+              correlationId: requestId,
+              stage: 'auto_rag_key_resolve',
+            })));
          }
       }
     } catch (err) {
-      console.error("Failed to construct auto-RAG context", err);
+      console.error('Failed to construct auto-RAG context:', sanitizeServerLogEntry(err, {
+        correlationId: requestId,
+        stage: 'auto_rag_context',
+      }));
     }
 
     if (lastUsageMetadata) {

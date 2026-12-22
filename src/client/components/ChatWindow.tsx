@@ -618,7 +618,7 @@ export function ChatWindow(props: any) {
                       className="flex justify-center mb-4"
                     >
                       <button
-                        onClick={handleStop}
+                        onClick={() => handleStop()}
                         className="flex items-center gap-2 px-4 py-2 bg-red-950/30 border border-red-900/50 text-red-500 rounded-full text-[10px] font-bold uppercase tracking-widest hover:bg-red-900/50 transition-all shadow-xl backdrop-blur-sm active:scale-95"
                       >
                         <X size={12} />

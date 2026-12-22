@@ -18,6 +18,7 @@ export class AgentAdapter {
             allowFallback?: boolean;
             routingMeta?: AgentRoutingMeta;
             serverTimings?: GenerationTimingReport;
+            requestId?: string;
         }
     ): AgentRequest {
         let mode = AgentExecutionMode.DIRECT_CHAT;
@@ -57,6 +58,7 @@ export class AgentAdapter {
             strictFreeOnly: reqBody.strictFreeOnly === true,
             routingMeta: extras?.routingMeta,
             serverTimings: extras?.serverTimings,
+            requestId: extras?.requestId,
             sessionId: reqBody.sessionId,
             workspaceId: reqBody.workspaceId,
             codingContext: reqBody.codingContext || (reqBody.currentFile || reqBody.selectedCode || reqBody.selection ? {

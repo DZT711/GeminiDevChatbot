@@ -197,3 +197,18 @@ last-updated:: 2026-12-18
   - Transient Playwright/report dirs absent; `HAS_DOT_GIT=false`; sentinel `src/server/tests/agentActivityPersistence.test.ts` untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
 - **Blocked / Not Executed Locally**: `test:persistence-integration`, `test:pg-locks`, and `test:persistence-browser` (`DATABASE_URL` unset; wired to CI `persistence-integration` job); independent source review, hosted CI, and live production performance retest remain pending.
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` remain paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched.
+
+---
+
+## Post-P01-A-02 Emergency Corrections R5 (`R5-01`–`R5-06`) — 2026-12-22
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT SOURCE REVIEW, HOSTED CI AND PRODUCTION PERFORMANCE RETEST PENDING`
+- **Reviewed Baseline**: `fa0691c1a951efca17cb0802e7e3f9add86d112e` (hosted CI **`51079976072`**, failed job `157722246084`: `persistence-integration` timed out at `npx playwright install --with-deps chromium`)
+- **Key Changes**: `/scripts/install-playwright-ci.mjs` + `ubuntu-24.04` split CI steps (`R5-01`), `RetryBudgetGovernor` max-1 unified retry + disabled SDK silent retries (`R5-02`), hardened URL/header/cause/`AggregateError`/circular error sanitization (`R5-03`), `IncrementalSessionSyncTracker` with `WeakMap` cache & pre-hydration edit preservation (`R5-04`), deterministic `PERF01–PERF12` behavioral tests (`R5-05`), monotonic `requestId` latency observability + `AdminDebugView.tsx` card + concurrent pre-generation persistence awaited before `res.end()` (`R5-06`), and real `handleStop` `MouseEvent` abort bug fix (`ChatWindow.tsx:621` / `useChatSessions.ts:630`).
+- **Verified Locally**:
+  - `verify:ci` (`bootstrap:skills`, `verify:skills`, `verify:portability`, `typecheck`, all R09–R5 suites, sentinel `build`, `test:build-security -- --require-sentinels`, `verify:bundle`, `verify:serverless-smoke`): **PASS** (re-verified `typecheck`, `test:r4-sync` `10/10`, `test:r5-sync` `12/12`, `test:r5-performance` `12/12`, `npm run build`, and `test:build-security` after `handleStop` fix)
+  - Mocked Playwright: `e2e/emergencyCorrectionsR5.spec.ts` **`12/12` PASS** + `postA02Regressions.spec.ts` `Scenario D/E/G` **`3/3` PASS** (post-`handleStop` fix); prior full mocked run **`57/58` PASS** before `handleStop` fix
+  - `report-npm-audit`: `32` advisories unchanged (`TD-07`); sentinel `agentActivityPersistence.test.ts` untouched (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`)
+- **Blocked / Not Executed**: `test:persistence-integration`, `test:pg-locks`, `test:persistence-browser` (`ECONNREFUSED 127.0.0.1:5432`); hosted CI (`HAS_DOT_GIT=false`); live production latency retest.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched.
+

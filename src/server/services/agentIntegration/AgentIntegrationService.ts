@@ -20,6 +20,8 @@ import {
   type KeyModelAuthorization,
 } from '../routing/fallbackEligibility.js';
 import { formatAgentError } from '../../utils/agentErrorFormatter.js';
+import { sanitizeServerLogEntry } from '../../utils/publicError.js';
+import { RetryBudgetGovernor, isSideEffectingToolName } from './retryGovernance.js';
 import {
     type BulkCancellationResult,
     type CommandCancellationResult,
@@ -454,6 +456,8 @@ export class AgentIntegrationService {
         let accumulatedFinalText = '';
         const effectiveExecutionMode = normalizeExecutionMode(request.executionMode);
         const serviceStartedMs = monotonicNowMs();
+        const requestId = request.requestId || executionId;
+        const retryGovernor = new RetryBudgetGovernor(1);
         let executionFailed = false;
         let hasEmittedPublicText = false;
         let totalRetryCount = 0;
@@ -461,7 +465,18 @@ export class AgentIntegrationService {
         let fallbackReason: string | undefined = undefined;
         let toolInvocationStatus: 'none' | 'available' | 'invoked' | 'failed' = 'available';
         let providerConnectMs: number | undefined = undefined;
+        let providerDispatchMs: number | undefined = undefined;
+        let providerFirstChunkMs: number | undefined = undefined;
+        let providerFirstPublicTextMs: number | undefined = undefined;
+        let firstPublicSseWriteMs: number | undefined = undefined;
         let firstTokenMs: number | undefined = undefined;
+        let modelAuthorizationMs: number | undefined = undefined;
+        let contextAssemblyMs: number | undefined = undefined;
+        let optionalPreGenerationWorkMs: number | undefined = undefined;
+        let toolExecutionMs = 0;
+        let retryBackoffMs = 0;
+        let persistenceMs = 0;
+        let preGenPersistencePromise: Promise<void> | null = null;
 
         try {
             if (requestedProvider && !isSupportedServerProvider(requestedProvider)) {
@@ -508,6 +523,7 @@ export class AgentIntegrationService {
             }
 
             // 1. Retrieve Knowledge
+            const contextAssemblyStartedMs = monotonicNowMs();
             let retrievedDocs: { id: string; content: string }[] | undefined = undefined;
             if (AgentFeatureFlags.USE_AGENT_RETRIEVER && request.routingStrategy === 'USE_RAG') {
                 const retriever = new RetrieverAdapter(request.userId, request.apiKey, request.provider, request.customBaseUrl);
@@ -592,6 +608,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     request.workspaceId
                 );
             }
+            contextAssemblyMs = Math.max(0, Math.round((monotonicNowMs() - contextAssemblyStartedMs) * 100) / 100);
 
             // 4. Set up LLM client
             const Type = di.llmService.getTypeEnum();
@@ -608,44 +625,66 @@ DO NOT merely answer with speculative or assumed textual output without running 
 
             appendSystemLog('AGENT_STREAM_INIT', `Starting agent response generation for model '${activeModel}' (userId: ${request.userId || 'anon'})`);
 
+            // Keep execution ownership registration synchronous before stream dispatch;
+            // run optional session metadata & user message persistence concurrently so it
+            // does NOT block TTFT, and strictly AWAIT completion before res.end() (R5-06).
             if (request.sessionId) {
-                try {
-                    await di.agentSessionService.getOrCreateSession(request.sessionId, request.userId, {
-                        workspaceId: request.workspaceId,
-                        activeModel: { modelId: activeModel, provider: request.provider }
-                    });
-                    if (request.userId && request.userId !== 'default_user') {
-                        globalWorkspaceService.registerExecutionOwner(request.userId, executionId, request.workspaceId);
+                if (request.userId && request.userId !== 'default_user') {
+                    globalWorkspaceService.registerExecutionOwner(request.userId, executionId, request.workspaceId);
+                }
+                const preGenStartMs = monotonicNowMs();
+                preGenPersistencePromise = (async () => {
+                    try {
+                        await di.agentSessionService.getOrCreateSession(request.sessionId!, request.userId, {
+                            workspaceId: request.workspaceId,
+                            activeModel: { modelId: activeModel, provider: request.provider }
+                        });
+                        await di.agentSessionService.associateExecution(request.sessionId!, executionId, request.userId);
+                        await di.agentSessionService.setStatus(request.sessionId!, 'BUSY', request.userId);
+                    } catch (sessionErr) {
+                        console.warn('[AgentIntegrationService] Session association notice:', sanitizeServerLogEntry(sessionErr, {
+                            correlationId: requestId,
+                            stage: 'session_association',
+                            provider: requestedProvider || 'google',
+                            model: activeModel,
+                        }));
                     }
-                    await di.agentSessionService.associateExecution(request.sessionId, executionId, request.userId);
-                    await di.agentSessionService.setStatus(request.sessionId, 'BUSY', request.userId);
-                } catch (sessionErr) {
-                    console.warn('[AgentIntegrationService] Session association notice:', sessionErr);
-                }
 
-                // Canonical persistence of user message
-                try {
-                    const isAgent = (request.interactionType === 'AGENT') || Boolean(request.workspaceId);
-                    const userMsgId = request.userMessageId || `user-${executionId}`;
-                    await di.conversationMessageService.saveMessage({
-                        id: userMsgId,
-                        sessionId: request.sessionId,
-                        userId: request.userId,
-                        role: 'user',
-                        messageRole: 'USER',
-                        interactionType: request.interactionType || (isAgent ? 'AGENT' : 'CHAT'),
-                        messageKind: 'USER_INPUT',
-                        responseCode: 'USER_INPUT',
-                        surface: request.surface || (isAgent ? 'AGENT' : 'CHAT'),
-                        content: request.cleanPrompt || request.prompt,
-                        modelUsed: activeModel,
-                        executionId: executionId,
-                        planId: request.codingContext?.planContext?.planId,
-                        parentMessageId: request.parentMessageId
-                    });
-                } catch (userMsgErr) {
-                    console.warn('[AgentIntegrationService] User message persistence notice:', userMsgErr);
-                }
+                    // Canonical persistence of user message
+                    try {
+                        const isAgent = (request.interactionType === 'AGENT') || Boolean(request.workspaceId);
+                        const userMsgId = request.userMessageId || `user-${executionId}`;
+                        const pStart = monotonicNowMs();
+                        await di.conversationMessageService.saveMessage({
+                            id: userMsgId,
+                            sessionId: request.sessionId!,
+                            userId: request.userId,
+                            role: 'user',
+                            messageRole: 'USER',
+                            interactionType: request.interactionType || (isAgent ? 'AGENT' : 'CHAT'),
+                            messageKind: 'USER_INPUT',
+                            responseCode: 'USER_INPUT',
+                            surface: request.surface || (isAgent ? 'AGENT' : 'CHAT'),
+                            content: request.cleanPrompt || request.prompt,
+                            modelUsed: activeModel,
+                            executionId: executionId,
+                            planId: request.codingContext?.planContext?.planId,
+                            parentMessageId: request.parentMessageId
+                        });
+                        persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
+                    } catch (userMsgErr) {
+                        console.warn('[AgentIntegrationService] User message persistence notice:', sanitizeServerLogEntry(userMsgErr, {
+                            correlationId: requestId,
+                            stage: 'user_message_persist',
+                            provider: requestedProvider || 'google',
+                            model: activeModel,
+                        }));
+                    } finally {
+                        optionalPreGenerationWorkMs = Math.max(0, Math.round((monotonicNowMs() - preGenStartMs) * 100) / 100);
+                    }
+                })();
+            } else {
+                optionalPreGenerationWorkMs = 0;
             }
 
             const proposeKnowledgeTool: any = {
@@ -866,6 +905,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     typeof (request as any).keyId === 'string' && (request as any).keyId.trim()
                         ? (request as any).keyId.trim()
                         : undefined;
+                const authzStartedMs = monotonicNowMs();
                 const keyAuthorization: KeyModelAuthorization = resolveKeyModelAuthorization({
                     requestedKeyId,
                     dbAvailable: false,
@@ -883,6 +923,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         strictFreeOnly: (request as any).strictFreeOnly === true,
                     })
                     : { eligibleCandidates: [], rejectedCandidates: [] };
+                if (modelAuthorizationMs === undefined) {
+                    modelAuthorizationMs = Math.max(0, Math.round((monotonicNowMs() - authzStartedMs) * 100) / 100);
+                }
                 const modelsToTry = [
                     activeModel,
                     ...fallbackResolution.eligibleCandidates.map((c) => c.modelId),
@@ -899,6 +942,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     }
                     const candidateModel = uniqueModels[mIdx];
                     const connectStartedMs = monotonicNowMs();
+                    if (providerDispatchMs === undefined) {
+                        providerDispatchMs = Math.max(0, Math.round((connectStartedMs - serviceStartedMs) * 100) / 100);
+                    }
                     try {
                         const callConfig: any = { ...config };
                         const thinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
@@ -919,8 +965,12 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         const iterator = initialStream[Symbol.asyncIterator]();
                         const firstResult = await iterator.next();
                         const firstChunk = !firstResult.done ? firstResult.value : null;
+                        const firstChunkDoneMs = monotonicNowMs();
                         if (providerConnectMs === undefined) {
-                            providerConnectMs = Math.max(0, Math.round((monotonicNowMs() - connectStartedMs) * 100) / 100);
+                            providerConnectMs = Math.max(0, Math.round((firstChunkDoneMs - connectStartedMs) * 100) / 100);
+                        }
+                        if (firstChunk && providerFirstChunkMs === undefined) {
+                            providerFirstChunkMs = Math.max(0, Math.round((firstChunkDoneMs - serviceStartedMs) * 100) / 100);
                         }
 
                         async function* wrappedStream() {
@@ -935,6 +985,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             mIdx > 0;
                         if (isRealFallback) {
                             fallbackOccurred = true;
+                            retryGovernor.recordFallbackTransition();
                             console.log(`[MODEL FALLBACK SUCCESS] Streaming with eligible fallback '${activeModel}' (requested: '${normalizedOriginalRequested}', reason: ${fallbackReason || 'provider_error'})`);
                             sendEvent('model_switch', {
                                 model: activeModel,
@@ -966,45 +1017,65 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                 errLower.includes('invalid thought') ||
                                 errLower.includes('thought_context'));
 
-                        // Sanitize previous tool turns and retry once on the exact selected model,
-                        // propagating abortSignal so Stop cancels immediately (R4-06).
-                        if (isThoughtSigError && !hasEmittedPublicText) {
-                            console.warn(`[AgentRuntime] Detected thought_signature mismatch on model '${candidateModel}'. Converting history tool turns into context transcripts and retrying '${candidateModel}'...`);
-                            formattedContents = sanitizeAllToolTurnsToText(formattedContents);
-                            try {
-                                const callConfig: any = { ...config };
-                                const retryThinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
-                                if (retryThinkingConfig) {
-                                    callConfig.thinkingConfig = retryThinkingConfig;
-                                } else {
-                                    delete callConfig.thinkingConfig;
-                                }
-
-                                totalRetryCount++;
-                                const retryStream = await aiInstance.models.generateContentStream({
-                                    model: candidateModel,
-                                    contents: formattedContents,
-                                    config: {
-                                        ...callConfig,
-                                        abortSignal: abortController.signal,
+                        // Unified retry governance (R5-02): thought-signature recovery shares the
+                        // exact same request-level automatic retry budget (max 1) as transient retries,
+                        // and is strictly blocked after public text, cancellation, or side-effecting tools.
+                        if (isThoughtSigError) {
+                            const retryAuth = retryGovernor.consumeIfAllowed(
+                                'thought_signature',
+                                candidateModel,
+                                'thought_signature_mismatch',
+                                {
+                                    hasEmittedPublicText,
+                                    cancelled: activeExecution.cancelled || abortController.signal.aborted,
+                                },
+                            );
+                            if (retryAuth.allowed) {
+                                totalRetryCount = retryGovernor.usedRetries;
+                                console.warn(`[AgentRuntime] Detected thought_signature mismatch on model '${candidateModel}'. Converting history tool turns into context transcripts and retrying (attempt #${retryAuth.retryAttempt})...`);
+                                formattedContents = sanitizeAllToolTurnsToText(formattedContents);
+                                try {
+                                    const callConfig: any = { ...config };
+                                    const retryThinkingConfig = getThinkingConfigForModel(candidateModel, thinkingLevelStr, effectiveExecutionMode);
+                                    if (retryThinkingConfig) {
+                                        callConfig.thinkingConfig = retryThinkingConfig;
+                                    } else {
+                                        delete callConfig.thinkingConfig;
                                     }
-                                });
-                                const rIter = retryStream[Symbol.asyncIterator]();
-                                const rRes = await rIter.next();
-                                const rChunk = !rRes.done ? rRes.value : null;
 
-                                async function* wrappedRetryStream() {
-                                    if (rChunk) yield rChunk;
-                                    for await (const chunk of rIter) yield chunk;
-                                }
-                                responseStream = wrappedRetryStream();
-                                activeModel = candidateModel;
-                                break;
-                            } catch (retryErr: any) {
-                                if (activeExecution.cancelled || abortController.signal.aborted) {
+                                    const retryStream = await aiInstance.models.generateContentStream({
+                                        model: candidateModel,
+                                        contents: formattedContents,
+                                        config: {
+                                            ...callConfig,
+                                            abortSignal: abortController.signal,
+                                        }
+                                    });
+                                    const rIter = retryStream[Symbol.asyncIterator]();
+                                    const rRes = await rIter.next();
+                                    const rChunk = !rRes.done ? rRes.value : null;
+
+                                    async function* wrappedRetryStream() {
+                                        if (rChunk) yield rChunk;
+                                        for await (const chunk of rIter) yield chunk;
+                                    }
+                                    responseStream = wrappedRetryStream();
+                                    activeModel = candidateModel;
                                     break;
+                                } catch (retryErr: any) {
+                                    if (activeExecution.cancelled || abortController.signal.aborted) {
+                                        break;
+                                    }
+                                    console.warn('[AgentRuntime] Thought-signature retry failed:', sanitizeServerLogEntry(retryErr, {
+                                        correlationId: requestId,
+                                        stage: 'thought_signature_retry',
+                                        category: 'MODEL_UNAVAILABLE',
+                                        provider: requestedProvider || 'google',
+                                        model: candidateModel,
+                                        retryAttempt: retryAuth.retryAttempt,
+                                        elapsedMs: monotonicNowMs() - serviceStartedMs,
+                                    }));
                                 }
-                                console.warn(`[AgentRuntime] Retry with sanitized transcripts on '${candidateModel}' also failed:`, retryErr?.message || retryErr);
                             }
                         }
 
@@ -1016,32 +1087,43 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         });
                         const nextModel = uniqueModels[mIdx + 1];
 
-                        // R4-06: At most 1 bounded retry for transient 503/timeout/network errors BEFORE public text is emitted.
-                        // ZERO retries for 401/403/400/unsupported/context/DB/rate-limit/quota/cancelled.
-                        const allowTransientRetry =
-                            !hasEmittedPublicText &&
+                        // R4-06 / R5-02: Unified max 1 automatic retry across transient + thought-signature recovery.
+                        // ZERO retries for 401/403/400/unsupported/context/DB/rate-limit/quota/cancelled/side-effect.
+                        const isRetryableTransient =
                             classified.retryable &&
                             (classified.category === 'PROVIDER_OVERLOADED' ||
                                 classified.category === 'PROVIDER_TIMEOUT' ||
                                 classified.category === 'NETWORK_INTERRUPTION') &&
-                            !candidateTransientRetries.has(candidateModel) &&
-                            totalRetryCount < 1;
+                            !candidateTransientRetries.has(candidateModel);
 
-                        if (allowTransientRetry) {
-                            candidateTransientRetries.add(candidateModel);
-                            totalRetryCount++;
-                            const delayMs = computeBoundedRetryDelayMs(0, classified.retryAfterMs);
-                            console.info(`[AgentRuntime] Transient ${classified.category} on '${candidateModel}'. Bounded retry #${totalRetryCount} in ${delayMs}ms...`);
-                            sendEvent('status', { message: `Model '${candidateModel}' is temporarily busy (${classified.category}). Retrying once...` });
-                            const completedSleep = await waitWithAbort(delayMs, abortController.signal);
-                            if (!completedSleep || activeExecution.cancelled || abortController.signal.aborted) {
-                                break;
+                        if (isRetryableTransient) {
+                            const retryAuth = retryGovernor.consumeIfAllowed(
+                                'transient',
+                                candidateModel,
+                                classified.category,
+                                {
+                                    hasEmittedPublicText,
+                                    cancelled: activeExecution.cancelled || abortController.signal.aborted,
+                                },
+                            );
+                            if (retryAuth.allowed) {
+                                candidateTransientRetries.add(candidateModel);
+                                totalRetryCount = retryGovernor.usedRetries;
+                                const delayMs = computeBoundedRetryDelayMs(0, classified.retryAfterMs);
+                                console.info(`[AgentRuntime] Transient ${classified.category} on '${candidateModel}'. Bounded retry #${retryAuth.retryAttempt} in ${delayMs}ms...`);
+                                sendEvent('status', { message: `Model '${candidateModel}' is temporarily busy (${classified.category}). Retrying once...` });
+                                const sleepStartedMs = monotonicNowMs();
+                                const completedSleep = await waitWithAbort(delayMs, abortController.signal);
+                                retryBackoffMs += Math.max(0, Math.round((monotonicNowMs() - sleepStartedMs) * 100) / 100);
+                                if (!completedSleep || activeExecution.cancelled || abortController.signal.aborted) {
+                                    break;
+                                }
+                                mIdx--;
+                                continue;
                             }
-                            mIdx--;
-                            continue;
                         }
 
-                        // R4-01 / R4-06: Fallback only occurs when policy permits eligible fallback candidates.
+                        // R4-01 / R4-06 / R5-02: Fallback only occurs when policy permits eligible fallback candidates.
                         if (classified.fallbackEligible && nextModel) {
                             fallbackReason = classified.category;
                             console.info(`[MODEL FALLBACK] Model '${candidateModel}' hit ${classified.category}. Switching to eligible fallback '${nextModel}'.`);
@@ -1049,7 +1131,17 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             continue;
                         }
 
-                        console.error(`[AgentRuntime] generateContentStream failed for model ${candidateModel} (${classified.category})`);
+                        console.error('[AgentRuntime] generateContentStream failed:', sanitizeServerLogEntry(streamErr, {
+                            correlationId: requestId,
+                            stage: 'generate_content_stream',
+                            category: classified.category,
+                            provider: requestedProvider || 'google',
+                            model: candidateModel,
+                            httpStatus: classified.httpStatus,
+                            retryAttempt: retryGovernor.usedRetries,
+                            elapsedMs: monotonicNowMs() - serviceStartedMs,
+                            cancelled: activeExecution.cancelled || abortController.signal.aborted,
+                        }));
                         throw streamErr;
                     }
                 }
@@ -1138,10 +1230,16 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         if (chunk.text) {
                             if (!hasEmittedPublicText) {
                                 hasEmittedPublicText = true;
-                                firstTokenMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+                                const nowMs = monotonicNowMs();
+                                const elapsed = Math.max(0, Math.round((nowMs - serviceStartedMs) * 100) / 100);
+                                firstTokenMs = elapsed;
+                                providerFirstPublicTextMs = elapsed;
                             }
                             currentModelText += chunk.text;
                             sendEvent('text', chunk.text);
+                            if (firstPublicSseWriteMs === undefined) {
+                                firstPublicSseWriteMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+                            }
                         }
                     }
                 } catch (streamIterErr: unknown) {
@@ -1149,7 +1247,15 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     const isIncompleteJson = iterErrStr.includes('Incomplete JSON segment at the end');
 
                     if (isIncompleteJson) {
-                        console.warn(`[AgentRuntime] Handled trailing SSE stream completion artifact (${iterErrStr}).`);
+                        console.warn('[AgentRuntime] Handled trailing SSE stream completion artifact:', sanitizeServerLogEntry(streamIterErr, {
+                            correlationId: requestId,
+                            stage: 'stream_iteration',
+                            category: 'NETWORK_INTERRUPTION',
+                            provider: requestedProvider || 'google',
+                            model: activeModel,
+                            retryAttempt: retryGovernor.usedRetries,
+                            elapsedMs: monotonicNowMs() - serviceStartedMs,
+                        }));
                         // If model already produced text, thoughts, or function calls, treat stream as successfully completed
                         if (currentModelText.trim().length > 0 || currentThoughtText.trim().length > 0 || currentFunctionCalls.length > 0) {
                             console.log(`[AgentRuntime] Preserving generated output (${currentModelText.length} text chars, ${currentThoughtText.length} thought chars) prior to trailing SSE delimiter artifact.`);
@@ -1163,7 +1269,15 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         // Never silently swallow real upstream stream errors as successful completion.
                         // Already-emitted partial text remains visible on the client, and re-throwing
                         // propagates an honest error event instead of a false terminal success (R54.3 / DGA54).
-                        console.warn(`[AgentRuntime] Stream iteration failed (${iterErrStr}); propagating error after ${currentModelText.length} emitted chars.`);
+                        console.warn('[AgentRuntime] Stream iteration failed:', sanitizeServerLogEntry(streamIterErr, {
+                            correlationId: requestId,
+                            stage: 'stream_iteration',
+                            category: 'NETWORK_INTERRUPTION',
+                            provider: requestedProvider || 'google',
+                            model: activeModel,
+                            retryAttempt: retryGovernor.usedRetries,
+                            elapsedMs: monotonicNowMs() - serviceStartedMs,
+                        }));
                         throw streamIterErr;
                     }
                 }
@@ -1192,6 +1306,10 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         }
                         if (execIntegration) {
                             toolInvocationStatus = 'invoked';
+                            if (isSideEffectingToolName(fc.name)) {
+                                retryGovernor.recordSideEffectingTool(fc.name);
+                            }
+                            const toolStartedMs = monotonicNowMs();
                             try {
                                 const result = await execIntegration.executeTool(fc.name, fc.args, {
                                     executionId,
@@ -1199,6 +1317,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                                     sessionId: request.sessionId,
                                     userId: request.userId
                                 });
+                                toolExecutionMs += Math.max(0, Math.round((monotonicNowMs() - toolStartedMs) * 100) / 100);
                                 if (
                                     result &&
                                     typeof result === 'object' &&
@@ -1327,6 +1446,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     if (hitNonRetryableToolFailure) {
                         break;
                     }
+                    retryGovernor.recordToolContinuation();
                     toolLoops++;
                 } else {
                     if (currentModelText) {
@@ -1340,16 +1460,35 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 }
             }
 
+            // Ensure any concurrent pre-generation persistence completes BEFORE emitting final ack / closing stream
+            if (preGenPersistencePromise) {
+                await preGenPersistencePromise;
+                preGenPersistencePromise = null;
+            }
+
             const totalDurationMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
+            const effectiveProvider = requestedProvider || 'google';
             const timingsMs: GenerationTimingReport = {
                 ...(request.serverTimings || {}),
+                modelAuthorizationMs,
+                classifierMs: request.routingMeta?.classifierDurationMs ?? request.serverTimings?.classifierDurationMs,
+                contextAssemblyMs,
+                optionalPreGenerationWorkMs,
                 providerConnectMs,
+                providerDispatchMs,
+                providerFirstChunkMs,
+                providerFirstPublicTextMs,
+                firstPublicSseWriteMs,
                 firstTokenMs,
+                toolExecutionMs: toolExecutionMs > 0 ? Math.round(toolExecutionMs * 100) / 100 : undefined,
+                retryBackoffMs: retryBackoffMs > 0 ? Math.round(retryBackoffMs * 100) / 100 : undefined,
+                persistenceMs: persistenceMs > 0 ? Math.round(persistenceMs * 100) / 100 : undefined,
                 totalDurationMs,
+                totalMs: totalDurationMs,
             };
-            const effectiveProvider = requestedProvider || 'google';
             const telemetryPayload = {
                 ...(lastUsageMetadata || {}),
+                requestId,
                 model: activeModel,
                 isFallback: fallbackOccurred,
                 requestedProvider: effectiveProvider,
@@ -1365,6 +1504,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 classifierCalled: request.routingMeta?.classifierCalled === true,
                 classifierDurationMs: request.routingMeta?.classifierDurationMs || 0,
                 toolInvocationStatus,
+                terminalOutcome: activeExecution.cancelled ? 'stopped' : 'completed',
                 timingsMs,
             };
             sendEvent('metadata', telemetryPayload);
@@ -1379,6 +1519,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         : (isAgent ? 'AGENT' : 'CHAT');
                     const targetResponseCode = targetInteractionType === 'AGENT' ? 'AGENT_FINAL' : 'CHAT_FINAL';
 
+                    const pStart = monotonicNowMs();
                     const savedMessage = await di.conversationMessageService.saveMessage({
                         id: asstMsgId,
                         sessionId: request.sessionId,
@@ -1395,9 +1536,15 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         planId: request.codingContext?.planContext?.planId,
                         parentMessageId: request.userMessageId || `user-${executionId}`
                     });
+                    persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
                     sendEvent('message_saved', savedMessage);
                 } catch (saveErr) {
-                    console.warn('[AgentIntegrationService] Assistant message persistence notice:', saveErr);
+                    console.warn('[AgentIntegrationService] Assistant message persistence notice:', sanitizeServerLogEntry(saveErr, {
+                        correlationId: requestId,
+                        stage: 'assistant_message_persist',
+                        provider: effectiveProvider,
+                        model: activeModel,
+                    }));
                 }
             }
 
@@ -1405,13 +1552,22 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 try {
                     await di.agentSessionService.setStatus(request.sessionId, 'IDLE', request.userId);
                 } catch (statusErr) {
-                    console.warn('[AgentIntegrationService] Failed to set IDLE status:', statusErr);
+                    console.warn('[AgentIntegrationService] Failed to set IDLE status:', sanitizeServerLogEntry(statusErr, {
+                        correlationId: requestId,
+                        stage: 'session_status_idle',
+                        provider: effectiveProvider,
+                        model: activeModel,
+                    }));
                 }
             }
 
             AgentAdapter.handleAgentResponse(res, { type: 'end', data: {} });
         } catch (e: any) {
             executionFailed = true;
+            if (preGenPersistencePromise) {
+                await preGenPersistencePromise.catch(() => {});
+                preGenPersistencePromise = null;
+            }
             const errStr = e?.message || String(e) || '';
             const isIncompleteJson = errStr.includes('Incomplete JSON segment at the end');
             const classified = classifyProviderError(e, {
@@ -1420,10 +1576,34 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 provider: requestedProvider || 'google',
                 aborted: activeExecution.cancelled || abortController.signal.aborted,
             });
+            const errTerminalOutcome = activeExecution.cancelled ? 'stopped' : classified.category === 'PROVIDER_TIMEOUT' ? 'timed_out' : 'failed';
+            const totalErrMs = Math.max(0, Math.round((monotonicNowMs() - serviceStartedMs) * 100) / 100);
             if (isIncompleteJson) {
-                console.warn('[AgentRuntime] Handled stream completion error gracefully:', classified.category);
+                console.warn('[AgentRuntime] Handled stream completion error gracefully:', sanitizeServerLogEntry(e, {
+                    correlationId: requestId,
+                    stage: 'handle_request',
+                    category: classified.category,
+                    provider: requestedProvider || 'google',
+                    model: activeModel,
+                    httpStatus: classified.httpStatus,
+                    retryAttempt: retryGovernor.usedRetries,
+                    elapsedMs: totalErrMs,
+                    cancelled: activeExecution.cancelled,
+                    terminalOutcome: errTerminalOutcome,
+                }));
             } else {
-                console.error(`[AgentRuntime ERROR]: ${classified.category} on model '${activeModel}'`);
+                console.error('[AgentRuntime ERROR]:', sanitizeServerLogEntry(e, {
+                    correlationId: requestId,
+                    stage: 'handle_request',
+                    category: classified.category,
+                    provider: requestedProvider || 'google',
+                    model: activeModel,
+                    httpStatus: classified.httpStatus,
+                    retryAttempt: retryGovernor.usedRetries,
+                    elapsedMs: totalErrMs,
+                    cancelled: activeExecution.cancelled,
+                    terminalOutcome: errTerminalOutcome,
+                }));
             }
             if (!activeExecution.cancelled) {
                 const errObj = e instanceof Error ? e : new Error(classified.userMessage);
@@ -1433,7 +1613,12 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 try {
                     await di.agentSessionService.setStatus(request.sessionId, 'ERROR', request.userId);
                 } catch (statusErr) {
-                    console.warn('[AgentIntegrationService] Failed to set ERROR status:', statusErr);
+                    console.warn('[AgentIntegrationService] Failed to set ERROR status:', sanitizeServerLogEntry(statusErr, {
+                        correlationId: requestId,
+                        stage: 'session_status_error',
+                        provider: requestedProvider || 'google',
+                        model: activeModel,
+                    }));
                 }
             }
             const diag = formatAgentError(e);
@@ -1449,6 +1634,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
 
             // Emit truthful metadata even on error (never mark completed/success after failure)
             sendEvent('metadata', {
+                requestId,
                 model: activeModel,
                 isFallback: fallbackOccurred,
                 requestedProvider: requestedProvider || 'google',
@@ -1466,7 +1652,25 @@ DO NOT merely answer with speculative or assumed textual output without running 
                 toolInvocationStatus,
                 errorCategory: classified.category,
                 invalidatesCredential: classified.invalidatesCredential,
-                terminalOutcome: activeExecution.cancelled ? 'stopped' : classified.category === 'PROVIDER_TIMEOUT' ? 'timed_out' : 'failed',
+                terminalOutcome: errTerminalOutcome,
+                timingsMs: {
+                    ...(request.serverTimings || {}),
+                    modelAuthorizationMs,
+                    classifierMs: request.routingMeta?.classifierDurationMs ?? request.serverTimings?.classifierDurationMs,
+                    contextAssemblyMs,
+                    optionalPreGenerationWorkMs,
+                    providerConnectMs,
+                    providerDispatchMs,
+                    providerFirstChunkMs,
+                    providerFirstPublicTextMs,
+                    firstPublicSseWriteMs,
+                    firstTokenMs,
+                    toolExecutionMs: toolExecutionMs > 0 ? Math.round(toolExecutionMs * 100) / 100 : undefined,
+                    retryBackoffMs: retryBackoffMs > 0 ? Math.round(retryBackoffMs * 100) / 100 : undefined,
+                    persistenceMs: persistenceMs > 0 ? Math.round(persistenceMs * 100) / 100 : undefined,
+                    totalDurationMs: totalErrMs,
+                    totalMs: totalErrMs,
+                },
             });
 
             // Canonical persistence of error assistant message
@@ -1497,13 +1701,22 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     });
                     sendEvent('message_saved', savedError);
                 } catch (saveErr) {
-                    console.warn('[AgentIntegrationService] Error message persistence notice:', saveErr);
+                    console.warn('[AgentIntegrationService] Error message persistence notice:', sanitizeServerLogEntry(saveErr, {
+                        correlationId: requestId,
+                        stage: 'error_message_persist',
+                        provider: requestedProvider || 'google',
+                        model: activeModel,
+                    }));
                 }
             }
 
             sendEvent('error', friendlyError);
             AgentAdapter.handleAgentResponse(res, { type: 'end', data: {} });
         } finally {
+            if (preGenPersistencePromise) {
+                await preGenPersistencePromise.catch(() => {});
+                preGenPersistencePromise = null;
+            }
             if (externalSignal) {
                 externalSignal.removeEventListener('abort', onExternalAbort);
             }

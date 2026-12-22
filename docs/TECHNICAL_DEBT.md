@@ -141,5 +141,11 @@ This document preserves all historical M04 technical debt items alongside P00.1 
 - **Post-P01-A-02 Batch A Corrections R3 (`R3-01`–`R3-07`, 2026-12-21 — Implemented Locally, Review, Hosted PostgreSQL CI & Production Credential Retest Pending)**:
   - Fixed `PUT /api/user/state` `users` lock contention (`FOR UPDATE` → `FOR NO KEY UPDATE`), decoupled `POST /api/user/keys` `user_preferences` activation into a short separate post-commit transaction (`activationSucceeded`/`activationWarning`), replaced legacy `apiKeys` delete+reinsert with targeted upsert-only, moved `encryptKey` pre-transaction and added preference/skill/session/message diffs + batched ownership check, separated `DB_LOCK_TIMEOUT`/`DB_CONNECTION_TIMEOUT`/`DB_TIMEOUT` + privacy-safe `timingsMs`, added `authoritativeDelete` + `DELETE /api/user/sessions/:id` (`DB13`), forwarded `authoritativeMessages: true` (`EDIT01`/`EDIT02`), removed `JWT_SECRET` fallback for new `encryptKey()` writes (`KEY-DB10`, read-only legacy decryption preserved), and removed unreferenced `public/assets/aistudio/*` files.
   - Added `postgresLockContention.test.ts` (`LOCK01–LOCK08`, `BLOCKED` locally / wired in CI) and `batchAR3.test.ts` (`test:batch-a-r3`).
-
-
+- **Post-P01-A-02 Emergency Corrections R5 (`R5-01`–`R5-06`, 2026-12-22 — Implemented Locally, Review, Hosted CI & Production Latency Retest Pending)**:
+  - Fixed Playwright CI provisioning timeout (`51079976072` / job `157722246084`) via `/scripts/install-playwright-ci.mjs` (`ubuntu-24.04`, separated OS deps vs browser install, bounded retries/timeouts, sanitized `$GITHUB_STEP_SUMMARY`).
+  - Eliminated silent SDK retry multiplication (`openai`: `maxRetries: 0`, `GoogleGenAI`: `attempts: 1`) and unified transient + thought-signature retries under `RetryBudgetGovernor` (max `1` automatic retry per request).
+  - Hardened URL/header/nested-cause/`AggregateError`/circular error sanitization across `AgentIntegrationService.ts` and `ChatController.ts`.
+  - Replaced ad-hoc dirty checks with `IncrementalSessionSyncTracker` (`WeakMap` digest caching, full content/attachment/metadata hashing, account-epoch & in-flight ack safety, pre-hydration mutation preservation).
+  - Added monotonic privacy-safe end-to-end latency observability (`X-DevGenie-Request-Id`, `ClientLatencyTracker`, `AdminDebugView.tsx` card) and concurrent pre-generation persistence awaited before `res.end()`.
+  - Fixed real `handleStop` `MouseEvent` abort bug caught by `PW-R5-05` (`ChatWindow.tsx:621` & `useChatSessions.ts:630`).
+  - Remaining open: hosted CI execution (incl. `persistence-integration` & `LIVE-DB-PW01–10`), non-superuser PostgreSQL RLS verification, `TD-07` lockfile advisories (`32` unchanged), and live production latency verification.

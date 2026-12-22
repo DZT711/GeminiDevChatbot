@@ -151,4 +151,15 @@ type:: [[type/task]]
 - [x] Added `postgresLockContention.test.ts` (`LOCK01–LOCK08`) and `batchAR3.test.ts`, wired into `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml`.
 - [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LOCK01–LOCK08`), independent review, and production credential registration retest.
 
+---
 
+## Post-P01-A-02 Emergency Corrections R5 (`R5-01`–`R5-06`) — 2026-12-22
+
+- [x] `R5-01`: Added `/scripts/install-playwright-ci.mjs` (locked Playwright CLI, split OS deps vs browser install, bounded retries/timeouts, sanitized `$GITHUB_STEP_SUMMARY`) and pinned `ubuntu-24.04` in `/.github/workflows/ci.yml` (`test:r5-ci` `10/10`).
+- [x] `R5-02`: Added unified `RetryBudgetGovernor` (max `1` automatic retry across transient + thought-signature recovery), disabled silent SDK retries (`openai`: `maxRetries: 0`, `GoogleGenAI`: `attempts: 1`), and blocked retries after public text, cancellation, or side-effecting tool execution.
+- [x] `R5-03`: Hardened URL/header/nested-cause/`AggregateError`/circular error sanitization across `AgentIntegrationService.ts` and `ChatController.ts` (`test:r5-retry` `18/18` covering `RETRY01–RETRY12`, `LOG01–LOG06`).
+- [x] `R5-04`: Added `IncrementalSessionSyncTracker` (`WeakMap` cache, full message/attachment/metadata hashing, account-epoch reset, stale-ack rejection, `SYNC11` pre-hydration edit preservation, `markSessionSynced` dedup; `test:r5-sync` `12/12`).
+- [x] `R5-05` / `R5-06`: Added deterministic `PERF01–PERF12` behavioral tests (`12/12`), monotonic `requestId` latency observability (`ClientLatencyTracker`, `AdminDebugView.tsx` card showing `'unavailable'` for missing metrics), and concurrent pre-generation persistence awaited before `res.end()`.
+- [x] Fixed real `handleStop` `MouseEvent` abort bug caught by `PW-R5-05` (`ChatWindow.tsx:621` / `useChatSessions.ts:630`); verified `PW-R5-01`–`PW-R5-12` (`12/12`) and `Scenario D/E/G` (`3/3`).
+- [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R5.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LIVE-DB-PW01–10`), independent source review, and live production latency retest.

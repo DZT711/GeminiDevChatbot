@@ -624,13 +624,82 @@ export interface RoutingDecisionMetadata {
   toolInvocationStatus: 'none' | 'available' | 'invoked' | 'failed';
 }
 
+export interface ServerLatencyMetrics {
+  authMs?: number;
+  credentialLookupMs?: number;
+  credentialDecryptMs?: number;
+  modelAuthorizationMs?: number;
+  routingMs?: number;
+  classifierMs?: number;
+  contextAssemblyMs?: number;
+  optionalPreGenerationWorkMs?: number;
+  providerDispatchMs?: number;
+  providerFirstChunkMs?: number;
+  providerFirstPublicTextMs?: number;
+  firstPublicSseWriteMs?: number;
+  toolExecutionMs?: number;
+  retryBackoffMs?: number;
+  persistenceMs?: number;
+  totalMs?: number;
+}
+
+export interface ClientLatencyMetrics {
+  submitToDispatchMs?: number;
+  dispatchToHeadersMs?: number;
+  dispatchToFirstSseEventMs?: number;
+  dispatchToFirstPublicTextMs?: number;
+  firstPublicTextToPaintMs?: number;
+  totalVisibleResponseMs?: number;
+  persistenceAckMs?: number;
+  cancellationLatencyMs?: number;
+}
+
+export interface ChatDiagnosticsSnapshot {
+  requestId: string;
+  requestedProvider?: string;
+  requestedModel?: string;
+  effectiveProvider?: string;
+  effectiveModel?: string;
+  executionMode?: ExecutionMode;
+  routingReason?: string;
+  retryCount?: number;
+  fallbackOccurred?: boolean;
+  fallbackReason?: string;
+  terminalOutcome?: TerminalGenerationOutcome;
+  errorCategory?: ProviderErrorCategory;
+  serverMetrics?: ServerLatencyMetrics;
+  clientMetrics?: ClientLatencyMetrics;
+  recordedAtMs: number;
+}
+
 export interface GenerationTimingReport {
   authMs?: number;
   credResolveMs?: number;
+  credentialLookupMs?: number;
+  credentialDecryptMs?: number;
+  modelAuthorizationMs?: number;
   routingMs?: number;
   classifierDurationMs?: number;
+  classifierMs?: number;
+  contextAssemblyMs?: number;
+  optionalPreGenerationWorkMs?: number;
   providerConnectMs?: number;
+  providerDispatchMs?: number;
+  providerFirstChunkMs?: number;
+  providerFirstPublicTextMs?: number;
+  firstPublicSseWriteMs?: number;
   firstTokenMs?: number;
+  toolExecutionMs?: number;
+  retryBackoffMs?: number;
+  persistenceMs?: number;
   totalDurationMs?: number;
+  totalMs?: number;
   syncMs?: number;
+}
+
+export function formatLatencyValue(ms: unknown): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) {
+    return 'unavailable';
+  }
+  return `${Math.round(ms)} ms`;
 }
