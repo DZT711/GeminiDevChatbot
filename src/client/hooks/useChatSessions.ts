@@ -45,6 +45,10 @@ import {
   registerLatencyTracker,
   unregisterLatencyTracker,
 } from "@/services/latencyDiagnostics";
+import {
+  recordPersistenceDiagnostics,
+  type PersistenceOperationType,
+} from "../../shared/persistenceDiagnostics";
 
 function toUsableCustomKey(key?: string): string | undefined {
   if (typeof key !== "string") return undefined;
@@ -207,6 +211,8 @@ export function useChatInteractions(options: any) {
   const messagesRef = useRef<Message[]>(messages || []);
   const sessionsRef = useRef<ChatSession[]>(sessions || []);
   const pendingLocalSessionsAtRef = useRef<number>(0);
+  const editingSessionsRef = useRef<Set<string>>(new Set());
+  const regeneratingSessionsRef = useRef<Set<string>>(new Set());
   currentSessionIdRef.current = currentSessionId;
   messagesRef.current = Array.isArray(messages) ? messages : [];
   // Guard sessionsRef against stale React render snapshots overwriting a synchronous persistSessionSnapshot write.
@@ -304,6 +310,8 @@ export function useChatInteractions(options: any) {
       writeRecovery?: boolean;
       authoritativeMessages?: boolean;
       latencyTracker?: ClientLatencyTracker;
+      operationType?: PersistenceOperationType;
+      skipUiStateUpdate?: boolean;
     },
   ): Promise<boolean> => {
     const tracker = syncTrackerRef.current;
@@ -317,38 +325,40 @@ export function useChatInteractions(options: any) {
       msgs,
       forcedTitle,
     );
-    const maxUpdated = nextSessions.reduce((max, s) => Math.max(max, Number(s?.updatedAt || 0)), 0);
-    pendingLocalSessionsAtRef.current = Math.max(pendingLocalSessionsAtRef.current, maxUpdated);
-    sessionsRef.current = nextSessions;
-    setSessions((prev: ChatSession[]) =>
-      mergeMessagesIntoSessionList(prev, targetSessionId, msgs, forcedTitle),
-    );
+    const targetSession = nextSessions.find((s) => s.id === targetSessionId);
+
+    if (!options?.skipUiStateUpdate) {
+      const maxUpdated = nextSessions.reduce((max, s) => Math.max(max, Number(s?.updatedAt || 0)), 0);
+      pendingLocalSessionsAtRef.current = Math.max(pendingLocalSessionsAtRef.current, maxUpdated);
+      sessionsRef.current = nextSessions;
+      setSessions((prev: ChatSession[]) =>
+        mergeMessagesIntoSessionList(prev, targetSessionId, msgs, forcedTitle),
+      );
+    }
     if (options?.writeRecovery !== false) {
       writeRecoverySnapshot(targetSessionId, msgs);
     }
     const lt = options?.latencyTracker;
-    if (syncUserStateImmediate) {
-      const payloadSessions = options?.authoritativeMessages
-        ? nextSessions.map((s) =>
-            s.id === targetSessionId ? { ...s, authoritativeMessages: true } : s,
-          )
-        : nextSessions;
+    if (syncUserStateImmediate && targetSession) {
+      // R7-02: Send ONLY the single changed session with `partial: true` (never the entire history list).
+      const payloadSession = options?.authoritativeMessages
+        ? { ...targetSession, authoritativeMessages: true }
+        : targetSession;
       lt?.markPersistenceStart();
       try {
         const ok = await syncUserStateImmediate({
-          sessions: payloadSessions,
+          partial: true,
+          operationType: options?.operationType || 'autosave',
+          sessions: [payloadSession],
           targetSessionIds: [targetSessionId],
         });
         if (ok) {
           clearRecoverySnapshot(targetSessionId);
-          const syncedSession = payloadSessions.find((s) => s.id === targetSessionId);
-          if (syncedSession) {
-            tracker.markSessionSynced(syncedSession, user?.id ?? null, {
-              expectedEpoch,
-              dispatchToken,
-              expectedMutationVersion,
-            });
-          }
+          tracker.markSessionSynced(payloadSession, user?.id ?? null, {
+            expectedEpoch,
+            dispatchToken,
+            expectedMutationVersion,
+          });
           lt?.markPersistenceAck();
           if (lt) {
             recordChatDiagnostics(lt.getSnapshot());
@@ -469,11 +479,23 @@ export function useChatInteractions(options: any) {
       runTracker.markCancelObserved();
       recordChatDiagnostics(runTracker.getSnapshot());
     }
-    // Always persist the originating session cleanly without touching another session's view
+    // Always persist the originating session cleanly without touching another session's view.
+    // R7-03: Distinguish generation outcome (`stopped` / `completed`) from persistence outcome;
+    // keep the stopped recovery snapshot until server ACK confirms durability.
     if (result.shouldPersist) {
+      const opType: PersistenceOperationType = outcome === 'stopped' ? 'chat_stop' : 'chat_completion';
       void persistSessionSnapshot(binding.sessionId, result.messages, undefined, {
         writeRecovery: true,
         latencyTracker: runTracker,
+        operationType: opType,
+      }).then((persistedOk) => {
+        if (!persistedOk && outcome === 'stopped') {
+          setValidationStatus?.({
+            type: 'error',
+            operationId: `stop-save:${binding.generationId}`,
+            message: 'Response stopped, but server save could not be confirmed. Your stopped text is kept locally for recovery.',
+          });
+        }
       });
     } else if (runTracker) {
       unregisterLatencyTracker(runTracker.getGenerationId());
@@ -719,9 +741,33 @@ export function useChatInteractions(options: any) {
     });
   };
 
+  const writeEditDraft = (sessionId: string, messageId: string, draftContent: string) => {
+    const uid = user?.id;
+    if (!uid || typeof window === 'undefined') return;
+    try {
+      window.sessionStorage.setItem(
+        `devgenie_edit_draft_v1:${uid}:${sessionId}`,
+        JSON.stringify({ messageId, content: draftContent, updatedAt: Date.now() }),
+      );
+    } catch {
+      // Best-effort draft preservation only
+    }
+  };
+
+  const clearEditDraft = (sessionId: string) => {
+    const uid = user?.id;
+    if (!uid || typeof window === 'undefined') return;
+    try {
+      window.sessionStorage.removeItem(`devgenie_edit_draft_v1:${uid}:${sessionId}`);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleEditMessage = async (indexOrId: number | string, newContent: string) => {
     const currentSid = currentSessionIdRef.current;
     if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
+    if (currentSid && editingSessionsRef.current.has(currentSid)) return;
 
     const currentMsgs = messagesRef.current;
     let targetIdx = -1;
@@ -741,8 +787,6 @@ export function useChatInteractions(options: any) {
     const history = messageToEdit.editHistory || [];
     const nextHistory = [...history, oldContent];
 
-    // Create new message object with persisted history and activeVersionIndex.
-    // Truncates subsequent assistant messages so an older answer is never attached to the edited prompt.
     const updatedMessage: Message = {
       ...messageToEdit,
       content: newContent,
@@ -750,9 +794,8 @@ export function useChatInteractions(options: any) {
       activeVersionIndex: nextHistory.length,
     };
 
+    const prevCommittedMessages = [...currentMsgs];
     const updatedMessages = [...currentMsgs.slice(0, targetIdx), updatedMessage];
-    messagesRef.current = updatedMessages;
-    setMessages(updatedMessages);
 
     let sessionId = currentSessionIdRef.current || currentSessionId;
     if (!sessionId) {
@@ -761,28 +804,51 @@ export function useChatInteractions(options: any) {
       setCurrentSessionId(sessionId);
     }
 
-    // R2-04 / R3-06: Persist edit as an independent durable authoritative snapshot before starting generation.
-    const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, {
-      writeRecovery: true,
-      authoritativeMessages: true,
-    });
-    if (!saved) {
-      setValidationStatus?.({
-        type: "error",
-        message: "Edit saved locally only — could not confirm server persistence. Retry to save.",
-      });
-      if (addNotification) {
-        addNotification("Edit could not be saved to server. Your edited prompt is kept locally — please retry.", "error");
-      }
-      return;
-    }
+    const opId = `edit:${sessionId}:${messageToEdit.id}:${Date.now()}`;
+    editingSessionsRef.current.add(sessionId);
+    // R7-04: Preserve the user's edited draft separately WITHOUT permanently wiping the
+    // committed conversation answer before the server confirms the edit save.
+    writeEditDraft(sessionId, messageToEdit.id, newContent);
 
-    void handleSubmit(undefined, updatedMessages);
+    try {
+      const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, {
+        writeRecovery: false,
+        authoritativeMessages: true,
+        operationType: 'edit',
+        skipUiStateUpdate: true,
+      });
+      if (!saved) {
+        // R7-04 / R7-06: Restore original committed conversation view, keep recoverable draft,
+        // and emit ONE sanitized error notification (never double-toast).
+        messagesRef.current = prevCommittedMessages;
+        setMessages(prevCommittedMessages);
+        setValidationStatus?.({
+          type: "error",
+          operationId: opId,
+          message: "Edit could not be saved to server. Your previous answer is preserved and your draft is saved for retry.",
+        });
+        return;
+      }
+
+      clearEditDraft(sessionId);
+      setValidationStatus?.(null);
+      messagesRef.current = updatedMessages;
+      setMessages(updatedMessages);
+      const nextSessions = mergeMessagesIntoSessionList(sessionsRef.current, sessionId, updatedMessages);
+      const maxUpdated = nextSessions.reduce((max, s) => Math.max(max, Number(s?.updatedAt || 0)), 0);
+      pendingLocalSessionsAtRef.current = Math.max(pendingLocalSessionsAtRef.current, maxUpdated);
+      sessionsRef.current = nextSessions;
+      setSessions((prev: ChatSession[]) => mergeMessagesIntoSessionList(prev, sessionId, updatedMessages));
+      void handleSubmit(undefined, updatedMessages);
+    } finally {
+      editingSessionsRef.current.delete(sessionId);
+    }
   };
 
   const handleRevertMessage = async (indexOrId: number | string, versionContent: string) => {
     const currentSid = currentSessionIdRef.current;
     if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
+    if (currentSid && editingSessionsRef.current.has(currentSid)) return;
 
     const currentMsgs = messagesRef.current;
     let targetIdx = -1;
@@ -792,7 +858,6 @@ export function useChatInteractions(options: any) {
       targetIdx = indexOrId;
     }
 
-    // Fallback: search by version content in editHistory if index is invalid
     if (targetIdx === -1 || !currentMsgs[targetIdx]) {
       targetIdx = currentMsgs.findIndex((m: Message) =>
         m.editHistory && m.editHistory.includes(versionContent)
@@ -818,9 +883,8 @@ export function useChatInteractions(options: any) {
       activeVersionIndex: nextHistory.length,
     };
 
+    const prevCommittedMessages = [...currentMsgs];
     const updatedMessages = [...currentMsgs.slice(0, targetIdx), updatedMessage];
-    messagesRef.current = updatedMessages;
-    setMessages(updatedMessages);
 
     let sessionId = currentSessionIdRef.current || currentSessionId;
     if (!sessionId) {
@@ -829,33 +893,54 @@ export function useChatInteractions(options: any) {
       setCurrentSessionId(sessionId);
     }
 
-    const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, {
-      writeRecovery: true,
-      authoritativeMessages: true,
-    });
-    if (!saved) {
-      setValidationStatus?.({
-        type: "error",
-        message: "Restored version saved locally only — could not confirm server persistence. Please retry.",
+    const opId = `revert:${sessionId}:${messageToRevert.id}:${Date.now()}`;
+    editingSessionsRef.current.add(sessionId);
+    writeEditDraft(sessionId, messageToRevert.id, versionContent);
+
+    try {
+      const saved = await persistSessionSnapshot(sessionId, updatedMessages, undefined, {
+        writeRecovery: false,
+        authoritativeMessages: true,
+        operationType: 'revert',
+        skipUiStateUpdate: true,
       });
-      if (addNotification) {
-        addNotification("Could not persist restored version to server. Kept locally — please retry.", "error");
+      if (!saved) {
+        messagesRef.current = prevCommittedMessages;
+        setMessages(prevCommittedMessages);
+        setValidationStatus?.({
+          type: "error",
+          operationId: opId,
+          message: "Could not save restored version to server. Your previous conversation is preserved.",
+        });
+        return;
       }
-      return;
+      clearEditDraft(sessionId);
+      setValidationStatus?.(null);
+      messagesRef.current = updatedMessages;
+      setMessages(updatedMessages);
+      const nextSessions = mergeMessagesIntoSessionList(sessionsRef.current, sessionId, updatedMessages);
+      const maxUpdated = nextSessions.reduce((max, s) => Math.max(max, Number(s?.updatedAt || 0)), 0);
+      pendingLocalSessionsAtRef.current = Math.max(pendingLocalSessionsAtRef.current, maxUpdated);
+      sessionsRef.current = nextSessions;
+      setSessions((prev: ChatSession[]) => mergeMessagesIntoSessionList(prev, sessionId, updatedMessages));
+      if (addNotification) {
+        addNotification("Restored message to previous state.", "info");
+      }
+      void handleSubmit(undefined, updatedMessages);
+    } finally {
+      editingSessionsRef.current.delete(sessionId);
     }
-    if (addNotification) {
-      addNotification("Restored message to previous state.", "info");
-    }
-    void handleSubmit(undefined, updatedMessages);
   };
 
   /**
    * Retries a stopped/errored assistant message OR regenerates a completed assistant
-   * message strictly WITHOUT duplicating the preceding user prompt.
+   * message strictly WITHOUT duplicating the preceding user prompt and WITHOUT clearing
+   * the previous answer before server persistence confirms (R7-05 / R7-06).
    */
   const handleRegenerateMessage = async (assistantMessageIdOrIndex: string | number) => {
     const currentSid = currentSessionIdRef.current;
     if (currentSid && coordinatorRef.current.getRunForSession(currentSid) !== undefined) return;
+    if (currentSid && regeneratingSessionsRef.current.has(currentSid)) return;
 
     const currentMsgs = messagesRef.current;
     let targetIdx = -1;
@@ -876,27 +961,48 @@ export function useChatInteractions(options: any) {
     }
     if (userIdx === -1) return;
 
+    const prevCommittedMessages = [...currentMsgs];
     const baseMessages = currentMsgs.slice(0, userIdx + 1);
-    messagesRef.current = baseMessages;
-    setMessages(baseMessages);
     const activeSid = currentSessionIdRef.current || currentSessionId;
+    const opId = `regen:${activeSid || 'new'}:${currentMsgs[targetIdx]?.id || targetIdx}:${Date.now()}`;
+
     if (activeSid) {
-      const saved = await persistSessionSnapshot(activeSid, baseMessages, undefined, {
-        writeRecovery: true,
-        authoritativeMessages: true,
-      });
-      if (!saved) {
-        setValidationStatus?.({
-          type: "error",
-          message: "Could not save session state before retry. Please retry.",
+      regeneratingSessionsRef.current.add(activeSid);
+    }
+    try {
+      if (activeSid) {
+        // R7-05: Keep the existing assistant answer visible in UI until server save confirms!
+        const saved = await persistSessionSnapshot(activeSid, baseMessages, undefined, {
+          writeRecovery: false,
+          authoritativeMessages: true,
+          operationType: 'regenerate',
+          skipUiStateUpdate: true,
         });
-        if (addNotification) {
-          addNotification("Could not confirm session save before retry. Please try again.", "error");
+        if (!saved) {
+          messagesRef.current = prevCommittedMessages;
+          setMessages(prevCommittedMessages);
+          setValidationStatus?.({
+            type: "error",
+            operationId: opId,
+            message: "Regeneration could not start. Your previous answer has been preserved.",
+          });
+          return;
         }
-        return;
+        setValidationStatus?.(null);
+        const nextSessions = mergeMessagesIntoSessionList(sessionsRef.current, activeSid, baseMessages);
+        const maxUpdated = nextSessions.reduce((max, s) => Math.max(max, Number(s?.updatedAt || 0)), 0);
+        pendingLocalSessionsAtRef.current = Math.max(pendingLocalSessionsAtRef.current, maxUpdated);
+        sessionsRef.current = nextSessions;
+        setSessions((prev: ChatSession[]) => mergeMessagesIntoSessionList(prev, activeSid, baseMessages));
+      }
+      messagesRef.current = baseMessages;
+      setMessages(baseMessages);
+      void handleSubmit(undefined, baseMessages);
+    } finally {
+      if (activeSid) {
+        regeneratingSessionsRef.current.delete(activeSid);
       }
     }
-    void handleSubmit(undefined, baseMessages);
   };
 
   const handleRetryMessage = (messageIdOrIndex: string | number) => {
@@ -1596,7 +1702,16 @@ export function useChatInteractions(options: any) {
         sessionsRef.current = savedAfterUser;
         writeRecoverySnapshot(sessionId, newMessages);
         if (syncUserStateImmediate) {
-          void syncUserStateImmediate({ sessions: savedAfterUser });
+          // R7-02: Send ONLY the single active session with `partial: true`.
+          const targetOnly = savedAfterUser.find((s) => s.id === sessionId);
+          if (targetOnly) {
+            void syncUserStateImmediate({
+              partial: true,
+              operationType: 'chat_completion',
+              sessions: [targetOnly],
+              targetSessionIds: [sessionId],
+            });
+          }
         }
       }
 
@@ -2334,6 +2449,8 @@ export function useDevEngineEffects(options: any) {
   );
 
   const flushUserState = React.useCallback(async (override?: Partial<{
+    partial: boolean;
+    operationType: PersistenceOperationType;
     preferences: Record<string, any>;
     apiKeys: any[];
     customSkills: any[];
@@ -2348,25 +2465,52 @@ export function useDevEngineEffects(options: any) {
     if (!token) return false;
     const snap = latestSyncPayloadRef.current;
     const myRevision = ++pendingSyncRevisionRef.current;
+
+    const hasExplicitSessions = override?.sessions !== undefined;
+    const hasExplicitPrefs = override?.preferences !== undefined || override?.activeKeyId !== undefined;
+    const hasExplicitSkills = override?.customSkills !== undefined;
+    const hasExplicitKeys = override?.apiKeys !== undefined;
+    const hasExplicitDelete = Boolean(override?.deletedSessionIds && override.deletedSessionIds.length > 0);
+    // R7-02: Respect explicit `partial: true` OR auto-narrow targeted session/delete/preference writes
+    // so unrelated preferences, customSkills, and unchanged sessions are NEVER re-sent.
+    const isNarrowPartial =
+      override?.partial === true ||
+      (!hasExplicitKeys && !hasExplicitSkills && (hasExplicitDelete || (hasExplicitSessions && !hasExplicitPrefs)));
+
     const body: Record<string, any> = {
       clientRevision: myRevision,
-      preferences: {
-        theme: snap.theme,
-        currentModel: snap.currentModel,
-        activeKeyId: override?.activeKeyId !== undefined ? override.activeKeyId : snap.activeKeyId,
-        showSkillSuggestions: snap.showSkillSuggestions,
-        enabledModels: snap.globalEnabledModels,
-        ...(override?.preferences || {}),
-      },
-      customSkills: override?.customSkills !== undefined ? override.customSkills : snap.customSkills,
-      sessions: override?.sessions !== undefined ? override.sessions : snap.sessions,
+      ...(isNarrowPartial ? { partial: true } : {}),
+      ...(override?.operationType ? { operationType: override.operationType } : {}),
+      ...(!isNarrowPartial || hasExplicitPrefs
+        ? {
+            preferences: isNarrowPartial
+              ? {
+                  ...(override?.activeKeyId !== undefined ? { activeKeyId: override.activeKeyId } : {}),
+                  ...(override?.preferences || {}),
+                }
+              : {
+                  theme: snap.theme,
+                  currentModel: snap.currentModel,
+                  activeKeyId: override?.activeKeyId !== undefined ? override.activeKeyId : snap.activeKeyId,
+                  showSkillSuggestions: snap.showSkillSuggestions,
+                  enabledModels: snap.globalEnabledModels,
+                  ...(override?.preferences || {}),
+                },
+          }
+        : {}),
+      ...(!isNarrowPartial || hasExplicitSkills
+        ? { customSkills: override?.customSkills !== undefined ? override.customSkills : snap.customSkills }
+        : {}),
+      ...(!isNarrowPartial || hasExplicitSessions
+        ? { sessions: override?.sessions !== undefined ? override.sessions : snap.sessions }
+        : {}),
       // R2-11.4 / R2-12: Only transmit apiKeys when explicitly requested so session writes
       // can never erase or race with credentials registered via /api/user/keys.
-      ...(override?.apiKeys !== undefined ? { apiKeys: override.apiKeys } : {}),
-      ...(override?.deletedSessionIds && override.deletedSessionIds.length > 0
+      ...(hasExplicitKeys ? { apiKeys: override!.apiKeys } : {}),
+      ...(hasExplicitDelete
         ? {
-            deletedSessionIds: override.deletedSessionIds,
-            ...(override.authoritativeDelete === true ? { authoritativeDelete: true } : {}),
+            deletedSessionIds: override!.deletedSessionIds,
+            ...(override!.authoritativeDelete === true ? { authoritativeDelete: true } : {}),
           }
         : {}),
     };
@@ -2380,6 +2524,30 @@ export function useDevEngineEffects(options: any) {
     });
     if (result.accepted) {
       syncedRevisionRef.current = Math.max(syncedRevisionRef.current, syncQueueRef.current.getSyncedRevision());
+      if (result.timingsMs && typeof result.timingsMs === 'object') {
+        const tm = result.timingsMs as Record<string, unknown>;
+        recordPersistenceDiagnostics({
+          correlationId: result.correlationId,
+          operationType: (tm.operationType as PersistenceOperationType) || override?.operationType || 'unknown',
+          lockScope: tm.lockScope === 'none' || tm.lockScope === 'session_rows' || tm.lockScope === 'user_row' ? tm.lockScope : 'user_row',
+          syncOutcome: result.partial ? 'partial' : result.noOp ? 'no_op' : 'committed',
+          payloadBytes: typeof tm.payloadBytes === 'number' ? tm.payloadBytes : undefined,
+          payloadBytesSource: typeof tm.payloadBytes === 'number' ? 'measured' : 'unavailable',
+          changedSessionCount: typeof tm.changedSessionCount === 'number' ? tm.changedSessionCount : result.appliedSessionIds.length,
+          submittedMessageCount: typeof tm.submittedMessageCount === 'number' ? tm.submittedMessageCount : 0,
+          queryCount: typeof tm.queryCount === 'number' ? tm.queryCount : undefined,
+          affectedRowCount: typeof tm.affectedRowCount === 'number' ? tm.affectedRowCount : undefined,
+          lockAcquisitionMs: typeof tm.lockAcquisitionMs === 'number' ? tm.lockAcquisitionMs : undefined,
+          ownershipValidationMs: typeof tm.ownershipValidationMs === 'number' ? tm.ownershipValidationMs : undefined,
+          sessionReadMs: typeof tm.sessionReadMs === 'number' ? tm.sessionReadMs : undefined,
+          messageReadMs: typeof tm.messageReadMs === 'number' ? tm.messageReadMs : undefined,
+          sessionWriteMs: typeof tm.sessionWriteMs === 'number' ? tm.sessionWriteMs : undefined,
+          messageWriteMs: typeof tm.messageWriteMs === 'number' ? tm.messageWriteMs : undefined,
+          transactionDurationMs: typeof tm.transactionDurationMs === 'number' ? tm.transactionDurationMs : undefined,
+          totalMs: typeof tm.totalMs === 'number' ? tm.totalMs : undefined,
+          timingSource: 'measured',
+        });
+      }
       return true;
     }
     if (result.error) {
@@ -2397,10 +2565,12 @@ export function useDevEngineEffects(options: any) {
     const onSessionDeleted = (evt: Event) => {
       const detail = (evt as CustomEvent<{ sessionId?: string; sessions?: ChatSession[] }>).detail;
       if (detail?.sessionId) {
+        // R7-02: Send ONLY the deleted session ID (never the full remaining sessions array).
         void flushUserState({
+          partial: true,
+          operationType: 'session_delete',
           deletedSessionIds: [detail.sessionId],
           authoritativeDelete: true,
-          ...(detail.sessions ? { sessions: detail.sessions } : {}),
         });
       }
     };
@@ -2834,9 +3004,15 @@ useEffect(() => {
       }
       const batch = tracker.beginDispatch(diff, prefsHash, skillsHash);
       const myRevision = ++pendingSyncRevisionRef.current;
+      const opType: PersistenceOperationType = diff.dirtySessions.length > 0
+        ? 'autosave'
+        : diff.prefsDirty
+        ? 'preference_update'
+        : 'skills_update';
       const body: Record<string, any> & { clientRevision: number } = {
         clientRevision: myRevision,
         partial: true,
+        operationType: opType,
         ...(diff.prefsDirty ? { preferences: prefsSnapshot } : {}),
         ...(diff.skillsDirty ? { customSkills } : {}),
         ...(diff.dirtySessions.length > 0 ? { sessions: diff.dirtySessions } : {}),
@@ -2886,9 +3062,15 @@ useEffect(() => {
       if (rev <= lastKeepaliveRevisionRef.current) return;
       const token = storageService.getItem("session");
       if (!token) return;
-      // Supplementary unload recovery: send sessions ONLY (never credentials/skills/preferences)
-      // and skip if payload exceeds safe keepalive ceiling to prevent partial-replace data loss.
-      const payload = buildKeepaliveSessionsPayload(snap.sessions, MAX_KEEPALIVE_PAYLOAD_BYTES, rev);
+      // R7-02: Send ONLY dirty sessions in unload keepalive payload (never credentials/skills/preferences
+      // or unchanged historical sessions).
+      const dirtyIds = syncTrackerRef.current.getPendingLocalMutationIds();
+      const payload = buildKeepaliveSessionsPayload(
+        snap.sessions,
+        MAX_KEEPALIVE_PAYLOAD_BYTES,
+        rev,
+        dirtyIds.length > 0 ? dirtyIds : undefined,
+      );
       if (!payload) return;
       lastKeepaliveRevisionRef.current = rev;
       try {

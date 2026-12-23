@@ -226,3 +226,16 @@ last-updated:: 2026-12-18
 - **Blocked / Not Executed**: `test:persistence-integration`, `test:pg-locks`, `test:persistence-browser` (`LIVE-DB-PW01–10` — missing local PostgreSQL binaries/container runtime); hosted CI (`HAS_DOT_GIT=false`); live production retest.
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched.
 
+---
+
+## Post-P01-A-02 Emergency Corrections R7 (`R7-01`–`R7-09`) — 2026-12-23
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT SOURCE REVIEW, HOSTED CI, REAL POSTGRESQL CONCURRENCY VERIFICATION AND PRODUCTION RETEST PENDING`
+- **Reviewed Baseline**: `d384b0fa7e0b4b0cd773b448b3bb0319b9ddba04` (hosted CI **`51301431403`**, status `SUCCESS`)
+- **Incidents Targeted**: `A` (`DB_LOCK_TIMEOUT` `55P03` on `users`), `B` (edit failure `13+9 -> 13+10`), `C` (regenerate premature clear), `D` (stop divergence 300 vs ~140 sentences), `E` (oversized immediate persistence).
+- **Key Changes**: Narrowed `PUT /api/user/state` locks (`'none'` / `'session_rows'` / `'user_row'`) + batched message reads; durable `stopped` finality guard + `attachments` preservation in `ConversationMessageService.ts` + post-cancel abort re-check in `AgentIntegrationService.ts`; server-ack-before-commit Edit/Revert/Regenerate with `editingSessionsRef`/`regeneratingSessionsRef`, recoverable edit draft, and deduplicated `operationId` notifications; minimal incremental payloads across `persistSessionSnapshot`, `handleSubmit`, `flushUserState`, `session_delete`, and `buildKeepaliveSessionsPayload`; privacy-safe `persistenceDiagnostics.ts`, `GET /api/user/state/diagnostics`, and `AdminDebugView.tsx` card.
+- **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7.md`; added owner-approved API key testing policy to `docs/engineering/AI_STUDIO_WORKFLOW.md`; documented `P01-B-01` future architecture (Sections A–I, docs only) in `IMPLEMENTATION_PLAN.md` Section 38.
+- **Blocked / Not Executed**: `test:persistence-integration`, `test:pg-locks`, `test:r7-pg` (`DBR7-01–10`), and `test:persistence-browser` (`LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`) **BLOCKED locally** (no local PostgreSQL/Docker); hosted CI (`HAS_DOT_GIT=false`); live production retest.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, and `P01-B-01` implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched.
+
+

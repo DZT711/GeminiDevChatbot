@@ -266,6 +266,16 @@ jobs:
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:batch-a-r6
 
+      - name: Run R7 persistence, incremental, stop finality & edit/regenerate suites
+        timeout-minutes: 3
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ${{ env.CI_EPHEMERAL_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_EPHEMERAL_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:batch-a-r7
+
       - name: Clean and run production build with synthetic sentinel
         env:
           NODE_ENV: production
@@ -340,10 +350,10 @@ jobs:
             echo "- Commit: \`$CI_COMMIT_SHA\`"
             echo "- Ref / Event: \`$CI_REF\` / \`$CI_EVENT_NAME\`"
             echo "- Runner: \`ubuntu-24.04\` | Node.js $(node -v) / npm $(npm -v)"
-            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, \`test:review-r54-batch-a\`, \`test:batch-a-corrections\`, \`test:batch-a-r2\`, \`test:batch-a-r3\`, \`test:credential-registration\`, \`test:streaming-integration\`, \`test:r4-routing\`, \`test:r4-performance\`, \`test:r4-sync\`, \`test:r5-ci\`, \`test:r5-retry\`, \`test:r5-sync\`, \`test:r5-performance\`, \`test:r6-hydration\`, \`test:r6-sync\`, \`test:r6-performance\`, \`test:r6-activity\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
+            echo "- Node / Build Checks Passed: \`bootstrap:skills\`, \`verify:skills\`, \`verify:portability\`, \`typecheck\`, \`test:unit\`, \`test:security\`, \`test:sandbox-security\`, \`test:regressions\`, \`test:review-r39-r45\`, \`test:review-r46-r48\`, \`test:review-r49-r52\`, \`test:review-r53\`, \`test:review-r54-batch-a\`, \`test:batch-a-corrections\`, \`test:batch-a-r2\`, \`test:batch-a-r3\`, \`test:credential-registration\`, \`test:streaming-integration\`, \`test:r4-routing\`, \`test:r4-performance\`, \`test:r4-sync\`, \`test:r5-ci\`, \`test:r5-retry\`, \`test:r5-sync\`, \`test:r5-performance\`, \`test:r6-hydration\`, \`test:r6-sync\`, \`test:r6-performance\`, \`test:r6-activity\`, \`test:r7-persistence\`, \`test:r7-incremental\`, \`test:r7-stop\`, \`test:r7-edit-regenerate\`, sentinel \`build\`, \`test:build-security --require-sentinels\`, \`verify:bundle\`, \`verify:serverless-smoke\`"
             echo "- Mocked Browser Install Outcome: \`$INSTALL_OUTCOME\`"
             echo "- Mocked Browser E2E Outcome: \`$TEST_OUTCOME\` (\`npx playwright test --reporter=list\` against built \`vite preview\` with isolated synthetic mocked backend)"
-            echo "- PostgreSQL Persistence Integration: Executed in dedicated \`persistence-integration\` CI job (\`postgres:16-alpine\`; DB01–DB20, EDIT01–EDIT03, KEY-DB01–KEY-DB10, DB-FRESH-PROC, LOCK01–LOCK08, and LIVE-DB-PW01–LIVE-DB-PW10)"
+            echo "- PostgreSQL Persistence Integration: Executed in dedicated \`persistence-integration\` CI job (\`postgres:16-alpine\`; DB01–DB20, EDIT01–EDIT03, KEY-DB01–KEY-DB10, DB-FRESH-PROC, LOCK01–LOCK08, DBR7-01–DBR7-10, LIVE-DB-PW01–LIVE-DB-PW10, and LIVE-R7-PW01–LIVE-R7-PW10)"
             echo "- Live E2B Sandbox Integration Tests: \`BLOCKED / NOT EXECUTED\` (no live E2B key in CI; mocked E2B isolation covered by SEC-02)"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -428,6 +438,19 @@ jobs:
           ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
           USE_EXECUTION_TOOLS: 'false'
         run: npm run test:pg-locks
+
+      - name: Run real PostgreSQL R7 concurrency & finality suite (DBR7-01–DBR7-10)
+        timeout-minutes: 3
+        env:
+          NODE_ENV: test
+          DEVGENIE_SKIP_AUTO_MIGRATIONS: 'true'
+          DATABASE_URL: postgres://devgenie_ci:ci_ephemeral_test_db_password_only@127.0.0.1:5432/devgenie_test
+          DEVGENIE_ALLOW_EPHEMERAL_TEST_DB: 'true'
+          JWT_SECRET: ${{ env.CI_DB_JWT_SECRET }}
+          ENCRYPTION_MASTER_KEY: ${{ env.CI_DB_ENCRYPTION_KEY }}
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false'
+          USE_EXECUTION_TOOLS: 'false'
+        run: npm run test:r7-pg
 
       - name: Build production client for real-DB browser suite
         env:

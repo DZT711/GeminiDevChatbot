@@ -21,7 +21,7 @@ export function useUIState() {
   const [isCommandListDismissed, setIsCommandListDismissed] = useState(false);
   const [selectedCommandIndex, setSelectedCommandIndex] = useState(0);
   const [isImportingGithub, setIsImportingGithub] = useState(false);
-  const [validationStatus, setValidationStatusState] = useState<{ type: "success" | "error" | "info"; message: string } | null>(null);
+  const [validationStatus, setValidationStatusState] = useState<{ type: "success" | "error" | "info"; message: string; operationId?: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"general" | "profile" | "context" | "theme" | "performance" | "knowledge">("general");
   const [showInputBox, setShowInputBox] = useState(true);
@@ -38,7 +38,8 @@ export function useUIState() {
     message: string,
     type: "success" | "error" | "info" | "warning" = "info",
     title?: string,
-    duration: number = 4500
+    duration: number = 4500,
+    operationId?: string,
   ) => {
     const safeMessage =
       type === "error" || type === "warning"
@@ -46,15 +47,23 @@ export function useUIState() {
         : String(message ?? "").trim();
     if (!safeMessage) return;
 
-    const dedupeKey = `${type}:${safeMessage}`;
+    // R7-06: Deduplicate by explicit logical operationId (when provided) AND by exact type+message
+    // so one failed edit/regenerate/stop action never emits two conflicting toasts.
+    const dedupeKey = operationId ? `op:${operationId}:${type}` : `${type}:${safeMessage}`;
+    const msgKey = `${type}:${safeMessage}`;
     const now = Date.now();
-    const lastShown = recentNotifRef.current.get(dedupeKey);
-    if (lastShown !== undefined && now - lastShown < 2500) {
+    const lastByOp = recentNotifRef.current.get(dedupeKey);
+    const lastByMsg = recentNotifRef.current.get(msgKey);
+    if (
+      (lastByOp !== undefined && now - lastByOp < 4000) ||
+      (lastByMsg !== undefined && now - lastByMsg < 2500)
+    ) {
       return;
     }
     recentNotifRef.current.set(dedupeKey, now);
+    recentNotifRef.current.set(msgKey, now);
     // Keep map bounded
-    if (recentNotifRef.current.size > 50) {
+    if (recentNotifRef.current.size > 60) {
       for (const [k, ts] of recentNotifRef.current.entries()) {
         if (now - ts > 5000) recentNotifRef.current.delete(k);
       }
@@ -78,10 +87,12 @@ export function useUIState() {
     }, duration);
   }, []);
 
-  const setValidationStatus = useCallback((status: { type: "success" | "error" | "info"; message: string } | null) => {
-    setValidationStatusState(status);
-    if (status && status.message) {
-      addNotification(status.message, status.type);
+  const setValidationStatus = useCallback((
+    status: { type: "success" | "error" | "info"; message: string; operationId?: string; skipNotification?: boolean } | null,
+  ) => {
+    setValidationStatusState(status ? { type: status.type, message: status.message, operationId: status.operationId } : null);
+    if (status && status.message && !status.skipNotification) {
+      addNotification(status.message, status.type, undefined, 4500, status.operationId);
     }
   }, [addNotification]);
 
@@ -89,7 +100,7 @@ export function useUIState() {
     const handleGlobalNotify = (e: any) => {
       const detail = e?.detail;
       if (detail && detail.message) {
-        addNotification(detail.message, detail.type || "info", detail.title, detail.duration);
+        addNotification(detail.message, detail.type || "info", detail.title, detail.duration, detail.operationId);
       }
     };
     window.addEventListener("app:notify", handleGlobalNotify);

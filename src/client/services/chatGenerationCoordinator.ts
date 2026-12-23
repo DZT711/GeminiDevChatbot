@@ -435,10 +435,21 @@ export function buildKeepaliveSessionsPayload(
   sessions: ChatSession[],
   maxBytes: number = MAX_KEEPALIVE_PAYLOAD_BYTES,
   clientRevision?: number,
+  dirtySessionIds?: readonly string[],
 ): { body: string; sessionCount: number; byteLength: number; omittedOlder: boolean } | null {
   if (!Array.isArray(sessions) || sessions.length === 0) return null;
 
-  const sorted = [...sessions].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  // R7-02: When dirtySessionIds are provided, include ONLY those dirty sessions so unload recovery
+  // stays tiny even for accounts with 100+ historical sessions.
+  const dirtySet = Array.isArray(dirtySessionIds) && dirtySessionIds.length > 0
+    ? new Set(dirtySessionIds.filter((id) => typeof id === 'string' && id.length > 0))
+    : null;
+  const candidateSessions = dirtySet
+    ? sessions.filter((s) => s && typeof s.id === 'string' && dirtySet.has(s.id))
+    : sessions;
+  if (candidateSessions.length === 0) return null;
+
+  const sorted = [...candidateSessions].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   const sanitizeSession = (s: ChatSession) => ({
     id: s.id,
     title: s.title,
@@ -516,6 +527,7 @@ export interface StateSyncResponse {
   staleSessionIds?: string[];
   skippedSessionCount?: number;
   correlationId?: string;
+  timingsMs?: Record<string, unknown>;
 }
 
 export interface StateSyncResult {
@@ -529,6 +541,7 @@ export interface StateSyncResult {
   hasAppliedSessionIdsContract?: boolean;
   staleSessionIds: string[];
   correlationId?: string;
+  timingsMs?: Record<string, unknown>;
   error?: unknown;
 }
 
@@ -725,6 +738,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               hasAppliedSessionIdsContract,
               staleSessionIds,
               correlationId: resp?.correlationId,
+              timingsMs: resp?.timingsMs,
             });
           } catch (error) {
             resolve({

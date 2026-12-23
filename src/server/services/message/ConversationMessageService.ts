@@ -1,6 +1,8 @@
 import { eq, and, sql, asc, inArray } from 'drizzle-orm';
 import { db } from '../../db/index.js';
 import { messages, sessions, users } from '../../db/schema.js';
+import { decodeMessageMetaFromAttachments, isInternalMetaAttachment } from '../../../shared/streamingProtocol.js';
+import { evaluateGenerationFinality } from '../../../shared/persistenceDiagnostics.js';
 
 export type InteractionType = 'CHAT' | 'AGENT' | 'UNKNOWN';
 export type MessageRole = 'USER' | 'ASSISTANT' | 'SYSTEM' | 'TOOL' | 'UNKNOWN';
@@ -188,11 +190,33 @@ export class ConversationMessageService {
       createdAt
     };
 
-    // Store in-memory immediately for guaranteed availability
+    // Store in-memory immediately for guaranteed availability, honoring stopped finality (R7-03).
     const sessionList = this.inMemoryMessages.get(input.sessionId) || [];
     const existingIndex = sessionList.findIndex((m) => m.id === messageId);
+    let resultMessage: CanonicalMessage = canonicalMsg;
     if (existingIndex >= 0) {
-      sessionList[existingIndex] = { ...sessionList[existingIndex], ...canonicalMsg };
+      const existingInMem = sessionList[existingIndex];
+      const existingMeta = decodeMessageMetaFromAttachments(existingInMem.attachments);
+      const incomingMeta = decodeMessageMetaFromAttachments(input.attachments);
+      const finality = evaluateGenerationFinality(existingMeta, {
+        stopped: incomingMeta.stopped,
+        generationId: incomingMeta.generationId,
+        generationPhase: incomingMeta.generationPhase,
+      });
+      if (!finality.allowOverwrite) {
+        return existingInMem;
+      }
+      const incomingAttachments = Array.isArray(input.attachments) ? input.attachments : [];
+      const preservedMeta = incomingAttachments.some((a) => isInternalMetaAttachment(a))
+        ? incomingAttachments
+        : (Array.isArray(existingInMem.attachments) ? existingInMem.attachments : []);
+      const mergedMessage: CanonicalMessage = {
+        ...existingInMem,
+        ...canonicalMsg,
+        attachments: incomingAttachments.length > 0 ? incomingAttachments : preservedMeta,
+      };
+      sessionList[existingIndex] = mergedMessage;
+      resultMessage = mergedMessage;
     } else {
       sessionList.push(canonicalMsg);
     }
@@ -200,6 +224,8 @@ export class ConversationMessageService {
 
     // Persist to database if usable
     if (this.isDbUsable()) {
+      const incomingAttachments = Array.isArray(input.attachments) ? input.attachments : [];
+      const hasExplicitIncomingAttachments = incomingAttachments.length > 0;
       const rowValues = {
         id: messageId,
         sessionId: input.sessionId,
@@ -208,7 +234,7 @@ export class ConversationMessageService {
         modelUsed: input.modelUsed || null,
         imageUrl: input.imageUrl || null,
         videoUrl: input.videoUrl || null,
-        attachments: input.attachments || [],
+        attachments: incomingAttachments,
         rating: typeof input.rating === 'number' ? input.rating : null,
         interactionType,
         messageRole,
@@ -222,6 +248,25 @@ export class ConversationMessageService {
         createdAt
       };
 
+      // R7-03 (Incident D): Guard ON CONFLICT DO UPDATE so a server-side completion flush:
+      // 1. NEVER reassigns a message across sessions (`messages.session_id = excluded.session_id`).
+      // 2. NEVER overwrites a row that already carries durable stopped metadata (`__dgMeta.stopped = true`
+      //    or `generationPhase = 'stopped'`).
+      // 3. NEVER wipes existing `messages.attachments` metadata with an empty `[]` array.
+      const notStoppedGuardSql = sql`${messages.sessionId} = excluded.session_id AND NOT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array'
+               THEN COALESCE(${messages.attachments}, '[]'::jsonb)
+               ELSE '[]'::jsonb
+          END
+        ) AS elem
+        WHERE (elem->>'__dgMeta') = '1'
+          AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
+      )`;
+      const attachmentsUpdateSql = hasExplicitIncomingAttachments
+        ? sql`excluded.attachments`
+        : sql`CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array' AND jsonb_array_length(COALESCE(${messages.attachments}, '[]'::jsonb)) > 0 THEN ${messages.attachments} ELSE excluded.attachments END`;
+
       try {
         await this.ensureSessionExists(input.sessionId, input.userId);
         await db.insert(messages).values(rowValues).onConflictDoUpdate({
@@ -231,7 +276,7 @@ export class ConversationMessageService {
             modelUsed: sql`COALESCE(excluded.model_used, messages.model_used)`,
             imageUrl: sql`COALESCE(excluded.image_url, messages.image_url)`,
             videoUrl: sql`COALESCE(excluded.video_url, messages.video_url)`,
-            attachments: sql`COALESCE(excluded.attachments, messages.attachments)`,
+            attachments: attachmentsUpdateSql,
             rating: sql`COALESCE(excluded.rating, messages.rating)`,
             interactionType: sql`excluded.interaction_type`,
             messageRole: sql`excluded.message_role`,
@@ -242,7 +287,8 @@ export class ConversationMessageService {
             planId: sql`COALESCE(excluded.plan_id, messages.plan_id)`,
             toolCallId: sql`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
             parentMessageId: sql`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
-          }
+          },
+          setWhere: notStoppedGuardSql,
         });
         this.dbAvailable = true;
       } catch (insertErr: any) {
@@ -255,11 +301,13 @@ export class ConversationMessageService {
               set: {
                 content: sql`excluded.content`,
                 modelUsed: sql`COALESCE(excluded.model_used, messages.model_used)`,
+                attachments: attachmentsUpdateSql,
                 interactionType: sql`excluded.interaction_type`,
                 messageRole: sql`excluded.message_role`,
                 messageKind: sql`excluded.message_kind`,
                 responseCode: sql`excluded.response_code`
-              }
+              },
+              setWhere: notStoppedGuardSql,
             });
             this.dbAvailable = true;
           } catch (retryErr: any) {
@@ -275,7 +323,7 @@ export class ConversationMessageService {
       }
     }
 
-    return canonicalMsg;
+    return resultMessage;
   }
 
   /**

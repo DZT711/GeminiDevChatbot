@@ -15400,6 +15400,122 @@ var init_WorkspaceService = __esm({
   }
 });
 
+// src/shared/persistenceDiagnostics.ts
+function normalizeOperationType(raw, fallback = "unknown") {
+  if (typeof raw === "string" && VALID_PERSISTENCE_OPERATIONS.has(raw)) {
+    return raw;
+  }
+  return fallback;
+}
+function roundDiagMs(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return void 0;
+  return Math.max(0, Math.round(value * 100) / 100);
+}
+function measureUtf8PayloadBytes(value) {
+  try {
+    const serialized = typeof value === "string" ? value : JSON.stringify(value);
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(serialized).byteLength;
+    }
+    return serialized.length;
+  } catch {
+    return 0;
+  }
+}
+function evaluateGenerationFinality(existingMeta, incomingMeta, options) {
+  if (!existingMeta) {
+    return { allowOverwrite: true };
+  }
+  const existingStopped = existingMeta.stopped === true || existingMeta.generationPhase === "stopped";
+  const incomingStopped = incomingMeta.stopped === true || incomingMeta.generationPhase === "stopped";
+  const existingGenId = typeof existingMeta.generationId === "string" && existingMeta.generationId.length > 0 ? existingMeta.generationId : void 0;
+  const incomingGenId = typeof incomingMeta.generationId === "string" && incomingMeta.generationId.length > 0 ? incomingMeta.generationId : void 0;
+  if (options?.isAuthoritativeEdit) {
+    return { allowOverwrite: true };
+  }
+  if (existingStopped && !incomingStopped) {
+    if (!incomingGenId || !existingGenId || incomingGenId === existingGenId) {
+      return { allowOverwrite: false, reason: "stopped_finality_protected" };
+    }
+  }
+  if (!existingStopped && existingMeta.generationPhase === "done" && incomingStopped && existingGenId && incomingGenId && existingGenId !== incomingGenId) {
+    return { allowOverwrite: false, reason: "stale_stop_rejected" };
+  }
+  return { allowOverwrite: true };
+}
+function sanitizePersistenceTimingSummary(input) {
+  return {
+    ...typeof input.correlationId === "string" && input.correlationId.length <= 64 ? { correlationId: input.correlationId } : {},
+    operationType: normalizeOperationType(input.operationType),
+    lockScope: input.lockScope === "none" || input.lockScope === "session_rows" || input.lockScope === "user_row" ? input.lockScope : "user_row",
+    syncOutcome: input.syncOutcome,
+    ...input.recoveryOutcome ? { recoveryOutcome: input.recoveryOutcome } : {},
+    ...typeof input.payloadBytes === "number" && Number.isFinite(input.payloadBytes) && input.payloadBytes >= 0 ? { payloadBytes: Math.round(input.payloadBytes) } : {},
+    ...input.payloadBytesSource ? { payloadBytesSource: input.payloadBytesSource } : {},
+    changedSessionCount: Math.max(0, Math.floor(input.changedSessionCount ?? 0)),
+    submittedMessageCount: Math.max(0, Math.floor(input.submittedMessageCount ?? 0)),
+    ...typeof input.queryCount === "number" && Number.isFinite(input.queryCount) && input.queryCount >= 0 ? { queryCount: Math.floor(input.queryCount) } : {},
+    ...typeof input.affectedRowCount === "number" && Number.isFinite(input.affectedRowCount) && input.affectedRowCount >= 0 ? { affectedRowCount: Math.floor(input.affectedRowCount) } : {},
+    poolAcquireMs: roundDiagMs(input.poolAcquireMs),
+    lockAcquisitionMs: roundDiagMs(input.lockAcquisitionMs),
+    ownershipValidationMs: roundDiagMs(input.ownershipValidationMs),
+    sessionReadMs: roundDiagMs(input.sessionReadMs),
+    messageReadMs: roundDiagMs(input.messageReadMs),
+    sessionWriteMs: roundDiagMs(input.sessionWriteMs),
+    messageWriteMs: roundDiagMs(input.messageWriteMs),
+    transactionDurationMs: roundDiagMs(input.transactionDurationMs),
+    commitMs: roundDiagMs(input.commitMs),
+    totalMs: roundDiagMs(input.totalMs),
+    timingSource: input.timingSource === "measured" || input.timingSource === "estimated" ? input.timingSource : "unavailable",
+    recordedAt: typeof input.recordedAt === "string" && input.recordedAt ? input.recordedAt : (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function recordPersistenceDiagnostics(entry) {
+  const clean = sanitizePersistenceTimingSummary(entry);
+  recentPersistenceDiagnostics.push(clean);
+  if (recentPersistenceDiagnostics.length > MAX_RECENT_DIAGNOSTICS) {
+    recentPersistenceDiagnostics.shift();
+  }
+  for (const fn of listeners) {
+    try {
+      fn(clean);
+    } catch {
+    }
+  }
+  return clean;
+}
+function getLatestPersistenceDiagnostics() {
+  return recentPersistenceDiagnostics.length > 0 ? recentPersistenceDiagnostics[recentPersistenceDiagnostics.length - 1] : null;
+}
+function getRecentPersistenceDiagnostics() {
+  return [...recentPersistenceDiagnostics];
+}
+var VALID_PERSISTENCE_OPERATIONS, MAX_RECENT_DIAGNOSTICS, recentPersistenceDiagnostics, listeners;
+var init_persistenceDiagnostics = __esm({
+  "src/shared/persistenceDiagnostics.ts"() {
+    init_streamingProtocol();
+    VALID_PERSISTENCE_OPERATIONS = /* @__PURE__ */ new Set([
+      "chat_completion",
+      "chat_stop",
+      "edit",
+      "revert",
+      "regenerate",
+      "autosave",
+      "preference_update",
+      "skills_update",
+      "session_delete",
+      "recovery",
+      "unload",
+      "credential_registration",
+      "full_sync",
+      "unknown"
+    ]);
+    MAX_RECENT_DIAGNOSTICS = 25;
+    recentPersistenceDiagnostics = [];
+    listeners = /* @__PURE__ */ new Set();
+  }
+});
+
 // src/server/services/message/ConversationMessageService.ts
 import { eq as eq3, and as and2, sql as sql4, asc } from "drizzle-orm";
 function toCanonicalEnvelope(msg) {
@@ -15425,6 +15541,8 @@ var init_ConversationMessageService = __esm({
   "src/server/services/message/ConversationMessageService.ts"() {
     init_db();
     init_schema();
+    init_streamingProtocol();
+    init_persistenceDiagnostics();
     ConversationMessageService = class {
       constructor() {
         this.inMemoryMessages = /* @__PURE__ */ new Map();
@@ -15489,13 +15607,35 @@ var init_ConversationMessageService = __esm({
         };
         const sessionList = this.inMemoryMessages.get(input.sessionId) || [];
         const existingIndex = sessionList.findIndex((m) => m.id === messageId);
+        let resultMessage = canonicalMsg;
         if (existingIndex >= 0) {
-          sessionList[existingIndex] = { ...sessionList[existingIndex], ...canonicalMsg };
+          const existingInMem = sessionList[existingIndex];
+          const existingMeta = decodeMessageMetaFromAttachments(existingInMem.attachments);
+          const incomingMeta = decodeMessageMetaFromAttachments(input.attachments);
+          const finality = evaluateGenerationFinality(existingMeta, {
+            stopped: incomingMeta.stopped,
+            generationId: incomingMeta.generationId,
+            generationPhase: incomingMeta.generationPhase
+          });
+          if (!finality.allowOverwrite) {
+            return existingInMem;
+          }
+          const incomingAttachments = Array.isArray(input.attachments) ? input.attachments : [];
+          const preservedMeta = incomingAttachments.some((a) => isInternalMetaAttachment(a)) ? incomingAttachments : Array.isArray(existingInMem.attachments) ? existingInMem.attachments : [];
+          const mergedMessage = {
+            ...existingInMem,
+            ...canonicalMsg,
+            attachments: incomingAttachments.length > 0 ? incomingAttachments : preservedMeta
+          };
+          sessionList[existingIndex] = mergedMessage;
+          resultMessage = mergedMessage;
         } else {
           sessionList.push(canonicalMsg);
         }
         this.inMemoryMessages.set(input.sessionId, sessionList);
         if (this.isDbUsable()) {
+          const incomingAttachments = Array.isArray(input.attachments) ? input.attachments : [];
+          const hasExplicitIncomingAttachments = incomingAttachments.length > 0;
           const rowValues = {
             id: messageId,
             sessionId: input.sessionId,
@@ -15504,7 +15644,7 @@ var init_ConversationMessageService = __esm({
             modelUsed: input.modelUsed || null,
             imageUrl: input.imageUrl || null,
             videoUrl: input.videoUrl || null,
-            attachments: input.attachments || [],
+            attachments: incomingAttachments,
             rating: typeof input.rating === "number" ? input.rating : null,
             interactionType,
             messageRole,
@@ -15517,6 +15657,17 @@ var init_ConversationMessageService = __esm({
             parentMessageId: input.parentMessageId || null,
             createdAt
           };
+          const notStoppedGuardSql = sql4`${messages.sessionId} = excluded.session_id AND NOT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(
+          CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array'
+               THEN COALESCE(${messages.attachments}, '[]'::jsonb)
+               ELSE '[]'::jsonb
+          END
+        ) AS elem
+        WHERE (elem->>'__dgMeta') = '1'
+          AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
+      )`;
+          const attachmentsUpdateSql = hasExplicitIncomingAttachments ? sql4`excluded.attachments` : sql4`CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array' AND jsonb_array_length(COALESCE(${messages.attachments}, '[]'::jsonb)) > 0 THEN ${messages.attachments} ELSE excluded.attachments END`;
           try {
             await this.ensureSessionExists(input.sessionId, input.userId);
             await db.insert(messages).values(rowValues).onConflictDoUpdate({
@@ -15526,7 +15677,7 @@ var init_ConversationMessageService = __esm({
                 modelUsed: sql4`COALESCE(excluded.model_used, messages.model_used)`,
                 imageUrl: sql4`COALESCE(excluded.image_url, messages.image_url)`,
                 videoUrl: sql4`COALESCE(excluded.video_url, messages.video_url)`,
-                attachments: sql4`COALESCE(excluded.attachments, messages.attachments)`,
+                attachments: attachmentsUpdateSql,
                 rating: sql4`COALESCE(excluded.rating, messages.rating)`,
                 interactionType: sql4`excluded.interaction_type`,
                 messageRole: sql4`excluded.message_role`,
@@ -15537,7 +15688,8 @@ var init_ConversationMessageService = __esm({
                 planId: sql4`COALESCE(excluded.plan_id, messages.plan_id)`,
                 toolCallId: sql4`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
                 parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
-              }
+              },
+              setWhere: notStoppedGuardSql
             });
             this.dbAvailable = true;
           } catch (insertErr) {
@@ -15549,11 +15701,13 @@ var init_ConversationMessageService = __esm({
                   set: {
                     content: sql4`excluded.content`,
                     modelUsed: sql4`COALESCE(excluded.model_used, messages.model_used)`,
+                    attachments: attachmentsUpdateSql,
                     interactionType: sql4`excluded.interaction_type`,
                     messageRole: sql4`excluded.message_role`,
                     messageKind: sql4`excluded.message_kind`,
                     responseCode: sql4`excluded.response_code`
-                  }
+                  },
+                  setWhere: notStoppedGuardSql
                 });
                 this.dbAvailable = true;
               } catch (retryErr) {
@@ -15568,7 +15722,7 @@ var init_ConversationMessageService = __esm({
             }
           }
         }
-        return canonicalMsg;
+        return resultMessage;
       }
       /**
        * Retrieves messages for a session in chronological order, with optional user scoping.
@@ -19799,7 +19953,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
         timingsMs
       };
       sendEvent("metadata", telemetryPayload);
-      if (request.sessionId && !activeExecution.cancelled) {
+      if (request.sessionId && !activeExecution.cancelled && !abortController.signal.aborted) {
         try {
           const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
           const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
@@ -19823,7 +19977,9 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             parentMessageId: request.userMessageId || `user-${executionId}`
           });
           persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
-          sendEvent("message_saved", savedMessage);
+          if (!activeExecution.cancelled && !abortController.signal.aborted) {
+            sendEvent("message_saved", savedMessage);
+          }
         } catch (saveErr) {
           console.warn("[AgentIntegrationService] Assistant message persistence notice:", sanitizeServerLogEntry(saveErr, {
             correlationId: requestId,
@@ -23281,6 +23437,7 @@ init_encryption();
 init_utils();
 init_streamingProtocol();
 init_errorSanitizer();
+init_persistenceDiagnostics();
 import crypto5 from "node:crypto";
 import express6 from "express";
 import { and as and3, eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
@@ -23963,8 +24120,35 @@ router6.delete("/user/sessions/:id", async (req, res) => {
     return sendSanitizedError(res, 500, "SESSION_DELETE_FAILED", "Unable to delete session.", correlationId);
   }
 });
-router6.put("/user/state", async (req, res) => {
+router6.get("/user/state/diagnostics", async (req, res) => {
   const correlationId = makeCorrelationId(req);
+  try {
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
+    return res.json({
+      success: true,
+      latest: getLatestPersistenceDiagnostics(),
+      recent: getRecentPersistenceDiagnostics(),
+      correlationId
+    });
+  } catch (e) {
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, "INVALID_TOKEN", "Your session has expired. Please sign in again.", correlationId);
+    }
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, "AUTH_CONFIG_UNAVAILABLE", e.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, "DIAGNOSTICS_UNAVAILABLE", "Diagnostics unavailable.", correlationId);
+  }
+});
+router6.put("/user/state", async (req, res) => {
+  const requestStartedAt = nowPerfMs();
+  const correlationId = makeCorrelationId(req);
+  let diagOpType = "unknown";
+  let diagLockScope = "user_row";
+  let diagPayloadBytes = 0;
+  let diagSubmittedMessages = 0;
+  let diagIncomingSessionCount = 0;
   try {
     const userId = await requireAuthenticatedUser(req, res, correlationId);
     if (!userId) return;
@@ -23978,8 +24162,10 @@ router6.put("/user/state", async (req, res) => {
       keepalive,
       fullSync,
       deletedSessionIds,
-      authoritativeDelete
+      authoritativeDelete,
+      operationType: rawOperationType
     } = req.body || {};
+    diagPayloadBytes = measureUtf8PayloadBytes(req.body || {});
     const isKeepaliveWrite = keepalive === true;
     const isPartialWrite = partial === true || isKeepaliveWrite;
     const isExplicitFullSync = fullSync === true && !isPartialWrite;
@@ -24026,15 +24212,45 @@ router6.put("/user/state", async (req, res) => {
       for (const s of newSessions) {
         if (s && s.id && typeof s.id === "string") {
           uniqueSessionsMap.set(s.id, s);
+          if (Array.isArray(s.messages)) {
+            diagSubmittedMessages += s.messages.length;
+          }
         }
       }
     }
+    diagIncomingSessionCount = uniqueSessionsMap.size;
+    const hasPrefsPayload = Boolean(preferences && typeof preferences === "object" && !isKeepaliveWrite);
+    const hasSkillsPayload = preparedSkills !== null && !isKeepaliveWrite;
+    const hasKeysPayload = preparedKeys.length > 0 && !isPartialWrite;
+    const hasDeletesPayload = explicitDeletedIds.length > 0 && isAuthoritativeDelete;
+    const isPreferenceOnlyPartialWrite = isPartialWrite && hasPrefsPayload && !hasSkillsPayload && !hasKeysPayload && !hasDeletesPayload && !isExplicitFullSync && uniqueSessionsMap.size === 0;
+    const isSessionOnlyPartialWrite = isPartialWrite && !hasPrefsPayload && !hasSkillsPayload && !hasKeysPayload && !hasDeletesPayload && !isExplicitFullSync && uniqueSessionsMap.size > 0;
+    const needsUserRowLock = !isSessionOnlyPartialWrite && !isPreferenceOnlyPartialWrite;
+    diagLockScope = isPreferenceOnlyPartialWrite ? "none" : isSessionOnlyPartialWrite ? "session_rows" : "user_row";
+    const inferredOpType = isKeepaliveWrite ? "unload" : hasDeletesPayload ? "session_delete" : isPreferenceOnlyPartialWrite ? "preference_update" : hasSkillsPayload && !hasPrefsPayload && uniqueSessionsMap.size === 0 ? "skills_update" : isExplicitFullSync ? "full_sync" : isSessionOnlyPartialWrite ? "autosave" : "unknown";
+    diagOpType = normalizeOperationType(rawOperationType, inferredOpType);
+    const sortedIncomingSessionIds = Array.from(uniqueSessionsMap.keys()).sort();
+    let lockAcquisitionMs = 0;
+    let ownershipValidationMs = 0;
+    let sessionReadMs = 0;
+    let messageReadMs = 0;
+    let sessionWriteMs = 0;
+    let messageWriteMs = 0;
+    let queryCount = 0;
+    let affectedRowCount = 0;
+    const txStartedAt = nowPerfMs();
     const txResult = await db.transaction(async (tx) => {
-      await applyTransactionTimeouts(tx, 4e3, 1e4);
+      await applyTransactionTimeouts(tx, isSessionOnlyPartialWrite || isPreferenceOnlyPartialWrite ? 3e3 : 4e3, 1e4);
       await tx.execute(sql10`SELECT set_config('app.current_user_id', ${userId}, true)`);
-      await tx.select({ id: users.id }).from(users).where(eq11(users.id, userId)).for("no key update");
+      queryCount += 3;
+      if (needsUserRowLock) {
+        const lockStart = nowPerfMs();
+        await tx.select({ id: users.id }).from(users).where(eq11(users.id, userId)).for("no key update");
+        lockAcquisitionMs = elapsedPerfMs(lockStart);
+        queryCount += 1;
+      }
       const currentRevision = userStateRevisions.get(userId) || 0;
-      if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
+      if (parsedClientRevision !== null && parsedClientRevision < currentRevision && !isSessionOnlyPartialWrite) {
         const attemptedIds = Array.from(uniqueSessionsMap.keys());
         return {
           status: 200,
@@ -24155,36 +24371,73 @@ router6.put("/user/state", async (req, res) => {
       const staleSessionIds = [];
       let skippedForeignSessionCount = 0;
       if (newSessions && Array.isArray(newSessions)) {
-        const existingSessions = await tx.select({
-          id: sessions.id,
-          userId: sessions.userId,
-          title: sessions.title,
-          pinned: sessions.pinned,
-          updatedAt: sessions.updatedAt
-        }).from(sessions).where(eq11(sessions.userId, userId));
-        const existingSessionMap = /* @__PURE__ */ new Map();
-        for (const es of existingSessions) {
-          existingSessionMap.set(es.id, es);
-        }
-        const incomingIds = Array.from(uniqueSessionsMap.keys());
+        const incomingIds = sortedIncomingSessionIds;
         const incomingIdSet = new Set(incomingIds);
+        const sessReadStart = nowPerfMs();
+        let existingSessions = [];
+        if (isExplicitFullSync) {
+          existingSessions = await tx.select({
+            id: sessions.id,
+            userId: sessions.userId,
+            title: sessions.title,
+            pinned: sessions.pinned,
+            updatedAt: sessions.updatedAt
+          }).from(sessions).where(eq11(sessions.userId, userId));
+          queryCount += 1;
+        } else if (incomingIds.length > 0) {
+          if (isSessionOnlyPartialWrite) {
+            const lockStart = nowPerfMs();
+            existingSessions = await tx.select({
+              id: sessions.id,
+              userId: sessions.userId,
+              title: sessions.title,
+              pinned: sessions.pinned,
+              updatedAt: sessions.updatedAt
+            }).from(sessions).where(inArray7(sessions.id, incomingIds)).orderBy(sessions.id).for("no key update");
+            lockAcquisitionMs = elapsedPerfMs(lockStart);
+            queryCount += 1;
+          } else {
+            existingSessions = await tx.select({
+              id: sessions.id,
+              userId: sessions.userId,
+              title: sessions.title,
+              pinned: sessions.pinned,
+              updatedAt: sessions.updatedAt
+            }).from(sessions).where(and3(eq11(sessions.userId, userId), inArray7(sessions.id, incomingIds)));
+            queryCount += 1;
+          }
+        }
+        sessionReadMs = elapsedPerfMs(sessReadStart);
+        const existingSessionMap = /* @__PURE__ */ new Map();
+        const ownerBySessionId = /* @__PURE__ */ new Map();
+        for (const es of existingSessions) {
+          ownerBySessionId.set(es.id, es.userId);
+          if (es.userId === userId) {
+            existingSessionMap.set(es.id, es);
+          }
+        }
         if (isExplicitFullSync && parsedClientRevision !== null && parsedClientRevision >= currentRevision) {
           const removedIds = existingSessions.map((es) => es.id).filter((id) => !incomingIdSet.has(id));
           if (removedIds.length > 0) {
             await tx.delete(sessions).where(and3(eq11(sessions.userId, userId), inArray7(sessions.id, removedIds)));
             nonSessionMutated = true;
+            queryCount += 1;
+            affectedRowCount += removedIds.length;
           }
         }
-        const ownerBySessionId = /* @__PURE__ */ new Map();
-        if (incomingIds.length > 0) {
+        const ownStart = nowPerfMs();
+        if (incomingIds.length > 0 && !isSessionOnlyPartialWrite) {
           const ownerRows = await tx.select({ id: sessions.id, userId: sessions.userId }).from(sessions).where(inArray7(sessions.id, incomingIds));
+          queryCount += 1;
           for (const row of ownerRows) {
             ownerBySessionId.set(row.id, row.userId);
           }
         }
-        const validRoles = /* @__PURE__ */ new Set(["user", "model", "system", "tool"]);
-        const seenMessageIds = /* @__PURE__ */ new Set();
-        for (const s of uniqueSessionsMap.values()) {
+        ownershipValidationMs = elapsedPerfMs(ownStart);
+        const eligibleSessions = [];
+        for (const sid of incomingIds) {
+          const s = uniqueSessionsMap.get(sid);
+          if (!s) continue;
           const incomingUpdatedMs = s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now();
           const existingSession = existingSessionMap.get(s.id);
           const existingUpdatedMs = existingSession ? existingSession.updatedAt ? new Date(existingSession.updatedAt).getTime() : 0 : void 0;
@@ -24197,10 +24450,32 @@ router6.put("/user/state", async (req, res) => {
             skippedForeignSessionCount += 1;
             continue;
           }
+          eligibleSessions.push({ s, incomingUpdatedMs, existingSession, existingUpdatedMs });
+        }
+        const msgReadSessionIds = eligibleSessions.filter((entry) => Array.isArray(entry.s.messages)).map((entry) => String(entry.s.id));
+        const existingMsgsBySession = /* @__PURE__ */ new Map();
+        if (msgReadSessionIds.length > 0) {
+          const msgReadStart = nowPerfMs();
+          const batchedMsgs = await tx.select().from(messages).where(inArray7(messages.sessionId, msgReadSessionIds));
+          queryCount += 1;
+          messageReadMs = elapsedPerfMs(msgReadStart);
+          for (const em of batchedMsgs) {
+            let list = existingMsgsBySession.get(em.sessionId);
+            if (!list) {
+              list = [];
+              existingMsgsBySession.set(em.sessionId, list);
+            }
+            list.push(em);
+          }
+        }
+        const validRoles = /* @__PURE__ */ new Set(["user", "model", "system", "tool"]);
+        const seenMessageIds = /* @__PURE__ */ new Set();
+        for (const { s, incomingUpdatedMs, existingSession, existingUpdatedMs } of eligibleSessions) {
           const effectiveTitle = s.title || "Chat Session";
           const effectivePinned = Boolean(s.pinned);
           const sessionMetaChanged = !existingSession || existingSession.title !== effectiveTitle || Boolean(existingSession.pinned) !== effectivePinned || Number.isFinite(incomingUpdatedMs) && existingUpdatedMs !== incomingUpdatedMs;
           if (sessionMetaChanged) {
+            const swStart = nowPerfMs();
             await tx.insert(sessions).values({
               id: s.id,
               userId,
@@ -24217,9 +24492,12 @@ router6.put("/user/state", async (req, res) => {
               },
               setWhere: sql10`${sessions.userId} = excluded.user_id`
             });
+            sessionWriteMs += elapsedPerfMs(swStart);
+            queryCount += 1;
+            affectedRowCount += 1;
           }
           if (s.messages && Array.isArray(s.messages)) {
-            const existingMsgs = await tx.select().from(messages).where(eq11(messages.sessionId, s.id));
+            const existingMsgs = existingMsgsBySession.get(s.id) || [];
             const existingMsgById = /* @__PURE__ */ new Map();
             for (const em of existingMsgs) {
               existingMsgById.set(em.id, em);
@@ -24245,8 +24523,12 @@ router6.put("/user/state", async (req, res) => {
                 hasRating: isObj && Object.prototype.hasOwnProperty.call(m, "rating") && (typeof m.rating === "number" || m.rating === null)
               });
             }
-            if (incomingMessageIds.length > 0) {
-              const existingOwners = await tx.select({ id: messages.id, sessionId: messages.sessionId }).from(messages).where(inArray7(messages.id, incomingMessageIds));
+            const unknownOwnershipIds = incomingMessageIds.filter((id) => !existingMsgById.has(id));
+            if (unknownOwnershipIds.length > 0) {
+              const ownCheckStart = nowPerfMs();
+              const existingOwners = await tx.select({ id: messages.id, sessionId: messages.sessionId }).from(messages).where(inArray7(messages.id, unknownOwnershipIds));
+              ownershipValidationMs += elapsedPerfMs(ownCheckStart);
+              queryCount += 1;
               for (const row of existingOwners) {
                 if (row.sessionId !== s.id) {
                   throw new CrossSessionMessageConflictError(row.id);
@@ -24254,6 +24536,7 @@ router6.put("/user/state", async (req, res) => {
               }
             }
             const baseBatchTimestampMs = Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : Date.now();
+            const isAuthoritativeEditOp = diagOpType === "edit" || diagOpType === "revert";
             const preparedMessages = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }, idx) => {
               const existingMsg = existingMsgById.get(msgId);
               const role = m.role && validRoles.has(m.role) ? m.role : "user";
@@ -24271,6 +24554,34 @@ router6.put("/user/state", async (req, res) => {
               const surface = m.surface || (isAgent ? "AGENT" : "CHAT");
               const effectiveUserAttachments = hasAttachments ? stripInternalMetaAttachments(m.attachments) : isPartialWrite && existingMsg ? stripInternalMetaAttachments(existingMsg.attachments) : [];
               const existingMeta = existingMsg ? decodeMessageMetaFromAttachments(existingMsg.attachments) : void 0;
+              const finality = evaluateGenerationFinality(existingMeta, {
+                stopped: m.stopped,
+                generationId: m.generationId,
+                generationPhase: m.generationPhase
+              }, { isAuthoritativeEdit: isAuthoritativeEditOp && role === "user" });
+              if (!finality.allowOverwrite && existingMsg) {
+                return {
+                  id: existingMsg.id,
+                  sessionId: existingMsg.sessionId,
+                  role: existingMsg.role,
+                  content: existingMsg.content,
+                  modelUsed: existingMsg.modelUsed,
+                  imageUrl: existingMsg.imageUrl,
+                  videoUrl: existingMsg.videoUrl,
+                  attachments: existingMsg.attachments,
+                  rating: typeof existingMsg.rating === "number" ? existingMsg.rating : 0,
+                  interactionType: existingMsg.interactionType || interactionType,
+                  messageRole: existingMsg.messageRole || messageRole,
+                  messageKind: existingMsg.messageKind || messageKind,
+                  responseCode: existingMsg.responseCode || responseCode,
+                  surface: existingMsg.surface || surface,
+                  executionId: existingMsg.executionId,
+                  planId: existingMsg.planId,
+                  toolCallId: existingMsg.toolCallId,
+                  parentMessageId: existingMsg.parentMessageId,
+                  createdAt: existingMsg.createdAt ? toSafeDate(existingMsg.createdAt, baseBatchTimestampMs + idx) : new Date(baseBatchTimestampMs + idx)
+                };
+              }
               const mergedMeta = mergePersistedMessageMeta(
                 existingMeta,
                 m,
@@ -24302,6 +24613,7 @@ router6.put("/user/state", async (req, res) => {
             });
             const msgsToInsert = diffChangedMessageRows(existingMsgById, preparedMessages);
             if (msgsToInsert.length > 0) {
+              const mwStart = nowPerfMs();
               await tx.insert(messages).values(msgsToInsert).onConflictDoUpdate({
                 target: messages.id,
                 set: {
@@ -24326,13 +24638,20 @@ router6.put("/user/state", async (req, res) => {
                 },
                 setWhere: sql10`${messages.sessionId} = excluded.session_id`
               });
+              messageWriteMs += elapsedPerfMs(mwStart);
+              queryCount += 1;
+              affectedRowCount += msgsToInsert.length;
             }
             const shouldPruneSessionMessages = !isPartialWrite || s.authoritativeMessages === true;
             if (shouldPruneSessionMessages) {
               const incomingMsgIdSet = new Set(incomingMessageIds);
               const removedMsgIds = existingMsgs.map((em) => em.id).filter((id) => !incomingMsgIdSet.has(id));
               if (removedMsgIds.length > 0) {
+                const delStart = nowPerfMs();
                 await tx.delete(messages).where(and3(eq11(messages.sessionId, s.id), inArray7(messages.id, removedMsgIds)));
+                messageWriteMs += elapsedPerfMs(delStart);
+                queryCount += 1;
+                affectedRowCount += removedMsgIds.length;
               }
             }
           }
@@ -24363,15 +24682,71 @@ router6.put("/user/state", async (req, res) => {
         }
       };
     });
+    const transactionDurationMs = elapsedPerfMs(txStartedAt);
+    const totalMs = elapsedPerfMs(requestStartedAt);
+    const syncOutcome = txResult.body.staleIgnored ? "stale_ignored" : txResult.body.partial ? "partial" : txResult.body.noOp ? "no_op" : "committed";
+    const diagSummary = recordPersistenceDiagnostics({
+      correlationId,
+      operationType: diagOpType,
+      lockScope: diagLockScope,
+      syncOutcome,
+      payloadBytes: diagPayloadBytes,
+      payloadBytesSource: "measured",
+      changedSessionCount: txResult.body.appliedSessionIds?.length ?? 0,
+      submittedMessageCount: diagSubmittedMessages,
+      queryCount,
+      affectedRowCount,
+      lockAcquisitionMs,
+      ownershipValidationMs,
+      sessionReadMs,
+      messageReadMs,
+      sessionWriteMs,
+      messageWriteMs,
+      transactionDurationMs,
+      totalMs,
+      timingSource: "measured"
+    });
     if (txResult.commitRevision !== null) {
       const prev = userStateRevisions.get(userId) || 0;
       if (txResult.commitRevision > prev) {
         userStateRevisions.set(userId, txResult.commitRevision);
       }
     }
-    return res.status(txResult.status).json(txResult.body);
+    return res.status(txResult.status).json({
+      ...txResult.body,
+      timingsMs: {
+        lockScope: diagSummary.lockScope,
+        operationType: diagSummary.operationType,
+        payloadBytes: diagSummary.payloadBytes,
+        changedSessionCount: diagSummary.changedSessionCount,
+        submittedMessageCount: diagSummary.submittedMessageCount,
+        queryCount: diagSummary.queryCount,
+        affectedRowCount: diagSummary.affectedRowCount,
+        lockAcquisitionMs: diagSummary.lockAcquisitionMs,
+        ownershipValidationMs: diagSummary.ownershipValidationMs,
+        sessionReadMs: diagSummary.sessionReadMs,
+        messageReadMs: diagSummary.messageReadMs,
+        sessionWriteMs: diagSummary.sessionWriteMs,
+        messageWriteMs: diagSummary.messageWriteMs,
+        transactionDurationMs: diagSummary.transactionDurationMs,
+        totalMs: diagSummary.totalMs,
+        timingSource: diagSummary.timingSource
+      }
+    });
   } catch (e) {
     if (e instanceof CrossSessionMessageConflictError) {
+      recordPersistenceDiagnostics({
+        correlationId,
+        operationType: diagOpType,
+        lockScope: diagLockScope,
+        syncOutcome: "conflict",
+        payloadBytes: diagPayloadBytes,
+        payloadBytesSource: "measured",
+        changedSessionCount: diagIncomingSessionCount,
+        submittedMessageCount: diagSubmittedMessages,
+        totalMs: elapsedPerfMs(requestStartedAt),
+        timingSource: "measured"
+      });
       return sendSanitizedError(res, 409, "MESSAGE_ID_CONFLICT", e.message, correlationId);
     }
     if (e instanceof CredentialConflictError) {
@@ -24395,6 +24770,18 @@ router6.put("/user/state", async (req, res) => {
     const dbErr = classifyDbError(e);
     logSanitizedControllerError("PUT /user/state", correlationId, e, dbErr?.code);
     if (dbErr) {
+      recordPersistenceDiagnostics({
+        correlationId,
+        operationType: diagOpType,
+        lockScope: diagLockScope,
+        syncOutcome: dbErr.code === "DB_LOCK_TIMEOUT" ? "lock_timeout" : dbErr.code === "DB_TIMEOUT" ? "db_timeout" : "persistence_failed",
+        payloadBytes: diagPayloadBytes,
+        payloadBytesSource: "measured",
+        changedSessionCount: diagIncomingSessionCount,
+        submittedMessageCount: diagSubmittedMessages,
+        totalMs: elapsedPerfMs(requestStartedAt),
+        timingSource: "measured"
+      });
       return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
     }
     return sendSanitizedError(res, 500, "STATE_WRITE_FAILED", "Unable to save state changes.", correlationId);

@@ -75,3 +75,12 @@ reproduce root causes first, add deterministic regression tests, verify with
 npm run verify:portability, npm run verify:ci, and Playwright (cleaning test-results/),
 report PASS/FAIL/BLOCKED/NOT EXECUTED separately, and never self-accept owner gates.
 ```
+
+## 7. Owner-Approved API Key Testing Policy (2026-12-23)
+
+When executing authorized live model smoke checks outside Google AI Studio:
+- Use **one** eligible owner-approved free Google Flash Lite credential per live smoke flow.
+- Switch to a backup approved credential **only** when the active credential hits a quota/rate limit.
+- **Never** automatically rotate keys silently, retry across unapproved providers/tiers, or expose raw/masked key secrets in logs, screenshots, CI summaries, or documentation.
+- **Never** run live model or production database tests inside Google AI Studio exported snapshot workspaces (`HAS_DOT_GIT=false`).
+

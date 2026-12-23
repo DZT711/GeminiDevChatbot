@@ -19,6 +19,16 @@ import {
   type StoppedReason,
 } from '../../shared/streamingProtocol.js';
 import { sanitizePublicErrorMessage } from '../../shared/errorSanitizer.js';
+import {
+  evaluateGenerationFinality,
+  getLatestPersistenceDiagnostics,
+  getRecentPersistenceDiagnostics,
+  measureUtf8PayloadBytes,
+  normalizeOperationType,
+  recordPersistenceDiagnostics,
+  type PersistenceOperationType,
+  type SyncOutcome,
+} from '../../shared/persistenceDiagnostics.js';
 
 export const router = express.Router();
 
@@ -987,8 +997,37 @@ router.delete('/user/sessions/:id', async (req, res) => {
   }
 });
 
-router.put('/user/state', async (req, res) => {
+// R7-09: Privacy-safe persistence diagnostics endpoint (no prompts, secrets, or SQL params).
+router.get('/user/state/diagnostics', async (req, res) => {
   const correlationId = makeCorrelationId(req);
+  try {
+    const userId = await requireAuthenticatedUser(req, res, correlationId);
+    if (!userId) return;
+    return res.json({
+      success: true,
+      latest: getLatestPersistenceDiagnostics(),
+      recent: getRecentPersistenceDiagnostics(),
+      correlationId,
+    });
+  } catch (e: any) {
+    if (isJwtAuthError(e)) {
+      return sendSanitizedError(res, 401, 'INVALID_TOKEN', 'Your session has expired. Please sign in again.', correlationId);
+    }
+    if (isAuthConfigError(e)) {
+      return sendSanitizedError(res, 503, 'AUTH_CONFIG_UNAVAILABLE', e.message, correlationId);
+    }
+    return sendSanitizedError(res, 500, 'DIAGNOSTICS_UNAVAILABLE', 'Diagnostics unavailable.', correlationId);
+  }
+});
+
+router.put('/user/state', async (req, res) => {
+  const requestStartedAt = nowPerfMs();
+  const correlationId = makeCorrelationId(req);
+  let diagOpType: PersistenceOperationType = 'unknown';
+  let diagLockScope: 'none' | 'session_rows' | 'user_row' = 'user_row';
+  let diagPayloadBytes = 0;
+  let diagSubmittedMessages = 0;
+  let diagIncomingSessionCount = 0;
   try {
     const userId = await requireAuthenticatedUser(req, res, correlationId);
     if (!userId) return;
@@ -1004,8 +1043,10 @@ router.put('/user/state', async (req, res) => {
       fullSync,
       deletedSessionIds,
       authoritativeDelete,
+      operationType: rawOperationType,
     } = req.body || {};
 
+    diagPayloadBytes = measureUtf8PayloadBytes(req.body || {});
     const isKeepaliveWrite = keepalive === true;
     const isPartialWrite = partial === true || isKeepaliveWrite;
     const isExplicitFullSync = fullSync === true && !isPartialWrite;
@@ -1077,20 +1118,74 @@ router.put('/user/state', async (req, res) => {
       for (const s of newSessions) {
         if (s && s.id && typeof s.id === 'string') {
           uniqueSessionsMap.set(s.id, s);
+          if (Array.isArray(s.messages)) {
+            diagSubmittedMessages += s.messages.length;
+          }
         }
       }
     }
+    diagIncomingSessionCount = uniqueSessionsMap.size;
+
+    const hasPrefsPayload = Boolean(preferences && typeof preferences === 'object' && !isKeepaliveWrite);
+    const hasSkillsPayload = preparedSkills !== null && !isKeepaliveWrite;
+    const hasKeysPayload = preparedKeys.length > 0 && !isPartialWrite;
+    const hasDeletesPayload = explicitDeletedIds.length > 0 && isAuthoritativeDelete;
+
+    // R7-01: Narrow lock scope for single/multi-session partial writes and pure preference writes.
+    // Concurrent writes to DIFFERENT sessions of the same user no longer serialize on `users`.
+    // Full-sync, explicit delete, mixed, and credential writes retain the `users` FOR NO KEY UPDATE lock.
+    const isPreferenceOnlyPartialWrite =
+      isPartialWrite && hasPrefsPayload && !hasSkillsPayload && !hasKeysPayload && !hasDeletesPayload && !isExplicitFullSync && uniqueSessionsMap.size === 0;
+    const isSessionOnlyPartialWrite =
+      isPartialWrite && !hasPrefsPayload && !hasSkillsPayload && !hasKeysPayload && !hasDeletesPayload && !isExplicitFullSync && uniqueSessionsMap.size > 0;
+    const needsUserRowLock = !isSessionOnlyPartialWrite && !isPreferenceOnlyPartialWrite;
+    diagLockScope = isPreferenceOnlyPartialWrite ? 'none' : isSessionOnlyPartialWrite ? 'session_rows' : 'user_row';
+
+    const inferredOpType: PersistenceOperationType = isKeepaliveWrite
+      ? 'unload'
+      : hasDeletesPayload
+      ? 'session_delete'
+      : isPreferenceOnlyPartialWrite
+      ? 'preference_update'
+      : (hasSkillsPayload && !hasPrefsPayload && uniqueSessionsMap.size === 0)
+      ? 'skills_update'
+      : isExplicitFullSync
+      ? 'full_sync'
+      : isSessionOnlyPartialWrite
+      ? 'autosave'
+      : 'unknown';
+    diagOpType = normalizeOperationType(rawOperationType, inferredOpType);
+
+    // Deterministic sorted ID order prevents cross-session lock deadlocks (R7-01).
+    const sortedIncomingSessionIds = Array.from(uniqueSessionsMap.keys()).sort();
+
+    let lockAcquisitionMs = 0;
+    let ownershipValidationMs = 0;
+    let sessionReadMs = 0;
+    let messageReadMs = 0;
+    let sessionWriteMs = 0;
+    let messageWriteMs = 0;
+    let queryCount = 0;
+    let affectedRowCount = 0;
+    const txStartedAt = nowPerfMs();
 
     const txResult = await db.transaction(async (tx) => {
-      await applyTransactionTimeouts(tx, 4000, 10000);
+      await applyTransactionTimeouts(tx, isSessionOnlyPartialWrite || isPreferenceOnlyPartialWrite ? 3000 : 4000, 10000);
       await tx.execute(sql`SELECT set_config('app.current_user_id', ${userId}, true)`);
-      // R3-01: Serialize concurrent state writes for the same user WITHOUT blocking
-      // PostgreSQL FK validation (`FOR KEY SHARE`) on concurrent `INSERT INTO api_keys`.
-      await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for('no key update');
+      queryCount += 3;
+
+      if (needsUserRowLock) {
+        // R3-01: Serialize full-sync / delete / mixed / credential state writes for the same user
+        // WITHOUT blocking PostgreSQL FK validation (`FOR KEY SHARE`) on concurrent `INSERT INTO api_keys`.
+        const lockStart = nowPerfMs();
+        await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for('no key update');
+        lockAcquisitionMs = elapsedPerfMs(lockStart);
+        queryCount += 1;
+      }
 
       const currentRevision = userStateRevisions.get(userId) || 0;
 
-      if (parsedClientRevision !== null && parsedClientRevision < currentRevision) {
+      if (parsedClientRevision !== null && parsedClientRevision < currentRevision && !isSessionOnlyPartialWrite) {
         const attemptedIds = Array.from(uniqueSessionsMap.keys());
         return {
           status: 200,
@@ -1251,22 +1346,68 @@ router.put('/user/state', async (req, res) => {
 
       // Sessions — revision-safe diff/upsert so concurrent/delayed/partial writes cannot wipe newer edits
       if (newSessions && Array.isArray(newSessions)) {
-        const existingSessions = await tx.select({
-          id: sessions.id,
-          userId: sessions.userId,
-          title: sessions.title,
-          pinned: sessions.pinned,
-          updatedAt: sessions.updatedAt,
-        }).from(sessions).where(eq(sessions.userId, userId));
+        const incomingIds = sortedIncomingSessionIds;
+        const incomingIdSet = new Set(incomingIds);
+
+        // R7-01: On partial/incremental writes, load ONLY the target sessions instead of ALL user sessions.
+        const sessReadStart = nowPerfMs();
+        let existingSessions: Array<{
+          id: string;
+          userId: string;
+          title: string;
+          pinned: boolean;
+          updatedAt: Date | null;
+        }> = [];
+        if (isExplicitFullSync) {
+          existingSessions = await tx.select({
+            id: sessions.id,
+            userId: sessions.userId,
+            title: sessions.title,
+            pinned: sessions.pinned,
+            updatedAt: sessions.updatedAt,
+          }).from(sessions).where(eq(sessions.userId, userId));
+          queryCount += 1;
+        } else if (incomingIds.length > 0) {
+          if (isSessionOnlyPartialWrite) {
+            // Deterministic ordered row lock ONLY on the target session rows (no `users` row lock contention).
+            const lockStart = nowPerfMs();
+            existingSessions = await tx.select({
+              id: sessions.id,
+              userId: sessions.userId,
+              title: sessions.title,
+              pinned: sessions.pinned,
+              updatedAt: sessions.updatedAt,
+            })
+              .from(sessions)
+              .where(inArray(sessions.id, incomingIds))
+              .orderBy(sessions.id)
+              .for('no key update');
+            lockAcquisitionMs = elapsedPerfMs(lockStart);
+            queryCount += 1;
+          } else {
+            existingSessions = await tx.select({
+              id: sessions.id,
+              userId: sessions.userId,
+              title: sessions.title,
+              pinned: sessions.pinned,
+              updatedAt: sessions.updatedAt,
+            }).from(sessions).where(and(eq(sessions.userId, userId), inArray(sessions.id, incomingIds)));
+            queryCount += 1;
+          }
+        }
+        sessionReadMs = elapsedPerfMs(sessReadStart);
+
         const existingSessionMap = new Map<string, (typeof existingSessions)[number]>();
+        const ownerBySessionId = new Map<string, string>();
         for (const es of existingSessions) {
-          existingSessionMap.set(es.id, es);
+          ownerBySessionId.set(es.id, es.userId);
+          if (es.userId === userId) {
+            existingSessionMap.set(es.id, es);
+          }
         }
 
         // Never delete unrelated sessions on partial/keepalive writes.
         // Only delete omitted sessions on explicit fullSync with non-stale client revision.
-        const incomingIds = Array.from(uniqueSessionsMap.keys());
-        const incomingIdSet = new Set(incomingIds);
         if (isExplicitFullSync && parsedClientRevision !== null && parsedClientRevision >= currentRevision) {
           const removedIds = existingSessions
             .map((es) => es.id)
@@ -1274,33 +1415,42 @@ router.put('/user/state', async (req, res) => {
           if (removedIds.length > 0) {
             await tx.delete(sessions).where(and(eq(sessions.userId, userId), inArray(sessions.id, removedIds)));
             nonSessionMutated = true;
+            queryCount += 1;
+            affectedRowCount += removedIds.length;
           }
         }
 
-        // R3-04: Batch cross-user session ownership lookup in ONE query instead of per-session SELECTs.
-        const ownerBySessionId = new Map<string, string>();
-        if (incomingIds.length > 0) {
+        // R3-04 / R7-01: Batch cross-user session ownership lookup only when not already fetched above.
+        const ownStart = nowPerfMs();
+        if (incomingIds.length > 0 && !isSessionOnlyPartialWrite) {
           const ownerRows = await tx
             .select({ id: sessions.id, userId: sessions.userId })
             .from(sessions)
             .where(inArray(sessions.id, incomingIds));
+          queryCount += 1;
           for (const row of ownerRows) {
             ownerBySessionId.set(row.id, row.userId);
           }
         }
+        ownershipValidationMs = elapsedPerfMs(ownStart);
 
-        const validRoles = new Set(['user', 'model', 'system', 'tool']);
-        const seenMessageIds = new Set<string>();
-
-        for (const s of uniqueSessionsMap.values()) {
+        // R7-01: Pre-filter eligible sessions and batch-load existing messages in ONE query
+        // instead of issuing N sequential per-session SELECTs inside the loop.
+        const eligibleSessions: Array<{
+          s: any;
+          incomingUpdatedMs: number;
+          existingSession: (typeof existingSessions)[number] | undefined;
+          existingUpdatedMs: number | undefined;
+        }> = [];
+        for (const sid of incomingIds) {
+          const s = uniqueSessionsMap.get(sid);
+          if (!s) continue;
           const incomingUpdatedMs = s.updatedAt ? new Date(s.updatedAt).getTime() : Date.now();
           const existingSession = existingSessionMap.get(s.id);
           const existingUpdatedMs = existingSession
             ? (existingSession.updatedAt ? new Date(existingSession.updatedAt).getTime() : 0)
             : undefined;
 
-          // Skip overwriting a session if the database already holds a strictly newer snapshot
-          // (regardless of clientRevision, so an older snapshot with a bumped revision never clobbers newer edits).
           if (
             typeof existingUpdatedMs === 'number' &&
             Number.isFinite(incomingUpdatedMs) &&
@@ -1310,14 +1460,40 @@ router.put('/user/state', async (req, res) => {
             continue;
           }
 
-          // Cross-user session ownership check (defense in depth alongside RLS).
-          // Do NOT echo foreign session IDs back in staleSessionIds/appliedSessionIds.
           const ownerId = ownerBySessionId.get(s.id);
           if (ownerId && ownerId !== userId) {
             skippedForeignSessionCount += 1;
             continue;
           }
+          eligibleSessions.push({ s, incomingUpdatedMs, existingSession, existingUpdatedMs });
+        }
 
+        const msgReadSessionIds = eligibleSessions
+          .filter((entry) => Array.isArray(entry.s.messages))
+          .map((entry) => String(entry.s.id));
+        const existingMsgsBySession = new Map<string, Array<typeof messages.$inferSelect>>();
+        if (msgReadSessionIds.length > 0) {
+          const msgReadStart = nowPerfMs();
+          const batchedMsgs = await tx
+            .select()
+            .from(messages)
+            .where(inArray(messages.sessionId, msgReadSessionIds));
+          queryCount += 1;
+          messageReadMs = elapsedPerfMs(msgReadStart);
+          for (const em of batchedMsgs) {
+            let list = existingMsgsBySession.get(em.sessionId);
+            if (!list) {
+              list = [];
+              existingMsgsBySession.set(em.sessionId, list);
+            }
+            list.push(em);
+          }
+        }
+
+        const validRoles = new Set(['user', 'model', 'system', 'tool']);
+        const seenMessageIds = new Set<string>();
+
+        for (const { s, incomingUpdatedMs, existingSession, existingUpdatedMs } of eligibleSessions) {
           const effectiveTitle = s.title || 'Chat Session';
           const effectivePinned = Boolean(s.pinned);
           const sessionMetaChanged = !existingSession ||
@@ -1326,6 +1502,7 @@ router.put('/user/state', async (req, res) => {
             (Number.isFinite(incomingUpdatedMs) && existingUpdatedMs !== incomingUpdatedMs);
 
           if (sessionMetaChanged) {
+            const swStart = nowPerfMs();
             await tx.insert(sessions).values({
               id: s.id,
               userId,
@@ -1342,14 +1519,13 @@ router.put('/user/state', async (req, res) => {
               },
               setWhere: sql`${sessions.userId} = excluded.user_id`,
             });
+            sessionWriteMs += elapsedPerfMs(swStart);
+            queryCount += 1;
+            affectedRowCount += 1;
           }
 
           if (s.messages && Array.isArray(s.messages)) {
-            // Load existing messages for this session to preserve omitted fields/metadata on partial/keepalive writes.
-            const existingMsgs = await tx
-              .select()
-              .from(messages)
-              .where(eq(messages.sessionId, s.id));
+            const existingMsgs = existingMsgsBySession.get(s.id) || [];
             const existingMsgById = new Map<string, (typeof existingMsgs)[number]>();
             for (const em of existingMsgs) {
               existingMsgById.set(em.id, em);
@@ -1391,12 +1567,16 @@ router.put('/user/state', async (req, res) => {
               });
             }
 
-            // Cross-session message ID collision check: never reassign a message ID to another session or user.
-            if (incomingMessageIds.length > 0) {
+            // Cross-session message ID collision check: skip querying IDs already confirmed owned by this session.
+            const unknownOwnershipIds = incomingMessageIds.filter((id) => !existingMsgById.has(id));
+            if (unknownOwnershipIds.length > 0) {
+              const ownCheckStart = nowPerfMs();
               const existingOwners = await tx
                 .select({ id: messages.id, sessionId: messages.sessionId })
                 .from(messages)
-                .where(inArray(messages.id, incomingMessageIds));
+                .where(inArray(messages.id, unknownOwnershipIds));
+              ownershipValidationMs += elapsedPerfMs(ownCheckStart);
+              queryCount += 1;
               for (const row of existingOwners) {
                 if (row.sessionId !== s.id) {
                   throw new CrossSessionMessageConflictError(row.id);
@@ -1405,6 +1585,7 @@ router.put('/user/state', async (req, res) => {
             }
 
             const baseBatchTimestampMs = Number.isFinite(incomingUpdatedMs) ? incomingUpdatedMs : Date.now();
+            const isAuthoritativeEditOp = diagOpType === 'edit' || diagOpType === 'revert';
 
             const preparedMessages = rawCandidates.map(({ msgId, raw: m, hasAttachments, hasImageUrl, hasVideoUrl, hasModelUsed, hasRating }, idx) => {
               const existingMsg = existingMsgById.get(msgId);
@@ -1433,6 +1614,37 @@ router.put('/user/state', async (req, res) => {
                 : (isPartialWrite && existingMsg ? stripInternalMetaAttachments(existingMsg.attachments) : []);
 
               const existingMeta = existingMsg ? decodeMessageMetaFromAttachments(existingMsg.attachments) : undefined;
+              // R7-03: Honor generation finality so a late completion cannot clobber a durably stopped message
+              // (and a stale stop from a different generation cannot downgrade a completed answer).
+              const finality = evaluateGenerationFinality(existingMeta, {
+                stopped: m.stopped,
+                generationId: m.generationId,
+                generationPhase: m.generationPhase,
+              }, { isAuthoritativeEdit: isAuthoritativeEditOp && role === 'user' });
+              if (!finality.allowOverwrite && existingMsg) {
+                return {
+                  id: existingMsg.id,
+                  sessionId: existingMsg.sessionId,
+                  role: existingMsg.role,
+                  content: existingMsg.content,
+                  modelUsed: existingMsg.modelUsed,
+                  imageUrl: existingMsg.imageUrl,
+                  videoUrl: existingMsg.videoUrl,
+                  attachments: existingMsg.attachments,
+                  rating: typeof existingMsg.rating === 'number' ? existingMsg.rating : 0,
+                  interactionType: existingMsg.interactionType || interactionType,
+                  messageRole: existingMsg.messageRole || messageRole,
+                  messageKind: existingMsg.messageKind || messageKind,
+                  responseCode: existingMsg.responseCode || responseCode,
+                  surface: existingMsg.surface || surface,
+                  executionId: existingMsg.executionId,
+                  planId: existingMsg.planId,
+                  toolCallId: existingMsg.toolCallId,
+                  parentMessageId: existingMsg.parentMessageId,
+                  createdAt: existingMsg.createdAt ? toSafeDate(existingMsg.createdAt, baseBatchTimestampMs + idx) : new Date(baseBatchTimestampMs + idx),
+                };
+              }
+
               const mergedMeta = mergePersistedMessageMeta(
                 existingMeta,
                 m as unknown as Record<string, unknown>,
@@ -1482,6 +1694,7 @@ router.put('/user/state', async (req, res) => {
             const msgsToInsert = diffChangedMessageRows(existingMsgById, preparedMessages);
 
             if (msgsToInsert.length > 0) {
+              const mwStart = nowPerfMs();
               await tx.insert(messages).values(msgsToInsert).onConflictDoUpdate({
                 target: messages.id,
                 set: {
@@ -1506,6 +1719,9 @@ router.put('/user/state', async (req, res) => {
                 },
                 setWhere: sql`${messages.sessionId} = excluded.session_id`,
               });
+              messageWriteMs += elapsedPerfMs(mwStart);
+              queryCount += 1;
+              affectedRowCount += msgsToInsert.length;
             }
 
             // Remove messages that were explicitly truncated/deleted in this newer authoritative session snapshot.
@@ -1515,7 +1731,11 @@ router.put('/user/state', async (req, res) => {
               const incomingMsgIdSet = new Set(incomingMessageIds);
               const removedMsgIds = existingMsgs.map((em) => em.id).filter((id) => !incomingMsgIdSet.has(id));
               if (removedMsgIds.length > 0) {
+                const delStart = nowPerfMs();
                 await tx.delete(messages).where(and(eq(messages.sessionId, s.id), inArray(messages.id, removedMsgIds)));
+                messageWriteMs += elapsedPerfMs(delStart);
+                queryCount += 1;
+                affectedRowCount += removedMsgIds.length;
               }
             }
           }
@@ -1550,6 +1770,38 @@ router.put('/user/state', async (req, res) => {
       };
     });
 
+    const transactionDurationMs = elapsedPerfMs(txStartedAt);
+    const totalMs = elapsedPerfMs(requestStartedAt);
+    const syncOutcome: SyncOutcome = txResult.body.staleIgnored
+      ? 'stale_ignored'
+      : txResult.body.partial
+      ? 'partial'
+      : txResult.body.noOp
+      ? 'no_op'
+      : 'committed';
+
+    const diagSummary = recordPersistenceDiagnostics({
+      correlationId,
+      operationType: diagOpType,
+      lockScope: diagLockScope,
+      syncOutcome,
+      payloadBytes: diagPayloadBytes,
+      payloadBytesSource: 'measured',
+      changedSessionCount: txResult.body.appliedSessionIds?.length ?? 0,
+      submittedMessageCount: diagSubmittedMessages,
+      queryCount,
+      affectedRowCount,
+      lockAcquisitionMs,
+      ownershipValidationMs,
+      sessionReadMs,
+      messageReadMs,
+      sessionWriteMs,
+      messageWriteMs,
+      transactionDurationMs,
+      totalMs,
+      timingSource: 'measured',
+    });
+
     // R2-06: Update in-memory revision tracker STRICTLY AFTER PostgreSQL transaction commits.
     if (txResult.commitRevision !== null) {
       const prev = userStateRevisions.get(userId) || 0;
@@ -1558,9 +1810,41 @@ router.put('/user/state', async (req, res) => {
       }
     }
 
-    return res.status(txResult.status).json(txResult.body);
+    return res.status(txResult.status).json({
+      ...txResult.body,
+      timingsMs: {
+        lockScope: diagSummary.lockScope,
+        operationType: diagSummary.operationType,
+        payloadBytes: diagSummary.payloadBytes,
+        changedSessionCount: diagSummary.changedSessionCount,
+        submittedMessageCount: diagSummary.submittedMessageCount,
+        queryCount: diagSummary.queryCount,
+        affectedRowCount: diagSummary.affectedRowCount,
+        lockAcquisitionMs: diagSummary.lockAcquisitionMs,
+        ownershipValidationMs: diagSummary.ownershipValidationMs,
+        sessionReadMs: diagSummary.sessionReadMs,
+        messageReadMs: diagSummary.messageReadMs,
+        sessionWriteMs: diagSummary.sessionWriteMs,
+        messageWriteMs: diagSummary.messageWriteMs,
+        transactionDurationMs: diagSummary.transactionDurationMs,
+        totalMs: diagSummary.totalMs,
+        timingSource: diagSummary.timingSource,
+      },
+    });
   } catch (e: any) {
     if (e instanceof CrossSessionMessageConflictError) {
+      recordPersistenceDiagnostics({
+        correlationId,
+        operationType: diagOpType,
+        lockScope: diagLockScope,
+        syncOutcome: 'conflict',
+        payloadBytes: diagPayloadBytes,
+        payloadBytesSource: 'measured',
+        changedSessionCount: diagIncomingSessionCount,
+        submittedMessageCount: diagSubmittedMessages,
+        totalMs: elapsedPerfMs(requestStartedAt),
+        timingSource: 'measured',
+      });
       return sendSanitizedError(res, 409, 'MESSAGE_ID_CONFLICT', e.message, correlationId);
     }
     if (e instanceof CredentialConflictError) {
@@ -1584,6 +1868,18 @@ router.put('/user/state', async (req, res) => {
     const dbErr = classifyDbError(e);
     logSanitizedControllerError('PUT /user/state', correlationId, e, dbErr?.code);
     if (dbErr) {
+      recordPersistenceDiagnostics({
+        correlationId,
+        operationType: diagOpType,
+        lockScope: diagLockScope,
+        syncOutcome: dbErr.code === 'DB_LOCK_TIMEOUT' ? 'lock_timeout' : dbErr.code === 'DB_TIMEOUT' ? 'db_timeout' : 'persistence_failed',
+        payloadBytes: diagPayloadBytes,
+        payloadBytesSource: 'measured',
+        changedSessionCount: diagIncomingSessionCount,
+        submittedMessageCount: diagSubmittedMessages,
+        totalMs: elapsedPerfMs(requestStartedAt),
+        timingSource: 'measured',
+      });
       return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
     }
     return sendSanitizedError(res, 500, 'STATE_WRITE_FAILED', 'Unable to save state changes.', correlationId);

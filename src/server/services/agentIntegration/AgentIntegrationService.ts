@@ -1510,7 +1510,8 @@ DO NOT merely answer with speculative or assumed textual output without running 
             sendEvent('metadata', telemetryPayload);
 
             // Canonical persistence of assistant final message (ONE durable DB record)
-            if (request.sessionId && !activeExecution.cancelled) {
+            // R7-03: Also check abortController.signal.aborted so a late abort skips overwriting client-stopped text.
+            if (request.sessionId && !activeExecution.cancelled && !abortController.signal.aborted) {
                 try {
                     const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
                     const isAgent = (request.interactionType === 'AGENT') || Boolean(request.workspaceId);
@@ -1537,7 +1538,9 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         parentMessageId: request.userMessageId || `user-${executionId}`
                     });
                     persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
-                    sendEvent('message_saved', savedMessage);
+                    if (!activeExecution.cancelled && !abortController.signal.aborted) {
+                        sendEvent('message_saved', savedMessage);
+                    }
                 } catch (saveErr) {
                     console.warn('[AgentIntegrationService] Assistant message persistence notice:', sanitizeServerLogEntry(saveErr, {
                         correlationId: requestId,

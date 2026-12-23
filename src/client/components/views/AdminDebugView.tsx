@@ -10,6 +10,12 @@ import {
   subscribeChatDiagnostics,
 } from "@/services/latencyDiagnostics";
 import { formatLatencyValue, type ChatDiagnosticsSnapshot } from "../../../shared/executionModes";
+import {
+  formatDiagMs,
+  getLatestPersistenceDiagnostics,
+  subscribePersistenceDiagnostics,
+  type PersistenceTimingSummary,
+} from "../../../shared/persistenceDiagnostics";
 
 export function AdminDebugView(props: any) {
 
@@ -353,6 +359,7 @@ export function AdminDebugView(props: any) {
                     ))}
                   </div>
                 </div>
+                <PersistenceDiagnosticsCard />
               </section>
 
               {/* Filter & Search Bar */}
@@ -594,5 +601,37 @@ export function AdminDebugView(props: any) {
               </div>
             </div>
           </div>
+  );
+}
+
+function PersistenceDiagnosticsCard() {
+  const [diag, setDiag] = React.useState<PersistenceTimingSummary | null>(() => getLatestPersistenceDiagnostics());
+  React.useEffect(() => subscribePersistenceDiagnostics(setDiag), []);
+  return (
+    <div className="mt-3 pt-3 border-t border-zinc-900/80 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+        <span>Persistence Diagnostics (Privacy-Safe)</span>
+        <span className="text-zinc-500">
+          {diag ? `${diag.operationType} · ${diag.lockScope} · ${diag.syncOutcome} (${diag.timingSource})` : 'no writes recorded yet'}
+        </span>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+        {[
+          ['Payload Bytes', diag?.payloadBytes !== undefined ? `${diag.payloadBytes} B` : 'unavailable'],
+          ['Sessions / Msgs', diag ? `${diag.changedSessionCount} / ${diag.submittedMessageCount}` : 'unavailable'],
+          ['Queries / Rows', diag ? `${diag.queryCount ?? 'unavailable'} / ${diag.affectedRowCount ?? 'unavailable'}` : 'unavailable'],
+          ['Lock Acquire', formatDiagMs(diag?.lockAcquisitionMs)],
+          ['Session Read', formatDiagMs(diag?.sessionReadMs)],
+          ['Message Read', formatDiagMs(diag?.messageReadMs)],
+          ['Message Write', formatDiagMs(diag?.messageWriteMs)],
+          ['Tx / Total', diag ? `${formatDiagMs(diag.transactionDurationMs)} / ${formatDiagMs(diag.totalMs)}` : 'unavailable'],
+        ].map(([label, val]) => (
+          <div key={label} className="bg-black/40 border border-zinc-900 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+            <span className="text-zinc-500 truncate" title={label}>{label}</span>
+            <span className={val === 'unavailable' ? 'text-zinc-600 shrink-0' : 'text-zinc-200 font-semibold shrink-0'}>{val}</span>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }

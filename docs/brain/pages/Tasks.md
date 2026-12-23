@@ -176,3 +176,17 @@ type:: [[type/task]]
 - [x] Wired `test:r6-*` and `test:batch-a-r6` into `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml`; verified `npm run verify:ci` PASS and mocked Playwright `63/63` PASS.
 - [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R6.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
 - [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LIVE-DB-PW01–10`), independent source review, and live production retest.
+
+---
+
+## Post-P01-A-02 Emergency Corrections R7 (`R7-01`–`R7-09`) — 2026-12-23
+
+- [x] `R7-01`–`R7-02`: Narrowed `PUT /api/user/state` lock scope (`'none'` / `'session_rows'` / `'user_row'`), batched session/message reads, and skipped cross-session stale rejection on session-only partial writes.
+- [x] `R7-03`: Enforced `evaluateGenerationFinality()` in `ConversationMessageService.ts` (in-memory + SQL `notStoppedGuardSql` + non-empty `attachments` preservation) and abort re-check in `AgentIntegrationService.ts`.
+- [x] `R7-04`–`R7-05`: Added per-session locks (`editingSessionsRef`, `regeneratingSessionsRef`), recoverable edit drafts (`devgenie_edit_draft_v1`), server-ack-before-commit UI preservation, and `operationId` notification deduplication in `useChatSessions.ts` and `useUIState.ts`.
+- [x] `R7-06`–`R7-07`: Minimized immediate write payloads (`persistSessionSnapshot`, `handleSubmit`, `flushUserState`, `session_delete`, `buildKeepaliveSessionsPayload`) and added `SMALL/MEDIUM/LARGE/XLARGE` synthetic fixture benchmark (`r7Incremental.test.ts`).
+- [x] `R7-08`: Added shared `src/shared/persistenceDiagnostics.ts`, `GET /api/user/state/diagnostics`, `timingsMs` forwarding in `chatGenerationCoordinator.ts`, and `PersistenceDiagnosticsCard` in `AdminDebugView.tsx`.
+- [x] `R7-09`: Added `r7Persistence`, `r7Incremental`, `r7StopAndFinality`, `r7EditRegenerate`, `r7PostgresConcurrency` (`DBR7-01–10`), `e2e/emergencyCorrectionsR7.spec.ts` (`PW-R7-01–04`), and `e2e/liveDbRecoveryR7.spec.ts` (`LIVE-R7-PW01–10`); wired into `package.json`, `scripts/run-ci-verification.mjs`, `playwright.db.config.ts`, and `.github/workflows/ci.yml`.
+- [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R7.md`, `docs/engineering/AI_STUDIO_WORKFLOW.md` API key policy, `IMPLEMENTATION_PLAN.md` Section 37–38 incl. `P01-B-01` A–I, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `test:r7-pg` & `LIVE-R7-PW01–10`), independent source review, real PostgreSQL concurrency verification, and live production retest (no external Notion writes performed).
+

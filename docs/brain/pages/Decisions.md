@@ -139,3 +139,14 @@ type:: [[type/adr]]
 - **Unseeded Pre-Hydration Mutation Preservation (`R6-02`)**: Do not call `tracker.ensureUser()`/`reset()` before `seedBaseline` when `this.userId === null && !this.seeded`, and fall through to `computeDiff` immediately after `seedBaseline` if `hasAnyPendingLocalMutations()` is true.
 - **Explicit Empty `appliedSessionIds` Contract (`R6-03`)**: Treat `appliedSessionIds: []` as acknowledging zero sessions (never a wildcard); propagate `hasAppliedSessionIdsContract` from `createSerializedStateSyncQueue` so legacy `undefined` compatibility stays isolated.
 - **Truthful Lifecycle & Thinking Separation (`R6-04` / `R6-05`)**: Classify `lifecycle`, `routing`, `status`, and `tool` actions explicitly. Never count non-tool logs in `Tools (N)`, never fabricate monologue text, hide the drawer on trivial FAST/AUTO chat, keep `Thought for Ns` strictly when real thinking metadata exists, and separate browser vs server clocks in `AdminDebugView.tsx`.
+
+---
+
+## Post-P01-A-02 Emergency Corrections R7 Decisions (`R7-01`–`R7-09`, 2026-12-23)
+
+- **Narrowed Lock Scope on Partial Writes (`R7-01`)**: Skip `users` row locking for preference-only partial writes (`lockScope: 'none'`) and session-only partial writes (`lockScope: 'session_rows'`, locking only existing target session rows in sorted `ORDER BY id` order with `FOR NO KEY UPDATE`). Retain `users FOR NO KEY UPDATE` strictly for full-sync, explicit delete, credential, and mixed writes.
+- **Durable `stopped` Finality Over Late Saves (`R7-03`)**: Never allow a late in-flight stream write or empty `attachments: []` payload to overwrite a durably persisted `stopped` turn or strip existing `__dgMeta: 1` metadata; enforce identically in `ConversationMessageService.ts` (in-memory + SQL `WHERE`) and `UserController.ts`, and re-check cancellation immediately before persistence in `AgentIntegrationService.ts`.
+- **Ack-Before-Commit Destructive UI Operations (`R7-04` / `R7-05`)**: Edit, Revert, and Regenerate must lock per session, preserve prior committed messages in UI (and save an edit draft for Edit/Revert) until server acknowledgment succeeds, restore prior state cleanly on failure, and emit a single deduplicated error keyed by `operationId`.
+- **Owner-Approved API Key Testing Policy (`2026-12-23`)**: Use one eligible owner-approved free Google Flash Lite credential per live smoke flow; use backup keys only when quota-limited; never rotate automatically or expose keys; never run live model tests inside AI Studio.
+- **`P01-B-01` Future Architecture Scope (`Docs Only`)**: Captured Sections A–I (resource-scoped REST APIs, durable OCC, idempotency receipts, scalable PG access, durable `chat_runs`/`messages.metadata` lifecycle, offline/multi-device recovery, RLS, pagination, and `agent_events`/`P04` compatibility) in `IMPLEMENTATION_PLAN.md` Section 38 without executing schema or runtime migrations in R7.
+
