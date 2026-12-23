@@ -190,3 +190,16 @@ type:: [[type/task]]
 - [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R7.md`, `docs/engineering/AI_STUDIO_WORKFLOW.md` API key policy, `IMPLEMENTATION_PLAN.md` Section 37–38 incl. `P01-B-01` A–I, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
 - [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `test:r7-pg` & `LIVE-R7-PW01–10`), independent source review, real PostgreSQL concurrency verification, and live production retest (no external Notion writes performed).
 
+---
+
+## Post-P01-A-02 Targeted Corrections `R7.1` (`R7.1-01`–`R7.1-06`) — 2026-12-23
+
+- [x] `R7.1-01`: Atomic `sessions` `setWhere` (`user_id` + `updated_at IS NULL OR excluded.updated_at >= sessions.updated_at`) + `.returning({ id })` fixing `DBR7-03` race (`test:r7-1-ordering` `ATOM01–10`, `test:r7-1-pg` `PG-R71-01–05`).
+- [x] `R7.1-02`: `'user_after_provider_complete'` stopped reason, `mergePreservingModelAlias()` + SQL `modelUsedUpdateSql`, `COALESCE(..., false)`-guarded `messageFinalityGuardSql`, versioned post-sync recovery clearing, `stop-save` banner clearing on ack (`test:r7-1-finality` `FINAL01–16`).
+- [x] `R7.1-03`: HMAC-scoped per-account diagnostics (`account_instance_local`, bounded LRU/FIFO buckets, JWT-only reads) cleared on switch/auth failure/logout (`test:r7-1-diagnostics` `DIAG01–10`).
+- [x] `R7.1-04`: 10 independent `LIVE-R7-PW01–10` tests in `e2e/liveDbRecoveryR7.spec.ts` with fail-closed `requireDisposableDbUrl()` in `test.beforeAll`.
+- [x] `R7.1-05`: Single-source `deriveActiveModelDisplayState()` across `ModelSelector`, `ChatWindow`, and `DevEngine`; unrestricted-key fix in `pickBestModelForContext()`; `currentModelRef` guard in `useModelSettings.ts` (`test:r7-1-model` `MODEL-R7-01–08`).
+- [x] `R7.1-06`: Feature-Impact Review Rule in `AGENTS.md`, `LFR-01`–`LFR-10` planning checkpoint (docs only; no populated `docs/LEGACY_FEATURE_AUDIT.md`), `BATCH_A_CORRECTIONS_R7_1.md`, CI wiring across `package.json`, `run-ci-verification.mjs`, and `.github/workflows/ci.yml`.
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `test:r7-1-pg` & `LIVE-R7-PW01–10`), independent review, real PostgreSQL concurrency verification, and production Stop consistency retest (no external Notion writes performed).
+- [ ] `LFR-01`–`LFR-10` legacy feature audit execution & recovery implementation remain paused until explicit owner authorization.
+

@@ -610,7 +610,7 @@ function PersistenceDiagnosticsCard() {
   return (
     <div className="mt-3 pt-3 border-t border-zinc-900/80 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-wider text-zinc-400">
-        <span>Persistence Diagnostics (Privacy-Safe)</span>
+        <span>Persistence Diagnostics (Privacy-Safe · account_instance_local)</span>
         <span className="text-zinc-500">
           {diag ? `${diag.operationType} · ${diag.lockScope} · ${diag.syncOutcome} (${diag.timingSource})` : 'no writes recorded yet'}
         </span>

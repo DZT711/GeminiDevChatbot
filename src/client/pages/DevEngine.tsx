@@ -19,6 +19,7 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from "react"
 import { TransparencyDashboard } from "../components/TransparencyDashboard";
 import { transparencyLogger } from "../utils/transparencyLogger";
 import { findSkillSuggestions } from "../utils/skillMatcher";
+import { deriveActiveModelDisplayState } from "../services/modelSelectionPolicy";
 import {
   Send,
   RotateCcw,
@@ -421,14 +422,10 @@ export default function DevEngine() {
   }, [messages, input]);
 
   const currentModelMaxContext = useMemo(() => {
-    if (currentModel === ModelId.HYBRID) return 1000000;
-    const baseModelId = currentModel.split('/').pop() || "";
-    const catalogInfo = modelCatalog.find(
-      (mc) =>
-        mc.id === currentModel ||
-        (baseModelId && mc.id.endsWith("/" + baseModelId)),
-    );
-    return catalogInfo?.contextLength ? Number(catalogInfo.contextLength) : 128000;
+    return deriveActiveModelDisplayState({
+      selectedModelId: currentModel,
+      modelCatalog,
+    }).maxContextTokens;
   }, [currentModel, modelCatalog]);
 
               

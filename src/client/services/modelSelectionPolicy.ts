@@ -346,7 +346,7 @@ export function pickBestModelForContext(options: {
     preferredModel &&
     isModelCompatibleWithProvider(preferredModel, provider, rawKeyModels, modelCatalog)
   ) {
-    if (!activeKey || keyEnabled.includes(preferredModel.trim())) {
+    if (!activeKey || rawKeyModels === undefined || keyEnabled.includes(preferredModel.trim())) {
       return preferredModel.trim();
     }
   }
@@ -413,4 +413,105 @@ export function captureRequestExecutionSnapshot(params: {
     model: resolvedModel,
     capturedAt: Date.now(),
   });
+}
+
+export interface ActiveModelDisplayState {
+  selectedModelId: string;
+  shortLabel: string;
+  displayName: string;
+  maxContextTokens: number;
+  formattedContext: string;
+  matchedCatalogEntry: CatalogModelLike | null;
+}
+
+export function formatContextCapacity(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '128K';
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000;
+    return `${Number.isInteger(millions) ? millions : Math.round(millions * 10) / 10}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}K`;
+  }
+  return String(Math.round(tokens));
+}
+
+/**
+ * Single shared source of truth for active model selector label, composer chip label,
+ * display name, and context capacity across ModelSelector, ChatWindow, and DevEngine (R7.1-05).
+ */
+export function deriveActiveModelDisplayState(params: {
+  selectedModelId?: string | null;
+  modelCatalog?: CatalogModelLike[];
+  fallbackLabel?: string;
+}): ActiveModelDisplayState {
+  const raw = typeof params.selectedModelId === 'string' ? params.selectedModelId.trim() : '';
+  const catalog = Array.isArray(params.modelCatalog) ? params.modelCatalog : [];
+
+  if (!raw) {
+    return {
+      selectedModelId: '',
+      shortLabel: params.fallbackLabel || 'SELECT MODEL',
+      displayName: params.fallbackLabel || 'Select Model',
+      maxContextTokens: 128000,
+      formattedContext: '128K',
+      matchedCatalogEntry: null,
+    };
+  }
+
+  if (raw.toLowerCase() === 'hybrid') {
+    return {
+      selectedModelId: raw,
+      shortLabel: 'HYBRID',
+      displayName: 'Hybrid Auto',
+      maxContextTokens: 1_000_000,
+      formattedContext: '1M',
+      matchedCatalogEntry: null,
+    };
+  }
+
+  const baseModelId = raw.split('/').pop() || raw;
+  const matchedCatalogEntry =
+    catalog.find((mc) => mc && (mc.id === raw || mc.id.toLowerCase() === raw.toLowerCase())) ||
+    catalog.find((mc) => mc && baseModelId && mc.id.endsWith(`/${baseModelId}`)) ||
+    null;
+
+  let shortLabel = '';
+  switch (raw) {
+    case 'gemini-3.1-pro-preview':
+      shortLabel = 'PRO 3.1';
+      break;
+    case 'gemini-3.8-flash':
+      shortLabel = 'FLASH 3.8';
+      break;
+    case 'gemini-3.7-flash':
+      shortLabel = 'FLASH 3.7';
+      break;
+    case 'gemini-3.1-flash-lite':
+      shortLabel = 'LITE 3.1';
+      break;
+    default: {
+      const cleaned = baseModelId
+        .replace(/^models\//i, '')
+        .replace(/^gemini-/i, '')
+        .replace(/:free$/i, '')
+        .replace(/-/g, ' ')
+        .trim();
+      shortLabel = cleaned ? cleaned.toUpperCase() : (params.fallbackLabel || 'UNKNOWN');
+      break;
+    }
+  }
+
+  const displayName = matchedCatalogEntry?.name?.trim() || shortLabel;
+  const parsedContext = Number(matchedCatalogEntry?.contextLength);
+  const maxContextTokens = Number.isFinite(parsedContext) && parsedContext > 0 ? parsedContext : 128000;
+
+  return {
+    selectedModelId: raw,
+    shortLabel,
+    displayName,
+    maxContextTokens,
+    formattedContext: formatContextCapacity(maxContextTokens),
+    matchedCatalogEntry,
+  };
 }

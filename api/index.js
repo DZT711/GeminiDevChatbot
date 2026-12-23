@@ -861,7 +861,7 @@ function decodeMessageMetaFromAttachments(attachments) {
   if (typeof raw.stopped === "boolean") {
     meta.stopped = raw.stopped;
   }
-  if (raw.stoppedReason === "user_before_text" || raw.stoppedReason === "user_partial" || raw.stoppedReason === "interrupted") {
+  if (raw.stoppedReason === "user_before_text" || raw.stoppedReason === "user_partial" || raw.stoppedReason === "interrupted" || raw.stoppedReason === "user_after_provider_complete") {
     meta.stoppedReason = raw.stoppedReason;
   }
   if (typeof raw.error === "string" && raw.error.length > 0) {
@@ -903,7 +903,7 @@ function encodeMessageMetaIntoAttachments(attachments, meta) {
     envelope.stopped = true;
     hasMeta = true;
   }
-  if (meta.stoppedReason === "user_before_text" || meta.stoppedReason === "user_partial" || meta.stoppedReason === "interrupted") {
+  if (meta.stoppedReason === "user_before_text" || meta.stoppedReason === "user_partial" || meta.stoppedReason === "interrupted" || meta.stoppedReason === "user_after_provider_complete") {
     envelope.stoppedReason = meta.stoppedReason;
     hasMeta = true;
   }
@@ -15407,6 +15407,25 @@ function normalizeOperationType(raw, fallback = "unknown") {
   }
   return fallback;
 }
+function mergePreservingModelAlias(existingModelUsed, incomingModelUsed) {
+  const incoming = typeof incomingModelUsed === "string" ? incomingModelUsed.trim() : "";
+  const existing = typeof existingModelUsed === "string" ? existingModelUsed.trim() : "";
+  if (!incoming) {
+    return existing || null;
+  }
+  if (!existing) {
+    return incoming;
+  }
+  const existingAliasIdx = existing.indexOf(" (");
+  const incomingAliasIdx = incoming.indexOf(" (");
+  if (existingAliasIdx > 0 && incomingAliasIdx === -1) {
+    const existingBase = existing.slice(0, existingAliasIdx).trim();
+    if (existingBase === incoming) {
+      return existing;
+    }
+  }
+  return incoming;
+}
 function roundDiagMs(value) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return void 0;
   return Math.max(0, Math.round(value * 100) / 100);
@@ -15443,6 +15462,29 @@ function evaluateGenerationFinality(existingMeta, incomingMeta, options) {
   }
   return { allowOverwrite: true };
 }
+function normalizeDiagScope(scope) {
+  if (typeof scope === "string" && scope.length > 0 && scope.length <= 64) {
+    return scope;
+  }
+  return DEFAULT_LOCAL_DIAG_SCOPE;
+}
+function touchBucket(scopeKey, createIfMissing) {
+  const existing = scopedDiagnosticsBuckets.get(scopeKey);
+  if (existing) {
+    scopedDiagnosticsBuckets.delete(scopeKey);
+    scopedDiagnosticsBuckets.set(scopeKey, existing);
+    return existing;
+  }
+  if (!createIfMissing) return void 0;
+  while (scopedDiagnosticsBuckets.size >= MAX_DIAGNOSTIC_ACCOUNTS) {
+    const oldestKey = scopedDiagnosticsBuckets.keys().next().value;
+    if (oldestKey === void 0) break;
+    scopedDiagnosticsBuckets.delete(oldestKey);
+  }
+  const fresh = [];
+  scopedDiagnosticsBuckets.set(scopeKey, fresh);
+  return fresh;
+}
 function sanitizePersistenceTimingSummary(input) {
   return {
     ...typeof input.correlationId === "string" && input.correlationId.length <= 64 ? { correlationId: input.correlationId } : {},
@@ -15470,27 +15512,35 @@ function sanitizePersistenceTimingSummary(input) {
     recordedAt: typeof input.recordedAt === "string" && input.recordedAt ? input.recordedAt : (/* @__PURE__ */ new Date()).toISOString()
   };
 }
-function recordPersistenceDiagnostics(entry) {
+function recordPersistenceDiagnostics(entry, scope) {
   const clean = sanitizePersistenceTimingSummary(entry);
-  recentPersistenceDiagnostics.push(clean);
-  if (recentPersistenceDiagnostics.length > MAX_RECENT_DIAGNOSTICS) {
-    recentPersistenceDiagnostics.shift();
+  const scopeKey = normalizeDiagScope(scope);
+  const bucket = touchBucket(scopeKey, true);
+  bucket.push(clean);
+  if (bucket.length > MAX_RECENT_DIAGNOSTICS) {
+    bucket.shift();
   }
-  for (const fn of listeners) {
-    try {
-      fn(clean);
-    } catch {
+  if (scopeKey === DEFAULT_LOCAL_DIAG_SCOPE) {
+    for (const fn of listeners) {
+      try {
+        fn(clean);
+      } catch {
+      }
     }
   }
   return clean;
 }
-function getLatestPersistenceDiagnostics() {
-  return recentPersistenceDiagnostics.length > 0 ? recentPersistenceDiagnostics[recentPersistenceDiagnostics.length - 1] : null;
+function getLatestPersistenceDiagnostics(scope) {
+  const scopeKey = normalizeDiagScope(scope);
+  const bucket = touchBucket(scopeKey, false);
+  return bucket && bucket.length > 0 ? bucket[bucket.length - 1] : null;
 }
-function getRecentPersistenceDiagnostics() {
-  return [...recentPersistenceDiagnostics];
+function getRecentPersistenceDiagnostics(scope) {
+  const scopeKey = normalizeDiagScope(scope);
+  const bucket = touchBucket(scopeKey, false);
+  return bucket ? [...bucket] : [];
 }
-var VALID_PERSISTENCE_OPERATIONS, MAX_RECENT_DIAGNOSTICS, recentPersistenceDiagnostics, listeners;
+var VALID_PERSISTENCE_OPERATIONS, DIAGNOSTICS_SCOPE, DEFAULT_LOCAL_DIAG_SCOPE, MAX_DIAGNOSTIC_ACCOUNTS, MAX_RECENT_DIAGNOSTICS, scopedDiagnosticsBuckets, listeners;
 var init_persistenceDiagnostics = __esm({
   "src/shared/persistenceDiagnostics.ts"() {
     init_streamingProtocol();
@@ -15510,8 +15560,11 @@ var init_persistenceDiagnostics = __esm({
       "full_sync",
       "unknown"
     ]);
+    DIAGNOSTICS_SCOPE = "account_instance_local";
+    DEFAULT_LOCAL_DIAG_SCOPE = "__local__";
+    MAX_DIAGNOSTIC_ACCOUNTS = 100;
     MAX_RECENT_DIAGNOSTICS = 25;
-    recentPersistenceDiagnostics = [];
+    scopedDiagnosticsBuckets = /* @__PURE__ */ new Map();
     listeners = /* @__PURE__ */ new Set();
   }
 });
@@ -15625,6 +15678,7 @@ var init_ConversationMessageService = __esm({
           const mergedMessage = {
             ...existingInMem,
             ...canonicalMsg,
+            modelUsed: mergePreservingModelAlias(existingInMem.modelUsed, canonicalMsg.modelUsed),
             attachments: incomingAttachments.length > 0 ? incomingAttachments : preservedMeta
           };
           sessionList[existingIndex] = mergedMessage;
@@ -15668,13 +15722,22 @@ var init_ConversationMessageService = __esm({
           AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
       )`;
           const attachmentsUpdateSql = hasExplicitIncomingAttachments ? sql4`excluded.attachments` : sql4`CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array' AND jsonb_array_length(COALESCE(${messages.attachments}, '[]'::jsonb)) > 0 THEN ${messages.attachments} ELSE excluded.attachments END`;
+          const modelUsedUpdateSql = sql4`CASE
+        WHEN excluded.model_used IS NULL OR excluded.model_used = '' THEN ${messages.modelUsed}
+        WHEN ${messages.modelUsed} IS NOT NULL
+             AND position(' (' in ${messages.modelUsed}) > 0
+             AND position(' (' in excluded.model_used) = 0
+             AND split_part(${messages.modelUsed}, ' (', 1) = excluded.model_used
+        THEN ${messages.modelUsed}
+        ELSE excluded.model_used
+      END`;
           try {
             await this.ensureSessionExists(input.sessionId, input.userId);
             await db.insert(messages).values(rowValues).onConflictDoUpdate({
               target: messages.id,
               set: {
                 content: sql4`excluded.content`,
-                modelUsed: sql4`COALESCE(excluded.model_used, messages.model_used)`,
+                modelUsed: modelUsedUpdateSql,
                 imageUrl: sql4`COALESCE(excluded.image_url, messages.image_url)`,
                 videoUrl: sql4`COALESCE(excluded.video_url, messages.video_url)`,
                 attachments: attachmentsUpdateSql,
@@ -15700,7 +15763,7 @@ var init_ConversationMessageService = __esm({
                   target: messages.id,
                   set: {
                     content: sql4`excluded.content`,
-                    modelUsed: sql4`COALESCE(excluded.model_used, messages.model_used)`,
+                    modelUsed: modelUsedUpdateSql,
                     attachments: attachmentsUpdateSql,
                     interactionType: sql4`excluded.interaction_type`,
                     messageRole: sql4`excluded.message_role`,
@@ -23441,6 +23504,10 @@ init_persistenceDiagnostics();
 import crypto5 from "node:crypto";
 import express6 from "express";
 import { and as and3, eq as eq11, sql as sql10, inArray as inArray7 } from "drizzle-orm";
+var diagHmacSalt = crypto5.randomBytes(32);
+function deriveServerDiagScope(userId) {
+  return `acct_${crypto5.createHmac("sha256", diagHmacSalt).update(userId).digest("hex").slice(0, 24)}`;
+}
 var router6 = express6.Router();
 var userStateRevisions = /* @__PURE__ */ new Map();
 var VALID_CREDENTIAL_PROVIDERS = /* @__PURE__ */ new Set([
@@ -24125,10 +24192,12 @@ router6.get("/user/state/diagnostics", async (req, res) => {
   try {
     const userId = await requireAuthenticatedUser(req, res, correlationId);
     if (!userId) return;
+    const diagScope = deriveServerDiagScope(userId);
     return res.json({
       success: true,
-      latest: getLatestPersistenceDiagnostics(),
-      recent: getRecentPersistenceDiagnostics(),
+      scope: DIAGNOSTICS_SCOPE,
+      latest: getLatestPersistenceDiagnostics(diagScope),
+      recent: getRecentPersistenceDiagnostics(diagScope),
       correlationId
     });
   } catch (e) {
@@ -24149,9 +24218,11 @@ router6.put("/user/state", async (req, res) => {
   let diagPayloadBytes = 0;
   let diagSubmittedMessages = 0;
   let diagIncomingSessionCount = 0;
+  let diagScope = null;
   try {
     const userId = await requireAuthenticatedUser(req, res, correlationId);
     if (!userId) return;
+    diagScope = deriveServerDiagScope(userId);
     const {
       preferences,
       apiKeys: newKeys,
@@ -24476,7 +24547,7 @@ router6.put("/user/state", async (req, res) => {
           const sessionMetaChanged = !existingSession || existingSession.title !== effectiveTitle || Boolean(existingSession.pinned) !== effectivePinned || Number.isFinite(incomingUpdatedMs) && existingUpdatedMs !== incomingUpdatedMs;
           if (sessionMetaChanged) {
             const swStart = nowPerfMs();
-            await tx.insert(sessions).values({
+            const upsertedSessions = await tx.insert(sessions).values({
               id: s.id,
               userId,
               title: effectiveTitle,
@@ -24490,10 +24561,25 @@ router6.put("/user/state", async (req, res) => {
                 pinned: sql10`excluded.pinned`,
                 updatedAt: sql10`excluded.updated_at`
               },
-              setWhere: sql10`${sessions.userId} = excluded.user_id`
-            });
+              // R7.1-01: Atomic conditional ordering inside PostgreSQL ON CONFLICT.
+              // When two concurrent writes create an initially absent session ID, the initial
+              // SELECT ... FOR NO KEY UPDATE locks 0 rows; this predicate ensures an older
+              // write cannot overwrite a newer row created first. Equal timestamps (`>=`) allow
+              // deterministic idempotent updates/appends while strictly rejecting older writes.
+              setWhere: sql10`${sessions.userId} = excluded.user_id AND (${sessions.updatedAt} IS NULL OR excluded.updated_at >= ${sessions.updatedAt})`
+            }).returning({ id: sessions.id });
             sessionWriteMs += elapsedPerfMs(swStart);
             queryCount += 1;
+            if (upsertedSessions.length === 0) {
+              const [existingOwner] = await tx.select({ userId: sessions.userId }).from(sessions).where(eq11(sessions.id, s.id)).limit(1);
+              queryCount += 1;
+              if (existingOwner && existingOwner.userId !== userId) {
+                skippedForeignSessionCount += 1;
+              } else {
+                staleSessionIds.push(s.id);
+              }
+              continue;
+            }
             affectedRowCount += 1;
           }
           if (s.messages && Array.isArray(s.messages)) {
@@ -24614,13 +24700,88 @@ router6.put("/user/state", async (req, res) => {
             const msgsToInsert = diffChangedMessageRows(existingMsgById, preparedMessages);
             if (msgsToInsert.length > 0) {
               const mwStart = nowPerfMs();
+              const modelUsedUpdateSql = sql10`CASE
+                WHEN excluded.model_used IS NULL OR excluded.model_used = '' THEN ${messages.modelUsed}
+                WHEN ${messages.modelUsed} IS NOT NULL
+                     AND position(' (' in ${messages.modelUsed}) > 0
+                     AND position(' (' in excluded.model_used) = 0
+                     AND split_part(${messages.modelUsed}, ' (', 1) = excluded.model_used
+                THEN ${messages.modelUsed}
+                ELSE excluded.model_used
+              END`;
+              const existingMetaElemSql = (col) => sql10`(
+                SELECT elem FROM jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(COALESCE(${col}, '[]'::jsonb)) = 'array'
+                       THEN COALESCE(${col}, '[]'::jsonb)
+                       ELSE '[]'::jsonb
+                  END
+                ) AS elem
+                WHERE (elem->>'__dgMeta') = '1'
+                LIMIT 1
+              )`;
+              const messageFinalityGuardSql = isAuthoritativeEditOp ? sql10`${messages.sessionId} = excluded.session_id AND (
+                    excluded.role = 'user'
+                    OR NOT COALESCE(
+                      (((${existingMetaElemSql(messages.attachments)})->>'stopped') = 'true'
+                       OR ((${existingMetaElemSql(messages.attachments)})->>'generationPhase') = 'stopped'),
+                      false
+                    )
+                    OR COALESCE(
+                      (((${existingMetaElemSql(sql10`excluded.attachments`)})->>'stopped') = 'true'
+                       OR ((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationPhase') = 'stopped'),
+                      false
+                    )
+                    OR COALESCE(
+                      NULLIF((${existingMetaElemSql(messages.attachments)})->>'generationId', '') IS NOT NULL
+                      AND NULLIF((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationId', '') IS NOT NULL
+                      AND ((${existingMetaElemSql(messages.attachments)})->>'generationId') <> ((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationId'),
+                      false
+                    )
+                  )` : sql10`${messages.sessionId} = excluded.session_id AND (
+                    NOT COALESCE(
+                      COALESCE(
+                        (((${existingMetaElemSql(messages.attachments)})->>'stopped') = 'true'
+                         OR ((${existingMetaElemSql(messages.attachments)})->>'generationPhase') = 'stopped'),
+                        false
+                      )
+                      AND NOT COALESCE(
+                        (((${existingMetaElemSql(sql10`excluded.attachments`)})->>'stopped') = 'true'
+                         OR ((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationPhase') = 'stopped'),
+                        false
+                      )
+                      AND (
+                        NULLIF((${existingMetaElemSql(messages.attachments)})->>'generationId', '') IS NULL
+                        OR NULLIF((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationId', '') IS NULL
+                        OR ((${existingMetaElemSql(messages.attachments)})->>'generationId') = ((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationId')
+                      ),
+                      false
+                    )
+                  ) AND (
+                    NOT COALESCE(
+                      NOT COALESCE(
+                        (((${existingMetaElemSql(messages.attachments)})->>'stopped') = 'true'
+                         OR ((${existingMetaElemSql(messages.attachments)})->>'generationPhase') = 'stopped'),
+                        false
+                      )
+                      AND ((${existingMetaElemSql(messages.attachments)})->>'generationPhase') = 'done'
+                      AND COALESCE(
+                        (((${existingMetaElemSql(sql10`excluded.attachments`)})->>'stopped') = 'true'
+                         OR ((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationPhase') = 'stopped'),
+                        false
+                      )
+                      AND NULLIF((${existingMetaElemSql(messages.attachments)})->>'generationId', '') IS NOT NULL
+                      AND NULLIF((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationId', '') IS NOT NULL
+                      AND ((${existingMetaElemSql(messages.attachments)})->>'generationId') <> ((${existingMetaElemSql(sql10`excluded.attachments`)})->>'generationId'),
+                      false
+                    )
+                  )`;
               await tx.insert(messages).values(msgsToInsert).onConflictDoUpdate({
                 target: messages.id,
                 set: {
                   // NEVER reassign sessionId on conflict (defense in depth against cross-session/user collision).
                   role: sql10`excluded.role`,
                   content: sql10`excluded.content`,
-                  modelUsed: sql10`excluded.model_used`,
+                  modelUsed: modelUsedUpdateSql,
                   imageUrl: sql10`excluded.image_url`,
                   videoUrl: sql10`excluded.video_url`,
                   attachments: sql10`excluded.attachments`,
@@ -24636,7 +24797,7 @@ router6.put("/user/state", async (req, res) => {
                   parentMessageId: sql10`excluded.parent_message_id`,
                   createdAt: sql10`excluded.created_at`
                 },
-                setWhere: sql10`${messages.sessionId} = excluded.session_id`
+                setWhere: messageFinalityGuardSql
               });
               messageWriteMs += elapsedPerfMs(mwStart);
               queryCount += 1;
@@ -24705,7 +24866,7 @@ router6.put("/user/state", async (req, res) => {
       transactionDurationMs,
       totalMs,
       timingSource: "measured"
-    });
+    }, diagScope);
     if (txResult.commitRevision !== null) {
       const prev = userStateRevisions.get(userId) || 0;
       if (txResult.commitRevision > prev) {
@@ -24735,24 +24896,54 @@ router6.put("/user/state", async (req, res) => {
     });
   } catch (e) {
     if (e instanceof CrossSessionMessageConflictError) {
-      recordPersistenceDiagnostics({
-        correlationId,
-        operationType: diagOpType,
-        lockScope: diagLockScope,
-        syncOutcome: "conflict",
-        payloadBytes: diagPayloadBytes,
-        payloadBytesSource: "measured",
-        changedSessionCount: diagIncomingSessionCount,
-        submittedMessageCount: diagSubmittedMessages,
-        totalMs: elapsedPerfMs(requestStartedAt),
-        timingSource: "measured"
-      });
+      if (diagScope) {
+        recordPersistenceDiagnostics({
+          correlationId,
+          operationType: diagOpType,
+          lockScope: diagLockScope,
+          syncOutcome: "conflict",
+          payloadBytes: diagPayloadBytes,
+          payloadBytesSource: "measured",
+          changedSessionCount: diagIncomingSessionCount,
+          submittedMessageCount: diagSubmittedMessages,
+          totalMs: elapsedPerfMs(requestStartedAt),
+          timingSource: "measured"
+        }, diagScope);
+      }
       return sendSanitizedError(res, 409, "MESSAGE_ID_CONFLICT", e.message, correlationId);
     }
     if (e instanceof CredentialConflictError) {
+      if (diagScope) {
+        recordPersistenceDiagnostics({
+          correlationId,
+          operationType: diagOpType,
+          lockScope: diagLockScope,
+          syncOutcome: "conflict",
+          payloadBytes: diagPayloadBytes,
+          payloadBytesSource: "measured",
+          changedSessionCount: diagIncomingSessionCount,
+          submittedMessageCount: diagSubmittedMessages,
+          totalMs: elapsedPerfMs(requestStartedAt),
+          timingSource: "measured"
+        }, diagScope);
+      }
       return sendSanitizedError(res, 409, "KEY_ID_CONFLICT", "Credential identifier is unavailable.", correlationId);
     }
     if (e instanceof CredentialDecryptionError) {
+      if (diagScope) {
+        recordPersistenceDiagnostics({
+          correlationId,
+          operationType: diagOpType,
+          lockScope: diagLockScope,
+          syncOutcome: "persistence_failed",
+          payloadBytes: diagPayloadBytes,
+          payloadBytesSource: "measured",
+          changedSessionCount: diagIncomingSessionCount,
+          submittedMessageCount: diagSubmittedMessages,
+          totalMs: elapsedPerfMs(requestStartedAt),
+          timingSource: "measured"
+        }, diagScope);
+      }
       return sendSanitizedError(
         res,
         503,
@@ -24770,19 +24961,35 @@ router6.put("/user/state", async (req, res) => {
     const dbErr = classifyDbError(e);
     logSanitizedControllerError("PUT /user/state", correlationId, e, dbErr?.code);
     if (dbErr) {
+      if (diagScope) {
+        recordPersistenceDiagnostics({
+          correlationId,
+          operationType: diagOpType,
+          lockScope: diagLockScope,
+          syncOutcome: dbErr.code === "DB_LOCK_TIMEOUT" ? "lock_timeout" : dbErr.code === "DB_TIMEOUT" ? "db_timeout" : "persistence_failed",
+          payloadBytes: diagPayloadBytes,
+          payloadBytesSource: "measured",
+          changedSessionCount: diagIncomingSessionCount,
+          submittedMessageCount: diagSubmittedMessages,
+          totalMs: elapsedPerfMs(requestStartedAt),
+          timingSource: "measured"
+        }, diagScope);
+      }
+      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
+    }
+    if (diagScope) {
       recordPersistenceDiagnostics({
         correlationId,
         operationType: diagOpType,
         lockScope: diagLockScope,
-        syncOutcome: dbErr.code === "DB_LOCK_TIMEOUT" ? "lock_timeout" : dbErr.code === "DB_TIMEOUT" ? "db_timeout" : "persistence_failed",
+        syncOutcome: "persistence_failed",
         payloadBytes: diagPayloadBytes,
         payloadBytesSource: "measured",
         changedSessionCount: diagIncomingSessionCount,
         submittedMessageCount: diagSubmittedMessages,
         totalMs: elapsedPerfMs(requestStartedAt),
         timingSource: "measured"
-      });
-      return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
+      }, diagScope);
     }
     return sendSanitizedError(res, 500, "STATE_WRITE_FAILED", "Unable to save state changes.", correlationId);
   }

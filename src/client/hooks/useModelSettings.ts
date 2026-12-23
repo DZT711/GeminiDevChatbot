@@ -71,6 +71,8 @@ export function useModelSettings(
 
   const catalogSeqRef = useRef(0);
   const lastScopeRef = useRef<string>("");
+  const currentModelRef = useRef<string>(currentModel);
+  currentModelRef.current = currentModel;
 
   const fetchModels = useCallback(async () => {
     const seq = ++catalogSeqRef.current;
@@ -178,7 +180,8 @@ export function useModelSettings(
       modelCatalog,
     );
 
-    const candidateCurrent = scopeChanged ? scopedSavedModel : (currentModel || scopedSavedModel);
+    const liveCurrentModel = currentModelRef.current;
+    const candidateCurrent = scopeChanged ? scopedSavedModel : (liveCurrentModel || scopedSavedModel);
     const nextModel = pickBestModelForContext({
       preferredModel: candidateCurrent,
       provider: activeProvider,
@@ -188,7 +191,8 @@ export function useModelSettings(
       defaultGoogleModels: DEFAULT_GOOGLE_MODELS,
     });
 
-    if (nextModel !== currentModel) {
+    if (nextModel !== liveCurrentModel) {
+      currentModelRef.current = nextModel;
       setCurrentModel(nextModel);
     }
     if (nextModel) {

@@ -51,7 +51,7 @@ export function isValidGenerationPhase(value: unknown): value is GenerationPhase
   return typeof value === 'string' && VALID_GENERATION_PHASES.has(value);
 }
 
-export type StoppedReason = 'user_before_text' | 'user_partial' | 'interrupted';
+export type StoppedReason = 'user_before_text' | 'user_partial' | 'interrupted' | 'user_after_provider_complete';
 
 export interface MessageEditVersion {
   content: string;
@@ -169,7 +169,8 @@ export function decodeMessageMetaFromAttachments(attachments: unknown): Persiste
   if (
     raw.stoppedReason === 'user_before_text' ||
     raw.stoppedReason === 'user_partial' ||
-    raw.stoppedReason === 'interrupted'
+    raw.stoppedReason === 'interrupted' ||
+    raw.stoppedReason === 'user_after_provider_complete'
   ) {
     meta.stoppedReason = raw.stoppedReason;
   }
@@ -249,7 +250,8 @@ export function encodeMessageMetaIntoAttachments(
   if (
     meta.stoppedReason === 'user_before_text' ||
     meta.stoppedReason === 'user_partial' ||
-    meta.stoppedReason === 'interrupted'
+    meta.stoppedReason === 'interrupted' ||
+    meta.stoppedReason === 'user_after_provider_complete'
   ) {
     envelope.stoppedReason = meta.stoppedReason;
     hasMeta = true;

@@ -150,3 +150,13 @@ type:: [[type/adr]]
 - **Owner-Approved API Key Testing Policy (`2026-12-23`)**: Use one eligible owner-approved free Google Flash Lite credential per live smoke flow; use backup keys only when quota-limited; never rotate automatically or expose keys; never run live model tests inside AI Studio.
 - **`P01-B-01` Future Architecture Scope (`Docs Only`)**: Captured Sections A–I (resource-scoped REST APIs, durable OCC, idempotency receipts, scalable PG access, durable `chat_runs`/`messages.metadata` lifecycle, offline/multi-device recovery, RLS, pagination, and `agent_events`/`P04` compatibility) in `IMPLEMENTATION_PLAN.md` Section 38 without executing schema or runtime migrations in R7.
 
+---
+
+## Post-P01-A-02 Targeted Corrections `R7.1` Decisions (`R7.1-01`–`R7.1-06`, 2026-12-23)
+
+- **Atomic Session Upsert Ordering (`R7.1-01`)**: Never rely on pre-insert `SELECT ... FOR NO KEY UPDATE` to order concurrent writes for nonexistent session rows. Enforce ownership and `updated_at IS NULL OR excluded.updated_at >= sessions.updated_at` atomically inside `ON CONFLICT (id) DO UPDATE ... setWhere ... RETURNING id`, skipping downstream message writes/pruning when `0` rows are returned.
+- **SQL Three-Valued Finality Guards & Alias Preservation (`R7.1-02`)**: Wrap every JSONB `__dgMeta` sub-predicate in `COALESCE(..., false)` so NULL metadata never blocks ordinary updates while durably stopped rows stay protected, and preserve non-empty `modelUsed` key-alias suffixes on conflict via `mergePreservingModelAlias()` and SQL `CASE`. Clear local recovery snapshots strictly after `markSessionSynced(...)` accepts the matching epoch and mutation version.
+- **HMAC-Scoped Local Diagnostics (`R7.1-03`)**: Scope in-process server persistence diagnostics using a process-local random HMAC salt (`diagHmacSalt`) over verified JWT `userId` (`account_instance_local`), ignore client-supplied account IDs on reads, cap accounts/entries, and purge client diagnostics on account switch, auth failure, and logout.
+- **Single Model Display State & Unrestricted Key Semantics (`R7.1-05`)**: Derive selector label, composer chip, and max context capacity strictly from `deriveActiveModelDisplayState()`, and distinguish `rawKeyModels === undefined` (unrestricted key) from explicit array allowlists (`[]`, `['OFF:...']`, lists).
+- **Feature-Impact Review & `LFR-01`–`LFR-10` Planning Boundary (`R7.1-06`, Docs Only)**: Require feature-impact review on bug fixes; keep `LFR-01`–`LFR-10` strictly as docs/inventory planning until explicitly authorized by the owner. Preserve `ADR-001..005`, `ADR-P00-001..009`, all 56 reconciliation entries, `P01-A-01/02` accepted baselines, and external Notion records unchanged.
+

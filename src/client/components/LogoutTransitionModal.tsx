@@ -1,5 +1,7 @@
 import React, { useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
+import { clearChatDiagnostics } from '@/services/latencyDiagnostics';
+import { clearPersistenceDiagnostics } from '../../shared/persistenceDiagnostics';
 
 interface LogoutTransitionModalProps {
   isOpen: boolean;
@@ -17,6 +19,8 @@ export const LogoutTransitionModal: React.FC<LogoutTransitionModalProps> = ({
 
     // Fast, responsive exit transition without unnecessary waiting
     const timer = setTimeout(() => {
+      clearChatDiagnostics();
+      clearPersistenceDiagnostics();
       onComplete();
     }, 400);
 

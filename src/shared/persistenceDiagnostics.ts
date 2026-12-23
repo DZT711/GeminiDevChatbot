@@ -98,6 +98,65 @@ export interface PersistenceTimingSummary {
   recordedAt: string;
 }
 
+export const DIAGNOSTICS_SCOPE = 'account_instance_local' as const;
+export const DEFAULT_LOCAL_DIAG_SCOPE = '__local__';
+export const MAX_DIAGNOSTIC_ACCOUNTS = 100;
+export const MAX_RECENT_DIAGNOSTICS = 25;
+
+/**
+ * Pure deterministic session write ordering policy matching the atomic PostgreSQL
+ * `ON CONFLICT (id) DO UPDATE ... WHERE` predicate in UserController.
+ *
+ * Equal-timestamp policy (`>=`): allows idempotent same-timestamp updates/appends
+ * while strictly rejecting older (`incomingUpdatedMs < existingUpdatedMs`) writes
+ * and foreign-owner collisions.
+ */
+export function evaluateSessionWriteOrdering(params: {
+  incomingUpdatedMs: number;
+  existingUpdatedMs?: number | null;
+  existingOwnerId?: string | null;
+  callerUserId: string;
+}): { action: 'apply' | 'skip_stale' | 'skip_foreign'; reason: 'new_session' | 'newer_or_equal' | 'stale_timestamp' | 'foreign_owner' } {
+  const { incomingUpdatedMs, existingUpdatedMs, existingOwnerId, callerUserId } = params;
+  if (typeof existingOwnerId === 'string' && existingOwnerId.length > 0 && existingOwnerId !== callerUserId) {
+    return { action: 'skip_foreign', reason: 'foreign_owner' };
+  }
+  if (typeof existingUpdatedMs !== 'number' || !Number.isFinite(existingUpdatedMs)) {
+    return { action: 'apply', reason: 'new_session' };
+  }
+  if (Number.isFinite(incomingUpdatedMs) && incomingUpdatedMs < existingUpdatedMs) {
+    return { action: 'skip_stale', reason: 'stale_timestamp' };
+  }
+  return { action: 'apply', reason: 'newer_or_equal' };
+}
+
+/**
+ * Preserves an existing safe `model (key alias)` label when a later server-side
+ * save supplies the same bare base model ID without the alias suffix (R7.1-02).
+ */
+export function mergePreservingModelAlias(
+  existingModelUsed: string | null | undefined,
+  incomingModelUsed: string | null | undefined,
+): string | null {
+  const incoming = typeof incomingModelUsed === 'string' ? incomingModelUsed.trim() : '';
+  const existing = typeof existingModelUsed === 'string' ? existingModelUsed.trim() : '';
+  if (!incoming) {
+    return existing || null;
+  }
+  if (!existing) {
+    return incoming;
+  }
+  const existingAliasIdx = existing.indexOf(' (');
+  const incomingAliasIdx = incoming.indexOf(' (');
+  if (existingAliasIdx > 0 && incomingAliasIdx === -1) {
+    const existingBase = existing.slice(0, existingAliasIdx).trim();
+    if (existingBase === incoming) {
+      return existing;
+    }
+  }
+  return incoming;
+}
+
 export function roundDiagMs(value: number | undefined | null): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
   return Math.max(0, Math.round(value * 100) / 100);
@@ -189,9 +248,34 @@ export function hasDurableStoppedFlag(attachments: unknown): boolean {
   return meta.stopped === true || meta.generationPhase === 'stopped';
 }
 
-const MAX_RECENT_DIAGNOSTICS = 25;
-const recentPersistenceDiagnostics: PersistenceTimingSummary[] = [];
+const scopedDiagnosticsBuckets = new Map<string, PersistenceTimingSummary[]>();
 const listeners = new Set<(latest: PersistenceTimingSummary | null) => void>();
+
+function normalizeDiagScope(scope?: string): string {
+  if (typeof scope === 'string' && scope.length > 0 && scope.length <= 64) {
+    return scope;
+  }
+  return DEFAULT_LOCAL_DIAG_SCOPE;
+}
+
+function touchBucket(scopeKey: string, createIfMissing: boolean): PersistenceTimingSummary[] | undefined {
+  const existing = scopedDiagnosticsBuckets.get(scopeKey);
+  if (existing) {
+    // Refresh insertion order for LRU eviction when account is active
+    scopedDiagnosticsBuckets.delete(scopeKey);
+    scopedDiagnosticsBuckets.set(scopeKey, existing);
+    return existing;
+  }
+  if (!createIfMissing) return undefined;
+  while (scopedDiagnosticsBuckets.size >= MAX_DIAGNOSTIC_ACCOUNTS) {
+    const oldestKey = scopedDiagnosticsBuckets.keys().next().value;
+    if (oldestKey === undefined) break;
+    scopedDiagnosticsBuckets.delete(oldestKey);
+  }
+  const fresh: PersistenceTimingSummary[] = [];
+  scopedDiagnosticsBuckets.set(scopeKey, fresh);
+  return fresh;
+}
 
 export function sanitizePersistenceTimingSummary(
   input: Partial<PersistenceTimingSummary> & { operationType: PersistenceOperationType; syncOutcome: SyncOutcome },
@@ -235,34 +319,68 @@ export function sanitizePersistenceTimingSummary(
 
 export function recordPersistenceDiagnostics(
   entry: Partial<PersistenceTimingSummary> & { operationType: PersistenceOperationType; syncOutcome: SyncOutcome },
+  scope?: string,
 ): PersistenceTimingSummary {
   const clean = sanitizePersistenceTimingSummary(entry);
-  recentPersistenceDiagnostics.push(clean);
-  if (recentPersistenceDiagnostics.length > MAX_RECENT_DIAGNOSTICS) {
-    recentPersistenceDiagnostics.shift();
+  const scopeKey = normalizeDiagScope(scope);
+  const bucket = touchBucket(scopeKey, true)!;
+  bucket.push(clean);
+  if (bucket.length > MAX_RECENT_DIAGNOSTICS) {
+    bucket.shift();
   }
-  for (const fn of listeners) {
-    try {
-      fn(clean);
-    } catch {
-      // ignore subscriber errors
+  // Notify in-process UI subscribers strictly for client/local scope so server account
+  // buckets never broadcast across subscribers.
+  if (scopeKey === DEFAULT_LOCAL_DIAG_SCOPE) {
+    for (const fn of listeners) {
+      try {
+        fn(clean);
+      } catch {
+        // ignore subscriber errors
+      }
     }
   }
   return clean;
 }
 
-export function getLatestPersistenceDiagnostics(): PersistenceTimingSummary | null {
-  return recentPersistenceDiagnostics.length > 0
-    ? recentPersistenceDiagnostics[recentPersistenceDiagnostics.length - 1]
-    : null;
+export function getLatestPersistenceDiagnostics(scope?: string): PersistenceTimingSummary | null {
+  const scopeKey = normalizeDiagScope(scope);
+  const bucket = touchBucket(scopeKey, false);
+  return bucket && bucket.length > 0 ? bucket[bucket.length - 1] : null;
 }
 
-export function getRecentPersistenceDiagnostics(): PersistenceTimingSummary[] {
-  return [...recentPersistenceDiagnostics];
+export function getRecentPersistenceDiagnostics(scope?: string): PersistenceTimingSummary[] {
+  const scopeKey = normalizeDiagScope(scope);
+  const bucket = touchBucket(scopeKey, false);
+  return bucket ? [...bucket] : [];
+}
+
+export function clearPersistenceDiagnostics(scope?: string): void {
+  const scopeKey = normalizeDiagScope(scope);
+  scopedDiagnosticsBuckets.delete(scopeKey);
+  if (scopeKey === DEFAULT_LOCAL_DIAG_SCOPE) {
+    for (const fn of listeners) {
+      try {
+        fn(null);
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
+}
+
+export function getDiagnosticsBucketCountForTest(): number {
+  return scopedDiagnosticsBuckets.size;
 }
 
 export function resetPersistenceDiagnosticsForTest(): void {
-  recentPersistenceDiagnostics.length = 0;
+  scopedDiagnosticsBuckets.clear();
+  for (const fn of listeners) {
+    try {
+      fn(null);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
 }
 
 export function subscribePersistenceDiagnostics(

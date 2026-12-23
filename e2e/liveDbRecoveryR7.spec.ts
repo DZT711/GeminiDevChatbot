@@ -1,17 +1,22 @@
 /**
  * Real-Backend Fresh Browser Context Recovery Suite (LIVE-R7-PW01–LIVE-R7-PW10)
  *
- * Uses TWO completely isolated BrowserContexts against the real Express + UserController +
- * disposable PostgreSQL database:
- * - Context A performs mutations (save, edit, stop, delete, large history).
- * - Context B opens completely fresh with ZERO localStorage/sessionStorage/IndexedDB/React state
- *   from Context A, verifying true PostgreSQL durability and cross-device recovery!
+ * Uses completely isolated BrowserContexts against the real Express + UserController +
+ * ConversationMessageService + disposable PostgreSQL database:
+ * - Context A performs real UI actions on `/app` (send, stop, edit, regenerate, history).
+ * - Context B opens completely fresh with ONLY the auth JWT (zero localStorage/sessionStorage
+ *   copied from Context A), verifying true PostgreSQL durability and cross-device recovery!
  *
- * Safety guard: requires DATABASE_URL pointing at a disposable local/CI PostgreSQL DB.
+ * IMPORTANT:
+ * - NEVER mocks `/api/user/state`, `/api/user/state/diagnostics`, or `/api/user/keys`.
+ * - Only `/api/chat` uses a controlled in-browser SSE stream so zero live LLM calls occur.
+ * - Safety guard: requires `DATABASE_URL` pointing at a disposable local/CI PostgreSQL DB
+ *   enforced inside `test.beforeAll` (allows Playwright `--list` discovery while failing
+ *   closed on execution without a disposable DB).
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { test, expect } from '@playwright/test';
+import { test, expect, type Browser, type Page } from '@playwright/test';
 import express from 'express';
 import * as jose from 'jose';
 import { Pool } from 'pg';
@@ -19,18 +24,17 @@ import { Pool } from 'pg';
 function requireDisposableDbUrl(): string {
   const dbUrl = process.env.DATABASE_URL?.trim();
   if (!dbUrl) {
-    throw new Error('BLOCKED: DATABASE_URL is required to run LIVE-R7-PW01–LIVE-R7-PW10.');
+    throw new Error('BLOCKED: DATABASE_URL is required to execute LIVE-R7-PW01–LIVE-R7-PW10.');
   }
   const parsed = new URL(dbUrl);
   const host = parsed.hostname.toLowerCase();
   const isSafe = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'postgres';
   if (!isSafe && process.env.DEVGENIE_ALLOW_EPHEMERAL_TEST_DB !== 'true') {
-    throw new Error(`BLOCKED: Refusing to run live R7 recovery suite against host "${host}".`);
+    throw new Error(`BLOCKED: Refusing to run live R7 recovery suite against non-local host "${host}".`);
   }
   return dbUrl;
 }
 
-const DB_URL = requireDisposableDbUrl();
 process.env.NODE_ENV = 'test';
 process.env.DEVGENIE_SKIP_AUTO_MIGRATIONS = 'true';
 if (!process.env.JWT_SECRET) process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
@@ -40,19 +44,29 @@ let apiServer: http.Server;
 let apiBaseUrl: string;
 let pool: Pool;
 let appPool: any;
+let encryptKeyFn: (plaintext: string) => string;
+let ConversationMessageServiceCtor: any;
 
-async function makeJwt(userId: string): Promise<string> {
+const fixtureUsers = new Map<string, { id: string; email: string; name: string; role: string }>();
+
+async function makeJwt(userId: string, email: string): Promise<string> {
   const secret = new TextEncoder().encode(process.env.JWT_SECRET!);
-  return await new jose.SignJWT({ id: userId, role: 'USER' })
+  return await new jose.SignJWT({ id: userId, email, role: 'USER' })
     .setProtectedHeader({ alg: 'HS256' })
-    .setExpirationTime('15m')
+    .setIssuedAt()
+    .setExpirationTime('30m')
     .sign(secret);
 }
 
 test.beforeAll(async () => {
-  pool = new Pool({ connectionString: DB_URL, max: 6 });
+  const dbUrl = requireDisposableDbUrl();
+  pool = new Pool({ connectionString: dbUrl, max: 6 });
   const dbMod = await import('../src/server/db/index.js');
   appPool = dbMod.pool;
+  const encMod = await import('../src/server/lib/encryption.js');
+  encryptKeyFn = encMod.encryptKey;
+  const msgMod = await import('../src/server/services/message/ConversationMessageService.js');
+  ConversationMessageServiceCtor = msgMod.ConversationMessageService;
   const { mountUserController } = await import('../src/server/controllers/UserController.js');
 
   const app = express();
@@ -64,12 +78,31 @@ test.beforeAll(async () => {
       const secret = new TextEncoder().encode(process.env.JWT_SECRET!);
       const { payload } = await jose.jwtVerify(auth.slice(7), secret);
       const id = String(payload.id || '');
-      return res.json({ user: { id, email: `r7_${id.slice(0, 6)}@example.test`, name: 'R7 User', role: 'USER' } });
+      const u = fixtureUsers.get(id);
+      if (!u) return res.status(401).json({ error: 'Unknown user' });
+      return res.json({ id: u.id, email: u.email, name: u.name, role: u.role });
     } catch {
       return res.status(401).json({ error: 'Invalid token' });
     }
   });
-  app.get('/api/models', (_req, res) => res.json({ models: [] }));
+  app.get('/api/models/info', (_req, res) =>
+    res.json([
+      {
+        id: 'gemini-3.1-flash-lite',
+        name: 'Gemini 3.1 Flash Lite',
+        provider: 'google',
+        contextLength: 1000000,
+        pricing: { prompt: '0', completion: '0' },
+      },
+      {
+        id: 'gemini-4-helium',
+        name: 'Gemini 4 Helium',
+        provider: 'google',
+        contextLength: 128000,
+        pricing: { prompt: '0', completion: '0' },
+      },
+    ]),
+  );
   app.get('/api/knowledge', (_req, res) => res.json({ nodes: [], proposals: [] }));
   mountUserController(app);
 
@@ -85,19 +118,51 @@ test.afterAll(async () => {
   await appPool?.end?.().catch(() => {});
 });
 
-async function createUserFixture() {
+interface Fixture {
+  userId: string;
+  tag: string;
+  email: string;
+  jwt: string;
+  keyId: string;
+  cleanup: () => Promise<void>;
+}
+
+async function createUserFixture(label: string, withKey = true): Promise<Fixture> {
   const userId = crypto.randomUUID();
   const tag = crypto.randomBytes(4).toString('hex');
+  const email = `live-r7-${label}-${tag}@example.test`;
+  const name = `R7 Live ${label}`;
   await pool.query(
-    `INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, 'hash', 'USER')`,
-    [userId, `live_r7_${tag}@example.test`],
+    `INSERT INTO users (id, email, name, role) VALUES ($1, $2, $3, 'USER')`,
+    [userId, email, name],
   );
-  const jwt = await makeJwt(userId);
+  fixtureUsers.set(userId, { id: userId, email, name, role: 'USER' });
+
+  const keyId = `key-r7-${tag}`;
+  if (withKey) {
+    const encrypted = encryptKeyFn(`AIzaSyLiveR7Synth${crypto.randomBytes(8).toString('hex')}`);
+    await pool.query(
+      `INSERT INTO api_keys (id, user_id, name, api_key_value, provider, models)
+       VALUES ($1, $2, $3, $4, 'google', $5::jsonb)`,
+      [keyId, userId, 'Owner Key', encrypted, JSON.stringify(['gemini-3.1-flash-lite', 'gemini-4-helium'])],
+    );
+    await pool.query(
+      `INSERT INTO user_preferences (user_id, active_key_id, current_model, theme)
+       VALUES ($1, $2, 'gemini-3.1-flash-lite', 'dark')
+       ON CONFLICT (user_id) DO UPDATE SET active_key_id = excluded.active_key_id, current_model = excluded.current_model`,
+      [userId, keyId],
+    );
+  }
+
+  const jwt = await makeJwt(userId, email);
   return {
     userId,
     tag,
+    email,
     jwt,
+    keyId,
     cleanup: async () => {
+      fixtureUsers.delete(userId);
       await pool.query(`DELETE FROM users WHERE id = $1`, [userId]).catch(() => {});
     },
   };
@@ -112,65 +177,227 @@ async function putState(jwt: string, body: Record<string, unknown>) {
   return { status: r.status, body: await r.json() };
 }
 
-test('LIVE-R7-PW01: Fresh Context B recovers session persisted incrementally by Context A', async ({ browser }) => {
-  const fx = await createUserFixture();
-  try {
-    const sessId = `r7-rec-${fx.tag}-1`;
-    await putState(fx.jwt, {
-      partial: true,
-      operationType: 'chat_completion',
-      sessions: [{
-        id: sessId,
-        title: 'Context A Chat',
-        updatedAt: Date.now(),
-        messages: [
-          { id: `u-${fx.tag}`, role: 'user', content: 'Xin chào R7' },
-          { id: `a-${fx.tag}`, role: 'model', content: 'Trả lời được lưu PostgreSQL' },
-        ],
-      }],
-    });
-
-    const ctxB = await browser.newContext();
-    const pageB = await ctxB.newPage();
-    await pageB.route('**/api/**', async (route) => {
-      const url = new URL(route.request().url());
-      const resp = await fetch(`${apiBaseUrl}${url.pathname}${url.search}`, {
-        method: route.request().method(),
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${fx.jwt}`,
+async function attachRealBackend(
+  page: Page,
+  jwt: string,
+  opts: { failNextStatePutOnce?: { active: boolean } } = {},
+) {
+  await page.addInitScript((token) => {
+    if (!localStorage.getItem('session')) {
+      localStorage.setItem('session', token);
+    }
+    const win = window as any;
+    win.__liveR7Streams = [];
+    win.__liveR7Emit = (idx: number, type: string, data: unknown) => {
+      const s = win.__liveR7Streams[idx];
+      if (!s || s.closed || s.aborted) return false;
+      s.send(`data: ${JSON.stringify({ type, data })}\n\n`);
+      return true;
+    };
+    win.__liveR7Close = (idx: number) => {
+      const s = win.__liveR7Streams[idx];
+      if (!s || s.closed) return false;
+      s.send('event: end\ndata: {}\n\n');
+      s.close();
+      return true;
+    };
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (!urlStr.includes('/api/chat')) {
+        return origFetch(input, init);
+      }
+      const encoder = new TextEncoder();
+      const entry: any = { aborted: false, closed: false, send: () => {}, close: () => {} };
+      win.__liveR7Streams.push(entry);
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          entry.send = (raw: string) => {
+            if (entry.closed || entry.aborted) return;
+            controller.enqueue(encoder.encode(raw));
+          };
+          entry.close = () => {
+            if (entry.closed) return;
+            entry.closed = true;
+            try {
+              controller.close();
+            } catch {}
+          };
+          entry.send(': sse connected\n\n');
+          init?.signal?.addEventListener('abort', () => {
+            entry.aborted = true;
+            entry.close();
+          });
         },
-        body: route.request().postData() || undefined,
       });
-      await route.fulfill({ status: resp.status, contentType: 'application/json', body: await resp.text() });
+      return new Response(readable, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+        },
+      });
+    };
+  }, jwt);
+
+  await page.route('**/api/**', async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (
+      opts.failNextStatePutOnce?.active &&
+      url.pathname === '/api/user/state' &&
+      req.method() === 'PUT'
+    ) {
+      opts.failNextStatePutOnce.active = false;
+      return route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Transient test outage', code: 'DB_TIMEOUT' }),
+      });
+    }
+    const headers: Record<string, string> = {};
+    const auth = req.headers()['authorization'];
+    if (auth) headers['Authorization'] = auth;
+    const contentType = req.headers()['content-type'];
+    if (contentType) headers['Content-Type'] = contentType;
+    const resp = await fetch(`${apiBaseUrl}${url.pathname}${url.search}`, {
+      method: req.method(),
+      headers,
+      body: req.postData() || undefined,
     });
-    await pageB.addInitScript((token) => localStorage.setItem('session', token), fx.jwt);
-    await pageB.goto('/');
-    await expect(pageB.getByText('Context A Chat').first()).toBeVisible({ timeout: 15_000 });
-    await pageB.getByText('Context A Chat').first().click();
-    await expect(pageB.getByText('Trả lời được lưu PostgreSQL')).toBeVisible();
+    const text = await resp.text();
+    await route.fulfill({
+      status: resp.status,
+      contentType: resp.headers.get('content-type') || 'application/json',
+      body: text,
+    });
+  });
+}
+
+async function openHistorySession(page: Page, titleSnippet: string) {
+  const historyBtn = page.getByRole('button', { name: /history archive/i });
+  await expect(historyBtn).toBeVisible({ timeout: 15_000 });
+  const target = page.locator('aside').getByText(titleSnippet, { exact: false }).first();
+  if (!(await target.isVisible().catch(() => false))) {
+    await historyBtn.click();
+  }
+  await expect(target).toBeVisible({ timeout: 10_000 });
+  await target.click();
+}
+
+async function openFreshContextB(browser: Browser, jwt: string) {
+  const ctxB = await browser.newContext();
+  const pageB = await ctxB.newPage();
+  await attachRealBackend(pageB, jwt);
+  await pageB.goto('/app');
+  return { ctxB, pageB };
+}
+
+test('LIVE-R7-PW01: Context A sends chat via real /app and fresh Context B recovers it from PostgreSQL', async ({ browser }) => {
+  const fx = await createUserFixture('pw01');
+  const ctxA = await browser.newContext();
+  try {
+    const pageA = await ctxA.newPage();
+    await attachRealBackend(pageA, fx.jwt);
+    await pageA.goto('/app');
+
+    const composer = pageA.locator('textarea').first();
+    await expect(composer).toBeVisible({ timeout: 15_000 });
+    await composer.fill('Xin chào R7 live DB');
+    await pageA.keyboard.press('Enter');
+
+    await pageA.waitForFunction(() => (window as any).__liveR7Streams?.length >= 1, null, { timeout: 10_000 });
+    await pageA.evaluate(() => {
+      (window as any).__liveR7Emit(0, 'token', 'Trả lời được lưu PostgreSQL thật.');
+      (window as any).__liveR7Close(0);
+    });
+    await expect(pageA.getByText('Trả lời được lưu PostgreSQL thật.')).toBeVisible({ timeout: 10_000 });
+
+    await expect
+      .poll(async () => {
+        const res = await pool.query(
+          `SELECT COUNT(*)::int AS c FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.user_id = $1 AND m.content LIKE '%Trả lời được lưu PostgreSQL thật.%'`,
+          [fx.userId],
+        );
+        return res.rows[0]?.c ?? 0;
+      }, { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(1);
+
+    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
+    await openHistorySession(pageB, 'Xin chào R7 live DB');
+    await expect(pageB.getByText('Trả lời được lưu PostgreSQL thật.')).toBeVisible({ timeout: 10_000 });
     await ctxB.close();
   } finally {
+    await ctxA.close();
     await fx.cleanup();
   }
 });
 
-test('LIVE-R7-PW02: Fresh Context B recovers exact stopped partial text & stopped metadata', async ({ browser }) => {
-  const fx = await createUserFixture();
+test('LIVE-R7-PW02: Context A clicks Stop mid-stream and fresh Context B preserves exact partial text & STOPPED badge', async ({ browser }) => {
+  const fx = await createUserFixture('pw02');
+  const ctxA = await browser.newContext();
   try {
-    const sessId = `r7-rec-${fx.tag}-stop`;
-    const partial = 'Sentence 1. Sentence 2. Stopped cleanly in PostgreSQL.';
+    const pageA = await ctxA.newPage();
+    await attachRealBackend(pageA, fx.jwt);
+    await pageA.goto('/app');
+
+    const composer = pageA.locator('textarea').first();
+    await expect(composer).toBeVisible({ timeout: 15_000 });
+    await composer.fill('Generate numbered list EN VI');
+    await pageA.keyboard.press('Enter');
+
+    await pageA.waitForFunction(() => (window as any).__liveR7Streams?.length >= 1, null, { timeout: 10_000 });
+    const partial = '1. First line. 2. Second line. Stopped cleanly.';
+    await pageA.evaluate((text) => {
+      (window as any).__liveR7Emit(0, 'token', text);
+    }, partial);
+    await expect(pageA.getByText(partial)).toBeVisible({ timeout: 10_000 });
+
+    const stopBtn = pageA.getByRole('button', { name: /stop/i }).first();
+    await stopBtn.click();
+    await expect(pageA.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
+
+    await expect
+      .poll(async () => {
+        const res = await pool.query(
+          `SELECT m.content, m.attachments FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.user_id = $1 AND m.role = 'model'`,
+          [fx.userId],
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        const meta = Array.isArray(row.attachments) ? row.attachments.find((a: any) => a?.__dgMeta === 1) : null;
+        return { stopped: meta?.stopped === true, content: row.content };
+      }, { timeout: 10_000 })
+      .toEqual({ stopped: true, content: partial });
+
+    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
+    await openHistorySession(pageB, 'Generate numbered list');
+    await expect(pageB.getByText(partial)).toBeVisible({ timeout: 10_000 });
+    await expect(pageB.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
+    await ctxB.close();
+  } finally {
+    await ctxA.close();
+    await fx.cleanup();
+  }
+});
+
+test('LIVE-R7-PW03: Late server saveMessage flush after stopped PUT cannot overwrite stopped row in PG or Context B', async ({ browser }) => {
+  const fx = await createUserFixture('pw03');
+  try {
+    const sessId = `r7-pw03-${fx.tag}`;
+    const msgId = `r7-pw03-a-${fx.tag}`;
+    const partial = 'Visible before stop item 50.';
     await putState(fx.jwt, {
       partial: true,
       operationType: 'chat_stop',
       sessions: [{
         id: sessId,
-        title: 'Stopped PG Chat',
+        title: 'Finality Guard Session',
         updatedAt: Date.now(),
         messages: [
-          { id: `su-${fx.tag}`, role: 'user', content: 'Long response' },
+          { id: `r7-pw03-u-${fx.tag}`, role: 'user', content: 'Long output' },
           {
-            id: `sa-${fx.tag}`,
+            id: msgId,
             role: 'model',
             content: partial,
             stopped: true,
@@ -182,56 +409,269 @@ test('LIVE-R7-PW02: Fresh Context B recovers exact stopped partial text & stoppe
       }],
     });
 
-    const ctxB = await browser.newContext();
-    const pageB = await ctxB.newPage();
-    await pageB.route('**/api/**', async (route) => {
-      const url = new URL(route.request().url());
-      const resp = await fetch(`${apiBaseUrl}${url.pathname}${url.search}`, {
-        method: route.request().method(),
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fx.jwt}` },
-        body: route.request().postData() || undefined,
-      });
-      await route.fulfill({ status: resp.status, contentType: 'application/json', body: await resp.text() });
+    const svc = new ConversationMessageServiceCtor();
+    await svc.saveMessage({
+      id: msgId,
+      sessionId: sessId,
+      userId: fx.userId,
+      role: 'model',
+      interactionType: 'CHAT',
+      messageRole: 'ASSISTANT',
+      messageKind: 'CHAT_RESPONSE',
+      content: 'LATE FULL 200 ITEMS OVERWRITE ATTEMPT',
+      attachments: [],
     });
-    await pageB.addInitScript((token) => localStorage.setItem('session', token), fx.jwt);
-    await pageB.goto('/');
-    await expect(pageB.getByText('Stopped PG Chat').first()).toBeVisible({ timeout: 15_000 });
-    await pageB.getByText('Stopped PG Chat').first().click();
-    await expect(pageB.getByText(partial)).toBeVisible();
+
+    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
+    await openHistorySession(pageB, 'Finality Guard Session');
+    await expect(pageB.getByText(partial)).toBeVisible({ timeout: 10_000 });
+    await expect(pageB.getByText('LATE FULL 200 ITEMS')).toHaveCount(0);
+    await expect(pageB.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
     await ctxB.close();
   } finally {
     await fx.cleanup();
   }
 });
 
-test('LIVE-R7-PW03–PW10: API-backed recovery verifies edit truncation, preference sync, deletion, isolation & diagnostics', async () => {
-  const fx = await createUserFixture();
+test('LIVE-R7-PW04: Authoritative edit truncates old assistant answer and persists editHistory to PG & Context B', async ({ browser }) => {
+  const fx = await createUserFixture('pw04');
   try {
-    const s1 = `r7-api-${fx.tag}-1`;
-    const s2 = `r7-api-${fx.tag}-2`;
-    // PW03: Save two sessions concurrently via session_rows lock
+    const sessId = `r7-pw04-${fx.tag}`;
+    const uId = `r7-pw04-u-${fx.tag}`;
+    const aOld = `r7-pw04-aold-${fx.tag}`;
+    const aNew = `r7-pw04-anew-${fx.tag}`;
+    await putState(fx.jwt, {
+      partial: true,
+      sessions: [{
+        id: sessId,
+        title: 'Math Edit Check',
+        updatedAt: 10_000,
+        messages: [
+          { id: uId, role: 'user', content: '13+9' },
+          { id: aOld, role: 'model', content: '22' },
+        ],
+      }],
+    });
+    await putState(fx.jwt, {
+      partial: true,
+      operationType: 'edit',
+      sessions: [{
+        id: sessId,
+        title: 'Math Edit Check',
+        updatedAt: 10_001,
+        authoritativeMessages: true,
+        messages: [
+          { id: uId, role: 'user', content: '13+10', editHistory: ['13+9'], activeVersionIndex: 1 },
+          { id: aNew, role: 'model', content: '23' },
+        ],
+      }],
+    });
+
+    const rows = (await pool.query(`SELECT id, content FROM messages WHERE session_id = $1 ORDER BY created_at`, [sessId])).rows;
+    expect(rows.map((r) => r.content)).toEqual(['13+10', '23']);
+
+    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
+    await openHistorySession(pageB, 'Math Edit Check');
+    await expect(pageB.getByText('13+10')).toBeVisible({ timeout: 10_000 });
+    await expect(pageB.getByText('23', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await ctxB.close();
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('LIVE-R7-PW05: Concurrent partial writes to distinct sessions use lockScope session_rows without blocking', async () => {
+  const fx = await createUserFixture('pw05');
+  try {
     const [r1, r2] = await Promise.all([
-      putState(fx.jwt, { partial: true, operationType: 'chat_completion', sessions: [{ id: s1, title: 'S1', updatedAt: 1000, messages: [{ id: `m1-${fx.tag}`, role: 'user', content: '13+9' }, { id: `a1-${fx.tag}`, role: 'model', content: '22' }] }] }),
-      putState(fx.jwt, { partial: true, operationType: 'chat_completion', sessions: [{ id: s2, title: 'S2', updatedAt: 1001, messages: [{ id: `m2-${fx.tag}`, role: 'user', content: 'Second' }] }] }),
+      putState(fx.jwt, {
+        partial: true,
+        operationType: 'chat_completion',
+        sessions: [{ id: `r7-pw05-a-${fx.tag}`, title: 'Sess A', updatedAt: 20_001, messages: [{ id: `m-a-${fx.tag}`, role: 'user', content: 'A' }] }],
+      }),
+      putState(fx.jwt, {
+        partial: true,
+        operationType: 'chat_completion',
+        sessions: [{ id: `r7-pw05-b-${fx.tag}`, title: 'Sess B', updatedAt: 20_002, messages: [{ id: `m-b-${fx.tag}`, role: 'user', content: 'B' }] }],
+      }),
     ]);
     expect(r1.status).toBe(200);
     expect(r2.status).toBe(200);
+    expect(r1.body.timingsMs?.lockScope).toBe('session_rows');
+    expect(r2.body.timingsMs?.lockScope).toBe('session_rows');
+  } finally {
+    await fx.cleanup();
+  }
+});
 
-    // PW04: Authoritative edit truncates old assistant answer
-    await putState(fx.jwt, { partial: true, operationType: 'edit', sessions: [{ id: s1, title: 'S1', updatedAt: 1002, authoritativeMessages: true, messages: [{ id: `m1-${fx.tag}`, role: 'user', content: '13+10', editHistory: ['13+9'], activeVersionIndex: 1 }] }] });
-    // PW05: Delete s2 leaves s1 untouched
-    await putState(fx.jwt, { partial: true, operationType: 'session_delete', deletedSessionIds: [s2], authoritativeDelete: true });
-    // PW06: Preference-only update succeeds with lockScope: none
-    const prefRes = await putState(fx.jwt, { partial: true, operationType: 'preference_update', preferences: { theme: 'dark' } });
+test('LIVE-R7-PW06: Concurrent creation of same absent session preserves strictly newer updatedAt row atomically', async () => {
+  const fx = await createUserFixture('pw06');
+  try {
+    const sId = `r7-pw06-same-${fx.tag}`;
+    const [r1, r2] = await Promise.all([
+      putState(fx.jwt, {
+        partial: true,
+        sessions: [{ id: sId, title: 'Older A', updatedAt: 30_001, messages: [{ id: `m-pw06-${fx.tag}`, role: 'user', content: 'Base' }] }],
+      }),
+      putState(fx.jwt, {
+        partial: true,
+        sessions: [{ id: sId, title: 'Newer B', updatedAt: 30_002, messages: [{ id: `m-pw06-${fx.tag}`, role: 'user', content: 'Base' }] }],
+      }),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const row = (await pool.query(`SELECT title FROM sessions WHERE id = $1`, [sId])).rows[0];
+    expect(row?.title).toBe('Newer B');
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('LIVE-R7-PW07: Key alias suffix in modelUsed survives bare-model server save and fresh Context B load', async ({ browser }) => {
+  const fx = await createUserFixture('pw07');
+  try {
+    const sessId = `r7-pw07-${fx.tag}`;
+    const msgId = `r7-pw07-a-${fx.tag}`;
+    await putState(fx.jwt, {
+      partial: true,
+      sessions: [{
+        id: sessId,
+        title: 'Alias Preservation Check',
+        updatedAt: Date.now(),
+        messages: [
+          { id: `r7-pw07-u-${fx.tag}`, role: 'user', content: 'Check alias' },
+          { id: msgId, role: 'model', content: 'Alias preserved answer', modelName: 'gemini-3.1-flash-lite (Owner Key)' },
+        ],
+      }],
+    });
+
+    const svc = new ConversationMessageServiceCtor();
+    await svc.saveMessage({
+      id: msgId,
+      sessionId: sessId,
+      userId: fx.userId,
+      role: 'model',
+      interactionType: 'CHAT',
+      messageRole: 'ASSISTANT',
+      messageKind: 'CHAT_RESPONSE',
+      content: 'Alias preserved answer',
+      modelUsed: 'gemini-3.1-flash-lite',
+    });
+
+    const dbRow = (await pool.query(`SELECT model_used FROM messages WHERE id = $1`, [msgId])).rows[0];
+    expect(dbRow?.model_used).toBe('gemini-3.1-flash-lite (Owner Key)');
+
+    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
+    await openHistorySession(pageB, 'Alias Preservation Check');
+    await expect(pageB.getByText('OWNER KEY', { exact: false }).first()).toBeVisible({ timeout: 10_000 });
+    await ctxB.close();
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('LIVE-R7-PW08: Failed Stop PUT shows honest local-recovery notice without wiping stopped text', async ({ browser }) => {
+  const fx = await createUserFixture('pw08');
+  const ctxA = await browser.newContext();
+  try {
+    const failOnce = { active: false };
+    const pageA = await ctxA.newPage();
+    await attachRealBackend(pageA, fx.jwt, { failNextStatePutOnce: failOnce });
+    await pageA.goto('/app');
+
+    const composer = pageA.locator('textarea').first();
+    await expect(composer).toBeVisible({ timeout: 15_000 });
+    await composer.fill('Stream then fail save');
+    await pageA.keyboard.press('Enter');
+    await pageA.waitForFunction(() => (window as any).__liveR7Streams?.length >= 1, null, { timeout: 10_000 });
+
+    const partial = 'Kept locally during 503 stop save.';
+    await pageA.evaluate((text) => (window as any).__liveR7Emit(0, 'token', text), partial);
+    await expect(pageA.getByText(partial)).toBeVisible({ timeout: 10_000 });
+
+    failOnce.active = true;
+    await pageA.getByRole('button', { name: /stop/i }).first().click();
+    await expect(pageA.getByText(/server save could not be confirmed/i)).toBeVisible({ timeout: 10_000 });
+    await expect(pageA.getByText(partial)).toBeVisible();
+  } finally {
+    await ctxA.close();
+    await fx.cleanup();
+  }
+});
+
+test('LIVE-R7-PW09: Diagnostics and sessions remain strictly isolated between two verified accounts', async () => {
+  const fxA = await createUserFixture('pw09a');
+  const fxB = await createUserFixture('pw09b');
+  try {
+    await putState(fxA.jwt, {
+      partial: true,
+      operationType: 'chat_stop',
+      sessions: [{ id: `r7-pw09-a-${fxA.tag}`, title: 'Private A', updatedAt: 40_000, messages: [{ id: `ma-${fxA.tag}`, role: 'user', content: 'Secret A' }] }],
+    });
+    await putState(fxB.jwt, {
+      partial: true,
+      operationType: 'preference_update',
+      preferences: { theme: 'light' },
+    });
+
+    const diagB = await (
+      await fetch(`${apiBaseUrl}/api/user/state/diagnostics?userId=${encodeURIComponent(fxA.userId)}`, {
+        headers: {
+          Authorization: `Bearer ${fxB.jwt}`,
+          'x-user-id': fxA.userId,
+        },
+      })
+    ).json();
+    expect(diagB.success).toBe(true);
+    expect(diagB.scope).toBe('account_instance_local');
+    expect(diagB.latest?.operationType).toBe('preference_update');
+    expect(JSON.stringify(diagB)).not.toContain('chat_stop');
+    expect(JSON.stringify(diagB)).not.toContain(fxA.userId);
+
+    const hijack = await putState(fxB.jwt, {
+      partial: true,
+      sessions: [{ id: `r7-pw09-a-${fxA.tag}`, title: 'HIJACKED', updatedAt: 99_999 }],
+    });
+    expect(hijack.body.appliedSessionIds).toEqual([]);
+    const ownerRow = (await pool.query(`SELECT title FROM sessions WHERE id = $1`, [`r7-pw09-a-${fxA.tag}`])).rows[0];
+    expect(ownerRow?.title).toBe('Private A');
+  } finally {
+    await fxA.cleanup();
+    await fxB.cleanup();
+  }
+});
+
+test('LIVE-R7-PW10: Preference-only write uses lockScope none and session deletion leaves unrelated sessions intact in Context B', async ({ browser }) => {
+  const fx = await createUserFixture('pw10');
+  try {
+    const keepId = `r7-pw10-keep-${fx.tag}`;
+    const dropId = `r7-pw10-drop-${fx.tag}`;
+    await putState(fx.jwt, {
+      partial: true,
+      sessions: [{ id: keepId, title: 'Keep Me', updatedAt: 50_000, messages: [{ id: `mk-${fx.tag}`, role: 'user', content: 'Survives delete' }] }],
+    });
+    await putState(fx.jwt, {
+      partial: true,
+      sessions: [{ id: dropId, title: 'Delete Me', updatedAt: 50_001, messages: [{ id: `md-${fx.tag}`, role: 'user', content: 'Gone' }] }],
+    });
+    await putState(fx.jwt, {
+      partial: true,
+      operationType: 'session_delete',
+      deletedSessionIds: [dropId],
+      authoritativeDelete: true,
+    });
+    const prefRes = await putState(fx.jwt, {
+      partial: true,
+      operationType: 'preference_update',
+      preferences: { theme: 'dark' },
+    });
     expect(prefRes.body.timingsMs?.lockScope).toBe('none');
 
-    // PW07–PW10: Fresh GET reflects exact PostgreSQL state
-    const getResp = await fetch(`${apiBaseUrl}/api/user/state`, { headers: { Authorization: `Bearer ${fx.jwt}` } });
-    const data = await getResp.json();
-    expect(data.sessions.length).toBe(1);
-    expect(data.sessions[0].id).toBe(s1);
-    expect(data.sessions[0].messages.length).toBe(1);
-    expect(data.sessions[0].messages[0].content).toBe('13+10');
+    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
+    await openHistorySession(pageB, 'Keep Me');
+    await expect(pageB.getByText('Survives delete')).toBeVisible({ timeout: 10_000 });
+    await expect(pageB.locator('aside').getByText('Delete Me')).toHaveCount(0);
+    await ctxB.close();
   } finally {
     await fx.cleanup();
   }

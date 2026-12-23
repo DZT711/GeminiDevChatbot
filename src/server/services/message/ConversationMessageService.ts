@@ -2,7 +2,7 @@ import { eq, and, sql, asc, inArray } from 'drizzle-orm';
 import { db } from '../../db/index.js';
 import { messages, sessions, users } from '../../db/schema.js';
 import { decodeMessageMetaFromAttachments, isInternalMetaAttachment } from '../../../shared/streamingProtocol.js';
-import { evaluateGenerationFinality } from '../../../shared/persistenceDiagnostics.js';
+import { evaluateGenerationFinality, mergePreservingModelAlias } from '../../../shared/persistenceDiagnostics.js';
 
 export type InteractionType = 'CHAT' | 'AGENT' | 'UNKNOWN';
 export type MessageRole = 'USER' | 'ASSISTANT' | 'SYSTEM' | 'TOOL' | 'UNKNOWN';
@@ -213,6 +213,7 @@ export class ConversationMessageService {
       const mergedMessage: CanonicalMessage = {
         ...existingInMem,
         ...canonicalMsg,
+        modelUsed: mergePreservingModelAlias(existingInMem.modelUsed, canonicalMsg.modelUsed),
         attachments: incomingAttachments.length > 0 ? incomingAttachments : preservedMeta,
       };
       sessionList[existingIndex] = mergedMessage;
@@ -267,13 +268,23 @@ export class ConversationMessageService {
         ? sql`excluded.attachments`
         : sql`CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array' AND jsonb_array_length(COALESCE(${messages.attachments}, '[]'::jsonb)) > 0 THEN ${messages.attachments} ELSE excluded.attachments END`;
 
+      const modelUsedUpdateSql = sql`CASE
+        WHEN excluded.model_used IS NULL OR excluded.model_used = '' THEN ${messages.modelUsed}
+        WHEN ${messages.modelUsed} IS NOT NULL
+             AND position(' (' in ${messages.modelUsed}) > 0
+             AND position(' (' in excluded.model_used) = 0
+             AND split_part(${messages.modelUsed}, ' (', 1) = excluded.model_used
+        THEN ${messages.modelUsed}
+        ELSE excluded.model_used
+      END`;
+
       try {
         await this.ensureSessionExists(input.sessionId, input.userId);
         await db.insert(messages).values(rowValues).onConflictDoUpdate({
           target: messages.id,
           set: {
             content: sql`excluded.content`,
-            modelUsed: sql`COALESCE(excluded.model_used, messages.model_used)`,
+            modelUsed: modelUsedUpdateSql,
             imageUrl: sql`COALESCE(excluded.image_url, messages.image_url)`,
             videoUrl: sql`COALESCE(excluded.video_url, messages.video_url)`,
             attachments: attachmentsUpdateSql,
@@ -300,7 +311,7 @@ export class ConversationMessageService {
               target: messages.id,
               set: {
                 content: sql`excluded.content`,
-                modelUsed: sql`COALESCE(excluded.model_used, messages.model_used)`,
+                modelUsed: modelUsedUpdateSql,
                 attachments: attachmentsUpdateSql,
                 interactionType: sql`excluded.interaction_type`,
                 messageRole: sql`excluded.message_role`,

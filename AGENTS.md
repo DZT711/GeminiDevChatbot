@@ -54,6 +54,7 @@ Every engineering task MUST begin by executing these 8 steps:
   - Validate pricing strictly via shared `src/shared/pricingPolicy.ts` (`'free' | 'paid' | 'unknown'`). Malformed, negative, `null`, boolean, `NaN`, `Infinity`, empty/whitespace, object, or **underflowed positive** decimal/scientific strings (e.g., `"1e-400"`, `"1e-9999"`) must return `'unknown'`, never `'free'`.
 - **Untouched Baseline Test**: Keep `src/server/tests/agentActivityPersistence.test.ts` unmodified (`sha256: f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
 - **Selective `.gitignore` Allowlisting (`R49`)**: Root `.gitignore` selectively allowlists `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the reviewed `SKILL.md` / `LICENSE*` / `PROJECT_NOTES.md` files for all 9 registered skills, while keeping `.gemini/`, `/.claude/`, `/agent/`, local env/auth files, caches, and unreviewed files excluded. Run `npm run verify:portability` before handoff.
+- **Feature-Impact Review Rule (`R7.1-06`)**: Before patching bugs or refactoring shared state/persistence/UI code, explicitly check affected existing features — including message key-alias suffixes, model selector / composer chip / context-window parity, Stop/edit/regenerate metadata, and History Archive recovery — and add regression assertions so fixes never silently regress working legacy behavior.
 - **Never** expose credentials, touch `.gemini/settings.json`, push to Git, deploy, alter Vercel env vars, or run destructive DB migrations.
 
 ---

@@ -238,4 +238,14 @@ last-updated:: 2026-12-18
 - **Blocked / Not Executed**: `test:persistence-integration`, `test:pg-locks`, `test:r7-pg` (`DBR7-01–10`), and `test:persistence-browser` (`LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`) **BLOCKED locally** (no local PostgreSQL/Docker); hosted CI (`HAS_DOT_GIT=false`); live production retest.
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, and `P01-B-01` implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched.
 
+---
+
+## Post-P01-A-02 Targeted Corrections `R7.1` (`R7.1-01`–`R7.1-06`) — 2026-12-23
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW, HOSTED CI, POSTGRESQL VERIFICATION AND PRODUCTION STOP CONSISTENCY RETEST PENDING`
+- **Reviewed Commit**: `9990cbe966111f04d6ef830679b2ba11532ccc22` (hosted CI **`51316891054`**: verification job `158529931649` SUCCESS; PostgreSQL integration job `158529932216` FAILURE at `DBR7-03`: `Expected: Same B / Received: Same A`; real PG browser suite skipped)
+- **Key Changes**: Atomic `sessions` `setWhere` + `.returning({ id })` (`R7.1-01`); `'user_after_provider_complete'`, `mergePreservingModelAlias()` + SQL `modelUsedUpdateSql`, `COALESCE(..., false)`-guarded `messageFinalityGuardSql`, versioned post-sync recovery clearing, `stop-save` banner clear on ack (`R7.1-02`); HMAC-scoped per-account diagnostics (`account_instance_local`) cleared on switch/logout (`R7.1-03`); 10 independent `LIVE-R7-PW01–10` tests (`R7.1-04`); `deriveActiveModelDisplayState()`, unrestricted-key fix & `currentModelRef` (`R7.1-05`); Feature-Impact Review Rule, `LFR-01`–`LFR-10` planning checkpoint (docs only), 5 new suites & CI wiring (`R7.1-06`).
+- **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7_1.md`; updated `AGENTS.md`, `IMPLEMENTATION_PLAN.md` Section 39, `docs/TECHNICAL_DEBT.md`, `docs/engineering/AI_STUDIO_WORKFLOW.md`, and Local Brain docs.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01` implementation, and legacy recovery implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched (`437fb68a9070818b8840c202cbc927d2`, `3ebfb68a9070813fb8c9dc6e3c60d051`).
+
 

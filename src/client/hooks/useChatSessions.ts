@@ -41,11 +41,13 @@ import {
 import { getSharedSessionSyncTracker } from "@/services/incrementalSyncTracker";
 import {
   ClientLatencyTracker,
+  clearChatDiagnostics,
   recordChatDiagnostics,
   registerLatencyTracker,
   unregisterLatencyTracker,
 } from "@/services/latencyDiagnostics";
 import {
+  clearPersistenceDiagnostics,
   recordPersistenceDiagnostics,
   type PersistenceOperationType,
 } from "../../shared/persistenceDiagnostics";
@@ -55,6 +57,10 @@ function toUsableCustomKey(key?: string): string | undefined {
   const trimmed = key.trim();
   return trimmed && !isMaskedApiKey(trimmed) ? trimmed : undefined;
 }
+
+// Shared across useChatInteractions and useDevEngineEffects so account resets
+// and auth failures clear in-flight recovery snapshot version guards cleanly.
+const sharedRecoveryVersionBySession = new Map<string, number>();
 
 
 
@@ -252,9 +258,17 @@ export function useChatInteractions(options: any) {
 
   const syncTrackerRef = React.useRef(getSharedSessionSyncTracker());
 
-  const writeRecoverySnapshot = (sessionId: string, msgs: Message[]) => {
+  const writeRecoverySnapshot = (sessionId: string, msgs: Message[], mutationVersion?: number) => {
     const uid = user?.id;
     if (!uid || typeof window === 'undefined') return;
+    if (typeof mutationVersion === 'number' && Number.isFinite(mutationVersion)) {
+      sharedRecoveryVersionBySession.set(sessionId, mutationVersion);
+    } else {
+      sharedRecoveryVersionBySession.set(
+        sessionId,
+        (sharedRecoveryVersionBySession.get(sessionId) ?? 0) + 1,
+      );
+    }
     try {
       const rec = buildSafeRecoveryRecord(String(uid), sessionId, msgs);
       window.sessionStorage.setItem(`devgenie_recovery_v1:${uid}:${sessionId}`, JSON.stringify(rec));
@@ -263,9 +277,16 @@ export function useChatInteractions(options: any) {
     }
   };
 
-  const clearRecoverySnapshot = (sessionId: string) => {
+  const clearRecoverySnapshot = (sessionId: string, expectedVersion?: number) => {
     const uid = user?.id;
     if (!uid || typeof window === 'undefined') return;
+    if (
+      typeof expectedVersion === 'number' &&
+      sharedRecoveryVersionBySession.get(sessionId) !== expectedVersion
+    ) {
+      return;
+    }
+    sharedRecoveryVersionBySession.delete(sessionId);
     try {
       window.sessionStorage.removeItem(`devgenie_recovery_v1:${uid}:${sessionId}`);
     } catch {
@@ -336,7 +357,7 @@ export function useChatInteractions(options: any) {
       );
     }
     if (options?.writeRecovery !== false) {
-      writeRecoverySnapshot(targetSessionId, msgs);
+      writeRecoverySnapshot(targetSessionId, msgs, expectedMutationVersion);
     }
     const lt = options?.latencyTracker;
     if (syncUserStateImmediate && targetSession) {
@@ -353,12 +374,20 @@ export function useChatInteractions(options: any) {
           targetSessionIds: [targetSessionId],
         });
         if (ok) {
-          clearRecoverySnapshot(targetSessionId);
-          tracker.markSessionSynced(payloadSession, user?.id ?? null, {
+          // R7.1-02: Mark session synced FIRST, and clear local recovery ONLY if neither
+          // account epoch nor this session's mutation version advanced while the PUT was in flight.
+          const syncedAccepted = tracker.markSessionSynced(payloadSession, user?.id ?? null, {
             expectedEpoch,
             dispatchToken,
             expectedMutationVersion,
           });
+          if (
+            syncedAccepted &&
+            expectedEpoch === tracker.getCurrentEpoch() &&
+            sharedRecoveryVersionBySession.get(targetSessionId) === expectedMutationVersion
+          ) {
+            clearRecoverySnapshot(targetSessionId, expectedMutationVersion);
+          }
           lt?.markPersistenceAck();
           if (lt) {
             recordChatDiagnostics(lt.getSnapshot());
@@ -387,6 +416,7 @@ export function useChatInteractions(options: any) {
       errorMessage?: Message;
       modelName?: string;
       skipDrain?: boolean;
+      afterTransportComplete?: boolean;
     },
   ) => {
     const revealCtrl = revealControllersByRunRef.current.get(runId);
@@ -495,6 +525,10 @@ export function useChatInteractions(options: any) {
             operationId: `stop-save:${binding.generationId}`,
             message: 'Response stopped, but server save could not be confirmed. Your stopped text is kept locally for recovery.',
           });
+        } else if (persistedOk && outcome === 'stopped') {
+          setValidationStatus?.((prev: any) =>
+            prev?.operationId === `stop-save:${binding.generationId}` ? null : prev,
+          );
         }
       });
     } else if (runTracker) {
@@ -713,6 +747,7 @@ export function useChatInteractions(options: any) {
 
     // Synchronously freeze visible text & cancel rAF BEFORE aborting transport
     const revealCtrl = revealControllersByRunRef.current.get(stoppingRunId);
+    const wasTransportComplete = Boolean(revealCtrl?.getSnapshot().isTransportComplete);
     const frozenDisplayed = revealCtrl ? revealCtrl.stop() : undefined;
     if (rafIdRef.current !== null && revealControllersByRunRef.current.size <= 1 && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(rafIdRef.current);
@@ -738,6 +773,7 @@ export function useChatInteractions(options: any) {
     finalizeGenerationRun(stoppingRunId, 'stopped', {
       displayedContent: frozenDisplayed,
       skipDrain: true,
+      afterTransportComplete: wasTransportComplete,
     });
   };
 
@@ -2782,6 +2818,9 @@ useEffect(() => {
       } catch (e) {
         if (isStaleHydration()) return;
         console.error("Failed to fetch user context", e);
+        sharedRecoveryVersionBySession.clear();
+        clearChatDiagnostics();
+        clearPersistenceDiagnostics();
         setUser(null);
       } finally {
         if (!isStaleHydration()) {
@@ -2963,6 +3002,9 @@ useEffect(() => {
           : false);
     if (didResetForAccount) {
       syncQueueRef.current.resetForAccountSwitch();
+      sharedRecoveryVersionBySession.clear();
+      clearChatDiagnostics();
+      clearPersistenceDiagnostics();
       pendingSyncRevisionRef.current = 0;
       syncedRevisionRef.current = 0;
       lastKeepaliveRevisionRef.current = -1;

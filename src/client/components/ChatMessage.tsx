@@ -899,6 +899,8 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
                       ? 'Connection closed before response completed.'
                       : stoppedReason === 'user_before_text'
                       ? 'Stopped before any visible text was generated.'
+                      : stoppedReason === 'user_after_provider_complete'
+                      ? 'Display stopped after provider response had already finished.'
                       : 'Generation was stopped.'}
                   </span>
                   <button

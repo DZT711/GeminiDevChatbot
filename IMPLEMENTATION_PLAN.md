@@ -1078,3 +1078,24 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
 - **H. Pagination & Data Scalability**: Paginate session lists (keyset cursor on `(updated_at, id)`), paginate message history per session (tail-first window with lazy scrollback), avoid returning full attachment blobs or metadata histories on sidebar list endpoints, and introduce retention/archival policies for deleted sessions and `mutation_receipts`.
 - **I. Future Agent & Durable Execution Compatibility**: Align `chat_runs` and `messages.revision` with `P01-B-02` (`agent_events` dual-cursor `textSnapshotSeq` + `lastDurableSeq` replay) and `P04` durable background workers (`pgmq` job leases, side-effect idempotency receipts, resumable checkpoints) so chat, edit, stop, tool execution, and workspace snapshots share one authoritative persistence model.
 
+---
+
+## 39. Post-P01-A-02 Targeted Corrections `R7.1` (`R7.1-01`–`R7.1-06`) & Legacy Feature Audit Plan (`LFR-01`–`LFR-10`, Docs Only, 2026-12-23)
+
+- **Reviewed Baseline**: `9990cbe966111f04d6ef830679b2ba11532ccc22` (hosted GitHub Actions **`51316891054`**: verification job `158529931649` SUCCESS; PostgreSQL integration job `158529932216` FAILURE at `DBR7-03`: `Expected: Same B / Received: Same A`; real PG browser suite skipped).
+- **Status**: **`IMPLEMENTED LOCALLY — INDEPENDENT REVIEW, HOSTED CI, POSTGRESQL VERIFICATION AND PRODUCTION STOP CONSISTENCY RETEST PENDING`** (not self-accepted; Batch B `R57`/`R59`/`R60`, `P01-A-03`–`P12`, `P01-B-01` implementation, and legacy feature recovery implementation remain paused).
+- **External Notion References (DO NOT mutate externally)**:
+  - Master Roadmap: `https://www.notion.so/437fb68a9070818b8840c202cbc927d2`
+  - Project State: `https://www.notion.so/3ebfb68a9070813fb8c9dc6e3c60d051`
+- **Summary** (full report in [`docs/engineering/BATCH_A_CORRECTIONS_R7_1.md`](./docs/engineering/BATCH_A_CORRECTIONS_R7_1.md)):
+  - **`R7.1-01` (Atomic Session Write Ordering)**: Replaced `sessions` upsert in `UserController.ts` with atomic `setWhere` checking `user_id` ownership and `updated_at IS NULL OR excluded.updated_at >= sessions.updated_at` + `.returning({ id })`, skipping message writes/pruning/`appliedSessionIds` on stale or foreign rows while retaining `lockScope: 'session_rows'`.
+  - **`R7.1-02` (Stop Finality, Key Alias & Recovery Ordering)**: Added `'user_after_provider_complete'` stopped reason, `mergePreservingModelAlias()` + SQL `modelUsedUpdateSql`, SQL `messageFinalityGuardSql` with `COALESCE(..., false)` guards, `recoveryVersionBySessionRef`, `markSessionSynced(...)` strictly before recovery clearing, and `stop-save` banner clearing on `chat_stop` ack.
+  - **`R7.1-03` (Per-Account Diagnostics Isolation)**: Scoped server diagnostics via process-local HMAC (`diagHmacSalt` + verified JWT `userId`, `scope: 'account_instance_local'`), bounded per-account LRU/FIFO buckets, and cleared client diagnostics on account switch, auth failure, and logout.
+  - **`R7.1-04` (Real PG Browser Suite)**: Rewrote `e2e/liveDbRecoveryR7.spec.ts` with 10 independent `LIVE-R7-PW01`–`PW10` tests and fail-closed `requireDisposableDbUrl()` inside `test.beforeAll`.
+  - **`R7.1-05` (Model Selection UI Consistency)**: Unified `ModelSelector.tsx`, `ChatWindow.tsx`, and `DevEngine.tsx` on `deriveActiveModelDisplayState()`, fixed `pickBestModelForContext()` for unrestricted keys (`rawKeyModels === undefined`), and added `currentModelRef` in `useModelSettings.ts`.
+  - **`R7.1-06` (Docs, CI Wiring & Legacy Feature Audit Checkpoint)**: Added `test:r7-1-ordering` (`ATOM01–10`), `test:r7-1-finality` (`FINAL01–16`), `test:r7-1-diagnostics` (`DIAG01–10`), `test:r7-1-model` (`MODEL-R7-01–08`), and `test:r7-1-pg` (`PG-R71-01–05`, incl. 25x `DBR7-03` barrier race) to `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml`.
+- **Approved `LFR-01`–`LFR-10` Legacy Feature Audit & Recovery Planning Checkpoint *(Docs / Inventory Only — Zero Recovery Implementation Code)***:
+  - Preserves existing `ADR-001`..`005`, `ADR-P00-001`..`009`, all 56 legacy roadmap reconciliation entries, `P01-B-01` blueprint (Section 38), and `P01-A-01` / `P01-A-02` owner-accepted baselines.
+  - Records planning-only scope (`LFR-01` inventory baseline through `LFR-10` owner-gated recovery authorization): audit key-alias badges, model/composer/context parity, Stop/edit/regenerate metadata, History Archive hydration, and legacy UX controls before authorizing any future recovery code. Populated `docs/LEGACY_FEATURE_AUDIT.md` is intentionally deferred until the owner authorizes the audit phase.
+
+

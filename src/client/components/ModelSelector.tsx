@@ -3,6 +3,7 @@ import { Cpu, Search, Check, Sparkles, X, ChevronDown } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "@/lib/utils";
 import {
+  deriveActiveModelDisplayState,
   isModelCompatibleWithProvider,
   isModelDisabledEntry,
   normalizeProviderName,
@@ -26,6 +27,11 @@ export function ModelSelector({
 }: any) {
   const activeKey = apiKeys.find((k: any) => k.id === activeKeyId);
   const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
+  const modelDisplay = deriveActiveModelDisplayState({
+    selectedModelId: currentModel,
+    modelCatalog: Array.isArray(modelCatalog) ? modelCatalog : [],
+    fallbackLabel: "SELECT MODEL",
+  });
   const enabledKeyModels = Array.isArray(activeKey?.models)
     ? activeKey.models.filter((m: string) => typeof m === "string" && m.trim() && !isModelDisabledEntry(m))
     : [];
@@ -84,24 +90,8 @@ export function ModelSelector({
             isModelSelectorOpen ? "text-cyan-400" : "text-cyan-600",
           )}
         />
-        <span className="text-zinc-300 font-bold uppercase tracking-tight hidden xs:inline">
-          {currentModel === ModelId.HYBRID
-            ? "HYBRID AUTO"
-            : [ModelId.PRO, ModelId.FLASH_3_8, ModelId.FLASH, ModelId.LITE].includes(
-                  currentModel as any,
-                )
-              ? currentModel === ModelId.PRO
-                ? "PRO 3.1"
-                : currentModel === ModelId.FLASH_3_8
-                  ? "FLASH 3.8"
-                  : currentModel === ModelId.LITE
-                    ? "LITE 3.1"
-                    : "FLASH 3.7"
-              : (currentModel || "")
-                  .split("/")
-                  .pop()
-                  ?.replace("gemini-", "")
-                  .toUpperCase() || "SELECT MODEL"}
+        <span className="text-zinc-300 font-bold uppercase tracking-tight hidden xs:inline" data-testid="model-selector-label">
+          {modelDisplay.shortLabel}
         </span>
         <ChevronDown
           size={10}

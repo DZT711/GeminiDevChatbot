@@ -197,6 +197,7 @@ export class ChatGenerationCoordinator {
       thoughtDurationSeconds?: number;
       errorMessage?: Message;
       modelName?: string;
+      afterTransportComplete?: boolean;
     },
   ): FinalizedGenerationResult | null {
     const binding = this.bindings.get(runId);
@@ -289,6 +290,14 @@ export class ChatGenerationCoordinator {
           ? override.content
           : snap?.displayedContent || snap?.content || '';
       const stopResult = extractVisibleTextForStop(exactDisplayed);
+      const stoppedAfterProviderDone =
+        Boolean(override?.afterTransportComplete) ||
+        snap?.phase === 'draining' ||
+        snap?.phase === 'transport_complete';
+      const resolvedStoppedReason =
+        stopResult.stoppedReason === 'user_partial' && stoppedAfterProviderDone
+          ? 'user_after_provider_complete'
+          : stopResult.stoppedReason;
       const assistantMsg: Message = {
         id: binding.assistantMessageId,
         role: 'model',
@@ -297,7 +306,7 @@ export class ChatGenerationCoordinator {
         ...(finalModelName ? { modelName: finalModelName } : {}),
         ...(snap?.isFallback ? { isFallback: true } : {}),
         stopped: true,
-        stoppedReason: stopResult.stoppedReason,
+        stoppedReason: resolvedStoppedReason,
         generationId: binding.generationId,
         generationPhase: 'stopped',
         interactionType: 'CHAT',

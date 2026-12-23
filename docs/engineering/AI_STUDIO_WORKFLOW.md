@@ -84,3 +84,8 @@ When executing authorized live model smoke checks outside Google AI Studio:
 - **Never** automatically rotate keys silently, retry across unapproved providers/tiers, or expose raw/masked key secrets in logs, screenshots, CI summaries, or documentation.
 - **Never** run live model or production database tests inside Google AI Studio exported snapshot workspaces (`HAS_DOT_GIT=false`).
 
+## 8. Feature-Impact Review & `LFR-01`–`LFR-10` Planning Note (`R7.1-06`, 2026-12-23)
+
+- Before applying targeted fixes, review affected existing features (model key-alias badges, selector/composer/context-window parity, Stop/edit/regenerate metadata, and History Archive hydration) and pair fixes with deterministic regression tests.
+- The approved `LFR-01`–`LFR-10` Legacy Feature Audit & Recovery Plan is **docs/inventory planning only**: do not populate `docs/LEGACY_FEATURE_AUDIT.md` or implement legacy recovery code until explicitly authorized by the owner.
+

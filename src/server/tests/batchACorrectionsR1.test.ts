@@ -420,7 +420,8 @@ const tests: TestCase[] = [
       const fin = coord.finalize(run.runId, 'stopped', { displayedContent: '1. Alpha\n2. Beta' });
       assert.equal(fin?.messages[1].content, '1. Alpha\n2. Beta');
       assert.equal(fin?.messages[1].stopped, true);
-      assert.equal(fin?.messages[1].stoppedReason, 'user_partial');
+      // R7.1-02: stopping after provider transport completed reports truthful post-transport reason.
+      assert.equal(fin?.messages[1].stoppedReason, 'user_after_provider_complete');
       assert.equal(fin?.messages[1].generationPhase, 'stopped');
     },
   },

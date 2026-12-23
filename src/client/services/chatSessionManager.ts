@@ -1,4 +1,4 @@
-import type { GenerationPhase } from '../../shared/streamingProtocol';
+import type { GenerationPhase, StoppedReason } from '../../shared/streamingProtocol';
 
 export interface Attachment {
   name: string;
@@ -29,7 +29,7 @@ export interface Message {
   toolCallId?: string;
   parentMessageId?: string;
   stopped?: boolean;
-  stoppedReason?: 'user_before_text' | 'user_partial' | 'interrupted';
+  stoppedReason?: StoppedReason;
   activeVersionIndex?: number;
   error?: string;
   errorStatus?: number;
