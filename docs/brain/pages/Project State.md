@@ -212,3 +212,17 @@ last-updated:: 2026-12-18
 - **Blocked / Not Executed**: `test:persistence-integration`, `test:pg-locks`, `test:persistence-browser` (`ECONNREFUSED 127.0.0.1:5432`); hosted CI (`HAS_DOT_GIT=false`); live production latency retest.
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched.
 
+---
+
+## Post-P01-A-02 Emergency Corrections R6 (`R6-01`–`R6-05`) — 2026-12-23
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT SOURCE REVIEW, HOSTED CI, REAL POSTGRESQL BROWSER VERIFICATION AND PRODUCTION RETEST PENDING`
+- **Reviewed Baseline**: `9d0a4d4536ced08a2760871c6561441d25001aab` (hosted CI **`51092797617`**, job `157766973485` passed, job `157766975544` failed `LIVE-DB-PW01–10` 5/10)
+- **Key Changes**: Per-test DB fixture isolation in `e2e/liveDbPersistence.spec.ts` (`R6-01`), production React `markLocalMutation` / `removeSession` wiring & pre-hydration mutation preservation (`R6-02`), monotonic per-resource ACK tokens, delete tombstones & strict `appliedSessionIds: []` (`R6-03`), separated browser/server latency diagnostics, DOM commit tracking & ~5s `"Initializing"` label fix (`R6-04`), truthful `Tools (N)` counting, removal of fabricated `"Internal Monologue"` / analyzing copy & Stop cancellation audit (`R6-05`).
+- **Verified Locally**:
+  - `npm run verify:ci`: **PASS (exit 0)** — incl. `test:r6-hydration` `8/8`, `test:r6-sync` `12/12`, `test:r6-performance` `10/10`, `test:r6-activity` `12/12`, `test:r4-sync` `10/10`, sentinel build, build-security (`123` files, `0` leaks), serverless smoke
+  - Mocked Playwright (`npx playwright test --reporter=list`): **`63/63` PASS** (3.0m, incl. `PW-R6-01`–`PW-R6-05` & `PW12`)
+  - `report-npm-audit`: `32` advisories unchanged (`TD-07`); sentinel SHA-256 unchanged (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`)
+- **Blocked / Not Executed**: `test:persistence-integration`, `test:pg-locks`, `test:persistence-browser` (`LIVE-DB-PW01–10` — missing local PostgreSQL binaries/container runtime); hosted CI (`HAS_DOT_GIT=false`); live production retest.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`) and `P01-A-03`–`P12` paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched.
+

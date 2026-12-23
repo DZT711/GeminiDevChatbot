@@ -163,3 +163,16 @@ type:: [[type/task]]
 - [x] Fixed real `handleStop` `MouseEvent` abort bug caught by `PW-R5-05` (`ChatWindow.tsx:621` / `useChatSessions.ts:630`); verified `PW-R5-01`–`PW-R5-12` (`12/12`) and `Scenario D/E/G` (`3/3`).
 - [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R5.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
 - [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LIVE-DB-PW01–10`), independent source review, and live production latency retest.
+
+---
+
+## Post-P01-A-02 Emergency Corrections R6 (`R6-01`–`R6-05`) — 2026-12-23
+
+- [x] `R6-01`: Isolated all `LIVE-DB-PW01–10` fixtures in `e2e/liveDbPersistence.spec.ts` (per-test synthetic users/JWTs/keys/sessions, History Archive reload contract, `try/finally` cleanup).
+- [x] `R6-02`: Wired `markLocalMutation` / `removeSession` in `useChatSessions.ts`, preserved pre-hydration mutations across `seedBaseline`, guarded `ensureUser`/`reset` with `isSeeded()`, and isolated account switch/logout (`test:r6-hydration` `8/8`).
+- [x] `R6-03`: Implemented monotonic per-resource ACK tokens, delete tombstones, `sessionMutationVersions`, and strict `Array.isArray(appliedSessionIds)` (`[]` = zero sessions) (`test:r6-sync` `12/12`).
+- [x] `R6-04`: Added generation-bound DOM commit tracking, separated `Browser Timings` / `Server Timings` in `AdminDebugView.tsx`, stale-generation overwrite guard, and fixed the ~5s `"Initializing neural generation process for model"` label (`test:r6-performance` `10/10`).
+- [x] `R6-05`: Added `ActionKind` classification, removed fabricated `"Internal Monologue"` / analyzing copy, counted `Tools (N)` strictly from executed tools, returned `null` for trivial FAST/AUTO chat, restored `Thought for Ns` for real thinking metadata (`PW12`), and audited Stop (`test:r6-activity` `12/12`).
+- [x] Wired `test:r6-*` and `test:batch-a-r6` into `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml`; verified `npm run verify:ci` PASS and mocked Playwright `63/63` PASS.
+- [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R6.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LIVE-DB-PW01–10`), independent source review, and live production retest.

@@ -202,6 +202,38 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
+  runStep('R6 hydration safety & pre-hydration mutation suite (HYD01–HYD08)', npmCmd, ['run', 'test:r6-hydration'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('R6 monotonic ACK ordering & empty appliedSessionIds suite (ACK01–ACK12)', npmCmd, ['run', 'test:r6-sync'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('R6 accurate latency diagnostics & DOM commit suite (LAT01–LAT10)', npmCmd, ['run', 'test:r6-performance'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('R6 truthful thinking, tool activity & Stop suite (UX01–UX12)', npmCmd, ['run', 'test:r6-activity'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
   runStep('Clean build artifacts', nodeCmd, ['scripts/clean.mjs']);
 
   runStep('Production build with synthetic secret sentinels', npmCmd, ['run', 'build'], {

@@ -1031,3 +1031,18 @@ On **`2026-12-16`**, the user formally **approved**:
   - **`R5-05` / `R5-06`**: Added deterministic behavioral performance tests (`test:r5-performance` `12/12`, `PERF01–PERF12`), monotonic end-to-end latency observability (`X-DevGenie-Request-Id`, `ClientLatencyTracker`, compact `AdminDebugView.tsx` diagnostics card showing `'unavailable'` for missing metrics), and concurrent pre-generation persistence awaited before `res.end()`.
   - **Real Defect Caught by `PW-R5-05`**: Fixed `ChatWindow.tsx:621` passing `onClick={handleStop}` directly (forwarding a `MouseEvent` object as `targetSessionId`, leaving the active SSE `AbortController` unaborted while showing `STOPPED`); guarded `handleStop` in `useChatSessions.ts` and wrapped `onClick={() => handleStop()}` (`PW-R5-01`–`PW-R5-12` `12/12` PASS; `Scenario D/E/G` `3/3` PASS).
 - **Blocked / Not Executed**: `test:persistence-integration`, `test:pg-locks`, and `test:persistence-browser` (`LIVE-DB-PW01–10`) **BLOCKED locally** (`ECONNREFUSED 127.0.0.1:5432`; wired into CI); hosted CI (`HAS_DOT_GIT=false`) and live production latency retest remain pending.
+
+---
+
+## 36. Post-P01-A-02 Emergency Corrections R6 (`R6-01`–`R6-05`, 2026-12-23)
+
+- **Reviewed Baseline**: `9d0a4d4536ced08a2760871c6561441d25001aab` (hosted GitHub Actions **`51092797617`**, job `157766973485` passed, PostgreSQL browser job `157766975544` failed 5/10: `PW05`, `PW06`, `PW08`, `PW09`, `PW10`).
+- **Status**: **`IMPLEMENTED LOCALLY — INDEPENDENT SOURCE REVIEW, HOSTED CI, REAL POSTGRESQL BROWSER VERIFICATION AND PRODUCTION RETEST PENDING`** (not self-accepted; Batch B `R57`/`R59`/`R60` and `P01-A-03`–`P12` remain paused).
+- **Summary** (full report in [`docs/engineering/BATCH_A_CORRECTIONS_R6.md`](./docs/engineering/BATCH_A_CORRECTIONS_R6.md)):
+  - **`R6-01`**: Isolated every `LIVE-DB-PW01`–`PW10` test in `/e2e/liveDbPersistence.spec.ts` with per-test synthetic users/JWTs/keys/sessions, explicit SQL prerequisites, History Archive reload contract, and `try/finally` cleanup.
+  - **`R6-02`**: Wired `markLocalMutation` / `removeSession` into production React handlers in `useChatSessions.ts`, preserved pre-hydration mutations across `seedBaseline`, guarded `ensureUser`/`reset` with `tracker.isSeeded()`, and isolated account switch/logout (`test:r6-hydration` `8/8`).
+  - **`R6-03`**: Added monotonic per-resource ACK tokens, delete tombstones, `sessionMutationVersions`, and strict `Array.isArray(result.appliedSessionIds)` (`[]` acknowledges zero sessions vs `undefined` legacy fallback) (`test:r6-sync` `12/12`).
+  - **`R6-04`**: Added generation-bound DOM commit & separated browser/server latency diagnostics (`AdminDebugView.tsx`), stale-generation overwrite guard, and fixed the ~5s `"Initializing neural generation process for model"` label (`test:r6-performance` `10/10`).
+  - **`R6-05`**: Classified `lifecycle`/`routing`/`status`/`tool` logs, removed fabricated `"Internal Monologue"` / analyzing copy, counted `Tools (N)` strictly from executed tools, returned `null` for trivial FAST/AUTO chat, restored `Thought for Ns` strictly for real thinking metadata (`PW12`), and audited Stop cancellation (`test:r6-activity` `12/12`).
+- **Verified Locally**: `npm run verify:ci` **PASS (exit 0)**, mocked Playwright **`63/63` PASS** (incl. `PW-R6-01`–`PW-R6-05` & `PW12`), `report-npm-audit` `32` advisories unchanged (`TD-07`), sentinel SHA-256 unchanged (`f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
+- **Blocked / Not Executed**: `test:persistence-integration`, `test:pg-locks`, and `test:persistence-browser` (`LIVE-DB-PW01–10`) **BLOCKED locally** (missing PostgreSQL binaries and container runtime); hosted CI and production retest pending.

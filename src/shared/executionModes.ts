@@ -648,14 +648,22 @@ export interface ClientLatencyMetrics {
   dispatchToHeadersMs?: number;
   dispatchToFirstSseEventMs?: number;
   dispatchToFirstPublicTextMs?: number;
+  firstMatchingAssistantDomCommitMs?: number;
+  submitToDomCommitMs?: number;
+  firstPostCommitFrameMs?: number;
   firstPublicTextToPaintMs?: number;
   totalVisibleResponseMs?: number;
   persistenceAckMs?: number;
   cancellationLatencyMs?: number;
+  clientClockSource?: 'browser_performance_now' | 'date_now_fallback';
 }
 
 export interface ChatDiagnosticsSnapshot {
   requestId: string;
+  generationId?: string;
+  sessionId?: string;
+  assistantMessageId?: string;
+  startedSeq?: number;
   requestedProvider?: string;
   requestedModel?: string;
   effectiveProvider?: string;
@@ -667,6 +675,7 @@ export interface ChatDiagnosticsSnapshot {
   fallbackReason?: string;
   terminalOutcome?: TerminalGenerationOutcome;
   errorCategory?: ProviderErrorCategory;
+  serverClockSource?: 'server_hrtime_ms';
   serverMetrics?: ServerLatencyMetrics;
   clientMetrics?: ClientLatencyMetrics;
   recordedAtMs: number;

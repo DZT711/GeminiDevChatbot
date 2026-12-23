@@ -271,7 +271,7 @@ export function AdminDebugView(props: any) {
                 </div>
               </header>
 
-              {/* Privacy-Safe End-to-End Latency Diagnostics Card (R5-06) */}
+              {/* Privacy-Safe End-to-End Latency Diagnostics Card (R5-06 / R6-04) */}
               <section
                 data-testid="latency-diagnostics-card"
                 className="bg-zinc-950/70 border border-zinc-800/80 rounded-xl p-4 font-mono text-[11px] space-y-3"
@@ -299,30 +299,59 @@ export function AdminDebugView(props: any) {
                     )}
                   </div>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
-                  {[
-                    ['Client Headers', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToHeadersMs)],
-                    ['First SSE Event', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToFirstSseEventMs)],
-                    ['First Public Text', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToFirstPublicTextMs)],
-                    ['Text → Paint', formatLatencyValue(latestDiagnostics?.clientMetrics?.firstPublicTextToPaintMs)],
-                    ['Total Visible', formatLatencyValue(latestDiagnostics?.clientMetrics?.totalVisibleResponseMs)],
-                    ['Cancel Latency', formatLatencyValue(latestDiagnostics?.clientMetrics?.cancellationLatencyMs)],
-                    ['Server Auth', formatLatencyValue(latestDiagnostics?.serverMetrics?.authMs)],
-                    ['Cred Lookup', formatLatencyValue(latestDiagnostics?.serverMetrics?.credentialLookupMs)],
-                    ['Cred Decrypt', formatLatencyValue(latestDiagnostics?.serverMetrics?.credentialDecryptMs)],
-                    ['Routing / Class.', `${formatLatencyValue(latestDiagnostics?.serverMetrics?.routingMs)} / ${formatLatencyValue(latestDiagnostics?.serverMetrics?.classifierMs)}`],
-                    ['Pre-Gen Work', formatLatencyValue(latestDiagnostics?.serverMetrics?.optionalPreGenerationWorkMs)],
-                    ['Provider Dispatch', formatLatencyValue(latestDiagnostics?.serverMetrics?.providerDispatchMs)],
-                    ['First Chunk', formatLatencyValue(latestDiagnostics?.serverMetrics?.providerFirstChunkMs)],
-                    ['First Text SSE', formatLatencyValue(latestDiagnostics?.serverMetrics?.firstPublicSseWriteMs)],
-                    ['Persistence', formatLatencyValue(latestDiagnostics?.serverMetrics?.persistenceMs)],
-                    ['Server Total', formatLatencyValue(latestDiagnostics?.serverMetrics?.totalMs)],
-                  ].map(([label, val]) => (
-                    <div key={label} className="bg-black/40 border border-zinc-900 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
-                      <span className="text-zinc-500 truncate">{label}</span>
-                      <span className={val === 'unavailable' ? 'text-zinc-600' : 'text-zinc-200 font-semibold'}>{val}</span>
-                    </div>
-                  ))}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[9px] uppercase tracking-wider text-zinc-500">
+                    <span>Browser Timings</span>
+                    <span className="text-zinc-600">
+                      Clock: {latestDiagnostics?.clientMetrics?.clientClockSource || 'unavailable'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-[10px]">
+                    {[
+                      ['Submit → Dispatch', formatLatencyValue(latestDiagnostics?.clientMetrics?.submitToDispatchMs)],
+                      ['Client Headers', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToHeadersMs)],
+                      ['First SSE Event', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToFirstSseEventMs)],
+                      ['First Public Text', formatLatencyValue(latestDiagnostics?.clientMetrics?.dispatchToFirstPublicTextMs)],
+                      ['First DOM Commit', formatLatencyValue(latestDiagnostics?.clientMetrics?.firstMatchingAssistantDomCommitMs)],
+                      ['Submit → DOM Commit', formatLatencyValue(latestDiagnostics?.clientMetrics?.submitToDomCommitMs)],
+                      ['Est. Post-Commit Frame', formatLatencyValue(latestDiagnostics?.clientMetrics?.firstPostCommitFrameMs)],
+                      ['Total Visible', formatLatencyValue(latestDiagnostics?.clientMetrics?.totalVisibleResponseMs)],
+                      ['Persistence Ack', formatLatencyValue(latestDiagnostics?.clientMetrics?.persistenceAckMs)],
+                      ['Cancel Latency', formatLatencyValue(latestDiagnostics?.clientMetrics?.cancellationLatencyMs)],
+                    ].map(([label, val]) => (
+                      <div key={label} className="bg-black/40 border border-zinc-900 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 truncate" title={label}>{label}</span>
+                        <span className={val === 'unavailable' ? 'text-zinc-600 shrink-0' : 'text-zinc-200 font-semibold shrink-0'}>{val}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-2 pt-1 border-t border-zinc-900/70">
+                  <div className="flex items-center justify-between text-[9px] uppercase tracking-wider text-zinc-500">
+                    <span>Server Timings</span>
+                    <span className="text-zinc-600">
+                      Clock: {latestDiagnostics?.serverClockSource || 'unavailable'} (not added directly to browser clock)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-[10px]">
+                    {[
+                      ['Server Auth', formatLatencyValue(latestDiagnostics?.serverMetrics?.authMs)],
+                      ['Cred Lookup', formatLatencyValue(latestDiagnostics?.serverMetrics?.credentialLookupMs)],
+                      ['Cred Decrypt', formatLatencyValue(latestDiagnostics?.serverMetrics?.credentialDecryptMs)],
+                      ['Routing / Class.', `${formatLatencyValue(latestDiagnostics?.serverMetrics?.routingMs)} / ${formatLatencyValue(latestDiagnostics?.serverMetrics?.classifierMs)}`],
+                      ['Pre-Gen Work', formatLatencyValue(latestDiagnostics?.serverMetrics?.optionalPreGenerationWorkMs)],
+                      ['Provider Dispatch', formatLatencyValue(latestDiagnostics?.serverMetrics?.providerDispatchMs)],
+                      ['First Chunk', formatLatencyValue(latestDiagnostics?.serverMetrics?.providerFirstChunkMs)],
+                      ['First Text SSE', formatLatencyValue(latestDiagnostics?.serverMetrics?.firstPublicSseWriteMs)],
+                      ['Persistence', formatLatencyValue(latestDiagnostics?.serverMetrics?.persistenceMs)],
+                      ['Server Total', formatLatencyValue(latestDiagnostics?.serverMetrics?.totalMs)],
+                    ].map(([label, val]) => (
+                      <div key={label} className="bg-black/40 border border-zinc-900 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+                        <span className="text-zinc-500 truncate" title={label}>{label}</span>
+                        <span className={val === 'unavailable' ? 'text-zinc-600 shrink-0' : 'text-zinc-200 font-semibold shrink-0'}>{val}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </section>
 

@@ -130,3 +130,12 @@ type:: [[type/adr]]
 - **Content-Complete Incremental Sync & Epoch-Safe Acks (`R5-04`)**: Use a single shared `IncrementalSessionSyncTracker` (`WeakMap` per-message digest caching) with full content/attachment/metadata hashing, account-epoch resets, dispatched-fingerprint ack comparison, and preservation of pre-hydration local edits when transitioning from unseeded `null` `userId`.
 - **Concurrent Pre-Generation Persistence Awaited Before End (`R5-06`)**: Dispatch optional session/user-message DB writes concurrently with provider streaming to keep them off TTFT, while keeping execution ownership registration synchronous and strictly awaiting `preGenPersistencePromise` before `res.end()` so serverless invocations never drop writes.
 - **Non-Event `handleStop` Contract (Caught by `PW-R5-05`)**: Always guard `handleStop` against React `MouseEvent` arguments (`typeof targetSessionId === 'string'`) and pass `onClick={() => handleStop()}` so Stop Generation deterministically aborts the active SSE `AbortController` in addition to updating UI state.
+
+---
+
+## Post-P01-A-02 Emergency Corrections R6 Decisions (`R6-01`–`R6-05`, 2026-12-23)
+
+- **Strict Per-Test Real-DB Fixtures (`R6-01`)**: Never share module-level `USER_ID`/`RUN_ID` across `LIVE-DB-PW*` tests; every test provisions and cleans up its own synthetic user/JWT/key/session so Playwright worker restarts cannot cascade failures.
+- **Unseeded Pre-Hydration Mutation Preservation (`R6-02`)**: Do not call `tracker.ensureUser()`/`reset()` before `seedBaseline` when `this.userId === null && !this.seeded`, and fall through to `computeDiff` immediately after `seedBaseline` if `hasAnyPendingLocalMutations()` is true.
+- **Explicit Empty `appliedSessionIds` Contract (`R6-03`)**: Treat `appliedSessionIds: []` as acknowledging zero sessions (never a wildcard); propagate `hasAppliedSessionIdsContract` from `createSerializedStateSyncQueue` so legacy `undefined` compatibility stays isolated.
+- **Truthful Lifecycle & Thinking Separation (`R6-04` / `R6-05`)**: Classify `lifecycle`, `routing`, `status`, and `tool` actions explicitly. Never count non-tool logs in `Tools (N)`, never fabricate monologue text, hide the drawer on trivial FAST/AUTO chat, keep `Thought for Ns` strictly when real thinking metadata exists, and separate browser vs server clocks in `AdminDebugView.tsx`.

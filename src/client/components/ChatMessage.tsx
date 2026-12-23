@@ -23,6 +23,7 @@ import { CodePreview } from './CodePreview';
 import { ThinkingProcessDrawer } from './ThinkingProcessDrawer';
 import { PlanningResultCard } from './planning/PlanningResultCard';
 import { AgentChatSkeleton } from './AgentChatSkeleton';
+import { reportAssistantDomCommit } from '@/services/latencyDiagnostics';
 
 const FilePreview = ({ attachment }: { attachment: Attachment }) => {
   const [isExpanded, setIsExpanded] = useState(false);
@@ -222,6 +223,8 @@ interface ChatMessageProps {
   error?: string;
   errorStatus?: number;
   generationPhase?: GenerationPhase;
+  sessionId?: string;
+  generationId?: string;
 }
 
 export const ChatMessage: React.FC<ChatMessageProps> = ({
@@ -252,6 +255,8 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
   error,
   errorStatus,
   generationPhase,
+  sessionId,
+  generationId,
 }) => {
   const isUser = role === 'user';
   const [isEditing, setIsEditing] = useState(false);
@@ -271,6 +276,17 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
   React.useEffect(() => {
     setEditValue(content);
   }, [content]);
+
+  React.useEffect(() => {
+    if (isUser || !generationId) return;
+    if (!content || content.trim().length === 0) return;
+    reportAssistantDomCommit({
+      generationId,
+      sessionId,
+      assistantMessageId: id,
+      textLength: content.length,
+    });
+  }, [isUser, generationId, sessionId, id, content]);
 
   const splitBlocks = React.useMemo(
     () => splitMarkdownBlocks(displayedContent),

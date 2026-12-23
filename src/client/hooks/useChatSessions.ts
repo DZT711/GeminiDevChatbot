@@ -39,6 +39,12 @@ import {
   stripInternalMetaAttachments,
 } from "../../shared/streamingProtocol";
 import { getSharedSessionSyncTracker } from "@/services/incrementalSyncTracker";
+import {
+  ClientLatencyTracker,
+  recordChatDiagnostics,
+  registerLatencyTracker,
+  unregisterLatencyTracker,
+} from "@/services/latencyDiagnostics";
 
 function toUsableCustomKey(key?: string): string | undefined {
   if (typeof key !== "string") return undefined;
@@ -100,6 +106,7 @@ export function useChatSessions({
     if (dedupedMessages.length === 0 || !dedupedMessages[0]) return null;
 
     const finalId = sessionId || currentSessionId || `session-${Date.now()}`;
+    getSharedSessionSyncTracker().markLocalMutation(finalId);
     const computedNext = mergeMessagesIntoSessionList(
       sessions,
       finalId,
@@ -118,6 +125,7 @@ export function useChatSessions({
 
   const deleteSession = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
+    getSharedSessionSyncTracker().removeSession(id);
     const nextSessions = sessions.filter((s) => s.id !== id);
     setSessions((prev) => prev.filter((s) => s.id !== id));
     if (typeof window !== 'undefined') {
@@ -130,6 +138,7 @@ export function useChatSessions({
 
   const handleTogglePinSession = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
+    getSharedSessionSyncTracker().markLocalMutation(id);
     setSessions((prev) =>
       prev.map((s) => (s.id === id ? { ...s, pinned: !s.pinned } : s)),
     );
@@ -191,6 +200,7 @@ export function useChatInteractions(options: any) {
   const revealControllersByRunRef = useRef<Map<number, AdaptiveRevealController>>(new Map());
   const drainSafetyTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
   const thinkingStartedAtByRunRef = useRef<Map<number, number>>(new Map());
+  const latencyTrackersByRunRef = useRef<Map<number, ClientLatencyTracker>>(new Map());
   const rafIdRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number | null>(null);
   const currentSessionIdRef = useRef<string | null>(currentSessionId);
@@ -290,8 +300,17 @@ export function useChatInteractions(options: any) {
     targetSessionId: string,
     msgs: Message[],
     forcedTitle?: string,
-    options?: { writeRecovery?: boolean; authoritativeMessages?: boolean },
+    options?: {
+      writeRecovery?: boolean;
+      authoritativeMessages?: boolean;
+      latencyTracker?: ClientLatencyTracker;
+    },
   ): Promise<boolean> => {
+    const tracker = syncTrackerRef.current;
+    const expectedEpoch = tracker.getCurrentEpoch();
+    const dispatchToken = tracker.allocateToken();
+    const expectedMutationVersion = tracker.markLocalMutation(targetSessionId);
+
     const nextSessions = mergeMessagesIntoSessionList(
       sessionsRef.current,
       targetSessionId,
@@ -307,24 +326,43 @@ export function useChatInteractions(options: any) {
     if (options?.writeRecovery !== false) {
       writeRecoverySnapshot(targetSessionId, msgs);
     }
+    const lt = options?.latencyTracker;
     if (syncUserStateImmediate) {
       const payloadSessions = options?.authoritativeMessages
         ? nextSessions.map((s) =>
             s.id === targetSessionId ? { ...s, authoritativeMessages: true } : s,
           )
         : nextSessions;
-      const ok = await syncUserStateImmediate({
-        sessions: payloadSessions,
-        targetSessionIds: [targetSessionId],
-      });
-      if (ok) {
-        clearRecoverySnapshot(targetSessionId);
-        const syncedSession = payloadSessions.find((s) => s.id === targetSessionId);
-        if (syncedSession) {
-          syncTrackerRef.current.markSessionSynced(syncedSession, user?.id ?? null);
+      lt?.markPersistenceStart();
+      try {
+        const ok = await syncUserStateImmediate({
+          sessions: payloadSessions,
+          targetSessionIds: [targetSessionId],
+        });
+        if (ok) {
+          clearRecoverySnapshot(targetSessionId);
+          const syncedSession = payloadSessions.find((s) => s.id === targetSessionId);
+          if (syncedSession) {
+            tracker.markSessionSynced(syncedSession, user?.id ?? null, {
+              expectedEpoch,
+              dispatchToken,
+              expectedMutationVersion,
+            });
+          }
+          lt?.markPersistenceAck();
+          if (lt) {
+            recordChatDiagnostics(lt.getSnapshot());
+          }
+        }
+        return ok;
+      } finally {
+        if (lt) {
+          unregisterLatencyTracker(lt.getGenerationId());
         }
       }
-      return ok;
+    }
+    if (lt) {
+      unregisterLatencyTracker(lt.getGenerationId());
     }
     return false;
   };
@@ -425,9 +463,20 @@ export function useChatInteractions(options: any) {
       setMessages(result.messages);
       setIsLoading(false);
     }
+    const runTracker = latencyTrackersByRunRef.current.get(runId);
+    latencyTrackersByRunRef.current.delete(runId);
+    if (outcome === 'stopped' && runTracker) {
+      runTracker.markCancelObserved();
+      recordChatDiagnostics(runTracker.getSnapshot());
+    }
     // Always persist the originating session cleanly without touching another session's view
     if (result.shouldPersist) {
-      void persistSessionSnapshot(binding.sessionId, result.messages, undefined, { writeRecovery: true });
+      void persistSessionSnapshot(binding.sessionId, result.messages, undefined, {
+        writeRecovery: true,
+        latencyTracker: runTracker,
+      });
+    } else if (runTracker) {
+      unregisterLatencyTracker(runTracker.getGenerationId());
     }
     coordinatorRef.current.pruneRetainedIds();
     return result;
@@ -635,6 +684,10 @@ export function useChatInteractions(options: any) {
     const sessionId = explicitSessionId || currentSessionIdRef.current;
     const sessionRunId = sessionId ? coordinatorRef.current.getRunForSession(sessionId) : undefined;
     const stoppingRunId = sessionRunId ?? activeStreamRunIdRef.current;
+
+    // Record cancel requested synchronously BEFORE aborting transport (R6-04).
+    const stoppingTracker = latencyTrackersByRunRef.current.get(stoppingRunId);
+    stoppingTracker?.markCancelRequested();
 
     // Synchronously freeze visible text & cancel rAF BEFORE aborting transport
     const revealCtrl = revealControllersByRunRef.current.get(stoppingRunId);
@@ -905,6 +958,7 @@ export function useChatInteractions(options: any) {
     e.stopPropagation();
     e.preventDefault();
     if (editingSessionTitle.trim()) {
+      syncTrackerRef.current.markLocalMutation(id);
       setSessions((prev) =>
         prev.map((s) =>
           s.id === id ? { ...s, title: editingSessionTitle.trim() } : s,
@@ -932,6 +986,8 @@ export function useChatInteractions(options: any) {
         "Task Execution",
         `Initializing Image Generation node`,
         { prompt },
+        'active',
+        'tool',
       );
 
       const imageUrl = await geminiService.generateImage(prompt, toUsableCustomKey(activeKey?.key));
@@ -988,6 +1044,8 @@ export function useChatInteractions(options: any) {
         "Task Execution",
         `Video generation requested (deferred to P03-C / P04)`,
         { prompt },
+        'active',
+        'tool',
       );
 
       const videoUrl = await geminiService.generateVideo(
@@ -1149,7 +1207,9 @@ export function useChatInteractions(options: any) {
           taskCount: planningResult.taskSpecs?.length || 0,
           stepCount: planningResult.plan?.steps.length || 0,
           validationPassed: planningResult.validation?.isValid ?? false
-        }
+        },
+        'completed',
+        'tool',
       );
     } catch (err: any) {
       console.error("M05 Goal Planning Error:", err);
@@ -1492,6 +1552,8 @@ export function useChatInteractions(options: any) {
               "Research/Retrieval",
               `Retrieved repository context from GitHub: ${info.owner}/${info.name}`,
               { url: `https://github.com/${info.owner}/${info.name}` },
+              'completed',
+              'tool',
             );
 
             setTimeout(() => setValidationStatus(null), 3000);
@@ -1616,12 +1678,20 @@ export function useChatInteractions(options: any) {
       activeStreamRunIdRef.current = binding.runId;
       currentSessionIdRef.current = sessionId;
 
+      const mainLatencyTracker = new ClientLatencyTracker({
+        generationId: binding.generationId,
+        sessionId: binding.sessionId,
+        assistantMessageId: binding.assistantMessageId,
+      });
+      latencyTrackersByRunRef.current.set(binding.runId, mainLatencyTracker);
+      registerLatencyTracker(mainLatencyTracker);
+
       let mainTerminalOutcome: 'completed' | 'stopped' | 'interrupted' | 'failed' | null = null;
       try {
         transparencyLogger.clear();
         mainActionId = transparencyLogger.log(
           "Analysis",
-          `Initializing neural generation process for model: ${snapshot.model}`,
+          `Generation started for model: ${snapshot.model}`,
           {
             model: snapshot.model,
             provider: snapshot.provider,
@@ -1632,6 +1702,7 @@ export function useChatInteractions(options: any) {
                 : undefined,
           },
           "active",
+          "lifecycle",
         );
 
         if (useSearch) {
@@ -1639,6 +1710,8 @@ export function useChatInteractions(options: any) {
             "Research/Retrieval",
             "Authorized external Google Search access requested",
             { domains: ["*.google.com"] },
+            "completed",
+            "status",
           );
         }
 
@@ -1682,6 +1755,8 @@ export function useChatInteractions(options: any) {
             sessionId: binding.sessionId,
             userMessageId: binding.userMessageId,
             assistantMessageId: binding.assistantMessageId,
+            generationId: binding.generationId,
+            latencyTracker: mainLatencyTracker,
             interactionType: 'CHAT',
             surface: 'CHAT',
             model: snapshot.model,
@@ -1835,10 +1910,27 @@ export function useChatInteractions(options: any) {
           }
         }
       } finally {
-        // R4-11: Only mark completed when the run actually succeeded.
+        // R4-11 / R6-04 / R6-05: Update lifecycle label truthfully for every terminal outcome
+        // so "Generation started" never remains active across the entire response duration.
         if (mainActionId && mainTerminalOutcome === 'completed') {
           transparencyLogger.updateAction(mainActionId, {
             status: "completed",
+            description: `Generation completed (${snapshot.model})`,
+          });
+        } else if (mainActionId && mainTerminalOutcome === 'stopped') {
+          transparencyLogger.updateAction(mainActionId, {
+            status: "completed",
+            description: `Generation stopped (${snapshot.model})`,
+          });
+        } else if (mainActionId && mainTerminalOutcome === 'interrupted') {
+          transparencyLogger.updateAction(mainActionId, {
+            status: "failed",
+            description: `Generation interrupted (${snapshot.model})`,
+          });
+        } else if (mainActionId && mainTerminalOutcome === 'failed') {
+          transparencyLogger.updateAction(mainActionId, {
+            status: "failed",
+            description: `Generation failed (${snapshot.model})`,
           });
         }
         if (abortControllersBySessionRef.current.get(binding.sessionId) === localAbortCtrl) {
@@ -1912,13 +2004,22 @@ export function useChatInteractions(options: any) {
       activeStreamRunIdRef.current = retryBinding.runId;
       currentSessionIdRef.current = sessionId;
 
+      const retryLatencyTracker = new ClientLatencyTracker({
+        generationId: retryBinding.generationId,
+        sessionId: retryBinding.sessionId,
+        assistantMessageId: retryBinding.assistantMessageId,
+      });
+      latencyTrackersByRunRef.current.set(retryBinding.runId, retryLatencyTracker);
+      registerLatencyTracker(retryLatencyTracker);
+
       let retryTerminalOutcome: 'completed' | 'stopped' | 'interrupted' | 'failed' | null = null;
       try {
         mainRetryActionId = transparencyLogger.log(
           "Analysis",
-          `Retrying neural generation sequence`,
+          `Generation retry started (${snapshot.model})`,
           { model: snapshot.model, provider: snapshot.provider },
           "active",
+          "lifecycle",
         );
         const processedInput = targetInput;
 
@@ -1957,6 +2058,8 @@ export function useChatInteractions(options: any) {
             sessionId: retryBinding.sessionId,
             userMessageId: retryBinding.userMessageId,
             assistantMessageId: retryBinding.assistantMessageId,
+            generationId: retryBinding.generationId,
+            latencyTracker: retryLatencyTracker,
             interactionType: 'CHAT',
             surface: 'CHAT',
             model: snapshot.model,
@@ -2110,10 +2213,26 @@ export function useChatInteractions(options: any) {
           }
         }
       } finally {
-        // R4-11: Only mark completed when retry actually succeeded.
+        // R4-11 / R6-04 / R6-05: Update retry lifecycle status & label truthfully.
         if (mainRetryActionId && retryTerminalOutcome === 'completed') {
           transparencyLogger.updateAction(mainRetryActionId, {
             status: "completed",
+            description: `Generation retry completed (${snapshot.model})`,
+          });
+        } else if (mainRetryActionId && retryTerminalOutcome === 'stopped') {
+          transparencyLogger.updateAction(mainRetryActionId, {
+            status: "completed",
+            description: `Generation retry stopped (${snapshot.model})`,
+          });
+        } else if (mainRetryActionId && retryTerminalOutcome === 'interrupted') {
+          transparencyLogger.updateAction(mainRetryActionId, {
+            status: "failed",
+            description: `Generation retry interrupted (${snapshot.model})`,
+          });
+        } else if (mainRetryActionId && retryTerminalOutcome === 'failed') {
+          transparencyLogger.updateAction(mainRetryActionId, {
+            status: "failed",
+            description: `Generation retry failed (${snapshot.model})`,
           });
         }
         if (abortControllersBySessionRef.current.get(retryBinding.sessionId) === localAbortCtrl) {
@@ -2364,14 +2483,24 @@ useEffect(() => {
 useEffect(() => {
     document.title = "Dashboard | DevEngine";
     const fetchUserAndState = async () => {
+      const hydrationToken = storageService.getItem("session");
+      if (!hydrationToken) {
+        setIsStateLoaded(true);
+        return;
+      }
+      const hydrationEpoch = syncTrackerRef.current.getCurrentEpoch();
+      const isStaleHydration = () =>
+        storageService.getItem("session") !== hydrationToken ||
+        syncTrackerRef.current.getCurrentEpoch() !== hydrationEpoch;
+
       try {
-        const token = storageService.getItem("session");
-        if (!token) return;
         const data = await apiClient.get<any>("/api/auth/me");
+        if (isStaleHydration()) return;
         setUser(data);
 
         // Now fetch state
         const stateData = await apiClient.get<any>("/api/user/state");
+        if (isStaleHydration()) return;
         if (typeof stateData.revision === 'number' && Number.isFinite(stateData.revision)) {
           pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, stateData.revision);
           syncedRevisionRef.current = Math.max(syncedRevisionRef.current, stateData.revision);
@@ -2387,6 +2516,7 @@ useEffect(() => {
         let hydratedCatalog: any[] = [];
         try {
           const modelsData = await apiClient.get<any[]>("/api/models/info");
+          if (isStaleHydration()) return;
           if (Array.isArray(modelsData) && modelsData.length > 0) {
             hydratedCatalog = modelsData;
             setModelCatalog(modelsData);
@@ -2395,6 +2525,7 @@ useEffect(() => {
         } catch (e) {
           console.warn("Failed to fetch model catalog", e);
         }
+        if (isStaleHydration()) return;
 
         if (stateData.preferences) {
           setTheme(stateData.preferences.theme || "midnight");
@@ -2451,7 +2582,9 @@ useEffect(() => {
         }
         if (stateData.sessions) {
           const userSessions = Array.isArray(stateData.sessions) ? stateData.sessions : [];
-          // R2-08: Never let a late hydration response overwrite a strictly newer local session snapshot.
+          const tracker = syncTrackerRef.current;
+          // R2-08 / R6-02: Never let a late hydration response overwrite a locally mutated
+          // or strictly newer local session snapshot.
           setSessions((prevSessions: any[]) => {
             const merged = new Map<string, any>();
             for (const s of userSessions) {
@@ -2463,7 +2596,8 @@ useEffect(() => {
                 const serverS = merged.get(localS.id);
                 const localTs = new Date(localS.updatedAt || 0).getTime();
                 const serverTs = serverS ? new Date(serverS.updatedAt || 0).getTime() : 0;
-                if (!serverS || localTs > serverTs) {
+                const hasPendingLocal = tracker.hasPendingLocalMutation(localS.id);
+                if (!serverS || hasPendingLocal || localTs > serverTs) {
                   merged.set(localS.id, localS);
                 }
               }
@@ -2476,10 +2610,13 @@ useEffect(() => {
           });
         }
       } catch (e) {
+        if (isStaleHydration()) return;
         console.error("Failed to fetch user context", e);
         setUser(null);
       } finally {
-        setIsStateLoaded(true);
+        if (!isStaleHydration()) {
+          setIsStateLoaded(true);
+        }
       }
     };
     fetchUserAndState();
@@ -2646,8 +2783,20 @@ useEffect(() => {
 useEffect(() => {
     const activeUserId = user?.id ?? null;
     const tracker = syncTrackerRef.current;
-    // Reset baseline cleanly on account change so stale/cross-account acks never apply (R5-04).
-    tracker.ensureUser(activeUserId);
+    const trackerUserId = tracker.getCurrentUserId();
+    // Reset baseline & sync queue cleanly on account change/logout, WITHOUT wiping
+    // pre-hydration local mutations made before initial /api/auth/me returned (R5-04 / R6-02).
+    const didResetForAccount = tracker.isSeeded()
+      ? tracker.ensureUser(activeUserId)
+      : (trackerUserId !== null && trackerUserId !== activeUserId
+          ? (tracker.reset(activeUserId), true)
+          : false);
+    if (didResetForAccount) {
+      syncQueueRef.current.resetForAccountSwitch();
+      pendingSyncRevisionRef.current = 0;
+      syncedRevisionRef.current = 0;
+      lastKeepaliveRevisionRef.current = -1;
+    }
     if (!isStateLoaded) return;
     const token = storageService.getItem("session");
     if (!token) return;
@@ -2663,9 +2812,12 @@ useEffect(() => {
     const skillsHash = tracker.hashSnapshot(customSkills || []);
 
     // Seed baselines on initial hydration without triggering a redundant full PUT (R4-07/R4-08/R5-04).
+    // If local mutations occurred BEFORE hydration completed, fall through immediately to dispatch them (R6-02).
     if (!tracker.isSeeded()) {
       tracker.seedBaseline(sessions || [], prefsHash, skillsHash, activeUserId);
-      return;
+      if (!tracker.hasAnyPendingLocalMutations()) {
+        return;
+      }
     }
 
     const diff = tracker.computeDiff(sessions || [], prefsHash, skillsHash);
@@ -2697,9 +2849,10 @@ useEffect(() => {
       });
       if (result.accepted) {
         syncedRevisionRef.current = Math.max(syncedRevisionRef.current, syncQueueRef.current.getSyncedRevision());
+        // R6-03: Preserve explicit empty `appliedSessionIds: []` vs legacy `undefined`.
         tracker.acknowledge(batch, {
           accepted: true,
-          appliedSessionIds: (result as any).appliedSessionIds,
+          appliedSessionIds: result.hasAppliedSessionIdsContract ? result.appliedSessionIds : undefined,
         });
       } else if (result.staleIgnored && typeof result.revision === 'number' && Number.isFinite(result.revision)) {
         tracker.acknowledge(batch, { accepted: false });

@@ -6,7 +6,11 @@ import { storageService } from './storageService';
 import { transparencyLogger, thinkingStore } from '../utils/transparencyLogger';
 import { createSseStreamParser, type GenerationPhase } from '../../shared/streamingProtocol';
 import { createStreamTelemetry, type StreamTelemetryMetrics } from '../../shared/adaptiveReveal';
-import { ClientLatencyTracker, recordChatDiagnostics } from './latencyDiagnostics';
+import {
+  ClientLatencyTracker,
+  recordChatDiagnostics,
+  registerLatencyTracker,
+} from './latencyDiagnostics';
 import type { ChatDiagnosticsSnapshot } from '../../shared/executionModes';
 
 export const PROVIDER_CONFIGS: Record<string, { name: string, baseUrl?: string, isGoogle?: boolean }> = {
@@ -475,6 +479,8 @@ class GeminiService {
       onRouting?: (routing: any) => void;
       onMetadata?: (metadata: any) => void;
       onDiagnostics?: (snapshot: ChatDiagnosticsSnapshot) => void;
+      generationId?: string;
+      latencyTracker?: ClientLatencyTracker;
     } = {},
     onChunk?: (chunk: string) => void
   ) {
@@ -510,7 +516,21 @@ class GeminiService {
     thinkingStore.reset();
     config.onPhase?.('connecting');
     const telemetry = createStreamTelemetry();
-    const latencyTracker = new ClientLatencyTracker();
+    const latencyTracker =
+      config.latencyTracker ||
+      new ClientLatencyTracker({
+        generationId: config.generationId,
+        sessionId: config.sessionId,
+        assistantMessageId: config.assistantMessageId,
+      });
+    latencyTracker.bindGeneration({
+      generationId: config.generationId,
+      sessionId: config.sessionId,
+      assistantMessageId: config.assistantMessageId,
+    });
+    if (latencyTracker.getGenerationId()) {
+      registerLatencyTracker(latencyTracker);
+    }
     latencyTracker.markDispatch();
 
     let response: Response;
@@ -795,11 +815,12 @@ export async function consumeChatSseStream(
             classifierDurationMs: parsed.data?.classifierDurationMs || 0,
           },
           'completed',
+          'routing',
         );
       } else if (parsed.type === 'status') {
         latencyTracker.markFirstSseEvent();
         const statusMsg = String(parsed.data?.message || '');
-        transparencyLogger.log('System', statusMsg, {}, 'completed');
+        transparencyLogger.log('System', statusMsg, {}, 'completed', 'status');
         if (/executing|reading|search|tool|sandbox/i.test(statusMsg)) {
           config.onPhase?.('tool');
         }

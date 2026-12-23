@@ -16,6 +16,7 @@ import { agentSessionService } from '../services/agentSessionService';
 import { useNavigate } from 'react-router-dom';
 import { LogoutTransitionModal } from './LogoutTransitionModal';
 import { isGeminiThinkingConfigSupported, getSupportedThinkingLevelsForModel } from '../../agent/agent.config';
+import { getSharedSessionSyncTracker } from '../services/incrementalSyncTracker';
 
 export function ChatWindow(props: any) {
   const navigate = useNavigate();
@@ -431,6 +432,7 @@ export function ChatWindow(props: any) {
               isGuest={user?.isGuest}
               onComplete={() => {
                 storageService.clearUserSessionData();
+                getSharedSessionSyncTracker().reset(null);
                 if (typeof props.setUser === "function") props.setUser(null);
                 if (typeof props.setApiKeys === "function") props.setApiKeys([]);
                 if (typeof props.setActiveKeyId === "function") props.setActiveKeyId("");
@@ -525,6 +527,8 @@ export function ChatWindow(props: any) {
                         error={m.error}
                         errorStatus={m.errorStatus}
                         generationPhase={m.generationPhase}
+                        sessionId={currentSessionId || undefined}
+                        generationId={m.generationId}
                       />
                     ))
                 )}
@@ -618,6 +622,8 @@ export function ChatWindow(props: any) {
                       className="flex justify-center mb-4"
                     >
                       <button
+                        type="button"
+                        data-testid="stop-generation-btn"
                         onClick={() => handleStop()}
                         className="flex items-center gap-2 px-4 py-2 bg-red-950/30 border border-red-900/50 text-red-500 rounded-full text-[10px] font-bold uppercase tracking-widest hover:bg-red-900/50 transition-all shadow-xl backdrop-blur-sm active:scale-95"
                       >

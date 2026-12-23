@@ -1,10 +1,15 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { useTransparencyLog, useThinkingStore, ModelAction } from '../utils/transparencyLogger';
+import {
+  useTransparencyLog,
+  useThinkingStore,
+  summarizeToolActivity,
+  type ModelAction,
+} from '../utils/transparencyLogger';
 import {
   Brain, ChevronDown, ChevronUp, Loader2, CheckCircle2,
   AlertCircle, Clock, X, Github, Search, Database,
-  Image, Film, BookOpen, Cpu, Zap
+  Image, Film, BookOpen, Cpu
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 
@@ -36,8 +41,7 @@ const getToolIcon = (name: string, size = 10) => {
 
 // ─── Tool name prettifier ───────────────────────────────────────────────────
 const prettifyTool = (description: string): string => {
-  // Strip the "Invoking neural tool: " prefix added by geminiService
-  const cleaned = description.replace(/^invoking neural tool:\s*/i, '').trim();
+  const cleaned = description.replace(/^(invoking neural tool:|tool:|executing tool:)\s*/i, '').trim();
   const map: Record<string, string> = {
     analyze_github_repo:    'Analyzing repo',
     read_github_file:       'Reading file',
@@ -56,6 +60,22 @@ const prettifyTool = (description: string): string => {
 
 type Tab = 'thoughts' | 'actions';
 
+/**
+ * Pure presentation predicate so trivial FAST/AUTO responses without real
+ * thinking output or executed tools never display fabricated drawers (R6-05).
+ */
+export function shouldRenderThinkingDrawer(params: {
+  thinkingText: string;
+  thoughtDurationSeconds?: number;
+  executedToolCount: number;
+  isStoreThinking: boolean;
+}): boolean {
+  const hasRealThoughts = params.thinkingText.trim().length > 0;
+  const hasRecordedThoughtDuration =
+    typeof params.thoughtDurationSeconds === 'number' && params.thoughtDurationSeconds > 0;
+  return hasRealThoughts || hasRecordedThoughtDuration || params.executedToolCount > 0 || params.isStoreThinking;
+}
+
 // ─── Main component ─────────────────────────────────────────────────────────
 export const ThinkingProcessDrawer: React.FC<Props> = ({
   theme = 'dark',
@@ -65,24 +85,29 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
   defaultOpen = false,
   actions: propActions,
 }) => {
-  const loggedActions  = useTransparencyLog();
-  const allActions     = propActions && propActions.length > 0 ? propActions : loggedActions;
+  const loggedActions = useTransparencyLog();
+  const allActions = propActions !== undefined ? propActions : loggedActions;
   const { text: storeThinkingText, isThinking: storeIsThinking } = useThinkingStore();
 
-  const isThinking = isStreaming !== undefined ? isStreaming : storeIsThinking;
+  // Truthful thinking state: ONLY true when the model actually emitted thinking events
+  // or explicit non-empty thinking content is currently streaming.
   const thinkingText = thinkingContent !== undefined ? thinkingContent : storeThinkingText;
+  const hasRealThinkingText = thinkingText.trim().length > 0;
+  const isThinking = isStreaming === true ? (storeIsThinking || hasRealThinkingText) : storeIsThinking;
 
-  const [isMinimized, setIsMinimized]   = useState(!defaultOpen && !isThinking);
-  const [closed, setClosed]             = useState(false);
-  const [tab, setTab]                   = useState<Tab>('thoughts');
+  const toolSummary = summarizeToolActivity(allActions);
+  const executedTools = toolSummary.toolActions;
+  const hasActiveTools = toolSummary.activeToolCount > 0;
+  const hasThoughts = hasRealThinkingText || (typeof thoughtDurationSeconds === 'number' && thoughtDurationSeconds > 0);
+  const isAnyActive = isThinking || hasActiveTools;
+
+  const [isMinimized, setIsMinimized] = useState(!defaultOpen && !isThinking);
+  const [closed, setClosed] = useState(false);
+  const [tab, setTab] = useState<Tab>(hasThoughts || isThinking ? 'thoughts' : 'actions');
   const [sessionStartTime, setSessionStartTime] = useState<number | null>(null);
-  const [elapsed, setElapsed]           = useState(thoughtDurationSeconds || 0);
-  const thoughtsRef                     = useRef<HTMLDivElement>(null);
-  const prevIsThinking                  = useRef(false);
-
-  const hasActive   = allActions.some(a => a.status === 'active' || a.status === 'pending');
-  const hasThoughts = Boolean(thinkingText.length > 0 || (thoughtDurationSeconds && thoughtDurationSeconds > 0));
-  const isAnyActive = isThinking || hasActive;
+  const [elapsed, setElapsed] = useState(thoughtDurationSeconds || 0);
+  const thoughtsRef = useRef<HTMLDivElement>(null);
+  const prevIsThinking = useRef(false);
 
   useEffect(() => {
     if (thoughtDurationSeconds) {
@@ -97,20 +122,19 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
       setIsMinimized(false);
       setTab('thoughts');
       setSessionStartTime(Date.now());
-    } else if (!isThinking && prevIsThinking.current && thinkingText.length > 0) {
-      // Thinking done → collapse so the response is readable, but user can expand with button
+    } else if (!isThinking && prevIsThinking.current && hasRealThinkingText) {
       setIsMinimized(true);
     }
     prevIsThinking.current = isThinking;
-  }, [isThinking, thinkingText.length]);
+  }, [isThinking, hasRealThinkingText]);
 
   useEffect(() => {
-    if (hasActive && !isThinking) {
+    if (hasActiveTools && !isThinking) {
       setClosed(false);
       setIsMinimized(false);
       setTab('actions');
     }
-  }, [hasActive, isThinking]);
+  }, [hasActiveTools, isThinking]);
 
   // ── Timer ──
   useEffect(() => {
@@ -134,25 +158,26 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
       thoughtsRef.current.scrollTop = thoughtsRef.current.scrollHeight;
   }, [thinkingText, tab, isThinking]);
 
-  const hasContent = hasThoughts || isThinking || allActions.length > 0;
-  if (closed || !hasContent) return null;
+  const shouldRender = shouldRenderThinkingDrawer({
+    thinkingText,
+    thoughtDurationSeconds,
+    executedToolCount: executedTools.length,
+    isStoreThinking: isThinking,
+  });
 
-  const isLight  = theme === 'light';
-  const hasModel = hasThoughts || isThinking; // true only for thinking-capable models
+  if (closed || !shouldRender) return null;
 
-  /* ══════════════════════════════════════════════════════════════════════════
-     NON-THINKING MODEL PATH — compact activity strip
-     Only shows when there's NO thinking text but there ARE tool actions.
-  ══════════════════════════════════════════════════════════════════════════ */
-  if (!hasModel) {
-    return <CompactActivityStrip actions={allActions} theme={theme} />;
+  const isLight = theme === 'light';
+  const hasModelThinking = hasThoughts || isThinking;
+
+  // When there is NO real thinking content/duration, show ONLY actual executed tools in a compact strip.
+  if (!hasModelThinking) {
+    return <CompactActivityStrip actions={executedTools} theme={theme} />;
   }
 
-  /* ══════════════════════════════════════════════════════════════════════════
-     THINKING MODEL PATH — full drawer with tabs (Codex / Antigravity style)
-  ══════════════════════════════════════════════════════════════════════════ */
   return (
     <motion.div
+      data-testid="thinking-process-drawer"
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: 6 }}
@@ -181,7 +206,7 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
             >
               <Brain size={14} className="text-violet-400 shrink-0" />
             </motion.div>
-          ) : hasActive ? (
+          ) : hasActiveTools ? (
             <Loader2 size={14} className="animate-spin text-amber-400 shrink-0" />
           ) : (
             <Brain size={14} className="text-zinc-500 shrink-0" />
@@ -192,10 +217,10 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
             isLight ? 'text-slate-600' : 'text-zinc-400'
           )}>
             {isThinking
-              ? (elapsed > 0 ? `Thinking (${elapsed}s)…` : 'Model Reasoning…')
+              ? (elapsed > 0 ? `Thinking (${elapsed}s)…` : 'Thinking…')
               : elapsed > 0
               ? `Thought for ${elapsed}s`
-              : 'Thought Process'}
+              : 'Thought Summary'}
           </span>
 
           {sessionStartTime && (
@@ -209,7 +234,7 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {(hasThoughts || isThinking) && (
+          {hasModelThinking && (
             <TabPill
               active={tab === 'thoughts'}
               onClick={(e) => {
@@ -224,12 +249,13 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
                 }
               }}
               icon={<Brain size={9} />}
-              label="Thoughts"
+              label="Reasoning"
               pulse={isThinking}
               theme={theme}
             />
           )}
-          {allActions.length > 0 && (
+          {/* R6-05: Only display Tools (N) when actual tool executions occurred. */}
+          {executedTools.length > 0 && (
             <TabPill
               active={tab === 'actions'}
               onClick={(e) => {
@@ -244,8 +270,8 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
                 }
               }}
               icon={<Cpu size={9} />}
-              label={`Tools (${allActions.length})`}
-              pulse={hasActive}
+              label={`Tools (${executedTools.length})`}
+              pulse={hasActiveTools}
               theme={theme}
             />
           )}
@@ -285,7 +311,7 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
               'p-1 rounded ml-0.5 transition-colors cursor-pointer',
               isLight ? 'text-slate-400 hover:text-slate-600 hover:bg-slate-200/50' : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/5'
             )}
-            title={isMinimized ? 'Expand thoughts' : 'Collapse thoughts'}
+            title={isMinimized ? 'Expand reasoning' : 'Collapse reasoning'}
           >
             {isMinimized ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
           </button>
@@ -302,30 +328,20 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
             transition={{ duration: 0.2 }}
             className={cn('border-t select-text', isLight ? 'border-slate-200' : 'border-zinc-800/60')}
           >
-            {/* Thoughts tab */}
-            {tab === 'thoughts' && (hasThoughts || isThinking) && (
+            {/* Reasoning tab — strictly never fabricates placeholder monologue text */}
+            {tab === 'thoughts' && hasModelThinking && (
               <div ref={thoughtsRef} className="p-3 max-h-72 overflow-y-auto custom-scrollbar">
-                {isThinking && (
-                  <div className="flex items-center gap-2 mb-2">
-                    {[0, 1, 2].map(i => (
-                      <motion.span key={i} className="block w-1 h-1 rounded-full bg-violet-500"
-                        animate={{ opacity: [0.3, 1, 0.3] }}
-                        transition={{ repeat: Infinity, duration: 1.2, delay: i * 0.2 }} />
-                    ))}
-                    <span className="text-[9px] font-mono text-violet-400 uppercase tracking-widest">Processing…</span>
-                  </div>
-                )}
                 <div className={cn(
                   'font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words p-3 rounded-lg border',
                   isLight ? 'bg-violet-50/60 border-violet-100 text-violet-900'
                            : 'bg-violet-950/20 border-violet-900/30 text-zinc-300'
                 )}>
-                  <div className="flex items-center gap-1.5 mb-2 pb-2 border-b border-violet-900/20">
-                    <Brain size={10} className="text-violet-500" />
-                    <span className="text-[9px] uppercase tracking-[0.15em] font-bold text-violet-500">Internal Monologue</span>
-                  </div>
-                  {thinkingText || (thoughtDurationSeconds ? `Thought process completed in ${thoughtDurationSeconds}s.` : isThinking ? 'Analyzing query and planning implementation steps...' : '')}
-                  {isThinking && (
+                  {hasRealThinkingText
+                    ? thinkingText
+                    : (typeof thoughtDurationSeconds === 'number' && thoughtDurationSeconds > 0
+                        ? `Provider reported ${thoughtDurationSeconds}s of reasoning (raw reasoning text is not persisted).`
+                        : '')}
+                  {isThinking && hasRealThinkingText && (
                     <motion.span className="inline-block w-1.5 h-3 bg-violet-400 ml-0.5 align-middle rounded-sm"
                       animate={{ opacity: [1, 0] }} transition={{ repeat: Infinity, duration: 0.7 }} />
                   )}
@@ -333,10 +349,10 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
               </div>
             )}
 
-            {/* Actions tab */}
-            {tab === 'actions' && allActions.length > 0 && (
+            {/* Executed tools tab */}
+            {tab === 'actions' && executedTools.length > 0 && (
               <div className="p-3 max-h-60 overflow-y-auto custom-scrollbar flex flex-col gap-1.5">
-                {allActions.slice(0, 10).map(action => (
+                {executedTools.slice(0, 10).map(action => (
                   <ActionRow key={action.id} action={action} theme={theme} />
                 ))}
               </div>
@@ -350,20 +366,16 @@ export const ThinkingProcessDrawer: React.FC<Props> = ({
 
 /* ══════════════════════════════════════════════════════════════════════════════
    COMPACT ACTIVITY STRIP
-   Used for non-thinking models. Shows only what's happening right now —
-   which tool fired, with what target, and whether it succeeded.
-   Auto-dismisses 3s after all activity stops.
+   Renders ONLY actual executed tool actions (never routing/init/status logs).
 ══════════════════════════════════════════════════════════════════════════════ */
 const CompactActivityStrip: React.FC<{ actions: ModelAction[]; theme?: string }> = ({
   actions, theme = 'dark'
 }) => {
-  const isLight     = theme === 'light';
+  const isLight = theme === 'light';
   const [visible, setVisible] = useState(true);
 
-  const hasActive   = actions.some(a => a.status === 'active' || a.status === 'pending');
-  const latest      = actions[0]; // most recent first
+  const hasActive = actions.some(a => a.status === 'active' || a.status === 'pending');
 
-  // Auto-dismiss 3s after everything quiets down
   useEffect(() => {
     if (!hasActive && actions.length > 0) {
       const t = setTimeout(() => setVisible(false), 3000);
@@ -372,46 +384,30 @@ const CompactActivityStrip: React.FC<{ actions: ModelAction[]; theme?: string }>
     if (hasActive) setVisible(true);
   }, [hasActive, actions.length]);
 
-  // Re-show if new actions arrive after hiding
   useEffect(() => {
     if (actions.length > 0) setVisible(true);
   }, [actions.length]);
 
-  if (!visible || !latest) return null;
-
-  const toolName  = prettifyTool(latest.description);
-  const toolIcon  = getToolIcon(latest.description.toLowerCase());
-  const isActive  = latest.status === 'active' || latest.status === 'pending';
-  const isFailed  = latest.status === 'failed';
-
-  // Build a short "what it's doing" label from metadata
-  const argHint = (() => {
-    const args = latest.metadata?.args;
-    if (!args) return null;
-    const val = args.path || args.query || args.repoUrl || args.prompt || args.content;
-    if (!val) return null;
-    const s = String(val);
-    return s.length > 48 ? s.slice(0, 48) + '…' : s;
-  })();
+  if (!visible || actions.length === 0) return null;
 
   return (
     <AnimatePresence>
       {visible && (
         <motion.div
+          data-testid="compact-tool-activity-strip"
           initial={{ opacity: 0, y: -4, height: 0 }}
           animate={{ opacity: 1, y: 0, height: 'auto' }}
           exit={{ opacity: 0, y: -4, height: 0 }}
           transition={{ duration: 0.18, ease: 'easeOut' }}
           className="mt-2 mb-2 max-w-3xl mx-auto overflow-hidden flex justify-center"
         >
-          {/* Recent activity pills */}
           <div className="flex flex-wrap gap-1.5 max-w-full">
             {actions.slice(0, 5).map((action, i) => {
-              const isAct  = action.status === 'active' || action.status === 'pending';
+              const isAct = action.status === 'active' || action.status === 'pending';
               const isFail = action.status === 'failed';
-              const label  = prettifyTool(action.description);
-              const icon   = getToolIcon(action.description.toLowerCase());
-              const hint   = (() => {
+              const label = prettifyTool(action.description);
+              const icon = getToolIcon(action.description.toLowerCase());
+              const hint = (() => {
                 const a = action.metadata?.args;
                 if (!a) return '';
                 const v = a.path || a.query || a.repoUrl || a.prompt;
@@ -442,7 +438,6 @@ const CompactActivityStrip: React.FC<{ actions: ModelAction[]; theme?: string }>
                         : 'bg-zinc-900/60 border-zinc-700/50 text-zinc-500'
                   )}
                 >
-                  {/* Status dot / spinner */}
                   {isAct ? (
                     <motion.span
                       className={cn('w-1.5 h-1.5 rounded-full shrink-0',
@@ -457,7 +452,6 @@ const CompactActivityStrip: React.FC<{ actions: ModelAction[]; theme?: string }>
                       isLight ? 'bg-zinc-400' : 'bg-zinc-600')} />
                   )}
 
-                  {/* Tool icon */}
                   <span className={cn('shrink-0',
                     isAct
                       ? isLight ? 'text-amber-600' : 'text-amber-400'
@@ -466,7 +460,6 @@ const CompactActivityStrip: React.FC<{ actions: ModelAction[]; theme?: string }>
                     {icon}
                   </span>
 
-                  {/* Label + arg hint */}
                   <span className="truncate">
                     {label}
                     {hint && (
@@ -476,7 +469,6 @@ const CompactActivityStrip: React.FC<{ actions: ModelAction[]; theme?: string }>
                     )}
                   </span>
 
-                  {/* Duration badge */}
                   {action.durationMs && !isAct && (
                     <span className={cn('opacity-40 ml-0.5 shrink-0',
                       isLight ? 'text-zinc-400' : 'text-zinc-600')}>
@@ -487,7 +479,6 @@ const CompactActivityStrip: React.FC<{ actions: ModelAction[]; theme?: string }>
               );
             })}
 
-            {/* If more than 5 actions, show overflow count */}
             {actions.length > 5 && (
               <span className={cn(
                 'inline-flex items-center px-2 py-1 rounded-full text-[10px] font-mono border',
@@ -507,7 +498,7 @@ const CompactActivityStrip: React.FC<{ actions: ModelAction[]; theme?: string }>
 /* ── Shared sub-components ─────────────────────────────────────────────────── */
 
 const ActionRow: React.FC<{ action: ModelAction; theme?: string }> = ({ action, theme = 'dark' }) => {
-  const isLight  = theme === 'light';
+  const isLight = theme === 'light';
   const isActive = action.status === 'active' || action.status === 'pending';
   const isFailed = action.status === 'failed';
 

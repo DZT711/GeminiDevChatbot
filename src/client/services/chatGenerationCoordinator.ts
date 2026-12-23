@@ -526,6 +526,7 @@ export interface StateSyncResult {
   timedOut: boolean;
   revision: number | null;
   appliedSessionIds: string[];
+  hasAppliedSessionIdsContract?: boolean;
   staleSessionIds: string[];
   correlationId?: string;
   error?: unknown;
@@ -660,10 +661,11 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               typeof resp?.revision === 'number' && Number.isFinite(resp.revision)
                 ? resp.revision
                 : null;
-            const appliedSessionIds = Array.isArray(resp?.appliedSessionIds) ? resp.appliedSessionIds : [];
+            const hasAppliedSessionIdsContract = Array.isArray(resp?.appliedSessionIds);
+            const appliedSessionIds = hasAppliedSessionIdsContract ? resp.appliedSessionIds! : [];
             const staleSessionIds = Array.isArray(resp?.staleSessionIds) ? resp.staleSessionIds : [];
             const hasSessionAckContract =
-              Array.isArray(resp?.appliedSessionIds) || Array.isArray(resp?.staleSessionIds);
+              hasAppliedSessionIdsContract || Array.isArray(resp?.staleSessionIds);
 
             const targetMarkedStale = targetSessionIds.some((id) => staleSessionIds.includes(id));
             const targetMissingFromApplied =
@@ -685,6 +687,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
                 timedOut: false,
                 revision: serverRev,
                 appliedSessionIds,
+                hasAppliedSessionIdsContract,
                 staleSessionIds,
                 correlationId: resp?.correlationId,
               });
@@ -700,6 +703,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
                 timedOut: false,
                 revision: serverRev,
                 appliedSessionIds,
+                hasAppliedSessionIdsContract,
                 staleSessionIds,
                 correlationId: resp?.correlationId,
               });
@@ -718,6 +722,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               timedOut: false,
               revision: ackRev,
               appliedSessionIds,
+              hasAppliedSessionIdsContract,
               staleSessionIds,
               correlationId: resp?.correlationId,
             });
