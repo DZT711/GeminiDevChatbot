@@ -54,6 +54,8 @@
     "test:batch-a-r7-2": "npm run test:r7-2-protocol && npm run test:r7-2-markdown",
     "test:r7-4": "tsx src/server/tests/r74Corrections.test.ts",
     "test:batch-a-r7-4": "npm run test:r7-4",
+    "test:r7-5": "tsx src/server/tests/r75Corrections.test.ts",
+    "test:batch-a-r7-5": "npm run test:r7-5",
     "test:persistence-integration": "tsx src/server/tests/batchAPersistenceIntegration.test.ts",
     "test:pg-locks": "tsx src/server/tests/postgresLockContention.test.ts",
     "test:persistence-browser": "playwright test -c playwright.db.config.ts --reporter=list",

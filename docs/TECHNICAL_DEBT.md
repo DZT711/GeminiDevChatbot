@@ -191,3 +191,14 @@ This document preserves all historical M04 technical debt items alongside P00.1 
   - **Remaining Open Gates**: Independent source review, hosted CI (`verify` `67/67` + `persistence-integration` `28/28` real PG Playwright incl. `LIVE-R72-PW05`), non-superuser PostgreSQL RLS verification, `TD-07` lockfile advisories (`32` unchanged), and owner-gated `P01-B-01` / `LFR-01`–`LFR-10` execution.
 
 
+
+
+---
+
+## R7.5 Technical Debt & Verification Notes (2026-12-24)
+
+- **Resolved Locally (`R7.5-01`)**: Cross-session cancellation via global `abortControllerRef.current` / `activeStreamRunIdRef.current` fallback in `handleStop` and unkeyed `abortControllersBySessionRef.delete()` in `finalizeGenerationRun` replaced with identity-checked `GenerationCancellationRegistry` (`{ sessionId, runId, controller }`).
+- **Resolved Locally (`R7.5-02`)**: Hosted CI coverage discrepancy where `ci.yml` summary echoed `test:r7-4` without executing it. Fixed with unconditional `test:batch-a-r7-4` and `test:batch-a-r7-5` steps and enforced via dependency-free `scripts/verify-ci-coverage.mjs` (`CI-DRIFT01`–`CI-DRIFT06`).
+- **Resolved Locally (`R7.5-03`)**: Behavioral preference race verification gap strengthened with deferred-promise races (`RACE01`–`RACE08`) and controlled-barrier browser E2E (`R75-PW01`–`R75-PW04`).
+- **Unchanged Debt**: Historical dependency audit baseline (`Critical: 4 | High: 11 | Moderate: 12 | Low: 5 | Total: 32`) remains tracked under `TD-07`; `npm audit fix --force` is never run automatically.
+- **Pending Hosted Verification**: Local snapshot lacks `.git/` and PostgreSQL (`HAS_DOT_GIT=false`, `DATABASE_URL` unset); hosted CI must re-run after Git sync.

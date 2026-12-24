@@ -164,8 +164,12 @@ check('UX12', 'ChatWindow exposes stable stop-generation-btn and handleStop mark
   const cwSrc = fs.readFileSync(cwPath, 'utf8');
   const hookSrc = fs.readFileSync(hookPath, 'utf8');
   assert.ok(cwSrc.includes('data-testid="stop-generation-btn"'));
-  assert.ok(hookSrc.includes('stoppingTracker?.markCancelRequested()'));
-  assert.ok(hookSrc.indexOf('markCancelRequested()') < hookSrc.indexOf('sessionAbortCtrl.abort()'));
+  assert.ok(hookSrc.indexOf('markCancelRequested()') !== -1);
+  assert.ok(hookSrc.indexOf('cancellationRegistryRef.current.abortRun(sessionId, sessionRunId)') !== -1);
+  assert.ok(
+    hookSrc.indexOf('markCancelRequested()') <
+      hookSrc.indexOf('cancellationRegistryRef.current.abortRun(sessionId, sessionRunId)'),
+  );
 });
 
 console.log(`\n[R6-ACTIVITY] Summary: ${passed} passed, ${failed} failed`);

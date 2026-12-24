@@ -845,3 +845,119 @@ export function buildSafeRecoveryRecord(
     })),
   };
 }
+
+/**
+ * Authoritative cancellation ownership record (R7.5-01).
+ * Prevents cross-session aborts, stale run cleanup removing newer controllers,
+ * and non-string UI event objects (e.g., React MouseEvent) from becoming session IDs.
+ */
+export interface CancellationTarget {
+  readonly sessionId: string;
+  readonly runId: number;
+  readonly controller: AbortController;
+}
+
+export function resolveStopSessionId(
+  targetSessionId: unknown,
+  currentSessionId: string | null | undefined,
+): string | undefined {
+  if (typeof targetSessionId === 'string' && targetSessionId.trim().length > 0) {
+    return targetSessionId.trim();
+  }
+  if (typeof currentSessionId === 'string' && currentSessionId.trim().length > 0) {
+    return currentSessionId.trim();
+  }
+  return undefined;
+}
+
+export class GenerationCancellationRegistry {
+  private readonly byRunId = new Map<number, CancellationTarget>();
+  private readonly bySessionId = new Map<string, CancellationTarget>();
+
+  public register(sessionId: string, runId: number, controller: AbortController): CancellationTarget {
+    const target: CancellationTarget = Object.freeze({ sessionId, runId, controller });
+    this.byRunId.set(runId, target);
+    this.bySessionId.set(sessionId, target);
+    return target;
+  }
+
+  public getForRun(sessionId: string, runId: number): CancellationTarget | undefined {
+    const target = this.byRunId.get(runId);
+    if (!target || target.sessionId !== sessionId) return undefined;
+    return target;
+  }
+
+  public getActiveForSession(sessionId: string): CancellationTarget | undefined {
+    return this.bySessionId.get(sessionId);
+  }
+
+  /**
+   * Aborts strictly the controller owned by `(sessionId, runId)`.
+   * Idempotent: returns `didAbort: false` when absent or already aborted.
+   */
+  public abortRun(
+    sessionId: string,
+    runId: number,
+  ): { target: CancellationTarget | undefined; didAbort: boolean } {
+    const target = this.getForRun(sessionId, runId);
+    if (!target) {
+      return { target: undefined, didAbort: false };
+    }
+    this.release(sessionId, runId, target.controller);
+    if (target.controller.signal.aborted) {
+      return { target, didAbort: false };
+    }
+    target.controller.abort();
+    return { target, didAbort: true };
+  }
+
+  /**
+   * Removes ownership entries ONLY when identity still matches the target generation.
+   * Prevents a completing/stopping run A1 from removing a newer run A2's controller.
+   */
+  public release(sessionId: string, runId: number, controller?: AbortController): boolean {
+    let removed = false;
+    const runEntry = this.byRunId.get(runId);
+    if (
+      runEntry &&
+      runEntry.sessionId === sessionId &&
+      (controller === undefined || runEntry.controller === controller)
+    ) {
+      this.byRunId.delete(runId);
+      removed = true;
+    }
+    const sessionEntry = this.bySessionId.get(sessionId);
+    if (
+      sessionEntry &&
+      sessionEntry.runId === runId &&
+      (controller === undefined || sessionEntry.controller === controller)
+    ) {
+      this.bySessionId.delete(sessionId);
+      removed = true;
+    }
+    return removed;
+  }
+
+  /**
+   * Intentional account-level teardown (logout / account switch only).
+   * Never invoked by normal user Stop actions.
+   */
+  public abortAllForAccountReset(): number {
+    const targets = Array.from(this.byRunId.values());
+    this.byRunId.clear();
+    this.bySessionId.clear();
+    let abortedCount = 0;
+    for (const target of targets) {
+      if (!target.controller.signal.aborted) {
+        target.controller.abort();
+        abortedCount++;
+      }
+    }
+    return abortedCount;
+  }
+
+  public getRegisteredCount(): number {
+    return this.byRunId.size;
+  }
+}
+

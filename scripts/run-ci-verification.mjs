@@ -322,6 +322,14 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
+  runStep('R7.5 cancellation isolation, CI coverage drift guard & preference race suite (CANCEL01–10, CI-DRIFT01–06, RACE01–08)', npmCmd, ['run', 'test:r7-5'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
   runStep('Clean build artifacts', nodeCmd, ['scripts/clean.mjs']);
 
   runStep('Production build with synthetic secret sentinels', npmCmd, ['run', 'build'], {

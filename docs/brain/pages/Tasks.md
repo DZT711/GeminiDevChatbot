@@ -241,3 +241,15 @@ type:: [[type/task]]
 - [ ] Next checkpoint: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`), paused until explicit owner authorization.
 
 
+
+
+---
+
+## Post-P01-A-02 `R7.5` Targeted Corrections (`R7.5-01`–`R7.5-03`) — 2026-12-24
+
+- [x] `R7.5-01`: Reproduced all 3 cancellation defects, added `GenerationCancellationRegistry` + `resolveStopSessionId()`, removed `activeStreamRunIdRef.current` fallback and cross-session `abortControllerRef.current` abort in `useChatSessions.ts`, and passed `currentSessionId` from `ChatWindow.tsx:628`.
+- [x] `R7.5-02`: Added unconditional `npm run test:batch-a-r7-4` and `npm run test:batch-a-r7-5` steps to `.github/workflows/ci.yml`, registered `test:r7-5` / `test:batch-a-r7-5` in `package.json` and `scripts/run-ci-verification.mjs`, and added dependency-free `scripts/verify-ci-coverage.mjs`.
+- [x] `R7.5-03`: Added `src/server/tests/r75Corrections.test.ts` (`CANCEL01–10`, `CI-DRIFT01–06`, `RACE01–08`) and `e2e/r75Corrections.spec.ts` (`R75-PW01`–`R75-PW04`, mocked Playwright suite `67` → `71`).
+- [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R7_5.md`, `IMPLEMENTATION_PLAN.md` Section 43, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
+- [ ] Sync to Git, run hosted CI (`verify` `71/71` + `persistence-integration` `28/28` real PG Playwright), and perform independent source review (no external Notion writes performed).
+- [ ] Next checkpoint: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`), paused until explicit owner authorization.

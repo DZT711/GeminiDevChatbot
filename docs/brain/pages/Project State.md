@@ -282,3 +282,13 @@ last-updated:: 2026-12-18
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01` implementation, `LFR-01`–`LFR-10` execution, and legacy recovery implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched.
 
 
+
+
+---
+
+## Post-P01-A-02 `R7.5` Targeted Corrections — 2026-12-24
+
+- **Independently Verified Baseline**: Commit `32d317c5fee196f6da33b2bed3d75e1b97ca1cbb` / CI `51568356752` (`verify` `159380608106` `SUCCESS`, `67/67` mocked PW; `persistence-integration` `159380608553` `SUCCESS`, `28/28` real PG PW, `DBR7-03` 25/25). Discrepancy recorded: `ci.yml` summary echoed `test:r7-4` without executing it in `verify`.
+- **Key Changes**: `GenerationCancellationRegistry` + `resolveStopSessionId()` in `chatGenerationCoordinator.ts` wired into `useChatSessions.ts` and `ChatWindow.tsx:628` (`R7.5-01`); unconditional `test:batch-a-r7-4` and `test:batch-a-r7-5` in `.github/workflows/ci.yml`, `package.json`, `scripts/run-ci-verification.mjs`, plus `scripts/verify-ci-coverage.mjs` (`R7.5-02`); `r75Corrections.test.ts` (`CANCEL01–10`, `CI-DRIFT01–06`, `RACE01–08`) and `e2e/r75Corrections.spec.ts` (`R75-PW01–04`, mocked PW total `67` → `71`) (`R7.5-03`).
+- **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7_5.md`; updated `IMPLEMENTATION_PLAN.md` Section 43, `docs/TECHNICAL_DEBT.md`, and Local Brain docs.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01`, `LFR-01`–`LFR-10` audit execution, and legacy recovery remain paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` and external Notion untouched.

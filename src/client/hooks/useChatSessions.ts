@@ -22,12 +22,14 @@ import {
 } from "@/services/modelSelectionPolicy";
 import {
   ChatGenerationCoordinator,
+  GenerationCancellationRegistry,
   MAX_KEEPALIVE_PAYLOAD_BYTES,
   buildKeepaliveSessionsPayload,
   buildSafeRecoveryRecord,
   createSerializedStateSyncQueue,
   deduplicateSessionMessages,
   mergeMessagesIntoSessionList,
+  resolveStopSessionId,
   type StateSyncResponse,
 } from "@/services/chatGenerationCoordinator";
 import {
@@ -206,7 +208,7 @@ export function useChatInteractions(options: any) {
 
   const activeStreamRunIdRef = useRef(0);
   const coordinatorRef = useRef<ChatGenerationCoordinator>(new ChatGenerationCoordinator());
-  const abortControllersBySessionRef = useRef<Map<string, AbortController>>(new Map());
+  const cancellationRegistryRef = useRef<GenerationCancellationRegistry>(new GenerationCancellationRegistry());
   const revealControllersByRunRef = useRef<Map<number, AdaptiveRevealController>>(new Map());
   const drainSafetyTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
   const thinkingStartedAtByRunRef = useRef<Map<number, number>>(new Map());
@@ -214,6 +216,16 @@ export function useChatInteractions(options: any) {
   const rafIdRef = useRef<number | null>(null);
   const lastFrameTimeRef = useRef<number | null>(null);
   const currentSessionIdRef = useRef<string | null>(currentSessionId);
+  const prevUserIdRef = useRef<string | null>(user?.id ?? null);
+  useEffect(() => {
+    const nextUserId = user?.id ?? null;
+    const prevUserId = prevUserIdRef.current;
+    prevUserIdRef.current = nextUserId;
+    if (prevUserId !== null && prevUserId !== nextUserId) {
+      cancellationRegistryRef.current.abortAllForAccountReset();
+      abortControllerRef.current = null;
+    }
+  }, [user?.id, abortControllerRef]);
   const messagesRef = useRef<Message[]>(messages || []);
   const sessionsRef = useRef<ChatSession[]>(sessions || []);
   const pendingLocalSessionsAtRef = useRef<number>(0);
@@ -494,14 +506,13 @@ export function useChatInteractions(options: any) {
       return result;
     }
     const { binding } = result;
-    const ctrl = abortControllersBySessionRef.current.get(binding.sessionId);
-    if (ctrl) {
-      abortControllersBySessionRef.current.delete(binding.sessionId);
-    }
+    cancellationRegistryRef.current.release(binding.sessionId, runId);
     // Update visible message thread ONLY when the user is still viewing the originating session
     if (currentSessionIdRef.current === binding.sessionId) {
       setMessages(result.messages);
-      setIsLoading(false);
+      if (coordinatorRef.current.getRunForSession(binding.sessionId) === undefined) {
+        setIsLoading(false);
+      }
     }
     const runTracker = latencyTrackersByRunRef.current.get(runId);
     latencyTrackersByRunRef.current.delete(runId);
@@ -624,6 +635,20 @@ export function useChatInteractions(options: any) {
       }
     } else {
       setIsLoading(false);
+      // R7.5-01: Guard against stale History Archive click closures hiding a
+      // generation that finalized in the background right as the user switched back.
+      const latestSession = sessionsRef.current.find((s) => s.id === currentSessionId);
+      if (latestSession && Array.isArray(latestSession.messages) && latestSession.messages.length > 0) {
+        const currentMsgs = messagesRef.current;
+        const latestLast = latestSession.messages[latestSession.messages.length - 1];
+        const currentLast = currentMsgs[currentMsgs.length - 1];
+        if (
+          latestSession.messages.length > currentMsgs.length ||
+          (latestLast?.id && latestLast.id === currentLast?.id && latestLast.content !== currentLast?.content)
+        ) {
+          setMessages(latestSession.messages);
+        }
+      }
     }
   }, [currentSessionId, setIsLoading, setMessages]);
 
@@ -733,48 +758,35 @@ export function useChatInteractions(options: any) {
   }, [setMessages, saveCurrentSession, addNotification, currentSessionId]);
 
   const handleStop = (targetSessionId?: unknown) => {
-    const explicitSessionId =
-      typeof targetSessionId === 'string' && targetSessionId.trim().length > 0
-        ? targetSessionId
-        : undefined;
-    const sessionId = explicitSessionId || currentSessionIdRef.current;
-    const sessionRunId = sessionId ? coordinatorRef.current.getRunForSession(sessionId) : undefined;
-    const stoppingRunId = sessionRunId ?? activeStreamRunIdRef.current;
+    // R7.5-01: Resolve strictly to a valid session ID (never MouseEvent or non-string)
+    // and match ONLY an active generation owned by that exact session.
+    const sessionId = resolveStopSessionId(targetSessionId, currentSessionIdRef.current);
+    if (!sessionId) return;
+    const sessionRunId = coordinatorRef.current.getRunForSession(sessionId);
+    if (sessionRunId === undefined) return;
 
     // Record cancel requested synchronously BEFORE aborting transport (R6-04).
-    const stoppingTracker = latencyTrackersByRunRef.current.get(stoppingRunId);
+    const stoppingTracker = latencyTrackersByRunRef.current.get(sessionRunId);
     stoppingTracker?.markCancelRequested();
 
-    // Synchronously freeze visible text & cancel rAF BEFORE aborting transport
-    const revealCtrl = revealControllersByRunRef.current.get(stoppingRunId);
+    // Synchronously freeze visible text for the target run ONLY without cancelling other sessions' rAF loop.
+    const revealCtrl = revealControllersByRunRef.current.get(sessionRunId);
     const wasTransportComplete = Boolean(revealCtrl?.getSnapshot().isTransportComplete);
     const frozenDisplayed = revealCtrl ? revealCtrl.stop() : undefined;
-    if (rafIdRef.current !== null && revealControllersByRunRef.current.size <= 1 && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-      lastFrameTimeRef.current = null;
-    }
 
-    const sessionAbortCtrl = sessionId ? abortControllersBySessionRef.current.get(sessionId) : undefined;
-    if (sessionAbortCtrl) {
-      sessionAbortCtrl.abort();
-      if (sessionId) abortControllersBySessionRef.current.delete(sessionId);
+    // Abort ONLY the controller bound to (sessionId, sessionRunId).
+    // Never abort an unrelated global abortControllerRef.current or finalize via activeStreamRunIdRef fallback.
+    const abortResult = cancellationRegistryRef.current.abortRun(sessionId, sessionRunId);
+    if (abortResult.target && abortControllerRef.current === abortResult.target.controller) {
+      abortControllerRef.current = null;
     }
-    if (!explicitSessionId || (sessionAbortCtrl && abortControllerRef.current === sessionAbortCtrl)) {
-      if (abortControllerRef.current && (!explicitSessionId || abortControllerRef.current === sessionAbortCtrl)) {
-        abortControllerRef.current.abort();
-        abortControllerRef.current = null;
-      }
-      if (!sessionId || sessionId === currentSessionIdRef.current) {
-        setIsLoading(false);
-      }
-    } else if (!sessionId || sessionId === currentSessionIdRef.current) {
+    if (sessionId === currentSessionIdRef.current) {
       setIsLoading(false);
     }
 
     // Finalize immediately & idempotently using exact displayed text (never drains buffered tail)
     // Raw thinkingContent is NEVER persisted (R56.3).
-    finalizeGenerationRun(stoppingRunId, 'stopped', {
+    finalizeGenerationRun(sessionRunId, 'stopped', {
       displayedContent: frozenDisplayed,
       skipDrain: true,
       afterTransportComplete: wasTransportComplete,
@@ -1832,7 +1844,7 @@ export function useChatInteractions(options: any) {
       if (typeof document !== 'undefined' && document.hidden) {
         revealCtrl.setHidden(true);
       }
-      abortControllersBySessionRef.current.set(sessionId, localAbortCtrl);
+      cancellationRegistryRef.current.register(sessionId, binding.runId, localAbortCtrl);
       revealControllersByRunRef.current.set(binding.runId, revealCtrl);
       // Align ref and currentSessionIdRef synchronously for immediate Stop/navigation safety
       activeStreamRunIdRef.current = binding.runId;
@@ -2093,9 +2105,7 @@ export function useChatInteractions(options: any) {
             description: `Generation failed (${snapshot.model})`,
           });
         }
-        if (abortControllersBySessionRef.current.get(binding.sessionId) === localAbortCtrl) {
-          abortControllersBySessionRef.current.delete(binding.sessionId);
-        }
+        cancellationRegistryRef.current.release(binding.sessionId, binding.runId, localAbortCtrl);
         if (currentSessionIdRef.current === binding.sessionId && coordinatorRef.current.getRunForSession(binding.sessionId) === undefined) {
           setIsLoading(false);
         }
@@ -2159,7 +2169,7 @@ export function useChatInteractions(options: any) {
       if (typeof document !== 'undefined' && document.hidden) {
         retryRevealCtrl.setHidden(true);
       }
-      abortControllersBySessionRef.current.set(sessionId, localAbortCtrl);
+      cancellationRegistryRef.current.register(sessionId, retryBinding.runId, localAbortCtrl);
       revealControllersByRunRef.current.set(retryBinding.runId, retryRevealCtrl);
       activeStreamRunIdRef.current = retryBinding.runId;
       currentSessionIdRef.current = sessionId;
@@ -2395,9 +2405,7 @@ export function useChatInteractions(options: any) {
             description: `Generation retry failed (${snapshot.model})`,
           });
         }
-        if (abortControllersBySessionRef.current.get(retryBinding.sessionId) === localAbortCtrl) {
-          abortControllersBySessionRef.current.delete(retryBinding.sessionId);
-        }
+        cancellationRegistryRef.current.release(retryBinding.sessionId, retryBinding.runId, localAbortCtrl);
         if (currentSessionIdRef.current === retryBinding.sessionId && coordinatorRef.current.getRunForSession(retryBinding.sessionId) === undefined) {
           setIsLoading(false);
         }

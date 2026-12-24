@@ -1138,3 +1138,16 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
 - **Preserved**: `ADR-001`..`005`, `ADR-P00-001`..`009`, all 56 legacy reconciliation entries, `P01-A-01`/`P01-A-02` accepted baselines, `P01-B-01` blueprint (Section 38), single-credential policy, `AGENTS.md` Feature-Impact Review Rule, `LFR-01`–`LFR-10` checkpoint, `67` mocked Playwright tests, `28` mandatory real-DB Playwright tests, and external Notion records untouched.
 
 
+
+
+---
+
+## 43. Post-P01-A-02 `R7.5` Targeted Corrections (2026-12-24)
+
+- **Independently Verified Hosted Baseline**: Commit `32d317c5fee196f6da33b2bed3d75e1b97ca1cbb` / CI run `51568356752` (`verify` `159380608106` `SUCCESS` `67/67`; `persistence-integration` `159380608553` `SUCCESS` `28/28` + `DBR7-03` 25/25).
+- **Discrepancy Recorded Honestly**: In run `51568356752`, `.github/workflows/ci.yml` listed `test:r7-4` in the summary echo without an execution step inside the `verify` job (`R7.5-02`).
+- **Scope (`R7.5-01`–`R7.5-03` only)**:
+  - `R7.5-01`: Authoritative `{ sessionId, runId, controller }` ownership via `GenerationCancellationRegistry` and `resolveStopSessionId()` in `src/client/services/chatGenerationCoordinator.ts`, wired across `src/client/hooks/useChatSessions.ts` and explicit `handleStop(currentSessionId)` in `src/client/components/ChatWindow.tsx:628`.
+  - `R7.5-02`: Unconditional `npm run test:batch-a-r7-4` and `npm run test:batch-a-r7-5` steps added to `.github/workflows/ci.yml` (before sentinel build); `test:r7-5` / `test:batch-a-r7-5` added to `package.json` and `scripts/run-ci-verification.mjs`; dependency-free drift guard added at `scripts/verify-ci-coverage.mjs`.
+  - `R7.5-03`: Behavioral preference race tests (`RACE01`–`RACE08`) added in `src/server/tests/r75Corrections.test.ts` and controlled-barrier browser tests (`R75-PW01`–`R75-PW04`) added in `e2e/r75Corrections.spec.ts` (mocked browser suite increased from `67` to `71`, zero existing assertions weakened).
+- **Status**: Local implementation complete; independent source review and hosted GitHub Actions CI pending. `P01-A-01`, `P01-A-02`, Batch B, `P01-A-03`–`P12`, `P01-B-01`, `LFR-01`–`LFR-10` planning checkpoint, and all prior ADRs/reconciliation entries preserved.

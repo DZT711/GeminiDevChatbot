@@ -185,3 +185,12 @@ type:: [[type/adr]]
 - **Primary-Failure-Preserving Teardown & `[LIVE-DB-R74-DIAG]` (`R7.4-03` / `R7.4-04`)**: Capture sanitized browser/SQL/pool diagnostics before closing contexts or deleting fixture rows, release/abort open controlled streams before closing browser contexts, and record secondary cleanup failures without masking the primary assertion failure.
 
 
+
+
+---
+
+## Post-P01-A-02 `R7.5` Targeted Corrections Decisions (`R7.5-01`–`R7.5-03`, 2026-12-24)
+
+- **Authoritative `(sessionId, runId, controller)` Cancellation Ownership (`R7.5-01`)**: User-initiated Stop actions may only abort and finalize an active run owned by the resolved target session, never a global fallback controller or run ID, and completion/cleanup may only delete controller references whose identity matches the finalizing run. Intentional global abort is reserved exclusively for logout/account reset (`abortAllForAccountReset()`).
+- **Executable CI Step Verification Without New Dependencies (`R7.5-02`)**: Hosted CI summaries are never trusted as proof of execution. A dependency-free script (`scripts/verify-ci-coverage.mjs`) inspects actual executable `run:` lines inside job `verify` (excluding comments, `echo`/`printf`, `GITHUB_STEP_SUMMARY`, `continue-on-error: true`, and `|| true`) alongside `package.json` and `scripts/run-ci-verification.mjs`.
+- **Deferred-Barrier Behavioral Preference Race Testing (`R7.5-03`)**: Source-text assertions alone cannot prove async preference convergence; pair real `IncrementalSessionSyncTracker` + `createSerializedStateSyncQueue` deferred-promise races (`RACE01`–`RACE08`) with controlled-barrier Playwright tests (`R75-PW01`–`R75-PW04`) while preserving all 67 prior mocked E2E tests and 28 real-PG E2E tests.
