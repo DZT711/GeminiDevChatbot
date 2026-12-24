@@ -160,3 +160,10 @@ type:: [[type/adr]]
 - **Single Model Display State & Unrestricted Key Semantics (`R7.1-05`)**: Derive selector label, composer chip, and max context capacity strictly from `deriveActiveModelDisplayState()`, and distinguish `rawKeyModels === undefined` (unrestricted key) from explicit array allowlists (`[]`, `['OFF:...']`, lists).
 - **Feature-Impact Review & `LFR-01`–`LFR-10` Planning Boundary (`R7.1-06`, Docs Only)**: Require feature-impact review on bug fixes; keep `LFR-01`–`LFR-10` strictly as docs/inventory planning until explicitly authorized by the owner. Preserve `ADR-001..005`, `ADR-P00-001..009`, all 56 reconciliation entries, `P01-A-01/02` accepted baselines, and external Notion records unchanged.
 
+---
+
+## Post-P01-A-02 Final CI & Real E2E Corrections `R7.2` Decisions (`R7.2-01`–`R7.2-04`, 2026-12-24)
+
+- **Strict Protocol Lock Without Production Compatibility Alias (`R7.2-01` / `R7.2-03`)**: Fix incompatible test fixtures (`'token'` → `'text'`) via a shared typed test-only helper (`e2e/helpers/controlledChatStream.ts`) that throws on unsupported event names, rather than loosening the production SSE parser (`geminiService.ts`) with a `'token'` alias.
+- **Explicit Supplemental Real-DB E2E Coverage (`R7.2-02`)**: Isolate `LIVE-R72-PW01`–`PW08` in `e2e/liveDbRecoveryR72.spec.ts` using real Express + `UserController` + disposable PG + fresh BrowserContext B (auth JWT only) + fail-closed `requireDisposableDbUrl()`, leaving `liveDbPersistence.spec.ts` and `liveDbRecoveryR7.spec.ts` focused and bumping only CI timeouts (`persistence-integration` `22`→`25`, `test_pw_db` `5`→`8`) with zero `continue-on-error`.
+- **Render-Only `<ol start>` Fix (`R7.2-04`)**: Forward CommonMark's `start` attribute on `<ol>` in `src/client/components/ChatMessage.tsx` without modifying raw stored or provider text; treat the production ~69 vs 68 observation honestly as unconfirmed rather than claiming a proven root cause.

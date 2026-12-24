@@ -20,6 +20,10 @@ import { test, expect, type Browser, type Page } from '@playwright/test';
 import express from 'express';
 import * as jose from 'jose';
 import { Pool } from 'pg';
+import {
+  SUPPORTED_CHAT_SSE_EVENT_TYPES,
+  installControlledChatFetchInBrowser,
+} from './helpers/controlledChatStream';
 
 function requireDisposableDbUrl(): string {
   const dbUrl = process.env.DATABASE_URL?.trim();
@@ -177,83 +181,50 @@ async function putState(jwt: string, body: Record<string, unknown>) {
   return { status: r.status, body: await r.json() };
 }
 
+interface AttachBackendOptions {
+  failStatePutPredicate?: (body: Record<string, unknown> | null) => boolean;
+  failOnce?: { active: boolean };
+}
+
 async function attachRealBackend(
   page: Page,
   jwt: string,
-  opts: { failNextStatePutOnce?: { active: boolean } } = {},
+  opts: AttachBackendOptions = {},
 ) {
-  await page.addInitScript((token) => {
-    if (!localStorage.getItem('session')) {
-      localStorage.setItem('session', token);
-    }
-    const win = window as any;
-    win.__liveR7Streams = [];
-    win.__liveR7Emit = (idx: number, type: string, data: unknown) => {
-      const s = win.__liveR7Streams[idx];
-      if (!s || s.closed || s.aborted) return false;
-      s.send(`data: ${JSON.stringify({ type, data })}\n\n`);
-      return true;
-    };
-    win.__liveR7Close = (idx: number) => {
-      const s = win.__liveR7Streams[idx];
-      if (!s || s.closed) return false;
-      s.send('event: end\ndata: {}\n\n');
-      s.close();
-      return true;
-    };
-    const origFetch = window.fetch.bind(window);
-    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (!urlStr.includes('/api/chat')) {
-        return origFetch(input, init);
-      }
-      const encoder = new TextEncoder();
-      const entry: any = { aborted: false, closed: false, send: () => {}, close: () => {} };
-      win.__liveR7Streams.push(entry);
-      const readable = new ReadableStream<Uint8Array>({
-        start(controller) {
-          entry.send = (raw: string) => {
-            if (entry.closed || entry.aborted) return;
-            controller.enqueue(encoder.encode(raw));
-          };
-          entry.close = () => {
-            if (entry.closed) return;
-            entry.closed = true;
-            try {
-              controller.close();
-            } catch {}
-          };
-          entry.send(': sse connected\n\n');
-          init?.signal?.addEventListener('abort', () => {
-            entry.aborted = true;
-            entry.close();
-          });
-        },
-      });
-      return new Response(readable, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-        },
-      });
-    };
-  }, jwt);
+  await page.addInitScript(installControlledChatFetchInBrowser, {
+    token: jwt,
+    supportedEvents: [...SUPPORTED_CHAT_SSE_EVENT_TYPES],
+    globalPrefix: '__liveR7',
+  });
 
   await page.route('**/api/**', async (route) => {
     const req = route.request();
     const url = new URL(req.url());
     if (
-      opts.failNextStatePutOnce?.active &&
+      opts.failOnce?.active &&
       url.pathname === '/api/user/state' &&
       req.method() === 'PUT'
     ) {
-      opts.failNextStatePutOnce.active = false;
-      return route.fulfill({
-        status: 503,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: 'Transient test outage', code: 'DB_TIMEOUT' }),
-      });
+      let parsedBody: Record<string, unknown> | null = null;
+      const rawData = req.postData();
+      if (rawData) {
+        try {
+          parsedBody = JSON.parse(rawData);
+        } catch {
+          parsedBody = null;
+        }
+      }
+      const matchesTarget = opts.failStatePutPredicate
+        ? opts.failStatePutPredicate(parsedBody)
+        : true;
+      if (matchesTarget) {
+        opts.failOnce.active = false;
+        return route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Transient test outage', code: 'DB_TIMEOUT' }),
+        });
+      }
     }
     const headers: Record<string, string> = {};
     const auth = req.headers()['authorization'];
@@ -308,7 +279,7 @@ test('LIVE-R7-PW01: Context A sends chat via real /app and fresh Context B recov
 
     await pageA.waitForFunction(() => (window as any).__liveR7Streams?.length >= 1, null, { timeout: 10_000 });
     await pageA.evaluate(() => {
-      (window as any).__liveR7Emit(0, 'token', 'Trả lời được lưu PostgreSQL thật.');
+      (window as any).__liveR7Emit(0, 'text', 'Trả lời được lưu PostgreSQL thật.');
       (window as any).__liveR7Close(0);
     });
     await expect(pageA.getByText('Trả lời được lưu PostgreSQL thật.')).toBeVisible({ timeout: 10_000 });
@@ -349,12 +320,14 @@ test('LIVE-R7-PW02: Context A clicks Stop mid-stream and fresh Context B preserv
     await pageA.waitForFunction(() => (window as any).__liveR7Streams?.length >= 1, null, { timeout: 10_000 });
     const partial = '1. First line. 2. Second line. Stopped cleanly.';
     await pageA.evaluate((text) => {
-      (window as any).__liveR7Emit(0, 'token', text);
+      (window as any).__liveR7Emit(0, 'text', text);
     }, partial);
     await expect(pageA.getByText(partial)).toBeVisible({ timeout: 10_000 });
 
-    const stopBtn = pageA.getByRole('button', { name: /stop/i }).first();
+    const stopBtn = pageA.getByTestId('stop-generation-btn');
+    await expect(stopBtn).toBeVisible({ timeout: 10_000 });
     await stopBtn.click();
+    await expect.poll(() => pageA.evaluate(() => (window as any).__liveR7WasAborted(0)), { timeout: 5_000 }).toBe(true);
     await expect(pageA.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
 
     await expect
@@ -576,7 +549,10 @@ test('LIVE-R7-PW08: Failed Stop PUT shows honest local-recovery notice without w
   try {
     const failOnce = { active: false };
     const pageA = await ctxA.newPage();
-    await attachRealBackend(pageA, fx.jwt, { failNextStatePutOnce: failOnce });
+    await attachRealBackend(pageA, fx.jwt, {
+      failOnce,
+      failStatePutPredicate: (body) => body?.operationType === 'chat_stop',
+    });
     await pageA.goto('/app');
 
     const composer = pageA.locator('textarea').first();
@@ -586,11 +562,11 @@ test('LIVE-R7-PW08: Failed Stop PUT shows honest local-recovery notice without w
     await pageA.waitForFunction(() => (window as any).__liveR7Streams?.length >= 1, null, { timeout: 10_000 });
 
     const partial = 'Kept locally during 503 stop save.';
-    await pageA.evaluate((text) => (window as any).__liveR7Emit(0, 'token', text), partial);
+    await pageA.evaluate((text) => (window as any).__liveR7Emit(0, 'text', text), partial);
     await expect(pageA.getByText(partial)).toBeVisible({ timeout: 10_000 });
 
     failOnce.active = true;
-    await pageA.getByRole('button', { name: /stop/i }).first().click();
+    await pageA.getByTestId('stop-generation-btn').click();
     await expect(pageA.getByText(/server save could not be confirmed/i)).toBeVisible({ timeout: 10_000 });
     await expect(pageA.getByText(partial)).toBeVisible();
   } finally {

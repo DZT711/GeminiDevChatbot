@@ -248,4 +248,14 @@ last-updated:: 2026-12-18
 - **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7_1.md`; updated `AGENTS.md`, `IMPLEMENTATION_PLAN.md` Section 39, `docs/TECHNICAL_DEBT.md`, `docs/engineering/AI_STUDIO_WORKFLOW.md`, and Local Brain docs.
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01` implementation, and legacy recovery implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched (`437fb68a9070818b8840c202cbc927d2`, `3ebfb68a9070813fb8c9dc6e3c60d051`).
 
+---
 
+## Post-P01-A-02 Final CI & Real E2E Corrections `R7.2` (`R7.2-01`–`R7.2-04`) — 2026-12-24
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW AND HOSTED POSTGRESQL BROWSER VERIFICATION PENDING`
+- **Reviewed Baseline**: `5b684c437b04bded488fe0144032b5e76ccc9d0e` (hosted CI **`51324560575`**: job `158556016773` SUCCESS incl. `DBR7-03` `25/25`; job `158556017311` FAILURE at `17/20`: `LIVE-R7-PW01`, `PW02`, `PW08`).
+- **Key Changes**: Test-only `e2e/helpers/controlledChatStream.ts` (`R7.2-03`); migrated `e2e/liveDbRecoveryR7.spec.ts` from `'token'` to `'text'` + strict `PW08` `503` scoping & `stop-generation-btn` clicks (`R7.2-01`); 8 independent real-DB scenarios `LIVE-R72-PW01`–`PW08` in `e2e/liveDbRecoveryR72.spec.ts` (`R7.2-02`); `<ol start>` fix in `src/client/components/ChatMessage.tsx` (`R7.2-04`); `r72ProtocolContract.test.ts` (`PROTO01–10`) & `r72MarkdownLists.test.ts` (`MD-R72-01–08`); CI wiring & timeouts (`22`→`25`, `test_pw_db` `5`→`8`).
+- **Production Observation**: R7.1 Stop consistency verified working (single Google key, Gemini 3.1 Flash Lite, `5,107` chars, `STOPPED` badge/F5/History Archive, `"She went"`, model/composer restoration). Minor ~69 vs 68 observation recorded as unconfirmed.
+- **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7_2.md`; updated `IMPLEMENTATION_PLAN.md` Section 40, `docs/TECHNICAL_DEBT.md`, and Local Brain docs.
+- **Next Checkpoint**: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`, paused pending owner authorization).
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01` implementation, and legacy recovery implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched.

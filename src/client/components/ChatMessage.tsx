@@ -381,7 +381,14 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
   const markdownComponents = React.useMemo(() => ({
     p: ({ children }: any) => <div className="mb-4 last:mb-0 leading-relaxed">{children}</div>,
     ul: ({ children }: any) => <ul className="list-disc pl-6 mb-4 space-y-1">{children}</ul>,
-    ol: ({ children }: any) => <ol className="list-decimal pl-6 mb-4 space-y-1">{children}</ol>,
+    ol: ({ children, start }: any) => (
+      <ol
+        start={typeof start === 'number' && Number.isFinite(start) ? start : undefined}
+        className="list-decimal pl-6 mb-4 space-y-1"
+      >
+        {children}
+      </ol>
+    ),
     li: ({ children }: any) => <li className="text-zinc-300 leading-relaxed mb-1">{children}</li>,
     h1: ({ children }: any) => <h1 className="text-2xl font-bold mb-6 mt-8 text-white border-b border-zinc-800 pb-3">{children}</h1>,
     h2: ({ children }: any) => <h2 className="text-xl font-bold mb-4 mt-6 text-zinc-100">{children}</h2>,

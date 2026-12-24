@@ -203,3 +203,15 @@ type:: [[type/task]]
 - [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `test:r7-1-pg` & `LIVE-R7-PW01–10`), independent review, real PostgreSQL concurrency verification, and production Stop consistency retest (no external Notion writes performed).
 - [ ] `LFR-01`–`LFR-10` legacy feature audit execution & recovery implementation remain paused until explicit owner authorization.
 
+---
+
+## Post-P01-A-02 Final CI & Real E2E Corrections `R7.2` (`R7.2-01`–`R7.2-04`) — 2026-12-24
+
+- [x] `R7.2-03`: Built reusable test-only typed SSE fixture helper `e2e/helpers/controlledChatStream.ts` and `src/server/tests/r72ProtocolContract.test.ts` (`PROTO01–10`).
+- [x] `R7.2-01`: Migrated `e2e/liveDbRecoveryR7.spec.ts` off unsupported `'token'` events to `'text'`, scoped `PW08` `503` strictly to `operationType === 'chat_stop'`, and updated Stop clicks to `getByTestId('stop-generation-btn')`.
+- [x] `R7.2-02`: Added 8 independent real-DB browser scenarios `LIVE-R72-PW01`–`PW08` in `e2e/liveDbRecoveryR72.spec.ts` (`28` total real-DB tests in `playwright.db.config.ts`).
+- [x] `R7.2-04`: Fixed `<ol>` dropping `start` attribute in `src/client/components/ChatMessage.tsx` and added `src/server/tests/r72MarkdownLists.test.ts` (`MD-R72-01–08`).
+- [x] Wired `test:r7-2-protocol`, `test:r7-2-markdown`, and `test:batch-a-r7-2` into `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml` (`persistence-integration` `22`→`25`, `test_pw_db` `5`→`8`).
+- [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R7_2.md`, `IMPLEMENTATION_PLAN.md` Section 40, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`, `LIVE-R72-PW01–08`), independent review, and optional live retest of minor ~69 vs 68 observation (no external Notion writes performed).
+- [ ] Next checkpoint: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`), paused until explicit owner authorization.

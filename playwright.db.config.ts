@@ -18,7 +18,7 @@ const resolvedExecutablePath = explicitExecutablePath
  */
 export default defineConfig({
   testDir: './e2e',
-  testMatch: ['**/liveDbPersistence.spec.ts', '**/liveDbRecoveryR7.spec.ts'],
+  testMatch: ['**/liveDbPersistence.spec.ts', '**/liveDbRecoveryR7.spec.ts', '**/liveDbRecoveryR72.spec.ts'],
   timeout: 45_000,
   expect: {
     timeout: 10_000,
