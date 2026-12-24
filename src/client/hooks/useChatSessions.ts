@@ -760,11 +760,15 @@ export function useChatInteractions(options: any) {
       sessionAbortCtrl.abort();
       if (sessionId) abortControllersBySessionRef.current.delete(sessionId);
     }
-    if (!sessionId || sessionId === currentSessionIdRef.current) {
-      if (abortControllerRef.current) {
+    if (!explicitSessionId || (sessionAbortCtrl && abortControllerRef.current === sessionAbortCtrl)) {
+      if (abortControllerRef.current && (!explicitSessionId || abortControllerRef.current === sessionAbortCtrl)) {
         abortControllerRef.current.abort();
         abortControllerRef.current = null;
       }
+      if (!sessionId || sessionId === currentSessionIdRef.current) {
+        setIsLoading(false);
+      }
+    } else if (!sessionId || sessionId === currentSessionIdRef.current) {
       setIsLoading(false);
     }
 
@@ -1711,7 +1715,12 @@ export function useChatInteractions(options: any) {
 
       let sessionId = currentSessionId;
       if (!sessionId) {
-        sessionId = `session-${Date.now()}`;
+        let candidateId = `session-${Date.now()}`;
+        let suffix = 1;
+        while (sessionsRef.current.some((s) => s?.id === candidateId)) {
+          candidateId = `session-${Date.now()}-${suffix++}`;
+        }
+        sessionId = candidateId;
         setCurrentSessionId(sessionId);
       }
 
@@ -3039,30 +3048,48 @@ useEffect(() => {
       return;
     }
 
-    const scheduledAtRevision = pendingSyncRevisionRef.current;
-    const timer = setTimeout(async () => {
-      if (pendingSyncRevisionRef.current > scheduledAtRevision) {
+    const scheduledEpoch = tracker.getCurrentEpoch();
+    const dispatchAutoSync = async (isReconcile = false): Promise<void> => {
+      if (scheduledEpoch !== tracker.getCurrentEpoch()) {
         return;
       }
-      const batch = tracker.beginDispatch(diff, prefsHash, skillsHash);
+      const snap = latestSyncPayloadRef.current;
+      if (!snap.isStateLoaded) return;
+      const livePrefsSnapshot = {
+        theme: snap.theme,
+        currentModel: snap.currentModel,
+        activeKeyId: snap.activeKeyId,
+        showSkillSuggestions: snap.showSkillSuggestions,
+        enabledModels: snap.globalEnabledModels,
+      };
+      const livePrefsHash = tracker.hashSnapshot(livePrefsSnapshot);
+      const liveSkillsHash = tracker.hashSnapshot(snap.customSkills || []);
+      const liveDiff = tracker.computeDiff(snap.sessions || [], livePrefsHash, liveSkillsHash);
+      if (!liveDiff.hasChanges) {
+        return;
+      }
+      if (isReconcile && !liveDiff.prefsDirty) {
+        return;
+      }
+      const batch = tracker.beginDispatch(liveDiff, livePrefsHash, liveSkillsHash);
       const myRevision = ++pendingSyncRevisionRef.current;
-      const opType: PersistenceOperationType = diff.dirtySessions.length > 0
+      const opType: PersistenceOperationType = liveDiff.dirtySessions.length > 0
         ? 'autosave'
-        : diff.prefsDirty
+        : liveDiff.prefsDirty
         ? 'preference_update'
         : 'skills_update';
       const body: Record<string, any> & { clientRevision: number } = {
         clientRevision: myRevision,
         partial: true,
         operationType: opType,
-        ...(diff.prefsDirty ? { preferences: prefsSnapshot } : {}),
-        ...(diff.skillsDirty ? { customSkills } : {}),
-        ...(diff.dirtySessions.length > 0 ? { sessions: diff.dirtySessions } : {}),
+        ...(liveDiff.prefsDirty ? { preferences: livePrefsSnapshot } : {}),
+        ...(liveDiff.skillsDirty ? { customSkills: snap.customSkills } : {}),
+        ...(liveDiff.dirtySessions.length > 0 ? { sessions: liveDiff.dirtySessions } : {}),
       };
       // R2-11.4 / R2-12: Omit apiKeys from debounced session/preferences sync so it never
       // races with or erases credentials persisted via /api/user/keys.
       const result = await syncQueueRef.current.enqueue(body, {
-        targetSessionIds: diff.dirtySessions.map((s: any) => s.id),
+        targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id),
         coalesceKey: 'debounced-auto-sync',
       });
       if (result.accepted) {
@@ -3072,6 +3099,21 @@ useEffect(() => {
           accepted: true,
           appliedSessionIds: result.hasAppliedSessionIdsContract ? result.appliedSessionIds : undefined,
         });
+        // R7.4-02: If a newer desired preference changed while this PUT was in flight
+        // and no matching prefs batch is already in flight, run ONE bounded reconcile.
+        if (!isReconcile && scheduledEpoch === tracker.getCurrentEpoch()) {
+          const postSnap = latestSyncPayloadRef.current;
+          const postPrefsHash = tracker.hashSnapshot({
+            theme: postSnap.theme,
+            currentModel: postSnap.currentModel,
+            activeKeyId: postSnap.activeKeyId,
+            showSkillSuggestions: postSnap.showSkillSuggestions,
+            enabledModels: postSnap.globalEnabledModels,
+          });
+          if (tracker.needsPrefsReconcile(postPrefsHash) && !tracker.hasInFlightPrefsMatching(postPrefsHash)) {
+            void dispatchAutoSync(true);
+          }
+        }
       } else if (result.staleIgnored && typeof result.revision === 'number' && Number.isFinite(result.revision)) {
         tracker.acknowledge(batch, { accepted: false });
         pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
@@ -3081,6 +3123,10 @@ useEffect(() => {
           console.warn("Failed to sync state, will retry on next update", result.error);
         }
       }
+    };
+
+    const timer = setTimeout(() => {
+      void dispatchAutoSync(false);
     }, 300); // Debounce
     return () => clearTimeout(timer);
   }, [

@@ -286,11 +286,36 @@ export function installControlledChatFetchInBrowser(cfg: BrowserControlledChatCo
   win[`${p}StreamCount`] = () => streams.length;
   win[`${p}Stats`] = () => ({
     streamCount: streams.length,
+    opened: streams.length,
+    activeCount: streams.filter((s) => s && !s.closed && !s.aborted && !s.completed).length,
+    completedCount: streams.filter((s) => Boolean(s?.completed)).length,
+    abortedCount: streams.filter((s) => Boolean(s?.aborted)).length,
     textEventCount: streams.reduce((sum, s) => sum + (Number(s?.textEventCount) || 0), 0),
     completed: streams.some((s) => Boolean(s?.completed)),
     aborted: streams.some((s) => Boolean(s?.aborted)),
     closed: streams.every((s) => Boolean(s?.closed)) && streams.length > 0,
   });
+  win[`${p}CleanupAll`] = () => {
+    let releasedCount = 0;
+    let abortedCount = 0;
+    for (const s of streams) {
+      if (!s) continue;
+      if (s.held) {
+        try {
+          s.release();
+          releasedCount += 1;
+        } catch {}
+      }
+      if (!s.closed && !s.aborted) {
+        s.aborted = true;
+        try {
+          s.close();
+        } catch {}
+        abortedCount += 1;
+      }
+    }
+    return { releasedCount, abortedCount };
+  };
 
   const origFetch = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {

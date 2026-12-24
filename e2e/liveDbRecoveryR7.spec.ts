@@ -16,10 +16,11 @@
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { test, expect, type Browser, type Page } from '@playwright/test';
+import { type Browser, type Page } from '@playwright/test';
 import express from 'express';
 import * as jose from 'jose';
 import { Pool } from 'pg';
+import { test, expect, requireDisposableDbUrl } from './fixtures/liveDbWorkerFixture';
 import {
   SUPPORTED_CHAT_SSE_EVENT_TYPES,
   installControlledChatFetchInBrowser,
@@ -29,20 +30,6 @@ import {
   type LiveDbDiagContext,
 } from './helpers/liveDbDiagnostics';
 
-function requireDisposableDbUrl(): string {
-  const dbUrl = process.env.DATABASE_URL?.trim();
-  if (!dbUrl) {
-    throw new Error('BLOCKED: DATABASE_URL is required to execute LIVE-R7-PW01–LIVE-R7-PW10.');
-  }
-  const parsed = new URL(dbUrl);
-  const host = parsed.hostname.toLowerCase();
-  const isSafe = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'postgres';
-  if (!isSafe && process.env.DEVGENIE_ALLOW_EPHEMERAL_TEST_DB !== 'true') {
-    throw new Error(`BLOCKED: Refusing to run live R7 recovery suite against non-local host "${host}".`);
-  }
-  return dbUrl;
-}
-
 process.env.NODE_ENV = 'test';
 process.env.DEVGENIE_SKIP_AUTO_MIGRATIONS = 'true';
 if (!process.env.JWT_SECRET) process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
@@ -51,7 +38,6 @@ if (!process.env.ENCRYPTION_MASTER_KEY) process.env.ENCRYPTION_MASTER_KEY = cryp
 let apiServer: http.Server;
 let apiBaseUrl: string;
 let pool: Pool;
-let appPool: any;
 let encryptKeyFn: (plaintext: string) => string;
 let ConversationMessageServiceCtor: any;
 
@@ -67,10 +53,8 @@ async function makeJwt(userId: string, email: string): Promise<string> {
 }
 
 test.beforeAll(async () => {
-  const dbUrl = requireDisposableDbUrl();
+  const dbUrl = requireDisposableDbUrl('LIVE-R7-PW01–LIVE-R7-PW10');
   pool = new Pool({ connectionString: dbUrl, max: 6 });
-  const dbMod = await import('../src/server/db/index.js');
-  appPool = dbMod.pool;
   const encMod = await import('../src/server/lib/encryption.js');
   encryptKeyFn = encMod.encryptKey;
   const msgMod = await import('../src/server/services/message/ConversationMessageService.js');
@@ -123,7 +107,7 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
   apiServer?.close();
   await pool?.end().catch(() => {});
-  await appPool?.end?.().catch(() => {});
+  // R7.4-01: Shared app singleton pool is torn down once at worker scope by appPoolLifecycle.
 });
 
 interface Fixture {
@@ -295,13 +279,14 @@ async function openFreshContextB(browser: Browser, jwt: string, diag?: LiveDbDia
   return { ctxB, pageB };
 }
 
-test('LIVE-R7-PW01: Context A sends chat via real /app and fresh Context B recovers it from PostgreSQL', async ({ browser }, testInfo) => {
+test('LIVE-R7-PW01: Context A sends chat via real /app and fresh Context B recovers it from PostgreSQL', async ({ browser, appPoolLifecycle }, testInfo) => {
   const fx = await createUserFixture('pw01');
   const diag = createLiveDbDiagTracker({
     testId: 'LIVE-R7-PW01',
     workerIndex: testInfo.workerIndex,
     userId: fx.userId,
     hasActiveKey: true,
+    poolMetaProvider: () => appPoolLifecycle.getDiagMeta(),
   });
   const ctxA = await browser.newContext();
   let activePage: Page | null = null;
@@ -359,13 +344,14 @@ test('LIVE-R7-PW01: Context A sends chat via real /app and fresh Context B recov
   }
 });
 
-test('LIVE-R7-PW02: Context A clicks Stop mid-stream and fresh Context B preserves exact partial text & STOPPED badge', async ({ browser }, testInfo) => {
+test('LIVE-R7-PW02: Context A clicks Stop mid-stream and fresh Context B preserves exact partial text & STOPPED badge', async ({ browser, appPoolLifecycle }, testInfo) => {
   const fx = await createUserFixture('pw02');
   const diag = createLiveDbDiagTracker({
     testId: 'LIVE-R7-PW02',
     workerIndex: testInfo.workerIndex,
     userId: fx.userId,
     hasActiveKey: true,
+    poolMetaProvider: () => appPoolLifecycle.getDiagMeta(),
   });
   const ctxA = await browser.newContext();
   let activePage: Page | null = null;

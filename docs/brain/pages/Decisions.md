@@ -176,3 +176,12 @@ type:: [[type/adr]]
 - **No Speculative Persistence Refactor Without Hosted Evidence (`R7.3-02` / `R7.3-04`)**: When a real-DB Playwright failure (`LIVE-R7-PW01`, `LIVE-R72-PW01`) does not reproduce in local headless Chromium without PostgreSQL, emit structured redacted stdout diagnostics (`[LIVE-DB-R73-DIAG]`) and add deterministic auth/hydration `200` waits rather than adding arbitrary sleeps, weakening assertions, or refactoring production persistence blindly.
 - **Semantic Markdown List Assertion (`R7.3-03`)**: Do not alter production Markdown rendering solely to satisfy raw `getByText('1. ...')` assertions against CSS `::marker` pseudo-elements; verify semantic `<ol><li>` DOM text inside the scoped message container alongside exact raw SQL content.
 
+---
+
+## Post-P01-A-02 Emergency Corrections `R7.4` Decisions (`R7.4-01`–`R7.4-04`, 2026-12-24)
+
+- **Worker-Scoped Ownership for Module-Cached App Pool (`R7.4-01`)**: Never close the ESM-cached `src/server/db/index.js` singleton pool inside a spec file's `test.afterAll()`. Own initialization and single idempotent teardown strictly at Playwright worker scope (`e2e/fixtures/liveDbWorkerFixture.ts`), keeping per-spec fixture SQL pools and Express listeners spec-scoped and leaving production pooling unchanged.
+- **Intent-Driven Preference Reconciliation (`R7.4-02`)**: Never rely on `currentHash !== lastSyncedHash` alone to detect dirty preferences when another preference mutation is in flight (`A -> B in-flight -> A`), and never abort a debounced preference sync on unrelated session revision bumps. Track desired hash, monotonic mutation/ACK versions, and in-flight conflicts, and perform at most one bounded post-ACK reconciliation dispatch.
+- **Primary-Failure-Preserving Teardown & `[LIVE-DB-R74-DIAG]` (`R7.4-03` / `R7.4-04`)**: Capture sanitized browser/SQL/pool diagnostics before closing contexts or deleting fixture rows, release/abort open controlled streams before closing browser contexts, and record secondary cleanup failures without masking the primary assertion failure.
+
+

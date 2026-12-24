@@ -1,5 +1,5 @@
 /**
- * Sanitized Real-DB Browser Failure Diagnostics Helper (R7.3-04)
+ * Sanitized Real-DB Browser Failure Diagnostics Helper (R7.3-04 / R7.4-04)
  *
  * Test-only helper (NEVER imported by src/client/ or src/server/).
  * Emits structured, redacted JSON diagnostics to stdout on real PostgreSQL
@@ -26,6 +26,7 @@ const SAFE_API_ERROR_CODES = new Set<string>([
   'DB_UNAVAILABLE',
   'PAYLOAD_TOO_LARGE',
   'INVALID_STATE',
+  'STATE_READ_FAILED',
   'UNAUTHORIZED',
   'FORBIDDEN',
   'NOT_FOUND',
@@ -52,6 +53,39 @@ function sanitizeOpType(value: unknown): string {
 
 function shortRef(rawId: string): string {
   return crypto.createHash('sha256').update(rawId).digest('hex').slice(0, 12);
+}
+
+/**
+ * Classifies an arbitrary thrown error into a bounded, redacted category string
+ * that never leaks URLs, credentials, SQL statements, emails, or raw content.
+ */
+export function classifyFailureCategory(error: unknown): string | null {
+  if (!error) return null;
+  const name = error instanceof Error ? error.name : typeof error;
+  const msg = error instanceof Error ? error.message : String(error);
+  if (/Cannot use a pool after calling end/i.test(msg)) return 'pool_closed_reuse';
+  if (/TimeoutError/i.test(name) || /timed out|timeout/i.test(msg)) return 'timeout';
+  if (/Target page, context or browser has been closed/i.test(msg)) return 'context_already_closed';
+  if (/ECONNREFUSED|connectionreset|ENOTFOUND/i.test(msg)) return 'connection_error';
+  if (/expect\(|toEqual|toBe|toHaveCount|toBeVisible/i.test(msg)) return 'assertion_failed';
+  if (/STATE_READ_FAILED|status 500|HTTP 500/i.test(msg)) return 'server_500';
+  if (/DATABASE_URL|BLOCKED:/i.test(msg)) return 'db_guard_blocked';
+  const safeName = /^[A-Za-z][A-Za-z0-9_]{0,40}$/.test(name) ? name : 'Error';
+  return `error:${safeName}`;
+}
+
+export interface PoolDiagMeta {
+  appPoolId: string | null;
+  poolOwnerScope: 'worker' | 'spec' | 'unknown';
+  poolInitCount: number;
+  poolEndCount: number;
+  poolClosed: boolean;
+}
+
+export interface PrefDiagMeta {
+  latestPrefMutationVersion: number | null;
+  latestAckedPrefVersion: number | null;
+  pendingPrefWrites: number | null;
 }
 
 export interface AuthReadinessRecord {
@@ -97,6 +131,10 @@ export interface SqlDiagSummary {
 
 export interface BrowserDiagSnapshot {
   streamCount: number | null;
+  activeControlledStreams: number | null;
+  streamOpened: number | null;
+  streamCompleted: number | null;
+  streamAborted: number | null;
   textEventCount: number | null;
   transportCompleted: boolean | null;
   transportAborted: boolean | null;
@@ -119,13 +157,20 @@ export interface LiveDbDiagContext {
   startedAtMs: number;
   stage: string;
   stopInvoked: boolean;
+  putDispatched: number;
+  putAcked: number;
+  secondaryCleanupFailureCategory: string | null;
   authChecks: AuthReadinessRecord[];
   hydrationChecks: HydrationReadinessRecord[];
   statePuts: PutStateDiagRecord[];
   setStage: (stage: string) => void;
   markStopInvoked: () => void;
+  setPoolMetaProvider: (provider: () => PoolDiagMeta) => void;
+  setPrefMeta: (meta: Partial<PrefDiagMeta>) => void;
+  recordSecondaryCleanupFailure: (error: unknown) => void;
   recordAuthResponse: (status: number, elapsedMs: number) => void;
   recordHydrationResponse: (status: number, rawResponseText: string, elapsedMs: number) => void;
+  recordPutDispatched: () => void;
   recordStatePut: (
     rawRequestBody: string,
     parsedRequestBody: Record<string, unknown> | null,
@@ -139,7 +184,34 @@ export interface LiveDbDiagContext {
     userId?: string;
     page?: Page | null;
     globalPrefix?: string;
+    poolMeta?: PoolDiagMeta;
   }) => Promise<void>;
+}
+
+/**
+ * Safely runs cleanup steps while preserving any primary test failure.
+ * Returns the primary error to rethrow (or null if none occurred).
+ */
+export async function runSafeCleanup(
+  primaryError: unknown,
+  cleanupSteps: Array<() => Promise<void> | void>,
+  diag?: Pick<LiveDbDiagContext, 'recordSecondaryCleanupFailure'>,
+): Promise<{ secondaryErrors: string[] }> {
+  const secondaryErrors: string[] = [];
+  for (const step of cleanupSteps) {
+    try {
+      await step();
+    } catch (cleanupErr) {
+      const cat = classifyFailureCategory(cleanupErr) || 'cleanup_error';
+      secondaryErrors.push(cat);
+      if (primaryError !== null && primaryError !== undefined) {
+        diag?.recordSecondaryCleanupFailure(cleanupErr);
+      } else {
+        diag?.recordSecondaryCleanupFailure(cleanupErr);
+      }
+    }
+  }
+  return { secondaryErrors };
 }
 
 export function createLiveDbDiagTracker(params: {
@@ -147,8 +219,16 @@ export function createLiveDbDiagTracker(params: {
   workerIndex: number;
   userId: string;
   hasActiveKey?: boolean;
+  poolMetaProvider?: () => PoolDiagMeta;
 }): LiveDbDiagContext {
   const startedAtMs = Date.now();
+  let poolMetaProvider: (() => PoolDiagMeta) | undefined = params.poolMetaProvider;
+  const prefMeta: PrefDiagMeta = {
+    latestPrefMutationVersion: null,
+    latestAckedPrefVersion: null,
+    pendingPrefWrites: null,
+  };
+
   const tracker: LiveDbDiagContext = {
     testId: params.testId,
     workerIndex: params.workerIndex,
@@ -157,6 +237,9 @@ export function createLiveDbDiagTracker(params: {
     startedAtMs,
     stage: 'init',
     stopInvoked: false,
+    putDispatched: 0,
+    putAcked: 0,
+    secondaryCleanupFailureCategory: null,
     authChecks: [],
     hydrationChecks: [],
     statePuts: [],
@@ -165,6 +248,23 @@ export function createLiveDbDiagTracker(params: {
     },
     markStopInvoked() {
       tracker.stopInvoked = true;
+    },
+    setPoolMetaProvider(provider: () => PoolDiagMeta) {
+      poolMetaProvider = provider;
+    },
+    setPrefMeta(meta: Partial<PrefDiagMeta>) {
+      if (meta.latestPrefMutationVersion !== undefined) {
+        prefMeta.latestPrefMutationVersion = meta.latestPrefMutationVersion;
+      }
+      if (meta.latestAckedPrefVersion !== undefined) {
+        prefMeta.latestAckedPrefVersion = meta.latestAckedPrefVersion;
+      }
+      if (meta.pendingPrefWrites !== undefined) {
+        prefMeta.pendingPrefWrites = meta.pendingPrefWrites;
+      }
+    },
+    recordSecondaryCleanupFailure(error: unknown) {
+      tracker.secondaryCleanupFailureCategory = classifyFailureCategory(error) || 'cleanup_error';
     },
     recordAuthResponse(status: number, elapsedMs: number) {
       tracker.authChecks.push({ status, ok: status >= 200 && status < 300, elapsedMs });
@@ -186,6 +286,9 @@ export function createLiveDbDiagTracker(params: {
         elapsedMs,
       });
     },
+    recordPutDispatched() {
+      tracker.putDispatched += 1;
+    },
     recordStatePut(
       rawRequestBody: string,
       parsedRequestBody: Record<string, unknown> | null,
@@ -193,6 +296,9 @@ export function createLiveDbDiagTracker(params: {
       rawResponseText: string,
       elapsedMs: number,
     ) {
+      if (status >= 200 && status < 300) {
+        tracker.putAcked += 1;
+      }
       const payloadBytes = rawRequestBody ? Buffer.byteLength(rawRequestBody, 'utf8') : 0;
       const sessions = Array.isArray(parsedRequestBody?.sessions)
         ? (parsedRequestBody!.sessions as Array<Record<string, unknown>>)
@@ -252,7 +358,7 @@ export function createLiveDbDiagTracker(params: {
         elapsedMs,
       });
     },
-    async emitOnFailure({ error, pool, userId, page, globalPrefix }) {
+    async emitOnFailure({ error, pool, userId, page, globalPrefix, poolMeta }) {
       const sqlSummary: SqlDiagSummary = {
         queried: false,
         queryOk: false,
@@ -318,6 +424,13 @@ export function createLiveDbDiagTracker(params: {
             const generationLifecycleState = lifecycleEl ? 'active_or_draining' : 'idle_or_settled';
             return {
               streamCount,
+              activeControlledStreams:
+                stats && typeof stats.activeCount === 'number' ? stats.activeCount : null,
+              streamOpened: stats && typeof stats.opened === 'number' ? stats.opened : streamCount,
+              streamCompleted:
+                stats && typeof stats.completedCount === 'number' ? stats.completedCount : null,
+              streamAborted:
+                stats && typeof stats.abortedCount === 'number' ? stats.abortedCount : null,
               textEventCount: stats && typeof stats.textEventCount === 'number' ? stats.textEventCount : null,
               transportCompleted: stats && typeof stats.completed === 'boolean' ? stats.completed : null,
               transportAborted: stats && typeof stats.aborted === 'boolean' ? stats.aborted : null,
@@ -339,6 +452,15 @@ export function createLiveDbDiagTracker(params: {
         }
       }
 
+      const resolvedPoolMeta: PoolDiagMeta = poolMeta ??
+        (poolMetaProvider ? poolMetaProvider() : {
+          appPoolId: null,
+          poolOwnerScope: 'unknown',
+          poolInitCount: 0,
+          poolEndCount: 0,
+          poolClosed: false,
+        });
+
       const payload = {
         testId: tracker.testId,
         workerIndex: tracker.workerIndex,
@@ -347,6 +469,23 @@ export function createLiveDbDiagTracker(params: {
         lifecycleStage: tracker.stage,
         elapsedMs: Date.now() - tracker.startedAtMs,
         stopInvoked: tracker.stopInvoked,
+        appPoolId: resolvedPoolMeta.appPoolId,
+        poolOwnerScope: resolvedPoolMeta.poolOwnerScope,
+        poolInitCount: resolvedPoolMeta.poolInitCount,
+        poolEndCount: resolvedPoolMeta.poolEndCount,
+        poolClosed: resolvedPoolMeta.poolClosed,
+        hydrationComplete: tracker.hydrationChecks.some((c) => c.ok),
+        activeControlledStreams: browserSnapshot?.activeControlledStreams ?? null,
+        streamOpened: browserSnapshot?.streamOpened ?? null,
+        streamCompleted: browserSnapshot?.streamCompleted ?? null,
+        streamAborted: browserSnapshot?.streamAborted ?? null,
+        putDispatched: Math.max(tracker.putDispatched, tracker.statePuts.length),
+        putAcked: tracker.putAcked,
+        latestPrefMutationVersion: prefMeta.latestPrefMutationVersion,
+        latestAckedPrefVersion: prefMeta.latestAckedPrefVersion,
+        pendingPrefWrites: prefMeta.pendingPrefWrites,
+        primaryFailureCategory: classifyFailureCategory(error),
+        secondaryCleanupFailureCategory: tracker.secondaryCleanupFailureCategory,
         authReadiness: {
           checks: tracker.authChecks.length,
           lastStatus: tracker.authChecks.at(-1)?.status ?? null,
@@ -365,7 +504,7 @@ export function createLiveDbDiagTracker(params: {
         browserSnapshot,
         errorName: error instanceof Error ? error.name : typeof error,
       };
-      console.log(`[LIVE-DB-R73-DIAG] ${JSON.stringify(payload)}`);
+      console.log(`[LIVE-DB-R74-DIAG] ${JSON.stringify(payload)}`);
     },
   };
   return tracker;

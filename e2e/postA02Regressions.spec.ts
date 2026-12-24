@@ -573,6 +573,12 @@ test.describe('Behavioral Production Regressions A–G (Stateful Mocked Backend)
     await expect(page.getByRole('button', { name: /gemini-2\.5-flash/i })).toHaveCount(0);
     await page.locator('div.fixed.inset-0.z-40').click({ force: true });
 
+    // R7.4-02: Require backend to actually observe B before switching back to A so
+    // the A -> B (dispatched) -> A reconciliation path is deterministically exercised.
+    await expect
+      .poll(() => backend.getState().activeKeyId)
+      .toBe('key-or-b');
+
     // 3. Switch back to Provider A (Google)
     await page.getByRole('button', { name: /manage api keys/i }).click();
     await expect(page.getByRole('heading', { name: /node configuration/i })).toBeVisible();
@@ -584,6 +590,15 @@ test.describe('Behavioral Production Regressions A–G (Stateful Mocked Backend)
     await expect
       .poll(() => backend.getState().activeKeyId)
       .toBe('key-google-a');
+
+    // Verify both transitions (B then A) were observed in order on PUT /api/user/state.
+    const observedKeys = backend.statePutLog
+      .map((entry: any) => entry?.preferences?.activeKeyId ?? entry?.activeKeyId)
+      .filter((id: unknown): id is string => typeof id === 'string');
+    const idxB = observedKeys.indexOf('key-or-b');
+    const idxAAfterB = idxB >= 0 ? observedKeys.indexOf('key-google-a', idxB + 1) : -1;
+    expect(idxB).toBeGreaterThanOrEqual(0);
+    expect(idxAAfterB).toBeGreaterThan(idxB);
 
     // 4. Reload and verify active provider remains Google A
     await page.reload();

@@ -19,26 +19,12 @@
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { test, expect, type Page, type TestInfo } from '@playwright/test';
+import { type Page, type TestInfo } from '@playwright/test';
 import express from 'express';
 import * as jose from 'jose';
 import { Pool } from 'pg';
+import { test, expect, requireDisposableDbUrl } from './fixtures/liveDbWorkerFixture';
 
-function requireDisposableDbUrl(): string {
-  const dbUrl = process.env.DATABASE_URL?.trim();
-  if (!dbUrl) {
-    throw new Error('BLOCKED: DATABASE_URL is required to run LIVE-DB-PW01–LIVE-DB-PW10.');
-  }
-  const parsed = new URL(dbUrl);
-  const host = parsed.hostname.toLowerCase();
-  const isSafe = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'postgres';
-  if (!isSafe && process.env.DEVGENIE_ALLOW_EPHEMERAL_TEST_DB !== 'true') {
-    throw new Error(`BLOCKED: Refusing to run live DB browser suite against non-local host "${host}".`);
-  }
-  return dbUrl;
-}
-
-const DB_URL = requireDisposableDbUrl();
 process.env.NODE_ENV = 'test';
 process.env.DEVGENIE_SKIP_AUTO_MIGRATIONS = 'true';
 if (!process.env.JWT_SECRET) process.env.JWT_SECRET = crypto.randomBytes(32).toString('hex');
@@ -49,7 +35,6 @@ const SUITE_RUN_ID = crypto.randomBytes(4).toString('hex');
 let apiServer: http.Server;
 let apiBaseUrl: string;
 let pool: Pool;
-let appPool: any;
 let encryptKeyFn: (plaintext: string) => string;
 
 interface TestUserFixture {
@@ -235,7 +220,8 @@ async function seedSessionInDb(
 }
 
 test.beforeAll(async () => {
-  pool = new Pool({ connectionString: DB_URL });
+  const dbUrl = requireDisposableDbUrl('LIVE-DB-PW01–LIVE-DB-PW10');
+  pool = new Pool({ connectionString: dbUrl });
   await pool.query(`
     CREATE EXTENSION IF NOT EXISTS pgcrypto;
     DO $$ BEGIN
@@ -321,8 +307,6 @@ test.beforeAll(async () => {
 
   const { mountUserController, _resetUserStateRevisionsForTest } = await import('../src/server/controllers/UserController.js');
   const { encryptKey } = await import('../src/server/lib/encryption.js');
-  const dbMod = await import('../src/server/db/index.js');
-  appPool = dbMod.pool;
   encryptKeyFn = encryptKey;
   _resetUserStateRevisionsForTest();
 
@@ -375,7 +359,8 @@ test.afterAll(async () => {
     fixtureUsers.clear();
     await pool.end().catch(() => {});
   }
-  await appPool?.end?.().catch(() => {});
+  // R7.4-01: Do NOT close the shared src/server/db/index.js singleton pool here;
+  // worker-scoped appPoolLifecycle owns single idempotent teardown across specs.
 });
 
 async function attachRealBackendProxy(page: Page, fixture: TestUserFixture) {

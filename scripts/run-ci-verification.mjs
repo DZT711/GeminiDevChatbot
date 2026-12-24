@@ -314,6 +314,14 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
+  runStep('R7.4 worker pool lifecycle, preference sync & concurrency suite (POOL01–06, PREF01–10, CONC01–04)', npmCmd, ['run', 'test:r7-4'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
   runStep('Clean build artifacts', nodeCmd, ['scripts/clean.mjs']);
 
   runStep('Production build with synthetic secret sentinels', npmCmd, ['run', 'build'], {

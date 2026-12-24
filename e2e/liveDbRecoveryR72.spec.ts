@@ -14,32 +14,20 @@
  */
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { test, expect, type Browser, type Page } from '@playwright/test';
+import { type Browser, type Page } from '@playwright/test';
 import express from 'express';
 import * as jose from 'jose';
 import { Pool } from 'pg';
+import { test, expect, requireDisposableDbUrl } from './fixtures/liveDbWorkerFixture';
 import {
   SUPPORTED_CHAT_SSE_EVENT_TYPES,
   installControlledChatFetchInBrowser,
 } from './helpers/controlledChatStream';
 import {
   createLiveDbDiagTracker,
+  runSafeCleanup,
   type LiveDbDiagContext,
 } from './helpers/liveDbDiagnostics';
-
-function requireDisposableDbUrl(): string {
-  const dbUrl = process.env.DATABASE_URL?.trim();
-  if (!dbUrl) {
-    throw new Error('BLOCKED: DATABASE_URL is required to execute LIVE-R72-PW01–LIVE-R72-PW08.');
-  }
-  const parsed = new URL(dbUrl);
-  const host = parsed.hostname.toLowerCase();
-  const isSafe = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === 'postgres';
-  if (!isSafe && process.env.DEVGENIE_ALLOW_EPHEMERAL_TEST_DB !== 'true') {
-    throw new Error(`BLOCKED: Refusing to run live R7.2 suite against non-local host "${host}".`);
-  }
-  return dbUrl;
-}
 
 process.env.NODE_ENV = 'test';
 process.env.DEVGENIE_SKIP_AUTO_MIGRATIONS = 'true';
@@ -49,7 +37,6 @@ if (!process.env.ENCRYPTION_MASTER_KEY) process.env.ENCRYPTION_MASTER_KEY = cryp
 let apiServer: http.Server;
 let apiBaseUrl: string;
 let pool: Pool;
-let appPool: any;
 let encryptKeyFn: (plaintext: string) => string;
 
 const fixtureUsers = new Map<string, { id: string; email: string; name: string; role: string }>();
@@ -64,10 +51,8 @@ async function makeJwt(userId: string, email: string): Promise<string> {
 }
 
 test.beforeAll(async () => {
-  const dbUrl = requireDisposableDbUrl();
+  const dbUrl = requireDisposableDbUrl('LIVE-R72-PW01–LIVE-R72-PW08');
   pool = new Pool({ connectionString: dbUrl, max: 6 });
-  const dbMod = await import('../src/server/db/index.js');
-  appPool = dbMod.pool;
   const encMod = await import('../src/server/lib/encryption.js');
   encryptKeyFn = encMod.encryptKey;
   const { mountUserController } = await import('../src/server/controllers/UserController.js');
@@ -111,7 +96,7 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
   apiServer?.close();
   await pool?.end().catch(() => {});
-  await appPool?.end?.().catch(() => {});
+  // R7.4-01: Shared app singleton pool is torn down once at worker scope by appPoolLifecycle.
 });
 
 interface Fixture {
@@ -309,13 +294,14 @@ async function sendPrompt(page: Page, text: string) {
   await page.keyboard.press('Enter');
 }
 
-test('LIVE-R72-PW01: Real UI edit 13+9 -> 13+10 persists editHistory, single continuation, and recovers in Context B', async ({ browser }, testInfo) => {
+test('LIVE-R72-PW01: Real UI edit 13+9 -> 13+10 persists editHistory, single continuation, and recovers in Context B', async ({ browser, appPoolLifecycle }, testInfo) => {
   const fx = await createUserFixture('pw01');
   const diag = createLiveDbDiagTracker({
     testId: 'LIVE-R72-PW01',
     workerIndex: testInfo.workerIndex,
     userId: fx.userId,
     hasActiveKey: true,
+    poolMetaProvider: () => appPoolLifecycle.getDiagMeta(),
   });
   const ctxA = await browser.newContext();
   let activePage: Page | null = null;
@@ -558,16 +544,30 @@ test('LIVE-R72-PW04: Lost HTTP acknowledgement after real PG commit causes zero 
   }
 });
 
-test('LIVE-R72-PW05: Concurrent streaming conversations A and B remain isolated in UI, SQL, History Archive, and Context B', async ({ browser }) => {
+test('LIVE-R72-PW05: Concurrent streaming conversations A and B remain isolated in UI, SQL, History Archive, and Context B', async ({ browser, appPoolLifecycle }, testInfo) => {
   const fx = await createUserFixture('pw05');
+  const diag = createLiveDbDiagTracker({
+    testId: 'LIVE-R72-PW05',
+    workerIndex: testInfo.workerIndex,
+    userId: fx.userId,
+    hasActiveKey: true,
+    poolMetaProvider: () => appPoolLifecycle.getDiagMeta(),
+  });
   const ctxA = await browser.newContext();
+  let pageA: Page | null = null;
+  let ctxB: Awaited<ReturnType<Browser['newContext']>> | null = null;
+  let activePage: Page | null = null;
+  let primaryError: unknown = null;
   try {
-    const pageA = await ctxA.newPage();
-    await attachRealBackend(pageA, fx.jwt);
-    await pageA.goto('/app');
+    pageA = await ctxA.newPage();
+    activePage = pageA;
+    await attachRealBackend(pageA, fx.jwt, { diag });
+    await gotoHydratedApp(pageA, diag);
 
+    diag.setStage('send_conv_a');
     await sendPrompt(pageA, 'CONV_A_TITLE');
     await pageA.waitForFunction(() => (window as any).__liveR72StreamCount() >= 1, null, { timeout: 10_000 });
+    diag.setStage('emit_and_hold_conv_a');
     await pageA.evaluate(() => {
       (window as any).__liveR72Emit(0, 'text', 'PARTIAL_ALPHA_A ');
       (window as any).__liveR72Hold(0);
@@ -575,11 +575,14 @@ test('LIVE-R72-PW05: Concurrent streaming conversations A and B remain isolated 
     await expect(pageA.getByText('PARTIAL_ALPHA_A')).toBeVisible({ timeout: 10_000 });
 
     // Switch to a brand new conversation B via real UI while stream A is held open
+    diag.setStage('switch_to_new_conv_b');
     await pageA.getByRole('heading', { name: 'DevGenie AI' }).click();
     await expect(pageA.getByText('PARTIAL_ALPHA_A')).toHaveCount(0);
 
+    diag.setStage('send_conv_b');
     await sendPrompt(pageA, 'CONV_B_TITLE');
     await pageA.waitForFunction(() => (window as any).__liveR72StreamCount() >= 2, null, { timeout: 10_000 });
+    diag.setStage('complete_conv_b');
     await pageA.evaluate(() => {
       (window as any).__liveR72Emit(1, 'text', 'COMPLETE_BETA_B');
       (window as any).__liveR72Close(1, true);
@@ -587,6 +590,7 @@ test('LIVE-R72-PW05: Concurrent streaming conversations A and B remain isolated 
     await expect(pageA.getByText('COMPLETE_BETA_B')).toBeVisible({ timeout: 10_000 });
 
     // Now release and finish stream A in the background
+    diag.setStage('release_and_complete_conv_a');
     await pageA.evaluate(() => {
       (window as any).__liveR72Release(0);
       (window as any).__liveR72Emit(0, 'text', 'DONE_ALPHA_A');
@@ -595,6 +599,7 @@ test('LIVE-R72-PW05: Concurrent streaming conversations A and B remain isolated 
     await expect(pageA.getByText('DONE_ALPHA_A')).toHaveCount(0);
     await expect(pageA.getByText('COMPLETE_BETA_B')).toBeVisible();
 
+    diag.setStage('poll_sql_both_model_rows');
     await expect
       .poll(async () => {
         const res = await pool.query(
@@ -605,18 +610,64 @@ test('LIVE-R72-PW05: Concurrent streaming conversations A and B remain isolated 
       }, { timeout: 10_000 })
       .toBe(2);
 
-    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
-    await openHistorySession(pageB, 'CONV_B_TITLE');
-    await expect(pageB.getByText('COMPLETE_BETA_B')).toBeVisible({ timeout: 10_000 });
-    await expect(pageB.getByText('PARTIAL_ALPHA_A')).toHaveCount(0);
+    diag.setStage('open_context_b');
+    const openedB = await openFreshContextB(browser, fx.jwt, diag);
+    ctxB = openedB.ctxB;
+    activePage = openedB.pageB;
 
-    await openHistorySession(pageB, 'CONV_A_TITLE');
-    await expect(pageB.getByText('PARTIAL_ALPHA_A DONE_ALPHA_A')).toBeVisible({ timeout: 10_000 });
-    await expect(pageB.getByText('COMPLETE_BETA_B')).toHaveCount(0);
-    await ctxB.close();
+    diag.setStage('verify_conv_b_history');
+    await openHistorySession(openedB.pageB, 'CONV_B_TITLE');
+    await expect(openedB.pageB.getByText('COMPLETE_BETA_B')).toBeVisible({ timeout: 10_000 });
+    await expect(openedB.pageB.getByText('PARTIAL_ALPHA_A')).toHaveCount(0);
+
+    diag.setStage('verify_conv_a_history');
+    await openHistorySession(openedB.pageB, 'CONV_A_TITLE');
+    await expect(openedB.pageB.getByText('PARTIAL_ALPHA_A DONE_ALPHA_A')).toBeVisible({ timeout: 10_000 });
+    await expect(openedB.pageB.getByText('COMPLETE_BETA_B')).toHaveCount(0);
+  } catch (err) {
+    primaryError = err;
+    await diag.emitOnFailure({
+      error: primaryError,
+      pool,
+      userId: fx.userId,
+      page: activePage,
+      globalPrefix: '__liveR72',
+    });
+    throw err;
   } finally {
-    await ctxA.close();
-    await fx.cleanup();
+    const cleanupRes = await runSafeCleanup(
+      primaryError,
+      [
+        async () => {
+          if (pageA && !pageA.isClosed()) {
+            await pageA.evaluate(() => (window as any).__liveR72CleanupAll?.());
+          }
+        },
+        async () => {
+          if (ctxB) {
+            await ctxB.close();
+            ctxB = null;
+          }
+        },
+        async () => {
+          await ctxA.close();
+        },
+        async () => {
+          await fx.cleanup();
+        },
+      ],
+      diag,
+    );
+    if (primaryError !== null && cleanupRes.secondaryErrors.length > 0) {
+      console.log(
+        `[LIVE-DB-R74-DIAG] ${JSON.stringify({
+          testId: 'LIVE-R72-PW05',
+          lifecycleStage: 'cleanup',
+          primaryFailureCategory: diag.stage,
+          secondaryCleanupFailureCategory: cleanupRes.secondaryErrors.join(','),
+        })}`,
+      );
+    }
   }
 });
 
@@ -748,13 +799,14 @@ test('LIVE-R72-PW07: Stop followed by follow-up question keeps earlier stopped t
   }
 });
 
-test('LIVE-R72-PW08: Stop after provider transport completion records truthful user_after_provider_complete reason in PG and Context B', async ({ browser }, testInfo) => {
+test('LIVE-R72-PW08: Stop after provider transport completion records truthful user_after_provider_complete reason in PG and Context B', async ({ browser, appPoolLifecycle }, testInfo) => {
   const fx = await createUserFixture('pw08');
   const diag = createLiveDbDiagTracker({
     testId: 'LIVE-R72-PW08',
     workerIndex: testInfo.workerIndex,
     userId: fx.userId,
     hasActiveKey: true,
+    poolMetaProvider: () => appPoolLifecycle.getDiagMeta(),
   });
   const ctxA = await browser.newContext();
   let activePage: Page | null = null;

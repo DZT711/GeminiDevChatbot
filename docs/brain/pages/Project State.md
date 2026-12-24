@@ -271,3 +271,14 @@ last-updated:: 2026-12-18
 - **Next Checkpoint**: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`, paused pending owner authorization).
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01` implementation, and legacy recovery implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched.
 
+---
+
+## Post-P01-A-02 Emergency Corrections `R7.4` (`R7.4-01`–`R7.4-04`) — 2026-12-24
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT SOURCE REVIEW AND HOSTED POSTGRESQL VERIFICATION PENDING`
+- **Reviewed Baseline**: `ed742e6ed2d007ba2ccecbd750947d82266120f7` (hosted CI **`51561184816`**: job `159356539788` FAILURE at mocked Playwright `66/67` Scenario A; job `159356539293` FAILURE at real PG Playwright `25/28`: `LIVE-R7-PW01`, `LIVE-R72-PW01`, `LIVE-R72-PW05`).
+- **Key Changes**: Worker-scoped `e2e/fixtures/liveDbWorkerFixture.ts` owning singleton app pool teardown across all 3 real-DB specs (`R7.4-01`); `incrementalSyncTracker.ts` desired-hash / monotonic version / in-flight conflict tracking + `useChatSessions.ts` live-diff & bounded post-ACK reconcile + deterministic Scenario A ordering (`R7.4-02`); per-session Stop abort scoping, same-ms session ID guard, `__prefixCleanupAll()`, `runSafeCleanup()`, and `gotoHydratedApp` in `LIVE-R72-PW05` (`R7.4-03`); `[LIVE-DB-R74-DIAG]` sanitized lifecycle diagnostics (`R7.4-04`); `r74Corrections.test.ts` (`POOL01–06`, `PREF01–10`, `CONC01–04`) wired into `package.json` and `scripts/run-ci-verification.mjs`.
+- **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7_4.md`; updated `IMPLEMENTATION_PLAN.md` Section 42, `docs/TECHNICAL_DEBT.md`, and Local Brain docs.
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01` implementation, `LFR-01`–`LFR-10` execution, and legacy recovery implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched.
+
+

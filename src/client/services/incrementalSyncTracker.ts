@@ -69,10 +69,20 @@ export interface DispatchedSyncBatch {
   userId: string | null;
   prefsDirty: boolean;
   prefsHash: string;
+  prefsVersion?: number;
   skillsDirty: boolean;
   skillsHash: string;
   sessionFingerprints: Map<string, string>;
   sessionMutationVersions: Map<string, number>;
+}
+
+export interface PrefsSyncStateSnapshot {
+  latestDesiredPrefsHash: string;
+  lastSyncedPrefsHash: string;
+  latestPrefsMutationVersion: number;
+  lastAckedPrefsVersion: number;
+  pendingPrefWrites: number;
+  hasInFlightConflict: boolean;
 }
 
 export interface SyncDiffResult<TSession extends SyncSessionLike = SyncSessionLike> {
@@ -101,6 +111,9 @@ export class IncrementalSessionSyncTracker {
   private nextToken = 1;
 
   private lastSyncedPrefsHash = '';
+  private latestDesiredPrefsHash = '';
+  private latestPrefsMutationVersion = 0;
+  private lastAckedPrefsVersion = 0;
   private lastSyncedSkillsHash = '';
   private lastCommittedPrefsToken = 0;
   private lastCommittedSkillsToken = 0;
@@ -144,6 +157,9 @@ export class IncrementalSessionSyncTracker {
     this.userId = newUserId;
     this.seeded = false;
     this.lastSyncedPrefsHash = '';
+    this.latestDesiredPrefsHash = '';
+    this.latestPrefsMutationVersion = 0;
+    this.lastAckedPrefsVersion = 0;
     this.lastSyncedSkillsHash = '';
     this.lastCommittedPrefsToken = 0;
     this.lastCommittedSkillsToken = 0;
@@ -176,6 +192,65 @@ export class IncrementalSessionSyncTracker {
 
   public getSessionMutationVersion(sessionId: string): number {
     return this.sessionMutationVersions.get(sessionId) ?? 0;
+  }
+
+  public recordDesiredPreferences(prefsHash: string): number {
+    if (!this.seeded) {
+      this.latestDesiredPrefsHash = prefsHash;
+      return this.latestPrefsMutationVersion;
+    }
+    if (prefsHash !== this.latestDesiredPrefsHash) {
+      this.latestDesiredPrefsHash = prefsHash;
+      this.latestPrefsMutationVersion += 1;
+    }
+    return this.latestPrefsMutationVersion;
+  }
+
+  public hasInFlightPrefsConflict(prefsHash: string): boolean {
+    for (const batch of this.inFlightBatches.values()) {
+      if (batch.epoch === this.epoch && batch.prefsDirty && batch.prefsHash !== prefsHash) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public hasInFlightPrefsMatching(prefsHash: string): boolean {
+    for (const batch of this.inFlightBatches.values()) {
+      if (batch.epoch === this.epoch && batch.prefsDirty && batch.prefsHash === prefsHash) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public getPrefsSyncState(currentPrefsHash?: string): PrefsSyncStateSnapshot {
+    const targetHash = currentPrefsHash !== undefined ? currentPrefsHash : this.latestDesiredPrefsHash;
+    let pendingPrefWrites = 0;
+    let hasInFlightConflict = false;
+    for (const batch of this.inFlightBatches.values()) {
+      if (batch.epoch === this.epoch && batch.prefsDirty) {
+        pendingPrefWrites += 1;
+        if (batch.prefsHash !== targetHash) {
+          hasInFlightConflict = true;
+        }
+      }
+    }
+    return {
+      latestDesiredPrefsHash: targetHash,
+      lastSyncedPrefsHash: this.lastSyncedPrefsHash,
+      latestPrefsMutationVersion: this.latestPrefsMutationVersion,
+      lastAckedPrefsVersion: this.lastAckedPrefsVersion,
+      pendingPrefWrites,
+      hasInFlightConflict,
+    };
+  }
+
+  public needsPrefsReconcile(currentPrefsHash?: string): boolean {
+    if (!this.seeded) return false;
+    const targetHash = currentPrefsHash !== undefined ? currentPrefsHash : this.latestDesiredPrefsHash;
+    if (targetHash !== this.lastSyncedPrefsHash) return true;
+    return this.hasInFlightPrefsConflict(targetHash);
   }
 
   /**
@@ -266,6 +341,9 @@ export class IncrementalSessionSyncTracker {
     }
     this.seeded = true;
     this.lastSyncedPrefsHash = prefsHash;
+    this.latestDesiredPrefsHash = prefsHash;
+    this.latestPrefsMutationVersion = 0;
+    this.lastAckedPrefsVersion = 0;
     this.lastSyncedSkillsHash = skillsHash;
     const nextMap = new Map<string, string>();
     for (const s of sessions || []) {
@@ -297,7 +375,9 @@ export class IncrementalSessionSyncTracker {
       }
     }
 
-    const prefsDirty = prefsHash !== this.lastSyncedPrefsHash;
+    this.recordDesiredPreferences(prefsHash);
+    const prefsDirty =
+      prefsHash !== this.lastSyncedPrefsHash || this.hasInFlightPrefsConflict(prefsHash);
     const skillsDirty = skillsHash !== this.lastSyncedSkillsHash;
 
     return {
@@ -323,12 +403,16 @@ export class IncrementalSessionSyncTracker {
       sessionMutationVersions.set(s.id, this.sessionMutationVersions.get(s.id) ?? 0);
     }
 
+    if (diff.prefsDirty) {
+      this.recordDesiredPreferences(prefsHash);
+    }
     const batch: DispatchedSyncBatch = {
       token: this.nextToken++,
       epoch: this.epoch,
       userId: this.userId,
       prefsDirty: diff.prefsDirty,
       prefsHash,
+      prefsVersion: diff.prefsDirty ? this.latestPrefsMutationVersion : undefined,
       skillsDirty: diff.skillsDirty,
       skillsHash,
       sessionFingerprints,
@@ -378,6 +462,9 @@ export class IncrementalSessionSyncTracker {
       if (batch.token >= this.lastCommittedPrefsToken) {
         this.lastSyncedPrefsHash = batch.prefsHash;
         this.lastCommittedPrefsToken = batch.token;
+        if (typeof batch.prefsVersion === 'number' && batch.prefsVersion >= this.lastAckedPrefsVersion) {
+          this.lastAckedPrefsVersion = batch.prefsVersion;
+        }
       } else {
         ignoredPrefsStale = true;
       }

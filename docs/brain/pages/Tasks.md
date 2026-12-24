@@ -227,3 +227,17 @@ type:: [[type/task]]
 - [ ] Sync to Git, run hosted CI (`verify` `67/67` + `persistence-integration` `28/28` real PG Playwright), and perform independent review (no external Notion writes performed).
 - [ ] Next checkpoint: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`), paused until explicit owner authorization.
 
+---
+
+## Post-P01-A-02 Emergency Corrections `R7.4` (`R7.4-01`–`R7.4-04`) — 2026-12-24
+
+- [x] `R7.4-01`: Added worker-scoped `e2e/fixtures/liveDbWorkerFixture.ts` (`createWorkerPoolOwner` + `appPoolLifecycle`) and removed premature spec-level `appPool.end()` from `liveDbPersistence.spec.ts`, `liveDbRecoveryR7.spec.ts`, and `liveDbRecoveryR72.spec.ts`.
+- [x] `R7.4-02`: Extended `incrementalSyncTracker.ts` with desired-hash/version/in-flight conflict tracking, updated `useChatSessions.ts` debounced auto-sync (live diff + bounded post-ACK reconcile), and strengthened `postA02Regressions.spec.ts` Scenario A ordering.
+- [x] `R7.4-03`: Isolated `abortControllerRef` on Stop, guarded same-ms session ID collisions, added `__prefixCleanupAll()` + stream counters, and hardened `LIVE-R72-PW05` with `gotoHydratedApp` and `runSafeCleanup()`.
+- [x] `R7.4-04`: Extended `e2e/helpers/liveDbDiagnostics.ts` to emit redacted `[LIVE-DB-R74-DIAG]` lifecycle diagnostics.
+- [x] Added `src/server/tests/r74Corrections.test.ts` (`POOL01–06`, `PREF01–10`, `CONC01–04`), wired into `package.json` (`test:r7-4`, `test:batch-a-r7-4`) and `scripts/run-ci-verification.mjs`.
+- [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R7_4.md`, `IMPLEMENTATION_PLAN.md` Section 42, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
+- [ ] Sync to Git, run hosted CI (`verify` `67/67` + `persistence-integration` `28/28` real PG Playwright), and perform independent source review (no external Notion writes performed).
+- [ ] Next checkpoint: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`), paused until explicit owner authorization.
+
+

@@ -101,7 +101,7 @@ async function main() {
   });
 
   await check('INC05', 'debounced autosave tags explicit operationType (autosave / preference_update / skills_update)', () => {
-    assert.ok(useChatSrc.includes("const opType: PersistenceOperationType = diff.dirtySessions.length > 0"));
+    assert.ok(useChatSrc.includes("const opType: PersistenceOperationType = liveDiff.dirtySessions.length > 0"));
     assert.ok(useChatSrc.includes('operationType: opType,'));
   });
 
