@@ -259,3 +259,15 @@ last-updated:: 2026-12-18
 - **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7_2.md`; updated `IMPLEMENTATION_PLAN.md` Section 40, `docs/TECHNICAL_DEBT.md`, and Local Brain docs.
 - **Next Checkpoint**: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`, paused pending owner authorization).
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01` implementation, and legacy recovery implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched.
+
+---
+
+## Post-P01-A-02 Targeted Persistence & Test Contract Fix `R7.3` (`R7.3-01`–`R7.3-04`) — 2026-12-24
+
+- **Status**: `IMPLEMENTED LOCALLY — INDEPENDENT REVIEW AND HOSTED POSTGRESQL VERIFICATION PENDING`
+- **Reviewed Baseline**: `17cade0496ffd67e3f9ebd703cf0f03868ef60d6` (hosted CI **`51552922218`**: job `159329093137` PASS incl. mocked Playwright `67/67` & `DBR7-03` `25/25`; job `159329092753` FAILURE at `24/28`: `LIVE-R7-PW01`, `LIVE-R7-PW02`, `LIVE-R72-PW01`, `LIVE-R72-PW08`).
+- **Key Changes**: Shared `VALID_STOPPED_REASONS` + `isStoppedReason()` across decode/encode/`mergePersistedMessageMeta` fixing `'user_after_provider_complete'` drop + `FINAL17`–`FINAL21` (`R7.3-01`); scoped `<ol><li>` + `STOPPED` badge + raw SQL assertion in `LIVE-R7-PW02` (`R7.3-03`); deterministic `gotoHydratedApp` waits & sanitized `[LIVE-DB-R73-DIAG]` stdout diagnostics helper `e2e/helpers/liveDbDiagnostics.ts` + `__prefixStats()` (`R7.3-02`, `R7.3-04`).
+- **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7_3.md`; updated `IMPLEMENTATION_PLAN.md` Section 41, `docs/TECHNICAL_DEBT.md`, and Local Brain docs.
+- **Next Checkpoint**: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`, paused pending owner authorization).
+- **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01` implementation, and legacy recovery implementation paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` untouched; external Notion untouched.
+

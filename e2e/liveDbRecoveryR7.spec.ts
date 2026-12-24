@@ -24,6 +24,10 @@ import {
   SUPPORTED_CHAT_SSE_EVENT_TYPES,
   installControlledChatFetchInBrowser,
 } from './helpers/controlledChatStream';
+import {
+  createLiveDbDiagTracker,
+  type LiveDbDiagContext,
+} from './helpers/liveDbDiagnostics';
 
 function requireDisposableDbUrl(): string {
   const dbUrl = process.env.DATABASE_URL?.trim();
@@ -184,6 +188,7 @@ async function putState(jwt: string, body: Record<string, unknown>) {
 interface AttachBackendOptions {
   failStatePutPredicate?: (body: Record<string, unknown> | null) => boolean;
   failOnce?: { active: boolean };
+  diag?: LiveDbDiagContext;
 }
 
 async function attachRealBackend(
@@ -200,29 +205,32 @@ async function attachRealBackend(
   await page.route('**/api/**', async (route) => {
     const req = route.request();
     const url = new URL(req.url());
+    const rawData = req.postData();
+    let parsedBody: Record<string, unknown> | null = null;
+    if (rawData) {
+      try {
+        parsedBody = JSON.parse(rawData);
+      } catch {
+        parsedBody = null;
+      }
+    }
+    const reqStarted = Date.now();
     if (
       opts.failOnce?.active &&
       url.pathname === '/api/user/state' &&
       req.method() === 'PUT'
     ) {
-      let parsedBody: Record<string, unknown> | null = null;
-      const rawData = req.postData();
-      if (rawData) {
-        try {
-          parsedBody = JSON.parse(rawData);
-        } catch {
-          parsedBody = null;
-        }
-      }
       const matchesTarget = opts.failStatePutPredicate
         ? opts.failStatePutPredicate(parsedBody)
         : true;
       if (matchesTarget) {
         opts.failOnce.active = false;
+        const stubBody = JSON.stringify({ error: 'Transient test outage', code: 'DB_TIMEOUT' });
+        opts.diag?.recordStatePut(rawData || '', parsedBody, 503, stubBody, Date.now() - reqStarted);
         return route.fulfill({
           status: 503,
           contentType: 'application/json',
-          body: JSON.stringify({ error: 'Transient test outage', code: 'DB_TIMEOUT' }),
+          body: stubBody,
         });
       }
     }
@@ -234,15 +242,38 @@ async function attachRealBackend(
     const resp = await fetch(`${apiBaseUrl}${url.pathname}${url.search}`, {
       method: req.method(),
       headers,
-      body: req.postData() || undefined,
+      body: rawData || undefined,
     });
     const text = await resp.text();
+    const elapsedMs = Date.now() - reqStarted;
+    if (url.pathname === '/api/auth/me' && req.method() === 'GET') {
+      opts.diag?.recordAuthResponse(resp.status, elapsedMs);
+    } else if (url.pathname === '/api/user/state' && req.method() === 'GET') {
+      opts.diag?.recordHydrationResponse(resp.status, text, elapsedMs);
+    } else if (url.pathname === '/api/user/state' && req.method() === 'PUT') {
+      opts.diag?.recordStatePut(rawData || '', parsedBody, resp.status, text, elapsedMs);
+    }
     await route.fulfill({
       status: resp.status,
       contentType: resp.headers.get('content-type') || 'application/json',
       body: text,
     });
   });
+}
+
+async function gotoHydratedApp(page: Page, diag?: LiveDbDiagContext) {
+  diag?.setStage('navigate_and_hydrate');
+  const authOk = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/auth/me' && r.request().method() === 'GET' && r.status() === 200,
+    { timeout: 15_000 },
+  );
+  const stateOk = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/user/state' && r.request().method() === 'GET' && r.status() === 200,
+    { timeout: 15_000 },
+  );
+  await page.goto('/app');
+  await Promise.all([authOk, stateOk]);
+  diag?.setStage('hydrated');
 }
 
 async function openHistorySession(page: Page, titleSnippet: string) {
@@ -256,34 +287,46 @@ async function openHistorySession(page: Page, titleSnippet: string) {
   await target.click();
 }
 
-async function openFreshContextB(browser: Browser, jwt: string) {
+async function openFreshContextB(browser: Browser, jwt: string, diag?: LiveDbDiagContext) {
   const ctxB = await browser.newContext();
   const pageB = await ctxB.newPage();
-  await attachRealBackend(pageB, jwt);
-  await pageB.goto('/app');
+  await attachRealBackend(pageB, jwt, { diag });
+  await gotoHydratedApp(pageB, diag);
   return { ctxB, pageB };
 }
 
-test('LIVE-R7-PW01: Context A sends chat via real /app and fresh Context B recovers it from PostgreSQL', async ({ browser }) => {
+test('LIVE-R7-PW01: Context A sends chat via real /app and fresh Context B recovers it from PostgreSQL', async ({ browser }, testInfo) => {
   const fx = await createUserFixture('pw01');
+  const diag = createLiveDbDiagTracker({
+    testId: 'LIVE-R7-PW01',
+    workerIndex: testInfo.workerIndex,
+    userId: fx.userId,
+    hasActiveKey: true,
+  });
   const ctxA = await browser.newContext();
+  let activePage: Page | null = null;
+  let ctxB: Awaited<ReturnType<Browser['newContext']>> | null = null;
   try {
     const pageA = await ctxA.newPage();
-    await attachRealBackend(pageA, fx.jwt);
-    await pageA.goto('/app');
+    activePage = pageA;
+    await attachRealBackend(pageA, fx.jwt, { diag });
+    await gotoHydratedApp(pageA, diag);
 
+    diag.setStage('send_prompt');
     const composer = pageA.locator('textarea').first();
     await expect(composer).toBeVisible({ timeout: 15_000 });
     await composer.fill('Xin chào R7 live DB');
     await pageA.keyboard.press('Enter');
 
     await pageA.waitForFunction(() => (window as any).__liveR7Streams?.length >= 1, null, { timeout: 10_000 });
+    diag.setStage('emit_stream_complete');
     await pageA.evaluate(() => {
       (window as any).__liveR7Emit(0, 'text', 'Trả lời được lưu PostgreSQL thật.');
       (window as any).__liveR7Close(0);
     });
     await expect(pageA.getByText('Trả lời được lưu PostgreSQL thật.')).toBeVisible({ timeout: 10_000 });
 
+    diag.setStage('poll_sql');
     await expect
       .poll(async () => {
         const res = await pool.query(
@@ -294,24 +337,46 @@ test('LIVE-R7-PW01: Context A sends chat via real /app and fresh Context B recov
       }, { timeout: 10_000 })
       .toBeGreaterThanOrEqual(1);
 
-    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
-    await openHistorySession(pageB, 'Xin chào R7 live DB');
-    await expect(pageB.getByText('Trả lời được lưu PostgreSQL thật.')).toBeVisible({ timeout: 10_000 });
-    await ctxB.close();
+    diag.setStage('context_b_recovery');
+    const openedB = await openFreshContextB(browser, fx.jwt, diag);
+    ctxB = openedB.ctxB;
+    activePage = openedB.pageB;
+    await openHistorySession(openedB.pageB, 'Xin chào R7 live DB');
+    await expect(openedB.pageB.getByText('Trả lời được lưu PostgreSQL thật.')).toBeVisible({ timeout: 10_000 });
+  } catch (err) {
+    await diag.emitOnFailure({
+      error: err,
+      pool,
+      userId: fx.userId,
+      page: activePage,
+      globalPrefix: '__liveR7',
+    });
+    throw err;
   } finally {
+    await ctxB?.close().catch(() => {});
     await ctxA.close();
     await fx.cleanup();
   }
 });
 
-test('LIVE-R7-PW02: Context A clicks Stop mid-stream and fresh Context B preserves exact partial text & STOPPED badge', async ({ browser }) => {
+test('LIVE-R7-PW02: Context A clicks Stop mid-stream and fresh Context B preserves exact partial text & STOPPED badge', async ({ browser }, testInfo) => {
   const fx = await createUserFixture('pw02');
+  const diag = createLiveDbDiagTracker({
+    testId: 'LIVE-R7-PW02',
+    workerIndex: testInfo.workerIndex,
+    userId: fx.userId,
+    hasActiveKey: true,
+  });
   const ctxA = await browser.newContext();
+  let activePage: Page | null = null;
+  let ctxB: Awaited<ReturnType<Browser['newContext']>> | null = null;
   try {
     const pageA = await ctxA.newPage();
-    await attachRealBackend(pageA, fx.jwt);
-    await pageA.goto('/app');
+    activePage = pageA;
+    await attachRealBackend(pageA, fx.jwt, { diag });
+    await gotoHydratedApp(pageA, diag);
 
+    diag.setStage('send_prompt');
     const composer = pageA.locator('textarea').first();
     await expect(composer).toBeVisible({ timeout: 15_000 });
     await composer.fill('Generate numbered list EN VI');
@@ -319,17 +384,21 @@ test('LIVE-R7-PW02: Context A clicks Stop mid-stream and fresh Context B preserv
 
     await pageA.waitForFunction(() => (window as any).__liveR7Streams?.length >= 1, null, { timeout: 10_000 });
     const partial = '1. First line. 2. Second line. Stopped cleanly.';
+    diag.setStage('emit_partial_text');
     await pageA.evaluate((text) => {
       (window as any).__liveR7Emit(0, 'text', text);
     }, partial);
     await expect(pageA.getByText(partial)).toBeVisible({ timeout: 10_000 });
 
+    diag.setStage('click_stop');
     const stopBtn = pageA.getByTestId('stop-generation-btn');
     await expect(stopBtn).toBeVisible({ timeout: 10_000 });
+    diag.markStopInvoked();
     await stopBtn.click();
     await expect.poll(() => pageA.evaluate(() => (window as any).__liveR7WasAborted(0)), { timeout: 5_000 }).toBe(true);
-    await expect(pageA.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
+    await expect(pageA.getByTestId('message-stopped-badge').first()).toHaveText('STOPPED', { timeout: 10_000 });
 
+    diag.setStage('poll_sql_stopped');
     await expect
       .poll(async () => {
         const res = await pool.query(
@@ -343,12 +412,40 @@ test('LIVE-R7-PW02: Context A clicks Stop mid-stream and fresh Context B preserv
       }, { timeout: 10_000 })
       .toEqual({ stopped: true, content: partial });
 
-    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
-    await openHistorySession(pageB, 'Generate numbered list');
-    await expect(pageB.getByText(partial)).toBeVisible({ timeout: 10_000 });
-    await expect(pageB.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
-    await ctxB.close();
+    diag.setStage('context_b_recovery');
+    const openedB = await openFreshContextB(browser, fx.jwt, diag);
+    ctxB = openedB.ctxB;
+    activePage = openedB.pageB;
+    await openHistorySession(openedB.pageB, 'Generate numbered list');
+    // R7.3-03: Once stopped and recovered, ReactMarkdown renders `"1. First line. 2. Second line. Stopped cleanly."`
+    // as semantic `<ol><li>First line. 2. Second line. Stopped cleanly.</li></ol>` where the `"1. "` marker is a CSS
+    // `::marker` pseudo-element (not a DOM text node). Assert strictly within the stopped assistant message card.
+    const assistantCardB = openedB.pageB
+      .locator('div.rounded-2xl')
+      .filter({ has: openedB.pageB.getByTestId('message-stopped-badge') })
+      .last();
+    await expect(assistantCardB.getByTestId('message-stopped-badge')).toHaveText('STOPPED', { timeout: 10_000 });
+    const orderedItems = assistantCardB.locator('ol > li');
+    await expect(orderedItems).toHaveCount(1, { timeout: 10_000 });
+    await expect(orderedItems.first()).toHaveText('First line. 2. Second line. Stopped cleanly.');
+    const rawRowB = (
+      await pool.query(
+        `SELECT m.content FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.user_id = $1 AND m.role = 'model'`,
+        [fx.userId],
+      )
+    ).rows[0];
+    expect(rawRowB?.content).toBe(partial);
+  } catch (err) {
+    await diag.emitOnFailure({
+      error: err,
+      pool,
+      userId: fx.userId,
+      page: activePage,
+      globalPrefix: '__liveR7',
+    });
+    throw err;
   } finally {
+    await ctxB?.close().catch(() => {});
     await ctxA.close();
     await fx.cleanup();
   }

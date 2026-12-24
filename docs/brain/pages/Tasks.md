@@ -215,3 +215,15 @@ type:: [[type/task]]
 - [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R7_2.md`, `IMPLEMENTATION_PLAN.md` Section 40, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
 - [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration` incl. `LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`, `LIVE-R72-PW01–08`), independent review, and optional live retest of minor ~69 vs 68 observation (no external Notion writes performed).
 - [ ] Next checkpoint: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`), paused until explicit owner authorization.
+
+---
+
+## Post-P01-A-02 Targeted Persistence & Test Contract Fix `R7.3` (`R7.3-01`–`R7.3-04`) — 2026-12-24
+
+- [x] `R7.3-01`: Centralized `VALID_STOPPED_REASONS` + `isStoppedReason()` across `decodeMessageMetaFromAttachments`, `encodeMessageMetaIntoAttachments`, and `mergePersistedMessageMeta` in `src/shared/streamingProtocol.ts`; added table-driven regressions `FINAL17`–`FINAL21` in `src/server/tests/r71StopFinality.test.ts`.
+- [x] `R7.3-03`: Kept production Markdown rendering untouched and updated `LIVE-R7-PW02` Context B assertion to scope to the stopped assistant message card verifying semantic `<ol><li>`, ordered visible text, `STOPPED` badge, and exact raw SQL content.
+- [x] `R7.3-02` / `R7.3-04`: Added test-only sanitized diagnostics helper `e2e/helpers/liveDbDiagnostics.ts` + read-only `__prefixStats()` in `e2e/helpers/controlledChatStream.ts`, deterministic `gotoHydratedApp` waits, and `[LIVE-DB-R73-DIAG]` failure output on `LIVE-R7-PW01`, `LIVE-R7-PW02`, `LIVE-R72-PW01`, and `LIVE-R72-PW08`.
+- [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R7_3.md`, `IMPLEMENTATION_PLAN.md` Section 41, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
+- [ ] Sync to Git, run hosted CI (`verify` `67/67` + `persistence-integration` `28/28` real PG Playwright), and perform independent review (no external Notion writes performed).
+- [ ] Next checkpoint: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`), paused until explicit owner authorization.
+

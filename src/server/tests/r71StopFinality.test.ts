@@ -17,8 +17,12 @@ import {
   mergePreservingModelAlias,
 } from '../../shared/persistenceDiagnostics.js';
 import {
+  VALID_STOPPED_REASONS,
   decodeMessageMetaFromAttachments,
   encodeMessageMetaIntoAttachments,
+  isStoppedReason,
+  mergePersistedMessageMeta,
+  type StoppedReason,
 } from '../../shared/streamingProtocol.js';
 import { ChatGenerationCoordinator } from '../../client/services/chatGenerationCoordinator.js';
 import { ConversationMessageService } from '../services/message/ConversationMessageService.js';
@@ -224,6 +228,93 @@ async function main() {
     const stopIdx = chatSessSrc.indexOf('const frozenDisplayed = revealCtrl ? revealCtrl.stop() : undefined;');
     assert.ok(capIdx > -1 && stopIdx > capIdx, 'isTransportComplete must be read before revealCtrl.stop()');
     assert.ok(chatSessSrc.includes('afterTransportComplete: wasTransportComplete'));
+  });
+
+  await check('FINAL17', 'Table-driven: all 4 valid stoppedReason values accepted by isStoppedReason, encode, decode, and merge', () => {
+    const allValid: StoppedReason[] = [
+      'user_before_text',
+      'user_partial',
+      'interrupted',
+      'user_after_provider_complete',
+    ];
+    assert.equal(VALID_STOPPED_REASONS.size, allValid.length);
+    for (const reason of allValid) {
+      assert.equal(isStoppedReason(reason), true, `expected ${reason} to be valid`);
+      const merged = mergePersistedMessageMeta({}, { stopped: true, stoppedReason: reason }, { preserveOmitted: false });
+      assert.equal(merged.stopped, true);
+      assert.equal(merged.stoppedReason, reason, `mergePersistedMessageMeta dropped ${reason}`);
+      const encoded = encodeMessageMetaIntoAttachments([], merged);
+      const decoded = decodeMessageMetaFromAttachments(encoded);
+      assert.equal(decoded.stopped, true);
+      assert.equal(decoded.stoppedReason, reason, `round-trip dropped ${reason}`);
+    }
+  });
+
+  await check('FINAL18', 'Table-driven: invalid or malformed stoppedReason values rejected by guard, decoder, encoder, and merge', () => {
+    const invalids: unknown[] = [
+      'unknown_reason',
+      'user_stop',
+      'USER_AFTER_PROVIDER_COMPLETE',
+      ' user_partial ',
+      '__proto__',
+      123,
+      true,
+      false,
+      {},
+      [],
+      undefined,
+    ];
+    for (const bad of invalids) {
+      assert.equal(isStoppedReason(bad), false, `expected ${JSON.stringify(bad)} to be rejected`);
+      const encoded = encodeMessageMetaIntoAttachments([], {
+        stopped: true,
+        stoppedReason: bad as StoppedReason,
+      });
+      const decoded = decodeMessageMetaFromAttachments(encoded);
+      assert.equal(decoded.stoppedReason, undefined);
+      const merged = mergePersistedMessageMeta(
+        { stopped: true },
+        { stoppedReason: bad as StoppedReason },
+        { preserveOmitted: true },
+      );
+      assert.equal(merged.stoppedReason, undefined);
+    }
+  });
+
+  await check('FINAL19', 'Partial merge preserves existing user_after_provider_complete stoppedReason when omitted', () => {
+    const existing = {
+      stopped: true,
+      stoppedReason: 'user_after_provider_complete' as const,
+      generationId: 'gen-r73-1',
+      generationPhase: 'stopped' as const,
+    };
+    const merged = mergePersistedMessageMeta(existing, { error: 'late warning' }, { preserveOmitted: true });
+    assert.equal(merged.stopped, true);
+    assert.equal(merged.stoppedReason, 'user_after_provider_complete');
+    assert.equal(merged.generationId, 'gen-r73-1');
+    assert.equal(merged.error, 'late warning');
+  });
+
+  await check('FINAL20', 'Explicit clearing semantics (empty string, null, clearMetaFields) remove stoppedReason', () => {
+    const base = { stopped: true, stoppedReason: 'user_after_provider_complete' as const };
+    assert.equal(mergePersistedMessageMeta(base, { stoppedReason: '' as any }, { preserveOmitted: true }).stoppedReason, undefined);
+    assert.equal(mergePersistedMessageMeta(base, { stoppedReason: null as any }, { preserveOmitted: true }).stoppedReason, undefined);
+    assert.equal(mergePersistedMessageMeta(base, { clearMetaFields: ['stoppedReason'] }, { preserveOmitted: true }).stoppedReason, undefined);
+  });
+
+  await check('FINAL21', 'Existing metadata without stoppedReason remains clean through merge/encode/decode', () => {
+    const merged = mergePersistedMessageMeta(
+      { thoughtDurationSeconds: 1.5 },
+      { isFallback: true },
+      { preserveOmitted: true },
+    );
+    assert.equal(merged.stoppedReason, undefined);
+    assert.equal(merged.thoughtDurationSeconds, 1.5);
+    assert.equal(merged.isFallback, true);
+    const decoded = decodeMessageMetaFromAttachments(encodeMessageMetaIntoAttachments([], merged));
+    assert.equal(decoded.stoppedReason, undefined);
+    assert.equal(decoded.thoughtDurationSeconds, 1.5);
+    assert.equal(decoded.isFallback, true);
   });
 
   const failed = results.filter((r) => r.status === 'FAIL');

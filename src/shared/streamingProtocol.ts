@@ -53,6 +53,17 @@ export function isValidGenerationPhase(value: unknown): value is GenerationPhase
 
 export type StoppedReason = 'user_before_text' | 'user_partial' | 'interrupted' | 'user_after_provider_complete';
 
+export const VALID_STOPPED_REASONS: ReadonlySet<string> = new Set<StoppedReason>([
+  'user_before_text',
+  'user_partial',
+  'interrupted',
+  'user_after_provider_complete',
+]);
+
+export function isStoppedReason(value: unknown): value is StoppedReason {
+  return typeof value === 'string' && VALID_STOPPED_REASONS.has(value);
+}
+
 export interface MessageEditVersion {
   content: string;
   timestamp: number;
@@ -166,12 +177,7 @@ export function decodeMessageMetaFromAttachments(attachments: unknown): Persiste
     meta.stopped = raw.stopped;
   }
 
-  if (
-    raw.stoppedReason === 'user_before_text' ||
-    raw.stoppedReason === 'user_partial' ||
-    raw.stoppedReason === 'interrupted' ||
-    raw.stoppedReason === 'user_after_provider_complete'
-  ) {
+  if (isStoppedReason(raw.stoppedReason)) {
     meta.stoppedReason = raw.stoppedReason;
   }
 
@@ -247,12 +253,7 @@ export function encodeMessageMetaIntoAttachments(
     hasMeta = true;
   }
 
-  if (
-    meta.stoppedReason === 'user_before_text' ||
-    meta.stoppedReason === 'user_partial' ||
-    meta.stoppedReason === 'interrupted' ||
-    meta.stoppedReason === 'user_after_provider_complete'
-  ) {
+  if (isStoppedReason(meta.stoppedReason)) {
     envelope.stoppedReason = meta.stoppedReason;
     hasMeta = true;
   }
@@ -417,7 +418,7 @@ export function mergePersistedMessageMeta(
         }
         break;
       case 'stoppedReason':
-        if (value === 'user_before_text' || value === 'user_partial' || value === 'interrupted') {
+        if (isStoppedReason(value)) {
           base.stoppedReason = value;
         } else if (value === '') {
           delete base.stoppedReason;

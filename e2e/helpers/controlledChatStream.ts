@@ -249,6 +249,7 @@ export function installControlledChatFetchInBrowser(cfg: BrowserControlledChatCo
     }
     const s = streams[idx];
     if (!s || s.closed || s.aborted || s.completed) return false;
+    if (type === 'text') s.textEventCount = (s.textEventCount || 0) + 1;
     return s.send(`data: ${JSON.stringify({ type, data })}\n\n`);
   };
   win[`${p}Hold`] = (idx: number) => {
@@ -283,6 +284,13 @@ export function installControlledChatFetchInBrowser(cfg: BrowserControlledChatCo
   };
   win[`${p}WasAborted`] = (idx: number) => Boolean(streams[idx]?.aborted);
   win[`${p}StreamCount`] = () => streams.length;
+  win[`${p}Stats`] = () => ({
+    streamCount: streams.length,
+    textEventCount: streams.reduce((sum, s) => sum + (Number(s?.textEventCount) || 0), 0),
+    completed: streams.some((s) => Boolean(s?.completed)),
+    aborted: streams.some((s) => Boolean(s?.aborted)),
+    closed: streams.every((s) => Boolean(s?.closed)) && streams.length > 0,
+  });
 
   const origFetch = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {

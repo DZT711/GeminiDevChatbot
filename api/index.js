@@ -812,6 +812,9 @@ var init_googleEndpointGuard = __esm({
 function isValidGenerationPhase(value) {
   return typeof value === "string" && VALID_GENERATION_PHASES.has(value);
 }
+function isStoppedReason(value) {
+  return typeof value === "string" && VALID_STOPPED_REASONS.has(value);
+}
 function isInternalMetaAttachment(item) {
   return typeof item === "object" && item !== null && item[INTERNAL_MESSAGE_META_MARKER] === INTERNAL_MESSAGE_META_VERSION;
 }
@@ -861,7 +864,7 @@ function decodeMessageMetaFromAttachments(attachments) {
   if (typeof raw.stopped === "boolean") {
     meta.stopped = raw.stopped;
   }
-  if (raw.stoppedReason === "user_before_text" || raw.stoppedReason === "user_partial" || raw.stoppedReason === "interrupted" || raw.stoppedReason === "user_after_provider_complete") {
+  if (isStoppedReason(raw.stoppedReason)) {
     meta.stoppedReason = raw.stoppedReason;
   }
   if (typeof raw.error === "string" && raw.error.length > 0) {
@@ -903,7 +906,7 @@ function encodeMessageMetaIntoAttachments(attachments, meta) {
     envelope.stopped = true;
     hasMeta = true;
   }
-  if (meta.stoppedReason === "user_before_text" || meta.stoppedReason === "user_partial" || meta.stoppedReason === "interrupted" || meta.stoppedReason === "user_after_provider_complete") {
+  if (isStoppedReason(meta.stoppedReason)) {
     envelope.stoppedReason = meta.stoppedReason;
     hasMeta = true;
   }
@@ -996,7 +999,7 @@ function mergePersistedMessageMeta(existingMeta, incomingRaw, options) {
         }
         break;
       case "stoppedReason":
-        if (value === "user_before_text" || value === "user_partial" || value === "interrupted") {
+        if (isStoppedReason(value)) {
           base.stoppedReason = value;
         } else if (value === "") {
           delete base.stoppedReason;
@@ -1080,7 +1083,7 @@ function extractKeyLastFour(value) {
   }
   return trimmed.length >= 4 ? trimmed.slice(-4) : trimmed.slice(-2);
 }
-var INTERNAL_MESSAGE_META_MARKER, INTERNAL_MESSAGE_META_VERSION, MAX_EDIT_HISTORY_ENTRIES, MAX_ERROR_LENGTH, MAX_GENERATION_ID_LENGTH, MAX_META_ENVELOPE_BYTES, VALID_GENERATION_PHASES, PERSISTED_META_KEYS, ROLE_SORT_ORDER, MASK_PREFIX;
+var INTERNAL_MESSAGE_META_MARKER, INTERNAL_MESSAGE_META_VERSION, MAX_EDIT_HISTORY_ENTRIES, MAX_ERROR_LENGTH, MAX_GENERATION_ID_LENGTH, MAX_META_ENVELOPE_BYTES, VALID_GENERATION_PHASES, VALID_STOPPED_REASONS, PERSISTED_META_KEYS, ROLE_SORT_ORDER, MASK_PREFIX;
 var init_streamingProtocol = __esm({
   "src/shared/streamingProtocol.ts"() {
     INTERNAL_MESSAGE_META_MARKER = "__dgMeta";
@@ -1103,6 +1106,12 @@ var init_streamingProtocol = __esm({
       "interrupted",
       "failed",
       "error"
+    ]);
+    VALID_STOPPED_REASONS = /* @__PURE__ */ new Set([
+      "user_before_text",
+      "user_partial",
+      "interrupted",
+      "user_after_provider_complete"
     ]);
     PERSISTED_META_KEYS = [
       "editHistory",

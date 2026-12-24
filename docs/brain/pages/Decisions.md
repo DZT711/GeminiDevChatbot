@@ -167,3 +167,12 @@ type:: [[type/adr]]
 - **Strict Protocol Lock Without Production Compatibility Alias (`R7.2-01` / `R7.2-03`)**: Fix incompatible test fixtures (`'token'` → `'text'`) via a shared typed test-only helper (`e2e/helpers/controlledChatStream.ts`) that throws on unsupported event names, rather than loosening the production SSE parser (`geminiService.ts`) with a `'token'` alias.
 - **Explicit Supplemental Real-DB E2E Coverage (`R7.2-02`)**: Isolate `LIVE-R72-PW01`–`PW08` in `e2e/liveDbRecoveryR72.spec.ts` using real Express + `UserController` + disposable PG + fresh BrowserContext B (auth JWT only) + fail-closed `requireDisposableDbUrl()`, leaving `liveDbPersistence.spec.ts` and `liveDbRecoveryR7.spec.ts` focused and bumping only CI timeouts (`persistence-integration` `22`→`25`, `test_pw_db` `5`→`8`) with zero `continue-on-error`.
 - **Render-Only `<ol start>` Fix (`R7.2-04`)**: Forward CommonMark's `start` attribute on `<ol>` in `src/client/components/ChatMessage.tsx` without modifying raw stored or provider text; treat the production ~69 vs 68 observation honestly as unconfirmed rather than claiming a proven root cause.
+
+---
+
+## Post-P01-A-02 Targeted Persistence & Test Contract Fix `R7.3` Decisions (`R7.3-01`–`R7.3-04`, 2026-12-24)
+
+- **Single Authoritative `StoppedReason` Allowlist (`R7.3-01`)**: Never duplicate inline `stoppedReason` union checks across decoder, encoder, and partial metadata merger; delegate all three to `VALID_STOPPED_REASONS` + `isStoppedReason()` in `src/shared/streamingProtocol.ts` while preserving explicit clearing (`''`, `null`, `clearMetaFields`) and invalid rejection.
+- **No Speculative Persistence Refactor Without Hosted Evidence (`R7.3-02` / `R7.3-04`)**: When a real-DB Playwright failure (`LIVE-R7-PW01`, `LIVE-R72-PW01`) does not reproduce in local headless Chromium without PostgreSQL, emit structured redacted stdout diagnostics (`[LIVE-DB-R73-DIAG]`) and add deterministic auth/hydration `200` waits rather than adding arbitrary sleeps, weakening assertions, or refactoring production persistence blindly.
+- **Semantic Markdown List Assertion (`R7.3-03`)**: Do not alter production Markdown rendering solely to satisfy raw `getByText('1. ...')` assertions against CSS `::marker` pseudo-elements; verify semantic `<ol><li>` DOM text inside the scoped message container alongside exact raw SQL content.
+

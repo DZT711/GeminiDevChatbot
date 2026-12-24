@@ -22,6 +22,10 @@ import {
   SUPPORTED_CHAT_SSE_EVENT_TYPES,
   installControlledChatFetchInBrowser,
 } from './helpers/controlledChatStream';
+import {
+  createLiveDbDiagTracker,
+  type LiveDbDiagContext,
+} from './helpers/liveDbDiagnostics';
 
 function requireDisposableDbUrl(): string {
   const dbUrl = process.env.DATABASE_URL?.trim();
@@ -175,6 +179,7 @@ interface AttachOpts {
   dropAckAfterCommitOnce?: { active: boolean };
   dropAckPredicate?: (body: Record<string, unknown> | null) => boolean;
   onStatePut?: (obs: StatePutObservation) => void;
+  diag?: LiveDbDiagContext;
 }
 
 async function attachRealBackend(page: Page, jwt: string, opts: AttachOpts = {}) {
@@ -197,6 +202,7 @@ async function attachRealBackend(page: Page, jwt: string, opts: AttachOpts = {})
       }
     }
 
+    const reqStarted = Date.now();
     if (
       opts.failOnce?.active &&
       url.pathname === '/api/user/state' &&
@@ -204,11 +210,13 @@ async function attachRealBackend(page: Page, jwt: string, opts: AttachOpts = {})
       (opts.failPredicate ? opts.failPredicate(parsedBody) : true)
     ) {
       opts.failOnce.active = false;
+      const stubBody = JSON.stringify({ error: 'Simulated prerequisite failure', code: 'DB_TIMEOUT' });
+      opts.diag?.recordStatePut(rawBody, parsedBody, 503, stubBody, Date.now() - reqStarted);
       opts.onStatePut?.({ method: req.method(), path: url.pathname, bodyText: rawBody, body: parsedBody, status: 503 });
       return route.fulfill({
         status: 503,
         contentType: 'application/json',
-        body: JSON.stringify({ error: 'Simulated prerequisite failure', code: 'DB_TIMEOUT' }),
+        body: stubBody,
       });
     }
 
@@ -223,7 +231,13 @@ async function attachRealBackend(page: Page, jwt: string, opts: AttachOpts = {})
       body: rawBody || undefined,
     });
     const text = await resp.text();
-    if (url.pathname === '/api/user/state' && req.method() === 'PUT') {
+    const elapsedMs = Date.now() - reqStarted;
+    if (url.pathname === '/api/auth/me' && req.method() === 'GET') {
+      opts.diag?.recordAuthResponse(resp.status, elapsedMs);
+    } else if (url.pathname === '/api/user/state' && req.method() === 'GET') {
+      opts.diag?.recordHydrationResponse(resp.status, text, elapsedMs);
+    } else if (url.pathname === '/api/user/state' && req.method() === 'PUT') {
+      opts.diag?.recordStatePut(rawBody, parsedBody, resp.status, text, elapsedMs);
       opts.onStatePut?.({
         method: req.method(),
         path: url.pathname,
@@ -254,6 +268,21 @@ async function attachRealBackend(page: Page, jwt: string, opts: AttachOpts = {})
   });
 }
 
+async function gotoHydratedApp(page: Page, diag?: LiveDbDiagContext) {
+  diag?.setStage('navigate_and_hydrate');
+  const authOk = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/auth/me' && r.request().method() === 'GET' && r.status() === 200,
+    { timeout: 15_000 },
+  );
+  const stateOk = page.waitForResponse(
+    (r) => new URL(r.url()).pathname === '/api/user/state' && r.request().method() === 'GET' && r.status() === 200,
+    { timeout: 15_000 },
+  );
+  await page.goto('/app');
+  await Promise.all([authOk, stateOk]);
+  diag?.setStage('hydrated');
+}
+
 async function openHistorySession(page: Page, titleSnippet: string) {
   const historyBtn = page.getByRole('button', { name: /history archive/i });
   await expect(historyBtn).toBeVisible({ timeout: 15_000 });
@@ -265,11 +294,11 @@ async function openHistorySession(page: Page, titleSnippet: string) {
   await target.click();
 }
 
-async function openFreshContextB(browser: Browser, jwt: string) {
+async function openFreshContextB(browser: Browser, jwt: string, diag?: LiveDbDiagContext) {
   const ctxB = await browser.newContext();
   const pageB = await ctxB.newPage();
-  await attachRealBackend(pageB, jwt);
-  await pageB.goto('/app');
+  await attachRealBackend(pageB, jwt, { diag });
+  await gotoHydratedApp(pageB, diag);
   return { ctxB, pageB };
 }
 
@@ -280,22 +309,33 @@ async function sendPrompt(page: Page, text: string) {
   await page.keyboard.press('Enter');
 }
 
-test('LIVE-R72-PW01: Real UI edit 13+9 -> 13+10 persists editHistory, single continuation, and recovers in Context B', async ({ browser }) => {
+test('LIVE-R72-PW01: Real UI edit 13+9 -> 13+10 persists editHistory, single continuation, and recovers in Context B', async ({ browser }, testInfo) => {
   const fx = await createUserFixture('pw01');
+  const diag = createLiveDbDiagTracker({
+    testId: 'LIVE-R72-PW01',
+    workerIndex: testInfo.workerIndex,
+    userId: fx.userId,
+    hasActiveKey: true,
+  });
   const ctxA = await browser.newContext();
+  let activePage: Page | null = null;
   try {
     const pageA = await ctxA.newPage();
-    await attachRealBackend(pageA, fx.jwt);
-    await pageA.goto('/app');
+    activePage = pageA;
+    await attachRealBackend(pageA, fx.jwt, { diag });
+    await gotoHydratedApp(pageA, diag);
 
+    diag.setStage('send_initial_prompt');
     await sendPrompt(pageA, '13+9');
     await pageA.waitForFunction(() => (window as any).__liveR72StreamCount() >= 1, null, { timeout: 10_000 });
+    diag.setStage('emit_initial_complete');
     await pageA.evaluate(() => {
       (window as any).__liveR72Emit(0, 'text', '22');
       (window as any).__liveR72Close(0, true);
     });
     await expect(pageA.getByText('22', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
 
+    diag.setStage('poll_initial_sql');
     await expect
       .poll(async () => {
         const res = await pool.query(
@@ -305,6 +345,7 @@ test('LIVE-R72-PW01: Real UI edit 13+9 -> 13+10 persists editHistory, single con
         return res.rows.map((r) => `${r.role}:${r.content}`);
       }, { timeout: 10_000 })
       .toEqual(['user:13+9', 'model:22']);
+    diag.setStage('edit_prompt');
 
     await pageA.getByRole('button', { name: 'Edit message' }).first().click();
     const editArea = pageA.locator('textarea').first();
@@ -344,6 +385,15 @@ test('LIVE-R72-PW01: Real UI edit 13+9 -> 13+10 persists editHistory, single con
     await expect(pageB.getByText('22', { exact: true })).toHaveCount(0);
     await expect(pageB.getByTestId('message-history-btn')).toBeVisible({ timeout: 10_000 });
     await ctxB.close();
+  } catch (err) {
+    await diag.emitOnFailure({
+      error: err,
+      pool,
+      userId: fx.userId,
+      page: activePage,
+      globalPrefix: '__liveR72',
+    });
+    throw err;
   } finally {
     await ctxA.close();
     await fx.cleanup();
@@ -698,19 +748,30 @@ test('LIVE-R72-PW07: Stop followed by follow-up question keeps earlier stopped t
   }
 });
 
-test('LIVE-R72-PW08: Stop after provider transport completion records truthful user_after_provider_complete reason in PG and Context B', async ({ browser }) => {
+test('LIVE-R72-PW08: Stop after provider transport completion records truthful user_after_provider_complete reason in PG and Context B', async ({ browser }, testInfo) => {
   const fx = await createUserFixture('pw08');
+  const diag = createLiveDbDiagTracker({
+    testId: 'LIVE-R72-PW08',
+    workerIndex: testInfo.workerIndex,
+    userId: fx.userId,
+    hasActiveKey: true,
+  });
   const ctxA = await browser.newContext();
+  let activePage: Page | null = null;
+  let ctxB: Awaited<ReturnType<Browser['newContext']>> | null = null;
   try {
     const pageA = await ctxA.newPage();
-    await attachRealBackend(pageA, fx.jwt);
-    await pageA.goto('/app');
+    activePage = pageA;
+    await attachRealBackend(pageA, fx.jwt, { diag });
+    await gotoHydratedApp(pageA, diag);
 
     // Large buffered completion so adaptiveReveal stays in `draining` briefly after transport EOF.
     const longBuffered = Array.from({ length: 159 }, (_, idx) => `${idx + 2}. Sample sentence for post-transport drain verification item ${idx + 2}.`).join('\n');
 
+    diag.setStage('send_prompt');
     await sendPrompt(pageA, 'POST_COMPLETE_STOP_PROMPT');
     await pageA.waitForFunction(() => (window as any).__liveR72StreamCount() >= 1, null, { timeout: 10_000 });
+    diag.setStage('emit_buffered_and_close');
     await pageA.evaluate((text) => {
       (window as any).__liveR72Emit(0, 'text', '1. Initial visible sentence.\n');
       (window as any).__liveR72Emit(0, 'text', text);
@@ -718,13 +779,16 @@ test('LIVE-R72-PW08: Stop after provider transport completion records truthful u
     }, longBuffered);
 
     // Immediately click real Stop button while adaptiveReveal is draining the buffered tail (~700ms window).
+    diag.setStage('click_stop_after_complete');
     const stopBtn = pageA.getByTestId('stop-generation-btn');
     await expect(stopBtn).toBeVisible({ timeout: 5_000 });
+    diag.markStopInvoked();
     await stopBtn.click();
 
     await expect(pageA.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
     await expect(pageA.getByText('Display stopped after provider response had already finished.')).toBeVisible({ timeout: 10_000 });
 
+    diag.setStage('poll_sql_stopped_reason');
     const saved = await expect
       .poll(async () => {
         const res = await pool.query(
@@ -747,12 +811,24 @@ test('LIVE-R72-PW08: Stop after provider transport completion records truthful u
     ).rows[0];
     expect(String(dbRow.content).length).toBeGreaterThan(0);
 
-    const { ctxB, pageB } = await openFreshContextB(browser, fx.jwt);
-    await openHistorySession(pageB, 'POST_COMPLETE_STOP_PROMPT');
-    await expect(pageB.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
-    await expect(pageB.getByText('Display stopped after provider response had already finished.')).toBeVisible({ timeout: 10_000 });
-    await ctxB.close();
+    diag.setStage('context_b_recovery');
+    const openedB = await openFreshContextB(browser, fx.jwt, diag);
+    ctxB = openedB.ctxB;
+    activePage = openedB.pageB;
+    await openHistorySession(openedB.pageB, 'POST_COMPLETE_STOP_PROMPT');
+    await expect(openedB.pageB.getByText('STOPPED', { exact: true }).first()).toBeVisible({ timeout: 10_000 });
+    await expect(openedB.pageB.getByText('Display stopped after provider response had already finished.')).toBeVisible({ timeout: 10_000 });
+  } catch (err) {
+    await diag.emitOnFailure({
+      error: err,
+      pool,
+      userId: fx.userId,
+      page: activePage,
+      globalPrefix: '__liveR72',
+    });
+    throw err;
   } finally {
+    await ctxB?.close().catch(() => {});
     await ctxA.close();
     await fx.cleanup();
   }
