@@ -9,19 +9,19 @@
 
 ## 1. Current Verified CI Baselines
 
-- **Reviewed Baseline `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` / Run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248)** *(owner-supplied; live GitHub API returned HTTP `403` during `LFR-R1`)*:
-  - Verification job `160045718433`: **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png` — removed locally in `LFR-R1-01`).
-  - PostgreSQL integration job `160045718807`: **`PASSED`** (`28/28` real PostgreSQL Playwright).
+- **Accepted `LFR-R1` / `LFR-R1.2` Baseline `a71dfab20efd2dc7e24a7debc6e392f411bfc026` / Run [`51833560829`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829)** *(owner-supplied independent verification; `HAS_DOT_GIT=false` locally)*: **`SUCCESS`** — Job `160247710096` `SUCCESS`, Job `160247710463` `SUCCESS`; independent scanner matrix **`16/16` + `20/20 PASS`**; production smoke test **`12/13 PASS — PASS WITH MINOR FINDINGS`** (`PROD-01`–`04` recorded in `docs/TECHNICAL_DEBT.md`).
+- **Historical Run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c` — `HISTORICAL_ONLY`)**: Verification job `160045718433` **`FAILED`** (`public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real PostgreSQL Playwright).
 - **Prior Full-Green Code Baseline `5366320fee0b88c815f66166d6fcd07a0171c8b7` / Run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699)**:
 
 | Layer | Suite / Job | Last Verified Status | Scope |
 |---|---|---|---|
-| **Skill, Portability & Export Hygiene** | `verify:skills`, `verify:portability` (incl. `LFR-R1-02` `scanExportHygiene`), `verify-ci-coverage.mjs` | `PASS` (local; hosted `LFR-R1` pending) | 9 skills / 18 assets, private exclusions, `public/`/`dist/`/`Paste_*`/`.env*`/transient hygiene, CI execution drift |
-| **Typecheck & Sentinel Build** | `tsc --noEmit`, `build`, `test:build-security --require-sentinels` | `PASS` (hosted `51577176699`; local `LFR-R1` verified below) | Zero browser secret/dev-artifact leaks |
-| **Unit & Security Suites** | `test:unit`, `test:security`, `test:sandbox-security`, `test:regressions`, `R39`–`R7.5` (incl. `R53.8`) | `PASS` (hosted `51577176699`; `R53.8` added in `LFR-R1`) | Secret isolation, mocked E2B `SEC-02`, pricing, authz, cancellation, pref races, export hygiene |
-| **Mocked Browser E2E** | `playwright.config.ts` (`71` tests) | `PASS` (`71/71`, hosted `159409967541`) | Intercepted API/SSE UI behavior incl. `R75-PW01–04` |
-| **Real PG Backend + Concurrency** | `DB01–20`, `EDIT01–03`, `KEY-DB01–10`, `LOCK01–08`, `DBR7-03` 25x | `PASS` (hosted `159409967995`) | Owner-role PostgreSQL `16-alpine` (non-superuser RLS still **GAP**) |
-| **Real PG Browser E2E** | `playwright.db.config.ts` (`28` tests) | `PASS` (`28/28`, hosted `160045718807` & `159409967995`) | `LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`, `LIVE-R72-PW01–08` |
+| **Skill, Portability & Export Hygiene** | `verify:skills`, `verify:portability` (incl. `LFR-R1.2` `scanExportHygiene`), `verify-ci-coverage.mjs` | `PASS` (hosted `51833560829`; scanner `20/20 PASS`) | 9 skills / 18 assets, private exclusions, `public/`/`dist/`/`Paste_*`/`.env*`/transient hygiene, CI execution drift |
+| **Typecheck & Sentinel Build** | `tsc --noEmit`, `build`, `test:build-security --require-sentinels` | `PASS` (hosted `51833560829` & `51577176699`) | Zero browser secret/dev-artifact leaks |
+| **Unit & Security Suites** | `test:unit`, `test:security`, `test:sandbox-security`, `test:regressions`, `R39`–`R7.5` (incl. `R53.8`–`R53.11`) | `PASS` (hosted `51833560829` & `51577176699`) | Secret isolation, mocked E2B `SEC-02`, pricing, authz, cancellation, pref races, export hygiene |
+| **Mocked Browser E2E** | `playwright.config.ts` (`71` tests) | `PASS` (hosted `51833560829` & `159409967541`) | Intercepted API/SSE UI behavior incl. `R75-PW01–04` |
+| **Real PG Backend + Concurrency** | `DB01–20`, `EDIT01–03`, `KEY-DB01–10`, `LOCK01–08`, `DBR7-03` 25x | `PASS` (hosted `51833560829` & `159409967995`) | Owner-role PostgreSQL `16-alpine` (non-superuser RLS still **GAP**) |
+| **Real PG Browser E2E** | `playwright.db.config.ts` (`28` tests) | `PASS` (hosted `51833560829`, `160045718807` & `159409967995`) | `LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`, `LIVE-R72-PW01–08` |
+| **Production Smoke (`a71dfab2`)** | `PS01`–`PS13` (`https://gemini-dev-chatbot.vercel.app`) | `12/13 PASS` (minor `PROD-01`–`04`) | Landing/auth/guest/modes/catalog/reload/logout; `PS13` broken Wikimedia logo (`PROD-01`) |
 | **Live External LLM / E2B / Prod Smoke** | Live Gemini / OpenAI / E2B / TinyFish | `BLOCKED` / `NOT EXECUTED` | Requires authorized outside-AI-Studio credentials |
 
 *(Note: Individual sub-capability rows and the exact 100-row checklist cross-reference live in [`FEATURE_INVENTORY.md`](../FEATURE_INVENTORY.md) Section 10.)*
@@ -61,7 +61,7 @@
 | `FI-SEC-03` | Startup DDL & 8-file Postgres TLS | `GAP` | `GAP` | `GAP` | `GAP` | `N/A` | **`CRITICAL GAP` (`TD-17`/`19`)** | `N/A` | `N/A` | Read-only boot check + CA TLS test (**`P01-A-06`**) |
 | `FI-SEC-04` | E2B sandbox isolation | `COVERED` | `COVERED` (`SEC-02` `28+414`) | `COVERED` (mocked) | `N/A` | `COVERED` (disabled UI) | `COVERED` | `COVERED` | `BLOCKED` (`E2B_API_KEY`) | Live E2B POC outside AI Studio (`P04`) |
 | `FI-UX-03` | `manageSessionMemory` compaction | `GAP` | `GAP` | `GAP` | `GAP` | `GAP` | `N/A` | `GAP` (premature splice) | `N/A` | Non-destructive summary commit tests (`P05`) |
-| `FI-UX-06` | Skill bootstrap, portability & export hygiene (`LFR-R1-02`) | `N/A` | `COVERED` (`R53.1–R53.8`) | `N/A` | `N/A` | `N/A` | `COVERED` (`verify-build-security` shared rules) | `N/A` | `N/A` | Re-run `verify:portability` after every edit/test cleanup |
+| `FI-UX-06` | Skill bootstrap, portability & export hygiene (`LFR-R1.2`) | `N/A` | `COVERED` (`R53.1–R53.11`) | `N/A` | `N/A` | `N/A` | `COVERED` (`verify-build-security` shared rules; `20/20` matrix) | `N/A` | `N/A` | Re-run `verify:portability` after every edit/test cleanup |
 
 ---
 

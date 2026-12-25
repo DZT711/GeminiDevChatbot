@@ -1,7 +1,7 @@
 # Technical Debt Registry (Reconciled with Canonical P00–P12 Roadmap)
 
 **Canonical Authority**: [`/IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md)  
-**Last Reconciled**: `2026-12-18`
+**Last Reconciled**: `2026-12-25` (`LFR-R1` / `LFR-R1.2` `ACCEPTED / CLOSED` @ `a71dfab2`; `PROD-01`–`PROD-04` recorded)
 
 This document preserves all historical M04 technical debt items alongside P00.1 / P00.2 audited technical debt, distinguishing **critical security blockers** from **reliability bugs** and **optional optimizations**, and binding every item to a responsible milestone. Items are marked resolved only after verified source remediation and passing tests.
 
@@ -222,8 +222,27 @@ This document preserves all historical M04 technical debt items alongside P00.1 
 
 ---
 
-## `LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`) — 2026-12-25
+## `LFR-R1` — CI Export Hygiene & Feature Traceability (`ACCEPTED / CLOSED`) — 2026-12-25
 
-- **Hosted CI Run `51770274248`** *(reviewer-supplied; associated SHA not independently authenticated locally)*: verification job `160045718433` **`FAILURE`**; PostgreSQL integration job `160045718807` **`SUCCESS`** (`28/28` real-PG Playwright).
-- **Mitigated Locally (`TD-11` hygiene prevention — `LFR-R1` + `LFR-R1.1`)**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` + empty parent dirs (`public/favicon.svg` preserved); shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` between `scripts/verify-build-security.mjs` and read-only `scanExportHygiene()` in `scripts/verify-portability.mjs`. **`LFR-R1.1`** resolved independent review finding **`LFR-R1-F01`** (`public/storageState.json`, `dist/playwright-state.json`, `src/trace.zip`, and nested report/auth dirs missed due to split `walkPublic`/`walkWorkspace`, root-exact `TRANSIENT_REPORT_DIRS`, and `/\.trace\.zip$/i`) via a single symlink-safe, deduplicated traversal with shared `isTransientReportDir()` / `isTransientArtifactFile()` helpers and `/(?:^|\.)trace\.zip$/i`, covered by `R53.8`–`R53.10` in `src/server/tests/p01ReviewR53.test.ts`.
-- **Status**: `LFR-R1.1` targeted corrections implemented locally; independent review and hosted CI pending. **`LFR-R1` remains `OPEN`**.
+- **Closure Evidence *(owner-supplied independent verification; `HAS_DOT_GIT=false` locally)***: Accepted commit **`a71dfab20efd2dc7e24a7debc6e392f411bfc026`** — Hosted CI **`51833560829` (`SUCCESS`)** (`160247710096` `SUCCESS`, `160247710463` `SUCCESS`); independent scanner matrix **`16/16 PASS`** and extended matrix **`20/20 PASS`**.
+- **Historical Failure Preserved**: Run `51770274248` (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`) remains historical evidence only (`160045718433` **`FAILURE`** on `public/assets/aistudio/image_9c563855.png`; `160045718807` **`SUCCESS`**, `28/28` real-PG Playwright).
+- **Resolved Findings**:
+  - **`LFR-R1-F01` — `RESOLVED`**: Missed `public/storageState.json`, `dist/playwright-state.json`, `src/trace.zip`, and nested report/auth dirs. Fixed in `LFR-R1.1` (`9168505cdf36185edd03f0fcbc77b01ec06c2dda`, accepted as superseded corrective iteration) via unified symlink-safe deduplicated `scanExportHygiene()` + shared `isTransientReportDir()` / `isTransientArtifactFile()` + `/(?:^|\.)trace\.zip$/i` (`R53.8`–`R53.10`).
+  - **`LFR-R1.1-F01` — `RESOLVED`**: Overly broad `node_modules`/`.git` directory exclusions inside `public/` and `dist/` export boundaries. Fixed in `LFR-R1.2` (`a71dfab20efd2dc7e24a7debc6e392f411bfc026`) by renaming to `WORKSPACE_SKIP_DIR_NAMES` scoped strictly to `scanZone === 'workspace'` (`R53.11` Matrices A–G: `37` rejections, `22` allowed paths).
+- **Parent Item `TD-11` Status**: **`OPEN / PARTIALLY MITIGATED`** — `LFR-R1` export hygiene gaps are closed, while remaining `TD-11` scope (unvalidated production startup secrets, mixed `dotenv/config` entries, missing `tests/m06-*` & `.git` provenance) remains scheduled under **`P01-A-06`**.
+- **Continuing Operational Requirement**: Re-run **`npm run verify:portability`** after edits, builds, and test cleanup to prevent recurrence of forbidden `public/`/`dist/` or transient artifacts.
+
+---
+
+## Production Smoke Test Findings (`a71dfab2` — Non-Blocking, Unattributed to `LFR-R1`) — 2026-12-25
+
+Recorded from owner-supplied production smoke test on deployed SHA `a71dfab20efd2dc7e24a7debc6e392f411bfc026` (`READY`, `https://gemini-dev-chatbot.vercel.app`): **`12/13 PASS — PASS WITH MINOR FINDINGS`**, zero application console errors. **None are blocking `LFR-R1` regressions, none are attributed to `LFR-R1` without evidence, and none were modified during this closure task.**
+
+| Finding ID | Severity | Area / Source Reference | Observation | Status | Proposed Follow-Up |
+|---|---|---|---|---|---|
+| **`PROD-01`** | **LOW** | Landing page image integrity (`src/client/pages/Landing.tsx:86,242`) | Broken **Gemini API** logo (`naturalWidth = 0`, `complete = true`; external Wikimedia URL `upload.wikimedia.org/.../Google_Gemini_Logo.svg/200px-Google_Gemini_Logo.svg.png` failed in production browser check; `PS13` `FAIL`). | Open (`[UNRESOLVED]`) | Replace with reliable local/bundled asset during approved polish or `P03-A`. |
+| **`PROD-02`** | **LOW** | Public product branding (`src/client/pages/Landing.tsx:59,100,164,285,286,299,317`) | Inconsistent product names across landing page, title, and app (`DevEngine`, `GeminiDevChatbot`, `DevGenie AI`). | Open (`[UNRESOLVED]`) | Standardize after owner confirms canonical public brand (`DEC-PROP-04` in [`PRODUCT_ROADMAP.md`](./PRODUCT_ROADMAP.md)). |
+| **`PROD-03`** | **LOW** | Footer social links (`src/client/pages/Landing.tsx:303-304`) | Placeholder `Twitter` and `LinkedIn` links point to `"#"`. | Open (`[UNRESOLVED]`) | Supply real URLs or remove placeholders during approved landing polish. |
+| **`PROD-04`** | **LOW / PRODUCT ALIGNMENT** | Landing page code snippet (`src/client/pages/Landing.tsx:92-93`) | Existing Python library usage examples (`pip install geminidevchatbot`, `import GeminiDevChatbot`) should be reviewed against the Multi-Provider Cloud Agent direction. | Open (`[UNRESOLVED]`) | Align snippet with actual web/API/agent product surface during approved landing polish. |
+
+*(Unverified production scenarios preserved in [`brain/pages/Project State.md`](./brain/pages/Project%20State.md): real GitHub/Google OAuth, live model inference, real agent execution, cross-session authenticated conversation persistence, personal API credential handling, and external service operations.)*

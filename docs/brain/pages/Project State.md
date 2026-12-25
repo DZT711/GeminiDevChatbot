@@ -1,6 +1,6 @@
 title:: Project State
 type:: [[type/project]]
-last-updated:: 2026-12-18
+last-updated:: 2026-12-25
 
 - # Project State: DevGenie
 
@@ -307,8 +307,51 @@ last-updated:: 2026-12-18
 
 ---
 
-## `LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`) — 2026-12-25
+## `LFR-R1` — CI Export Hygiene & Feature Traceability (`ACCEPTED / CLOSED`) — 2026-12-25
 
-- **Reviewed Baselines & Hosted CI**: `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` / `ba3bf28731a8e5a70c636c7204d7bc42457ac86c` *(owner-supplied; unauthenticated locally because `HAS_DOT_GIT=false`)*; CI [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) *(reviewer-supplied)* — verification job `160045718433` **`FAILURE`**; PostgreSQL integration job `160045718807` **`SUCCESS`** (`28/28` real-PG Playwright).
-- **Local Remediation (`LFR-R1` + `LFR-R1.1`)**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` & empty parent dirs; shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` from `scripts/verify-build-security.mjs` with unified read-only, symlink-safe, deduplicated `scanExportHygiene()` in `scripts/verify-portability.mjs` (resolving **`LFR-R1-F01`**: `public/storageState.json`, `dist/playwright-state.json`, `src/trace.zip` via `/(?:^|\.)trace\.zip$/i`, and nested report/auth dirs across workspace, `public/`, and `dist/`); added `R53.8`–`R53.10` in `src/server/tests/p01ReviewR53.test.ts`; added 100-row checklist cross-reference (`CL-001`–`CL-100`) & split `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` unchanged); reconciled companion docs.
-- **Status**: **`LFR-R1.1` TARGETED CORRECTIONS IMPLEMENTED LOCALLY — INDEPENDENT REVIEW & HOSTED CI PENDING; `LFR-R1` REMAINS `OPEN`**. Paused milestones remain paused.
+- **Formal Closure Status**:
+  - **`LFR-R1` (`LFR-R1-01`–`04`)**: **`ACCEPTED / CLOSED`**
+  - **`LFR-R1.1` (`9168505cdf36185edd03f0fcbc77b01ec06c2dda`)**: **`ACCEPTED AS SUPERSEDED CORRECTIVE ITERATION`**
+  - **`LFR-R1.2` (`a71dfab20efd2dc7e24a7debc6e392f411bfc026`)**: **`ACCEPTED / CLOSED`**
+- **Authoritative Acceptance Evidence *(owner-supplied independent verification; `HAS_DOT_GIT=false` locally)***:
+  - **Accepted Implementation**: `a71dfab20efd2dc7e24a7debc6e392f411bfc026`
+  - **Hosted CI (`DevGenie Security & Build CI`, Run `#27`, ID [`51833560829`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829))**: **`SUCCESS`** (Job `160247710096` `SUCCESS`, Job `160247710463` `SUCCESS`; mocked PW, real-PG PW, client build, bundle report, and Vercel commit status `SUCCESS`).
+  - **Independent Scanner Verification**: Original matrix **`16/16 PASS`**, extended matrix **`20/20 PASS`** (`LFR-R1-F01` `RESOLVED`, `LFR-R1.1-F01` `RESOLVED`).
+  - **Historical Failure Preserved**: Run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`) remains historical evidence only (`160045718433` **`FAILURE`**, `160045718807` **`SUCCESS`**, `28/28` real-PG Playwright).
+- **Continuing Operational Requirement**: Run `npm run verify:portability` after edits, builds, and test cleanup.
+
+---
+
+## Production Smoke Test Baseline (`a71dfab2` — `12/13 PASS — PASS WITH MINOR FINDINGS`) — 2026-12-25
+
+- **Deployed SHA**: `a71dfab20efd2dc7e24a7debc6e392f411bfc026` (`READY`, `https://gemini-dev-chatbot.vercel.app`) *(owner-supplied evidence; zero application console errors observed)*.
+- **Overall Result**: **`12/13 PASS — PASS WITH MINOR FINDINGS`** — no blocking `LFR-R1` production regression identified.
+
+| Check | Production Smoke Scenario | Result |
+|---|---|---|
+| `PS01` | Landing page load | **`PASS`** |
+| `PS02` | Navigation anchors | **`PASS`** |
+| `PS03` | Website reload | **`PASS`** |
+| `PS04` | Login page navigation | **`PASS`** |
+| `PS05` | OAuth controls rendering | **`PASS`** |
+| `PS06` | Anonymous guest auth | **`PASS`** |
+| `PS07` | Workspace init | **`PASS`** |
+| `PS08` | DevGenie app rendering | **`PASS`** |
+| `PS09` | `FAST`/`AUTO` mode switching | **`PASS`** |
+| `PS10` | Model Catalog rendering | **`PASS`** |
+| `PS11` | Guest session persistence after reload | **`PASS`** |
+| `PS12` | Guest logout | **`PASS`** |
+| **`PS13`** | **Landing page image integrity** | **`FAIL`** *(non-blocking: broken Gemini API Wikimedia logo, `naturalWidth = 0`, `complete = true` — tracked as `PROD-01`)* |
+
+- **Non-Blocking Findings (`docs/TECHNICAL_DEBT.md`, unattributed to `LFR-R1`)**: `PROD-01` (`LOW`, broken Gemini API logo), `PROD-02` (`LOW`, mixed `DevEngine`/`GeminiDevChatbot`/`DevGenie AI` branding), `PROD-03` (`LOW`, `"#"` Twitter/LinkedIn links), `PROD-04` (`LOW / PRODUCT ALIGNMENT`, Python library examples on landing page).
+- **Unverified Production Scenarios**: Real GitHub/Google OAuth, live model inference, real agent execution, cross-session authenticated conversation persistence, personal API credential handling, and external service operations.
+
+---
+
+## Capability Status Summary (`2026-12-25` — Strictly Separated)
+
+- **Accepted / Closed**: `P00` (`ADR-P00-001`–`009`), `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d1686` / CI `50281544767`), `LFR-R1` & `LFR-R1.2` (`a71dfab2` / CI `51833560829`; `LFR-R1.1` accepted as superseded corrective iteration), `LFR-01`–`LFR-10` audit documentation.
+- **Incomplete / Open Defects**: `TD-12` client XSS (`P01-C-01`), `TD-10` runtime Notion Brain + synthetic `DurableExperienceStore` (`P01-A-05`), `TD-17`/`TD-19` startup DDL & 8-file TLS (`P01-A-06`), `TD-09`/`TD-18` `ProtectedRoute`/OAuth/SSRF/guest UUID/RLS (`P01-A-03`/`04`), `TD-11` startup secrets/provenance (`P01-A-06`), `TD-14`/`TD-15` bundle & prop-bag disconnects, `TD-16` 16 UI vs 3 server providers & stub tools, `TD-07` `32` `npm audit` advisories, `PROD-01`–`04` (`LOW`).
+- **Proposed *(Pending Owner Approval — [`docs/PRODUCT_ROADMAP.md`](../../PRODUCT_ROADMAP.md))***: Workspace Option B, Hybrid Multi-Provider Gateway, MVP Candidate C (Cited Web Research & Structured Report), `DEC-PROP-01`–`05`, and `REC-01`–`16`.
+- **Deferred / Paused**: `P01-A-03`–`P12`, `P01-B-01/02`, `P01-C-01..04`, Batch B (`R57`, `R59`, `R60`), `/video` (`501`), Full Computer Use (`DEF-01`), tentative `P09`–`P12`.
+- **Unverified Locally / In Prod**: Live PostgreSQL RLS (non-superuser role), live E2B sandbox (`E2B_API_KEY` absent), live LLM inference, real GitHub/Google OAuth, cross-session authenticated prod persistence, personal API credential handling, external Notion (`NOTION_READ_BLOCKED`).

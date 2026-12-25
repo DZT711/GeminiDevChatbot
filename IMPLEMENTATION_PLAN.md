@@ -1,8 +1,8 @@
 # DevGenie — Canonical Master Implementation Plan
 
 **Authority Status**: **`[SINGLE CANONICAL IMPLEMENTATION AUTHORITY]`** *(Supersedes the pre-P00 44-line "Refactor God Objects" draft and historical `M07–M20` IDE-centric framing)*  
-**Current Milestone**: `P00 Approved (2026-12-16)` → `P01-A-01` Accepted (`d0a43874` / CI `49842962887`) → `P01-A-02` **Third Review Targeted Corrections (`R06.1`, `R08.1`) Implemented Locally (2026-12-18)** *(Pending Independent Re-Review & Hosted CI; `P01-A-03+` Paused)*  
-**Last Updated**: `2026-12-18`  
+**Current Milestone**: `P00 Approved (2026-12-16)` → `P01-A-01` Accepted (`d0a43874` / CI `49842962887`) → `P01-A-02` Accepted (`0a7d1686` / CI `50281544767`) → **`LFR-R1` / `LFR-R1.2` `ACCEPTED / CLOSED` (`2026-12-25` @ `a71dfab2` / CI `51833560829`)** *(Strategic Roadmap Reconciliation: [`docs/PRODUCT_ROADMAP.md`](./docs/PRODUCT_ROADMAP.md) — `PROPOSED / PENDING OWNER APPROVAL`; `P01-A-03+`, Batch B & recovery implementation remain Paused)*  
+**Last Updated**: `2026-12-25`  
 **Preserved Historical Audit & Evidence Reference**: [`docs/P00_PRODUCT_TRANSITION_AUDIT.md`](./docs/P00_PRODUCT_TRANSITION_AUDIT.md)  
 **Legacy Inventory, Traceability Matrix & Backlogs**: [`docs/LEGACY_ROADMAP_RECONCILIATION.md`](./docs/LEGACY_ROADMAP_RECONCILIATION.md)
 
@@ -1176,14 +1176,28 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
 
 ---
 
-## 45. `LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`; `LFR-R1.1` Applied Locally, 2026-12-25)
+## 45. `LFR-R1` — CI Export Hygiene & Feature Traceability (`ACCEPTED / CLOSED` — 2026-12-25)
 
-- **Reviewed GitHub Baselines**: `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` (prior) and `ba3bf28731a8e5a70c636c7204d7bc42457ac86c` (`LFR-R1`) *(owner-supplied; unauthenticated locally because `HAS_DOT_GIT=false`)*; hosted CI run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) *(reviewer-supplied)*:
-  - Verification job `160045718433`: **`FAILURE`**.
-  - PostgreSQL integration job `160045718807`: **`SUCCESS`** (`28/28` real PostgreSQL Playwright).
-- **Scoped Workstreams Implemented Locally (`LFR-R1-01`–`LFR-R1-04` + `LFR-R1.1`)**:
-  - **`LFR-R1-01`**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` and empty parent dirs `public/assets/aistudio/`, `public/assets/`; preserved `public/favicon.svg` and `p01a01SecretIsolation.test.ts` untouched.
-  - **`LFR-R1-02` + `LFR-R1.1` (`LFR-R1-F01`)**: Exported shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` & `matchForbiddenPublicArtifact()` from `scripts/verify-build-security.mjs`; unified `scanExportHygiene()` in `scripts/verify-portability.mjs` with shared `isTransientReportDir()` / `isTransientArtifactFile()`, symlink-loop/escape skip, finding deduplication, nested report/auth dir coverage across workspace, `public/`, and `dist/`, and trace regex `/(?:^|\.)trace\.zip$/i` (fixing missed `public/storageState.json`, `dist/playwright-state.json`, and `src/trace.zip`); added `R53.8`–`R53.10` in `src/server/tests/p01ReviewR53.test.ts`; kept private `.env*` contents unopened.
-  - **`LFR-R1-03`**: Added exact **100-row checklist cross-reference** (`CL-001`–`CL-100`: `98` `☑`, `1` `◐` Retry, `1` `☐` Supabase auth) and split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md`, keeping `featureCheckList.md` unchanged.
-  - **`LFR-R1-04`**: Reconciled companion docs and Local Brain while preserving Ollama-Ngrok independence and `P02-A` generic Ollama.
-- **Status**: **`LFR-R1.1` TARGETED CORRECTIONS IMPLEMENTED LOCALLY — INDEPENDENT REVIEW & HOSTED CI PENDING; `LFR-R1` REMAINS `OPEN`**. `P01-A-03`–`P12`, Batch B, legacy recovery, and `P01-B-01` remain paused.
+- **Formal Closure Status**:
+  - **`LFR-R1` (`LFR-R1-01`–`LFR-R1-04`)**: **`ACCEPTED / CLOSED`**
+  - **`LFR-R1.1`**: **`ACCEPTED AS SUPERSEDED CORRECTIVE ITERATION`** *(resolved `LFR-R1-F01`; superseded by `LFR-R1.2` after `LFR-R1.1-F01`)*
+  - **`LFR-R1.2`**: **`ACCEPTED / CLOSED`**
+- **Authoritative Acceptance Evidence *(owner-supplied independent verification; local snapshot has `HAS_DOT_GIT=false`)***:
+  - **Accepted Implementation Commit**: `a71dfab20efd2dc7e24a7debc6e392f411bfc026` (`https://github.com/DZT711/GeminiDevChatbot/commit/a71dfab20efd2dc7e24a7debc6e392f411bfc026`)
+  - **Hosted CI (`DevGenie Security & Build CI`, Run `#27`, ID [`51833560829`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829))**: **`SUCCESS`** (exact commit SHA confirmed):
+    - Job `160247710096` (`Typecheck, Security Tests & Sentinel Build`): **`SUCCESS`** (`https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829/job/160247710096`)
+    - Job `160247710463` (`PostgreSQL Persistence Integration (DB01–DB20 + Live Browser)`): **`SUCCESS`** (`https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829/job/160247710463`)
+    - Mocked Playwright `SUCCESS`, real-backend PostgreSQL browser suite `SUCCESS`, production client build `SUCCESS`, browser & server bundle measurement `SUCCESS`, Vercel commit status `SUCCESS`.
+  - **Independent Scanner Verification**: Original reviewer matrix **`16/16 PASS`**, extended scanner matrix **`20/20 PASS`** (`LFR-R1-F01` `RESOLVED`, `LFR-R1.1-F01` `RESOLVED`; zero remaining findings in reviewed scanner scope).
+  - **Production Smoke Test (`a71dfab2`, `READY`, `https://gemini-dev-chatbot.vercel.app`)**: **`12/13 PASS — PASS WITH MINOR FINDINGS`**, zero application console errors (`PS01`–`PS12` `PASS`, `PS13` `FAIL` — non-blocking findings `PROD-01`–`PROD-04` recorded in [`docs/TECHNICAL_DEBT.md`](./docs/TECHNICAL_DEBT.md), unattributed to `LFR-R1`). Full table and unverified prod scenarios in [`docs/brain/pages/Project State.md`](./docs/brain/pages/Project%20State.md).
+- **Preserved Historical Lineage**:
+  1. Historical reviewed baseline `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` → Run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) (**HISTORICAL ONLY**: job `160045718433` **`FAILURE`** on `public/assets/aistudio/image_9c563855.png`; job `160045718807` **`SUCCESS`**, `28/28` real-PG Playwright).
+  2. `LFR-R1` initial implementation (`ba3bf28731a8e5a70c636c7204d7bc42457ac86c`): removed `public/assets/aistudio/image_9c563855.png` & empty dirs (`LFR-R1-01`), shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` (`LFR-R1-02`), 100-row `CL-001`–`CL-100` cross-reference (`LFR-R1-03`), doc sync (`LFR-R1-04`).
+  3. Independent review finding **`LFR-R1-F01`** identified boundary scan gaps (`public/storageState.json`, `dist/playwright-state.json`, `src/trace.zip`, nested report/auth dirs).
+  4. `LFR-R1.1` (`9168505cdf36185edd03f0fcbc77b01ec06c2dda`): unified symlink-safe deduplicated `scanExportHygiene()` + `R53.9`–`R53.10`, resolving `LFR-R1-F01`.
+  5. Independent differential review finding **`LFR-R1.1-F01`** identified overly broad `node_modules`/`.git` skips inside `public/` and `dist/`.
+  6. `LFR-R1.2` (`a71dfab20efd2dc7e24a7debc6e392f411bfc026`): scoped `WORKSPACE_SKIP_DIR_NAMES` strictly to `scanZone === 'workspace'` + `R53.11` Matrices A–G (`37` rejections, `22` allowed paths), resolving `LFR-R1.1-F01`.
+  7. Hosted CI `51833560829` (`SUCCESS`) + independent scanner matrix (`16/16` + `20/20`) + production smoke test (`12/13` — minor findings).
+  8. Formal owner-authorized closure & strategic roadmap reconciliation (`2026-12-25`).
+- **Strategic Roadmap Reconciliation (`PROPOSED — PENDING OWNER APPROVAL`)**: See single canonical document [`docs/PRODUCT_ROADMAP.md`](./docs/PRODUCT_ROADMAP.md) covering architecture assessment (`C05`), milestone reconciliation (`C06`), workspace strategy (`C07`), hybrid multi-provider strategy (`C08`), cloud agent execution (`C09`), MVP vertical slice comparison (`C10`), horizon roadmap (`C11`), and top 5 owner decisions (`C12`).
+- **Continuing Scope Boundary**: Operational requirement to run `npm run verify:portability` remains active. `P01-A-03`–`P12`, `P01-B-01/02`, `P01-C-01..04`, Batch B (`R57`, `R59`, `R60`), and legacy recovery implementation remain **paused** until explicit owner authorization.

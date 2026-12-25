@@ -267,11 +267,13 @@ type:: [[type/task]]
 
 ---
 
-## `LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`) — 2026-12-25
+## `LFR-R1` — CI Export Hygiene & Feature Traceability (`ACCEPTED / CLOSED`) — 2026-12-25
 
 - [x] `LFR-R1-01`: Removed unreferenced `public/assets/aistudio/image_9c563855.png` and empty `public/assets/aistudio/` + `public/assets/` (`public/favicon.svg` and `p01a01SecretIsolation.test.ts` preserved).
 - [x] `LFR-R1-02`: Shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` between `scripts/verify-build-security.mjs` and read-only `scanExportHygiene()` in `scripts/verify-portability.mjs`; added deterministic clean/contaminated fixture test `R53.8` in `src/server/tests/p01ReviewR53.test.ts`; required final `npm run verify:portability` export hygiene check in `AGENTS.md` and `docs/engineering/AI_STUDIO_WORKFLOW.md`.
-- [x] `LFR-R1.1` (`LFR-R1-F01`): Unified `scanExportHygiene()` traversal across workspace, `public/`, and `dist/` with shared `isTransientReportDir()` / `isTransientArtifactFile()` helpers, updated trace regex to `/(?:^|\.)trace\.zip$/i` (catching bare `trace.zip`), nested report/auth dir detection, symlink-loop/escape skip, deduplication, and `R53.9`–`R53.10` regressions in `src/server/tests/p01ReviewR53.test.ts`.
+- [x] `LFR-R1.1` (`LFR-R1-F01` — **`ACCEPTED AS SUPERSEDED CORRECTIVE ITERATION`**): Unified `scanExportHygiene()` traversal across workspace, `public/`, and `dist/` with shared `isTransientReportDir()` / `isTransientArtifactFile()` helpers, `/(?:^|\.)trace\.zip$/i`, nested report/auth dir detection, symlink-loop/escape skip, deduplication, and `R53.9`–`R53.10` regressions.
+- [x] `LFR-R1.2` (`LFR-R1.1-F01` — **`ACCEPTED / CLOSED`** @ `a71dfab20efd2dc7e24a7debc6e392f411bfc026`): Scoped `WORKSPACE_SKIP_DIR_NAMES` strictly to `scanZone === 'workspace'` preserving `public/` and `dist/` boundary scans; added `R53.11` Matrices A–G (`37` rejections, `22` allowed paths).
 - [x] `LFR-R1-03`: Added exact 100-row checklist cross-reference (`CL-001`–`CL-100`: `98` `☑`, `1` `◐`, `1` `☐`) and split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` unchanged).
-- [x] `LFR-R1-04`: Reconciled companion audit, plan, debt, workflow, and Local Brain docs.
-- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration`), and complete independent review (`LFR-R1` remains **`OPEN`**).
+- [x] `LFR-R1-04` & Formal Closure (`2026-12-25`): Reconciled companion docs with owner-supplied hosted CI `51833560829` (`SUCCESS`), independent scanner verification (`16/16` + `20/20 PASS`), production smoke test (`12/13 PASS`, `PROD-01`–`04` logged in `docs/TECHNICAL_DEBT.md`), and created proposed strategic roadmap [`docs/PRODUCT_ROADMAP.md`](../../PRODUCT_ROADMAP.md). *(Historical CI `51770274248` preserved as historical failure evidence only.)*
+- [ ] **Owner Review of Proposed Roadmap (`DEC-PROP-01`–`05`)**: Authorize the next single scoped batch (recommended: `P01-C-01` after `find-skills` discovery check; all paused/future milestones remain unchecked and unauthorized).
+- [ ] **Optional Low-Priority Landing Polish (`PROD-01`–`04`)**: Unscheduled; pending owner brand decision (`DEC-PROP-04`).

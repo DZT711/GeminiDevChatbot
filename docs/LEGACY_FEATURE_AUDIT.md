@@ -1,7 +1,7 @@
 # DevGenie — Legacy Feature Audit (`LFR-01`–`LFR-10`)
 
 > **Status**: `AUDIT COMPLETE — DOCUMENTATION & RECOVERY PLANNING ONLY (RECONCILED IN LFR-R1)`  
-> **Date**: `2026-12-25` (`LFR-R1` reconciled against reviewed baseline `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` / CI `51770274248`: job `160045718433` FAILED on `public/assets/aistudio/image_9c563855.png`, removed locally; job `160045718807` PASSED `28/28` real-PG Playwright. Live GitHub API returned HTTP `403` during `LFR-R1`.)  
+> **Date**: `2026-12-25` (`LFR-R1` / `LFR-R1.2` **`ACCEPTED / CLOSED`** @ `a71dfab20efd2dc7e24a7debc6e392f411bfc026` / CI [`51833560829`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829) `SUCCESS`; historical run `51770274248` on `b213c51d` retained as historical failure evidence only)  
 > **Authorization**: Owner explicitly authorized the `LFR-01`–`LFR-10` audit and **`LFR-R1`** CI export hygiene & feature traceability corrections. **Zero legacy feature recovery, Batch B, schema, or dependency edits are authorized or included.**  
 > **Canonical Companions**: [`FEATURE_INVENTORY.md`](../FEATURE_INVENTORY.md) *(incl. 100-row `featureCheckList.md` cross-reference)* · [`FEATURE_RECOVERY_PLAN.md`](./FEATURE_RECOVERY_PLAN.md) · [`FEATURE_REGRESSION_MATRIX.md`](./FEATURE_REGRESSION_MATRIX.md) · [`TOOL_CAPABILITY_MATRIX.md`](./TOOL_CAPABILITY_MATRIX.md) · [`brain/CURRENT_CONTEXT.md`](./brain/CURRENT_CONTEXT.md)
 
