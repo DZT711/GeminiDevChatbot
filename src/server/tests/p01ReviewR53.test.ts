@@ -986,6 +986,237 @@ const tests: TestCase[] = [
       }
     },
   },
+  {
+    name: 'R53.11 (LFR-R1.2): workspace exclusions must not suppress public or distribution boundary artifact detection',
+    run: async () => {
+      const { scanExportHygiene } = await import(portabilityModPath);
+      const rootDir = makeTmpDir('devgenie-lfr-r12-matrix-');
+      const outsideDir = makeTmpDir('devgenie-lfr-r12-outside-');
+      const fakeSecret = 'SENTINEL_R12_NEVER_READ_778899';
+      try {
+        writeRel(rootDir, '.gitignore', '.env*\n!.env.example\n');
+
+        // Matrix A — Directly reproduced findings
+        writeRel(rootDir, 'public/node_modules/demo/.env.local', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'dist/node_modules/demo/server.cjs', 'module.exports = {};');
+        writeRel(rootDir, 'public/node_modules/demo/storageState.json', '{}');
+
+        // Matrix B — Symmetric public and dist coverage
+        writeRel(rootDir, 'public/node_modules/demo/server.cjs', 'module.exports = {};');
+        writeRel(rootDir, 'public/node_modules/demo/source.map', '{}');
+        writeRel(rootDir, 'public/node_modules/demo/playwright-state.json', '{}');
+        writeRel(rootDir, 'public/node_modules/demo/trace.zip', 'zip');
+        writeRel(rootDir, 'public/node_modules/demo/example.trace.zip', 'zip');
+        writeRel(rootDir, 'public/node_modules/demo/example.tmp.png', 'png');
+        writeRel(rootDir, 'public/node_modules/demo/Paste_example.txt', 'dump');
+
+        writeRel(rootDir, 'dist/node_modules/demo/.env.local', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'dist/node_modules/demo/storageState.json', '{}');
+        writeRel(rootDir, 'dist/node_modules/demo/playwright-state.json', '{}');
+        writeRel(rootDir, 'dist/node_modules/demo/trace.zip', 'zip');
+        writeRel(rootDir, 'dist/node_modules/demo/example.trace.zip', 'zip');
+        writeRel(rootDir, 'dist/node_modules/demo/example.tmp.png', 'png');
+        writeRel(rootDir, 'dist/node_modules/demo/Paste_example.txt', 'dump');
+
+        // Matrix C — Nested directory and report directory coverage
+        writeRel(rootDir, 'public/assets/node_modules/pkg/server.cjs', 'module.exports = {};');
+        writeRel(rootDir, 'public/assets/node_modules/pkg/.env.production', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'public/assets/node_modules/pkg/storageState.json', '{}');
+        writeRel(rootDir, 'public/assets/node_modules/pkg/trace.zip', 'zip');
+
+        writeRel(rootDir, 'dist/assets/node_modules/pkg/server.cjs', 'module.exports = {};');
+        writeRel(rootDir, 'dist/assets/node_modules/pkg/.env.production', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'dist/assets/node_modules/pkg/storageState.json', '{}');
+        writeRel(rootDir, 'dist/assets/node_modules/pkg/trace.zip', 'zip');
+
+        writeRel(rootDir, 'public/node_modules/demo/test-results/out.json', '{}');
+        writeRel(rootDir, 'public/node_modules/demo/playwright-report/index.html', '<html></html>');
+        writeRel(rootDir, 'dist/node_modules/demo/blob-report/data.zip', 'zip');
+        writeRel(rootDir, 'dist/node_modules/demo/playwright/.auth/user.json', '{}');
+
+        // Matrix D — Synthetic .git directories inside public/ and dist/
+        writeRel(rootDir, 'public/.git/.env.local', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'public/.git/server.cjs', 'module.exports = {};');
+        writeRel(rootDir, 'public/.git/storageState.json', '{}');
+        writeRel(rootDir, 'public/assets/.git/trace.zip', 'zip');
+
+        writeRel(rootDir, 'dist/.git/.env.local', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'dist/.git/server.cjs', 'module.exports = {};');
+        writeRel(rootDir, 'dist/.git/storageState.json', '{}');
+        writeRel(rootDir, 'dist/assets/.git/trace.zip', 'zip');
+
+        // Matrix E — Normal workspace negative controls (root + nested workspace exclusions)
+        writeRel(rootDir, 'node_modules/demo/storageState.json', '{}');
+        writeRel(rootDir, 'node_modules/demo/trace.zip', 'zip');
+        writeRel(rootDir, 'node_modules/demo/server.cjs', 'module.exports = {};');
+        writeRel(rootDir, 'packages/app/node_modules/demo/storageState.json', '{}');
+        writeRel(rootDir, 'packages/app/node_modules/demo/trace.zip', 'zip');
+        writeRel(rootDir, '.git/example/storageState.json', '{}');
+        writeRel(rootDir, '.git/example/trace.zip', 'zip');
+        writeRel(rootDir, 'packages/app/.git/example/storageState.json', '{}');
+
+        // Matrix F — Ordinary allowed files
+        writeRel(rootDir, 'public/favicon.svg', '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+        writeRel(rootDir, 'public/assets/logo.png', 'png');
+        writeRel(rootDir, 'public/assets/application.js', 'export const app = 1;');
+        writeRel(rootDir, 'dist/assets/application.js', 'export const app = 1;');
+        writeRel(rootDir, 'dist/assets/application.css', 'body{}');
+        writeRel(rootDir, 'src/state.json', '{}');
+        writeRel(rootDir, 'src/application-state.json', '{}');
+        writeRel(rootDir, 'src/trace.json', '{}');
+        writeRel(rootDir, 'src/archive.zip', 'zip');
+        writeRel(rootDir, 'src/mytrace.zip', 'zip');
+        writeRel(rootDir, 'src/traceability.zip', 'zip');
+
+        // Symlink inside public/node_modules/ pointing outside rootDir & self-loop (must not escape or hang)
+        writeRel(outsideDir, 'storageState.json', '{}');
+        writeRel(outsideDir, '.env.outside', `SECRET=${fakeSecret}\n`);
+        fs.symlinkSync(outsideDir, path.join(rootDir, 'public/node_modules/linked-outside'), 'dir');
+        fs.symlinkSync(rootDir, path.join(rootDir, 'dist/.git/self-loop'), 'dir');
+
+        // Spy to confirm private .env* files inside public/dist node_modules/.git are never opened
+        const openedPaths: string[] = [];
+        const origReadFileSync = fs.readFileSync;
+        const origOpenSync = fs.openSync;
+        const origCreateReadStream = fs.createReadStream;
+        const recordIfPath = (p: unknown) => {
+          if (typeof p === 'string' || p instanceof URL) {
+            openedPaths.push(String(p));
+          }
+        };
+        (fs as unknown as Record<string, unknown>).readFileSync = function (p: unknown, ...rest: unknown[]) {
+          recordIfPath(p);
+          return (origReadFileSync as (...args: unknown[]) => unknown).call(fs, p, ...rest);
+        };
+        (fs as unknown as Record<string, unknown>).openSync = function (p: unknown, ...rest: unknown[]) {
+          recordIfPath(p);
+          return (origOpenSync as (...args: unknown[]) => unknown).call(fs, p, ...rest);
+        };
+        (fs as unknown as Record<string, unknown>).createReadStream = function (p: unknown, ...rest: unknown[]) {
+          recordIfPath(p);
+          return (origCreateReadStream as (...args: unknown[]) => unknown).call(fs, p, ...rest);
+        };
+
+        let first;
+        let second;
+        try {
+          first = scanExportHygiene({ rootDir, hasGit: false, strictPrivateEnv: false });
+          second = scanExportHygiene({ rootDir, hasGit: false, strictPrivateEnv: false });
+        } finally {
+          fs.readFileSync = origReadFileSync;
+          fs.openSync = origOpenSync;
+          fs.createReadStream = origCreateReadStream;
+        }
+
+        // Matrix G — Integrity checks
+        assert.equal(first.ok, false);
+        assert.deepEqual(first, second, 'Repeated scans must produce deterministic equivalent results');
+        const envReads = openedPaths.filter((p) => /(?:^|[\\/])\.env(?:\.|$)/i.test(p) && !/\.env\.(?:example|sample|template)$/i.test(p));
+        assert.deepEqual(envReads, [], `Scanner must never open private .env* files; opened: ${JSON.stringify(envReads)}`);
+        assert.equal(JSON.stringify(first).includes(fakeSecret), false);
+
+        const seenPairs = new Set<string>();
+        for (const e of first.errors) {
+          assert.ok(e.category && e.path && e.reason && e.remediation, `Missing actionable field in ${JSON.stringify(e)}`);
+          assert.ok(!e.path.includes('\\'), `Expected portable POSIX path, got ${e.path}`);
+          const pairKey = `${e.category}\0${e.path}`;
+          assert.equal(seenPairs.has(pairKey), false, `Duplicate finding detected: ${e.category} ${e.path}`);
+          seenPairs.add(pairKey);
+        }
+
+        const expectedCategoryAndPath: Array<[string, string]> = [
+          // Matrix A
+          ['forbidden-public-file', 'public/node_modules/demo/.env.local'],
+          ['forbidden-dist-file', 'dist/node_modules/demo/server.cjs'],
+          ['transient-artifact-file', 'public/node_modules/demo/storageState.json'],
+          // Matrix B
+          ['forbidden-public-file', 'public/node_modules/demo/server.cjs'],
+          ['forbidden-public-file', 'public/node_modules/demo/source.map'],
+          ['transient-artifact-file', 'public/node_modules/demo/playwright-state.json'],
+          ['transient-artifact-file', 'public/node_modules/demo/trace.zip'],
+          ['transient-artifact-file', 'public/node_modules/demo/example.trace.zip'],
+          ['transient-artifact-file', 'public/node_modules/demo/example.tmp.png'],
+          ['forbidden-public-file', 'public/node_modules/demo/Paste_example.txt'],
+          ['forbidden-dist-file', 'dist/node_modules/demo/.env.local'],
+          ['transient-artifact-file', 'dist/node_modules/demo/storageState.json'],
+          ['transient-artifact-file', 'dist/node_modules/demo/playwright-state.json'],
+          ['transient-artifact-file', 'dist/node_modules/demo/trace.zip'],
+          ['transient-artifact-file', 'dist/node_modules/demo/example.trace.zip'],
+          ['transient-artifact-file', 'dist/node_modules/demo/example.tmp.png'],
+          ['forbidden-dist-file', 'dist/node_modules/demo/Paste_example.txt'],
+          // Matrix C
+          ['forbidden-public-file', 'public/assets/node_modules/pkg/server.cjs'],
+          ['forbidden-public-file', 'public/assets/node_modules/pkg/.env.production'],
+          ['transient-artifact-file', 'public/assets/node_modules/pkg/storageState.json'],
+          ['transient-artifact-file', 'public/assets/node_modules/pkg/trace.zip'],
+          ['forbidden-dist-file', 'dist/assets/node_modules/pkg/server.cjs'],
+          ['forbidden-dist-file', 'dist/assets/node_modules/pkg/.env.production'],
+          ['transient-artifact-file', 'dist/assets/node_modules/pkg/storageState.json'],
+          ['transient-artifact-file', 'dist/assets/node_modules/pkg/trace.zip'],
+          ['transient-report-dir', 'public/node_modules/demo/test-results/'],
+          ['transient-report-dir', 'public/node_modules/demo/playwright-report/'],
+          ['transient-report-dir', 'dist/node_modules/demo/blob-report/'],
+          ['transient-report-dir', 'dist/node_modules/demo/playwright/.auth/'],
+          // Matrix D
+          ['forbidden-public-file', 'public/.git/.env.local'],
+          ['forbidden-public-file', 'public/.git/server.cjs'],
+          ['transient-artifact-file', 'public/.git/storageState.json'],
+          ['transient-artifact-file', 'public/assets/.git/trace.zip'],
+          ['forbidden-dist-file', 'dist/.git/.env.local'],
+          ['forbidden-dist-file', 'dist/.git/server.cjs'],
+          ['transient-artifact-file', 'dist/.git/storageState.json'],
+          ['transient-artifact-file', 'dist/assets/.git/trace.zip'],
+        ];
+
+        for (const [cat, p] of expectedCategoryAndPath) {
+          assert.ok(
+            seenPairs.has(`${cat}\0${p}`),
+            `Missing expected [${cat}] for ${p}; got ${JSON.stringify(first.errors.map((e: { category: string; path: string }) => [e.category, e.path]))}`,
+          );
+        }
+
+        const flaggedPaths = new Set(first.errors.map((e: { path: string }) => e.path));
+        const mustAllowPaths = [
+          // Matrix E (workspace exclusions preserved)
+          'node_modules/demo/storageState.json',
+          'node_modules/demo/trace.zip',
+          'node_modules/demo/server.cjs',
+          'packages/app/node_modules/demo/storageState.json',
+          'packages/app/node_modules/demo/trace.zip',
+          '.git/example/storageState.json',
+          '.git/example/trace.zip',
+          'packages/app/.git/example/storageState.json',
+          // Matrix F (ordinary allowed files)
+          'public/favicon.svg',
+          'public/assets/logo.png',
+          'public/assets/application.js',
+          'dist/assets/application.js',
+          'dist/assets/application.css',
+          'src/state.json',
+          'src/application-state.json',
+          'src/trace.json',
+          'src/archive.zip',
+          'src/mytrace.zip',
+          'src/traceability.zip',
+          // Symlink targets must not be traversed
+          'public/node_modules/linked-outside/storageState.json',
+          'public/node_modules/linked-outside/.env.outside',
+          'dist/.git/self-loop/public/node_modules/demo/.env.local',
+        ];
+        for (const p of mustAllowPaths) {
+          assert.equal(flaggedPaths.has(p), false, `Unexpected finding flagged for ${p}`);
+        }
+
+        // Read-only: fixtures remain present with unmodified contents
+        assert.equal(fs.readFileSync(path.join(rootDir, 'dist/node_modules/demo/server.cjs'), 'utf-8'), 'module.exports = {};');
+        assert.equal(fs.readFileSync(path.join(rootDir, 'public/node_modules/demo/storageState.json'), 'utf-8'), '{}');
+        assert.equal(fs.existsSync(path.join(rootDir, 'public/node_modules/demo/.env.local')), true);
+      } finally {
+        fs.rmSync(rootDir, { recursive: true, force: true });
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    },
+  },
 ];
 
 async function main() {

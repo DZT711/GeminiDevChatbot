@@ -58,7 +58,7 @@ const TRANSIENT_FILE_PATTERNS = [
   /(?:^|\.)trace\.zip$/i,
   /\.tmp\.png$/i,
 ];
-const ALWAYS_SKIP_DIR_NAMES = new Set(['node_modules', '.git']);
+const WORKSPACE_SKIP_DIR_NAMES = new Set(['node_modules', '.git']);
 const ROOT_ONLY_SKIP_DIR_NAMES = new Set(['server-build']);
 
 function toPosixRel(rootDir, fullPath) {
@@ -237,7 +237,8 @@ export function scanExportHygiene(options = {}) {
       const base = entry.name;
 
       if (entry.isDirectory()) {
-        if (ALWAYS_SKIP_DIR_NAMES.has(base)) continue;
+        // Apply dependency/Git directory exclusions only in the workspace zone; never suppress public/ or dist/ boundary checks (LFR-R1.1-F01)
+        if (scanZone === 'workspace' && WORKSPACE_SKIP_DIR_NAMES.has(base)) continue;
         if (current === rootDir && ROOT_ONLY_SKIP_DIR_NAMES.has(base)) continue;
 
         const nextZone =

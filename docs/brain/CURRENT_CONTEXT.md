@@ -1,6 +1,6 @@
 # DevGenie — Current Context Snapshot (`CURRENT_CONTEXT.md`)
 
-> **Last Updated**: `2026-12-25` (`LFR-R1.1` — `LFR-R1` remains `OPEN`)  
+> **Last Updated**: `2026-12-25` (`LFR-R1.2` — `LFR-R1` remains `OPEN`)  
 > **Purpose**: Authoritative compact context sheet for Google AI Studio's single locked conversation. Read this first at the start of every task; treat older chat turns as historical background when they conflict with verified files below.
 
 ## 1. Project Identity
@@ -9,7 +9,7 @@
 - **Local Workspace**: Exported Google AI Studio snapshot (`HAS_DOT_GIT=false`, Node `v22.24.0`, npm `10.9.9`, `HAS_NOTION_PAT=false`, `HAS_DB_URL=false`, `HAS_GH=false`).
 
 ## 2. Current Active Milestone & Mode
-- **Active Checkpoint**: **`LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`)** — targeted corrections **`LFR-R1.1`** (`LFR-R1-F01`) implemented locally; independent review and hosted CI pending.
+- **Active Checkpoint**: **`LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`)** — `LFR-R1-F01` resolved by `LFR-R1.1`; `LFR-R1.1-F01` addressed locally by **`LFR-R1.2`**; independent acceptance and hosted CI pending.
 - **Paused Workstreams**: Legacy recovery implementation, `P01-A-03`–`P12`, Batch B (`R57`, `R59`, `R60`), and `P01-B-01` code/schema changes remain **paused** until explicit owner authorization.
 
 ## 3. Accepted Milestones
@@ -24,9 +24,9 @@
   - PostgreSQL integration job `160045718807`: **`SUCCESS`** (`28/28` real PostgreSQL Playwright).
 - **Prior Full-Green Baseline**: Commit `5366320fee0b88c815f66166d6fcd07a0171c8b7` / Run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699) (`71/71` mocked PW + `28/28` real PG PW + `DBR7-03` `25/25`).
 
-## 5. Local Unpushed Deltas (`LFR-R1` + `LFR-R1.1` vs `b213c51d4e57bfa8ab777eb1850ce683a8124d8c`)
+## 5. Local Unpushed Deltas (`LFR-R1` + `LFR-R1.1` + `LFR-R1.2` vs `b213c51d4e57bfa8ab777eb1850ce683a8124d8c`)
 1. **`LFR-R1-01`**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` and empty `public/assets/aistudio/`, `public/assets/` (`public/favicon.svg` preserved; `p01a01SecretIsolation.test.ts` untouched).
-2. **`LFR-R1-02` + `LFR-R1.1` (`LFR-R1-F01`)**: Shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` / `matchForbiddenPublicArtifact` in `scripts/verify-build-security.mjs` reused by a unified, symlink-safe, deduplicated, read-only traversal in `scripts/verify-portability.mjs` (`isTransientReportDir`, `isTransientArtifactFile`, `scanExportHygiene`). Fixed missed `public/storageState.json`, `dist/playwright-state.json`, `src/trace.zip` (regex `/(?:^|\.)trace\.zip$/i`), and nested report/auth dirs across workspace, `public/`, and `dist/` while preserving negative controls and never opening private `.env*` contents. Extended `src/server/tests/p01ReviewR53.test.ts` with `R53.9` and `R53.10`.
+2. **`LFR-R1-02` + `LFR-R1.1` + `LFR-R1.2`**: Shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` / `matchForbiddenPublicArtifact` in `scripts/verify-build-security.mjs` reused by unified, symlink-safe, deduplicated, read-only `scanExportHygiene()` in `scripts/verify-portability.mjs`. `LFR-R1.1` resolved `LFR-R1-F01`; `LFR-R1.2` resolved independent review regression `LFR-R1.1-F01` by scoping `node_modules`/`.git` skips strictly to `scanZone === 'workspace'` (preserving `public/` and `dist/` boundary scans), covered by `R53.8`–`R53.11` in `src/server/tests/p01ReviewR53.test.ts`. Local verification passed; independent acceptance and hosted CI pending.
 3. **`LFR-R1-03` / `LFR-R1-04`**: Added exact **100-row checklist cross-reference** (`CL-001`–`CL-100`: `98` `☑`, `1` `◐`, `1` `☐`) and split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` unchanged); reconciled companion docs while keeping `LFR-R1` **`OPEN`**.
 4. *(Note: `src/client/components/ChatWindow.tsx:1277-1416` composer label rename remains untouched.)*
 
