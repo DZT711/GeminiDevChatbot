@@ -1,6 +1,6 @@
 # DevGenie — Current Context Snapshot (`CURRENT_CONTEXT.md`)
 
-> **Last Updated**: `2026-12-25` (`LFR-R1`)  
+> **Last Updated**: `2026-12-25` (`LFR-R1.1` — `LFR-R1` remains `OPEN`)  
 > **Purpose**: Authoritative compact context sheet for Google AI Studio's single locked conversation. Read this first at the start of every task; treat older chat turns as historical background when they conflict with verified files below.
 
 ## 1. Project Identity
@@ -9,7 +9,7 @@
 - **Local Workspace**: Exported Google AI Studio snapshot (`HAS_DOT_GIT=false`, Node `v22.24.0`, npm `10.9.9`, `HAS_NOTION_PAT=false`, `HAS_DB_URL=false`, `HAS_GH=false`).
 
 ## 2. Current Active Milestone & Mode
-- **Active Checkpoint**: **`LFR-R1` — CI Export Hygiene & Feature Traceability** (`IMPLEMENTED LOCALLY — INDEPENDENT REVIEW & HOSTED CI PENDING`).
+- **Active Checkpoint**: **`LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`)** — targeted corrections **`LFR-R1.1`** (`LFR-R1-F01`) implemented locally; independent review and hosted CI pending.
 - **Paused Workstreams**: Legacy recovery implementation, `P01-A-03`–`P12`, Batch B (`R57`, `R59`, `R60`), and `P01-B-01` code/schema changes remain **paused** until explicit owner authorization.
 
 ## 3. Accepted Milestones
@@ -18,17 +18,17 @@
 - **`P01-A-02`** (`ACCEPTED 2026-12-18`): Commit `0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`.
 
 ## 4. Reviewed GitHub Baseline & Latest Hosted CI
-- **Reviewed Baseline (`LFR-R1`)**: `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` *(owner-supplied; live GitHub API returned HTTP `403` during `LFR-R1`)*.
-- **Hosted CI Run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248)**:
-  - Verification job `160045718433`: **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png` — fixed locally in `LFR-R1-01`).
-  - PostgreSQL integration job `160045718807`: **`PASSED`** (`28/28` real PostgreSQL Playwright).
+- **Reviewed Baselines (owner-supplied; unauthenticated locally because `HAS_DOT_GIT=false`)**: `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` (prior reviewed baseline) and `ba3bf28731a8e5a70c636c7204d7bc42457ac86c` (`LFR-R1` reviewed implementation).
+- **Hosted CI Run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248)** *(reviewer-supplied; associated SHA not independently authenticated)*:
+  - Verification job `160045718433`: **`FAILURE`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png` — fixed locally in `LFR-R1-01`).
+  - PostgreSQL integration job `160045718807`: **`SUCCESS`** (`28/28` real PostgreSQL Playwright).
 - **Prior Full-Green Baseline**: Commit `5366320fee0b88c815f66166d6fcd07a0171c8b7` / Run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699) (`71/71` mocked PW + `28/28` real PG PW + `DBR7-03` `25/25`).
 
-## 5. Local Unpushed Deltas (`LFR-R1` vs `b213c51d4e57bfa8ab777eb1850ce683a8124d8c`)
+## 5. Local Unpushed Deltas (`LFR-R1` + `LFR-R1.1` vs `b213c51d4e57bfa8ab777eb1850ce683a8124d8c`)
 1. **`LFR-R1-01`**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` and empty `public/assets/aistudio/`, `public/assets/` (`public/favicon.svg` preserved; `p01a01SecretIsolation.test.ts` untouched).
-2. **`LFR-R1-02`**: Exported shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` / `matchForbiddenPublicArtifact` from `scripts/verify-build-security.mjs`; added read-only `scanExportHygiene` to `scripts/verify-portability.mjs` (detects forbidden `public/`/`dist/` artifacts incl. empty `aistudio` dirs, accidental `Paste_*` outside `docs/archive/aistudio/`, private `.env*` without reading contents, and transient report dirs/files); added deterministic fixture test `R53.8` in `src/server/tests/p01ReviewR53.test.ts`; updated `AGENTS.md` and `docs/engineering/AI_STUDIO_WORKFLOW.md` to require a final `npm run verify:portability` export hygiene check.
-3. **`LFR-R1-03` / `LFR-R1-04`**: Added exact **100-row checklist cross-reference** (`CL-001`–`CL-100`: `98` `☑`, `1` `◐`, `1` `☐`) and split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` unchanged); reconciled companion audit, recovery, regression, plan, debt, and Local Brain docs.
-4. *(Note: `src/client/components/ChatWindow.tsx:1277-1416` composer label rename remains untouched in `LFR-R1`.)*
+2. **`LFR-R1-02` + `LFR-R1.1` (`LFR-R1-F01`)**: Shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` / `matchForbiddenPublicArtifact` in `scripts/verify-build-security.mjs` reused by a unified, symlink-safe, deduplicated, read-only traversal in `scripts/verify-portability.mjs` (`isTransientReportDir`, `isTransientArtifactFile`, `scanExportHygiene`). Fixed missed `public/storageState.json`, `dist/playwright-state.json`, `src/trace.zip` (regex `/(?:^|\.)trace\.zip$/i`), and nested report/auth dirs across workspace, `public/`, and `dist/` while preserving negative controls and never opening private `.env*` contents. Extended `src/server/tests/p01ReviewR53.test.ts` with `R53.9` and `R53.10`.
+3. **`LFR-R1-03` / `LFR-R1-04`**: Added exact **100-row checklist cross-reference** (`CL-001`–`CL-100`: `98` `☑`, `1` `◐`, `1` `☐`) and split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` unchanged); reconciled companion docs while keeping `LFR-R1` **`OPEN`**.
+4. *(Note: `src/client/components/ChatWindow.tsx:1277-1416` composer label rename remains untouched.)*
 
 ## 6. Key Owner Architecture Decisions
 - **DevGenie ↔ Ollama-Ngrok Independence (`2026-12-24`)**: Completely separate projects. **No** dedicated Ollama-Ngrok milestone, **no** 9Router requirement, **no** shared DB/memory/lifecycle, **no** ngrok hardcoding. Generic Ollama support belongs strictly under **`P02-A`**.

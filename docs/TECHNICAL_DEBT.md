@@ -222,9 +222,8 @@ This document preserves all historical M04 technical debt items alongside P00.1 
 
 ---
 
-## `LFR-R1` — CI Export Hygiene & Feature Traceability (2026-12-25)
+## `LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`) — 2026-12-25
 
-- **Hosted CI Run `51770274248`** (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`): verification job `160045718433` **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real-PG Playwright).
-- **Mitigated Locally (`TD-11` hygiene prevention)**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` + empty parent dirs (`public/favicon.svg` preserved); shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` between `scripts/verify-build-security.mjs` and new read-only `scanExportHygiene()` in `scripts/verify-portability.mjs` (plus `R53.8` fixture tests in `src/server/tests/p01ReviewR53.test.ts`); added mandatory final export hygiene check to `AGENTS.md` and `docs/engineering/AI_STUDIO_WORKFLOW.md`; added exact 100-row checklist cross-reference (`CL-001`–`CL-100`) to `FEATURE_INVENTORY.md`.
-- **Status**: Implemented locally; independent review and hosted CI pending.
-
+- **Hosted CI Run `51770274248`** *(reviewer-supplied; associated SHA not independently authenticated locally)*: verification job `160045718433` **`FAILURE`**; PostgreSQL integration job `160045718807` **`SUCCESS`** (`28/28` real-PG Playwright).
+- **Mitigated Locally (`TD-11` hygiene prevention — `LFR-R1` + `LFR-R1.1`)**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` + empty parent dirs (`public/favicon.svg` preserved); shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` between `scripts/verify-build-security.mjs` and read-only `scanExportHygiene()` in `scripts/verify-portability.mjs`. **`LFR-R1.1`** resolved independent review finding **`LFR-R1-F01`** (`public/storageState.json`, `dist/playwright-state.json`, `src/trace.zip`, and nested report/auth dirs missed due to split `walkPublic`/`walkWorkspace`, root-exact `TRANSIENT_REPORT_DIRS`, and `/\.trace\.zip$/i`) via a single symlink-safe, deduplicated traversal with shared `isTransientReportDir()` / `isTransientArtifactFile()` helpers and `/(?:^|\.)trace\.zip$/i`, covered by `R53.8`–`R53.10` in `src/server/tests/p01ReviewR53.test.ts`.
+- **Status**: `LFR-R1.1` targeted corrections implemented locally; independent review and hosted CI pending. **`LFR-R1` remains `OPEN`**.

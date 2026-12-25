@@ -683,6 +683,309 @@ const tests: TestCase[] = [
       }
     },
   },
+  {
+    name: 'R53.9 (LFR-R1.1): Unified export hygiene catches previously missed public/dist/bare trace cases, nested report/auth dirs, and case variants while preserving negative controls',
+    run: async () => {
+      const { scanExportHygiene, isTransientReportDir, isTransientArtifactFile } = await import(portabilityModPath);
+
+      // Direct shared helper assertions
+      assert.equal(isTransientArtifactFile('trace.zip'), true);
+      assert.equal(isTransientArtifactFile('TRACE.ZIP'), true);
+      assert.equal(isTransientArtifactFile('example.trace.zip'), true);
+      assert.equal(isTransientArtifactFile('Example.TRACE.ZIP'), true);
+      assert.equal(isTransientArtifactFile('storageState.json'), true);
+      assert.equal(isTransientArtifactFile('StorageState.json'), true);
+      assert.equal(isTransientArtifactFile('storageState-user.json'), true);
+      assert.equal(isTransientArtifactFile('playwright-state.json'), true);
+      assert.equal(isTransientArtifactFile('playwright-state-user.json'), true);
+      assert.equal(isTransientArtifactFile('example.tmp.png'), true);
+      assert.equal(isTransientArtifactFile('archive.zip'), false);
+      assert.equal(isTransientArtifactFile('mytrace.zip'), false);
+      assert.equal(isTransientArtifactFile('traceability.zip'), false);
+      assert.equal(isTransientArtifactFile('state.json'), false);
+      assert.equal(isTransientArtifactFile('application-state.json'), false);
+      assert.equal(isTransientArtifactFile('trace.json'), false);
+      assert.equal(isTransientArtifactFile('screenshot.png'), false);
+
+      assert.equal(isTransientReportDir('test-results'), true);
+      assert.equal(isTransientReportDir('public/test-results'), true);
+      assert.equal(isTransientReportDir('dist/playwright-report'), true);
+      assert.equal(isTransientReportDir('public/nested/blob-report'), true);
+      assert.equal(isTransientReportDir('dist/playwright/.auth'), true);
+      assert.equal(isTransientReportDir('public/PLAYWRIGHT-REPORT'), true);
+      assert.equal(isTransientReportDir('src/nested/playwright/.auth'), true);
+      assert.equal(isTransientReportDir('src/my-test-results'), false);
+      assert.equal(isTransientReportDir('public/assets/aistudio'), false);
+
+      const dir = makeTmpDir('devgenie-lfr-r11-matrix-');
+      const fakeSecret = 'SENTINEL_R11_NEVER_OPEN_445566';
+      try {
+        writeRel(dir, '.gitignore', '.env*\n!.env.example\n!.env.sample\n!.env.template\n');
+
+        // A. Previously missed findings
+        writeRel(dir, 'public/storageState.json', '{}');
+        writeRel(dir, 'dist/playwright-state.json', '{}');
+        writeRel(dir, 'src/trace.zip', 'zip');
+
+        // B. Public and dist transient artifact coverage
+        writeRel(dir, 'public/nested/storageState-user.json', '{}');
+        writeRel(dir, 'public/playwright-state.json', '{}');
+        writeRel(dir, 'public/trace.zip', 'zip');
+        writeRel(dir, 'public/assets/example.trace.zip', 'zip');
+        writeRel(dir, 'public/example.tmp.png', 'png');
+        writeRel(dir, 'dist/storageState.json', '{}');
+        writeRel(dir, 'dist/nested/playwright-state-user.json', '{}');
+        writeRel(dir, 'dist/trace.zip', 'zip');
+        writeRel(dir, 'dist/assets/example.trace.zip', 'zip');
+        writeRel(dir, 'dist/example.tmp.png', 'png');
+
+        // C. Nested report / auth directories (public, dist, workspace)
+        writeRel(dir, 'public/test-results/last.json', '{}');
+        writeRel(dir, 'dist/playwright-report/index.html', '<html></html>');
+        writeRel(dir, 'public/nested/blob-report/data.zip', 'zip');
+        writeRel(dir, 'dist/playwright/.auth/user.json', '{}');
+        writeRel(dir, 'src/test-results/out.json', '{}');
+        writeRel(dir, 'src/nested/playwright-report/index.html', '<html></html>');
+        writeRel(dir, 'src/deep/blob-report/data.zip', 'zip');
+        writeRel(dir, 'src/nested/playwright/.auth/user.json', '{}');
+
+        // D. Case-insensitivity
+        writeRel(dir, 'public/StorageState.json', '{}');
+        writeRel(dir, 'dist/TRACE.ZIP', 'zip');
+        writeRel(dir, 'src/Example.TRACE.ZIP', 'zip');
+        writeRel(dir, 'public/PLAYWRIGHT-REPORT/index.html', '<html></html>');
+        writeRel(dir, 'dist/PLAYWRIGHT-STATE-DEV.JSON', '{}');
+
+        // E. Existing guarantees preserved
+        writeRel(dir, '.env', `SECRET=${fakeSecret}\n`);
+        writeRel(dir, 'public/.env.local', `SECRET=${fakeSecret}\n`);
+        writeRel(dir, 'dist/.env.production', `SECRET=${fakeSecret}\n`);
+        writeRel(dir, 'src/.env.local', `SECRET=${fakeSecret}\n`);
+        writeRel(dir, 'public/Paste_example.txt', 'dump');
+        writeRel(dir, 'Paste_root.txt', 'dump');
+        writeRel(dir, 'docs/archive/aistudio/Paste_example.txt', 'archived');
+        fs.mkdirSync(path.join(dir, 'public/assets/aistudio'), { recursive: true });
+        fs.mkdirSync(path.join(dir, 'dist/assets/aistudio'), { recursive: true });
+        writeRel(dir, 'public/server.cjs', 'module.exports = {};');
+        writeRel(dir, 'dist/app.js.map', '{}');
+        writeRel(dir, 'public/AGENTS.md', '# internal');
+        writeRel(dir, 'public/.agents/skill.md', '# internal');
+        writeRel(dir, 'public/docs/brain/note.md', '# internal');
+
+        // F. Negative controls (must NOT be flagged)
+        writeRel(dir, '.env.example', 'PUBLIC_TEMPLATE=1\n');
+        writeRel(dir, '.env.sample', 'PUBLIC_TEMPLATE=1\n');
+        writeRel(dir, '.env.template', 'PUBLIC_TEMPLATE=1\n');
+        writeRel(dir, 'public/favicon.svg', '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+        writeRel(dir, 'public/screenshot.png', 'png');
+        writeRel(dir, 'src/state.json', '{}');
+        writeRel(dir, 'src/application-state.json', '{}');
+        writeRel(dir, 'src/trace.json', '{}');
+        writeRel(dir, 'src/archive.zip', 'zip');
+        writeRel(dir, 'src/mytrace.zip', 'zip');
+        writeRel(dir, 'src/traceability.zip', 'zip');
+        writeRel(dir, 'src/screenshot.png', 'png');
+
+        // Skipped directories must not trigger noise
+        writeRel(dir, 'node_modules/some-pkg/storageState.json', '{}');
+        writeRel(dir, 'node_modules/some-pkg/trace.zip', 'zip');
+        writeRel(dir, '.git/trace.zip', 'zip');
+
+        const res = scanExportHygiene({ rootDir: dir, hasGit: false, strictPrivateEnv: false });
+        assert.equal(res.ok, false);
+
+        const errorPairs = new Map<string, string>();
+        for (const e of res.errors) {
+          assert.ok(e.category && e.path && e.reason && e.remediation, `Missing diagnostic field in ${JSON.stringify(e)}`);
+          assert.ok(!e.path.includes('\\'), `Expected POSIX path separator, got ${e.path}`);
+          const pairKey = `${e.category}\0${e.path}`;
+          assert.equal(errorPairs.has(pairKey), false, `Duplicate finding detected: ${e.category} ${e.path}`);
+          errorPairs.set(pairKey, e.path);
+        }
+
+        const expectedCategoryAndPath: Array<[string, string]> = [
+          // A
+          ['transient-artifact-file', 'public/storageState.json'],
+          ['transient-artifact-file', 'dist/playwright-state.json'],
+          ['transient-artifact-file', 'src/trace.zip'],
+          // B
+          ['transient-artifact-file', 'public/nested/storageState-user.json'],
+          ['transient-artifact-file', 'public/playwright-state.json'],
+          ['transient-artifact-file', 'public/trace.zip'],
+          ['transient-artifact-file', 'public/assets/example.trace.zip'],
+          ['transient-artifact-file', 'public/example.tmp.png'],
+          ['transient-artifact-file', 'dist/storageState.json'],
+          ['transient-artifact-file', 'dist/nested/playwright-state-user.json'],
+          ['transient-artifact-file', 'dist/trace.zip'],
+          ['transient-artifact-file', 'dist/assets/example.trace.zip'],
+          ['transient-artifact-file', 'dist/example.tmp.png'],
+          // C
+          ['transient-report-dir', 'public/test-results/'],
+          ['transient-report-dir', 'dist/playwright-report/'],
+          ['transient-report-dir', 'public/nested/blob-report/'],
+          ['transient-report-dir', 'dist/playwright/.auth/'],
+          ['transient-report-dir', 'src/test-results/'],
+          ['transient-report-dir', 'src/nested/playwright-report/'],
+          ['transient-report-dir', 'src/deep/blob-report/'],
+          ['transient-report-dir', 'src/nested/playwright/.auth/'],
+          // D
+          ['transient-artifact-file', 'public/StorageState.json'],
+          ['transient-artifact-file', 'dist/TRACE.ZIP'],
+          ['transient-artifact-file', 'src/Example.TRACE.ZIP'],
+          ['transient-report-dir', 'public/PLAYWRIGHT-REPORT/'],
+          ['transient-artifact-file', 'dist/PLAYWRIGHT-STATE-DEV.JSON'],
+          // E
+          ['forbidden-public-file', 'public/.env.local'],
+          ['forbidden-dist-file', 'dist/.env.production'],
+          ['private-env-file', 'src/.env.local'],
+          ['forbidden-public-file', 'public/Paste_example.txt'],
+          ['accidental-paste-artifact', 'Paste_root.txt'],
+          ['forbidden-public-dir', 'public/assets/aistudio/'],
+          ['forbidden-dist-dir', 'dist/assets/aistudio/'],
+          ['forbidden-public-file', 'public/server.cjs'],
+          ['forbidden-dist-file', 'dist/app.js.map'],
+          ['forbidden-public-file', 'public/AGENTS.md'],
+          ['forbidden-public-file', 'public/.agents/skill.md'],
+          ['forbidden-public-file', 'public/docs/brain/note.md'],
+        ];
+
+        for (const [cat, p] of expectedCategoryAndPath) {
+          assert.ok(
+            errorPairs.has(`${cat}\0${p}`),
+            `Missing expected [${cat}] for ${p}; got ${JSON.stringify(res.errors.map((e: { category: string; path: string }) => [e.category, e.path]))}`,
+          );
+        }
+
+        const flaggedPaths = new Set(res.errors.map((e: { path: string }) => e.path));
+        const mustAllowPaths = [
+          'docs/archive/aistudio/Paste_example.txt',
+          '.env.example',
+          '.env.sample',
+          '.env.template',
+          'public/favicon.svg',
+          'public/screenshot.png',
+          'src/state.json',
+          'src/application-state.json',
+          'src/trace.json',
+          'src/archive.zip',
+          'src/mytrace.zip',
+          'src/traceability.zip',
+          'src/screenshot.png',
+          'node_modules/some-pkg/storageState.json',
+          'node_modules/some-pkg/trace.zip',
+          '.git/trace.zip',
+        ];
+        for (const p of mustAllowPaths) {
+          assert.equal(flaggedPaths.has(p), false, `False positive flagged for ${p}`);
+        }
+
+        // Ignored root .env warns in non-strict mode, errors in strict mode
+        assert.ok(
+          res.warnings.some((w: { category: string; path: string }) => w.category === 'private-env-root-local' && w.path === '.env'),
+        );
+        assert.equal(flaggedPaths.has('.env'), false);
+
+        const strictRes = scanExportHygiene({ rootDir: dir, hasGit: false, strictPrivateEnv: true });
+        assert.ok(
+          strictRes.errors.some((e: { category: string; path: string }) => e.category === 'private-env-file' && e.path === '.env'),
+        );
+
+        // No secret content leaked anywhere
+        assert.equal(JSON.stringify(res).includes(fakeSecret), false);
+        assert.equal(JSON.stringify(strictRes).includes(fakeSecret), false);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  },
+  {
+    name: 'R53.10 (LFR-R1.1): Scanner is idempotent, read-only, symlink-safe, Git-independent, and never opens private .env* contents',
+    run: async () => {
+      const { scanExportHygiene } = await import(portabilityModPath);
+      const rootDir = makeTmpDir('devgenie-lfr-r11-integrity-');
+      const outsideDir = makeTmpDir('devgenie-lfr-r11-outside-');
+      const fakeSecret = 'SENTINEL_NEVER_READ_FD_112233';
+      try {
+        writeRel(rootDir, '.gitignore', '.env*\n!.env.example\n');
+        writeRel(rootDir, '.env', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'public/.env.local', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'dist/.env.production', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'src/.env.secret', `SECRET=${fakeSecret}\n`);
+        writeRel(rootDir, 'public/storageState.json', '{}');
+        writeRel(rootDir, 'src/trace.zip', 'zip');
+        writeRel(outsideDir, 'storageState.json', '{}');
+        writeRel(outsideDir, '.env.outside', `SECRET=${fakeSecret}\n`);
+
+        // Symlinks pointing outside rootDir and creating a self-loop
+        fs.symlinkSync(outsideDir, path.join(rootDir, 'public/linked-outside'), 'dir');
+        fs.symlinkSync(rootDir, path.join(rootDir, 'src/self-loop'), 'dir');
+        fs.symlinkSync(path.join(outsideDir, 'storageState.json'), path.join(rootDir, 'public/linked-state.json'), 'file');
+
+        // Spy on fs content-reading APIs to prove private .env* files are never opened
+        const openedPaths: string[] = [];
+        const origReadFileSync = fs.readFileSync;
+        const origOpenSync = fs.openSync;
+        const origCreateReadStream = fs.createReadStream;
+        const recordIfPath = (p: unknown) => {
+          if (typeof p === 'string' || p instanceof URL) {
+            openedPaths.push(String(p));
+          }
+        };
+        (fs as unknown as Record<string, unknown>).readFileSync = function (p: unknown, ...rest: unknown[]) {
+          recordIfPath(p);
+          return (origReadFileSync as (...args: unknown[]) => unknown).call(fs, p, ...rest);
+        };
+        (fs as unknown as Record<string, unknown>).openSync = function (p: unknown, ...rest: unknown[]) {
+          recordIfPath(p);
+          return (origOpenSync as (...args: unknown[]) => unknown).call(fs, p, ...rest);
+        };
+        (fs as unknown as Record<string, unknown>).createReadStream = function (p: unknown, ...rest: unknown[]) {
+          recordIfPath(p);
+          return (origCreateReadStream as (...args: unknown[]) => unknown).call(fs, p, ...rest);
+        };
+
+        let first;
+        let second;
+        try {
+          first = scanExportHygiene({ rootDir, hasGit: false, strictPrivateEnv: false });
+          second = scanExportHygiene({ rootDir, hasGit: false, strictPrivateEnv: false });
+        } finally {
+          fs.readFileSync = origReadFileSync;
+          fs.openSync = origOpenSync;
+          fs.createReadStream = origCreateReadStream;
+        }
+
+        // Never opened any private .env* file (only .gitignore may be read)
+        const envReads = openedPaths.filter((p) => /(?:^|[\\/])\.env(?:\.|$)/i.test(p) && !/\.env\.(?:example|sample|template)$/i.test(p));
+        assert.deepEqual(envReads, [], `Scanner must never open private .env* files; opened: ${JSON.stringify(envReads)}`);
+
+        // Idempotent deterministic output
+        assert.deepEqual(first, second);
+
+        // Symlinked outside target & self-loop were never traversed
+        const allPaths = new Set([
+          ...first.errors.map((e: { path: string }) => e.path),
+          ...first.warnings.map((w: { path: string }) => w.path),
+        ]);
+        assert.equal(allPaths.has('public/linked-outside/storageState.json'), false);
+        assert.equal(allPaths.has('public/linked-outside/.env.outside'), false);
+        assert.equal(allPaths.has('public/linked-state.json'), false);
+        assert.equal(allPaths.has('src/self-loop/src/trace.zip'), false);
+
+        // Read-only: all fixture files remain intact
+        assert.equal(fs.existsSync(path.join(rootDir, 'public/storageState.json')), true);
+        assert.equal(fs.existsSync(path.join(rootDir, 'src/trace.zip')), true);
+        assert.equal(fs.existsSync(path.join(rootDir, '.env')), true);
+        assert.equal(fs.existsSync(path.join(rootDir, 'public/.env.local')), true);
+
+        // Never leaks secret content
+        assert.equal(JSON.stringify(first).includes(fakeSecret), false);
+      } finally {
+        fs.rmSync(rootDir, { recursive: true, force: true });
+        fs.rmSync(outsideDir, { recursive: true, force: true });
+      }
+    },
+  },
 ];
 
 async function main() {

@@ -267,11 +267,11 @@ type:: [[type/task]]
 
 ---
 
-## `LFR-R1` — CI Export Hygiene & Feature Traceability — 2026-12-25
+## `LFR-R1` — CI Export Hygiene & Feature Traceability (`OPEN`) — 2026-12-25
 
 - [x] `LFR-R1-01`: Removed unreferenced `public/assets/aistudio/image_9c563855.png` and empty `public/assets/aistudio/` + `public/assets/` (`public/favicon.svg` and `p01a01SecretIsolation.test.ts` preserved).
 - [x] `LFR-R1-02`: Shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` between `scripts/verify-build-security.mjs` and read-only `scanExportHygiene()` in `scripts/verify-portability.mjs`; added deterministic clean/contaminated fixture test `R53.8` in `src/server/tests/p01ReviewR53.test.ts`; required final `npm run verify:portability` export hygiene check in `AGENTS.md` and `docs/engineering/AI_STUDIO_WORKFLOW.md`.
+- [x] `LFR-R1.1` (`LFR-R1-F01`): Unified `scanExportHygiene()` traversal across workspace, `public/`, and `dist/` with shared `isTransientReportDir()` / `isTransientArtifactFile()` helpers, updated trace regex to `/(?:^|\.)trace\.zip$/i` (catching bare `trace.zip`), nested report/auth dir detection, symlink-loop/escape skip, deduplication, and `R53.9`–`R53.10` regressions in `src/server/tests/p01ReviewR53.test.ts`.
 - [x] `LFR-R1-03`: Added exact 100-row checklist cross-reference (`CL-001`–`CL-100`: `98` `☑`, `1` `◐`, `1` `☐`) and split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` unchanged).
-- [x] `LFR-R1-04`: Reconciled `FEATURE_REGRESSION_MATRIX.md`, `FEATURE_RECOVERY_PLAN.md`, `TOOL_CAPABILITY_MATRIX.md`, `LEGACY_FEATURE_AUDIT.md`, `CURRENT_CONTEXT.md`, `IMPLEMENTATION_PLAN.md` Section 45, `TECHNICAL_DEBT.md`, and Local Brain docs.
-- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration`), and perform independent review of `LFR-R1`.
-
+- [x] `LFR-R1-04`: Reconciled companion audit, plan, debt, workflow, and Local Brain docs.
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration`), and complete independent review (`LFR-R1` remains **`OPEN`**).

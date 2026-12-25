@@ -50,25 +50,146 @@ const REPO_REF_PATTERNS = [
 
 const SAFE_ENV_TEMPLATES = new Set(['.env.example', '.env.sample', '.env.template']);
 const ALLOWED_PASTE_ARCHIVE_PREFIX = 'docs/archive/aistudio/';
-const TRANSIENT_REPORT_DIRS = new Set(['test-results', 'playwright-report', 'blob-report', 'playwright/.auth']);
+const TRANSIENT_REPORT_DIR_NAMES = new Set(['test-results', 'playwright-report', 'blob-report']);
+const TRANSIENT_AUTH_DIR_PATTERN = /(?:^|\/)playwright\/\.auth$/i;
 const TRANSIENT_FILE_PATTERNS = [
   /^storageState.*\.json$/i,
   /^playwright-state.*\.json$/i,
-  /\.trace\.zip$/i,
+  /(?:^|\.)trace\.zip$/i,
   /\.tmp\.png$/i,
 ];
-const WORKSPACE_SCAN_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'server-build', 'public']);
+const ALWAYS_SKIP_DIR_NAMES = new Set(['node_modules', '.git']);
+const ROOT_ONLY_SKIP_DIR_NAMES = new Set(['server-build']);
 
 function toPosixRel(rootDir, fullPath) {
   return path.relative(rootDir, fullPath).split(path.sep).join('/');
 }
 
 /**
- * Deterministic, read-only pre-export artifact hygiene scanner (`LFR-R1-02`).
- * Never deletes files and never reads or prints `.env*` file contents.
+ * Shared transient report/auth directory classifier (`LFR-R1.1-01`).
+ * Matches report and Playwright auth directories at root or nested inside any scanned zone.
+ */
+export function isTransientReportDir(relPath) {
+  const normalized = String(relPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return false;
+  const base = path.posix.basename(normalized).toLowerCase();
+  return TRANSIENT_REPORT_DIR_NAMES.has(base) || TRANSIENT_AUTH_DIR_PATTERN.test(normalized);
+}
+
+/**
+ * Shared transient artifact file classifier (`LFR-R1.1-01` / `LFR-R1.1-02`).
+ * Matches storageState*.json, playwright-state*.json, bare/prefixed trace.zip, and *.tmp.png.
+ */
+export function isTransientArtifactFile(baseName) {
+  const base = String(baseName || '');
+  if (!base) return false;
+  return TRANSIENT_FILE_PATTERNS.some((pat) => pat.test(base));
+}
+
+function classifyHygieneDirectory({ rel, scanZone }) {
+  const errors = [];
+  let skipDescent = false;
+
+  if ((scanZone === 'public' || scanZone === 'dist') && /aistudio/i.test(rel)) {
+    errors.push({
+      category: scanZone === 'public' ? 'forbidden-public-dir' : 'forbidden-dist-dir',
+      path: `${rel}/`,
+      reason: 'AI Studio screenshot/artifact directory must not exist in public/ or dist/ (even when empty).',
+      remediation: `Remove "${rel}/" after confirming no application references exist; rebuild dist/ if applicable.`,
+    });
+  }
+
+  if (isTransientReportDir(rel)) {
+    errors.push({
+      category: 'transient-report-dir',
+      path: `${rel}/`,
+      reason: 'Transient Playwright/test output directory must be removed before export or handoff.',
+      remediation: `Delete "${rel}/" after inspecting results and re-run npm run verify:portability.`,
+    });
+    skipDescent = true;
+  }
+
+  return { errors, skipDescent };
+}
+
+function classifyHygieneFile({ rel, base, scanZone, rootDir, rules, hasGit, strictPrivateEnv }) {
+  const errors = [];
+  const warnings = [];
+
+  if (scanZone === 'public' || scanZone === 'dist') {
+    const matchedRule = matchForbiddenPublicArtifact(rel);
+    if (matchedRule) {
+      errors.push({
+        category: scanZone === 'public' ? 'forbidden-public-file' : 'forbidden-dist-file',
+        path: rel,
+        reason: `${matchedRule.id}: ${matchedRule.reason}`,
+        remediation: matchedRule.remediation,
+      });
+    }
+  } else {
+    // Accidental Paste_* outside intentional archive
+    if (/^Paste_/i.test(base) && !rel.startsWith(ALLOWED_PASTE_ARCHIVE_PREFIX)) {
+      errors.push({
+        category: 'accidental-paste-artifact',
+        path: rel,
+        reason: 'Accidental Paste_* artifact outside docs/archive/aistudio/.',
+        remediation: `Review and remove "${rel}" (only intentional archives belong under docs/archive/aistudio/).`,
+      });
+    }
+
+    // Private .env* files (never read or print contents)
+    if (/^\.env/i.test(base) && !SAFE_ENV_TEMPLATES.has(base.toLowerCase())) {
+      const isRootLevel = !rel.includes('/');
+      const ignoredByRules = isIgnoredByGitignore(rel, rules, false);
+      const ignoredByGit = hasGit ? gitCheckIgnored(rootDir, rel) : null;
+      const trackedByGit = hasGit ? gitIsTracked(rootDir, rel) : false;
+      const safelyIgnored = hasGit ? ignoredByGit === true && !trackedByGit : ignoredByRules;
+
+      if (!isRootLevel || trackedByGit || !safelyIgnored || strictPrivateEnv) {
+        errors.push({
+          category: 'private-env-file',
+          path: rel,
+          reason: trackedByGit
+            ? 'Private .env* file is tracked by Git (contents not read).'
+            : !isRootLevel
+              ? 'Private .env* file exists inside a subdirectory (contents not read).'
+              : !safelyIgnored
+                ? 'Private .env* file is not ignored by .gitignore (contents not read).'
+                : 'Private .env* file present under strict export check (contents not read).',
+          remediation: `Ensure "${rel}" is excluded from exports and Git tracking; keep only .env.example in source control.`,
+        });
+      } else {
+        warnings.push({
+          category: 'private-env-root-local',
+          path: rel,
+          reason: 'Ignored local root .env* file detected (contents not read). Common in hosted AI Studio sandboxes, but must NOT be copied into manual exports or commits.',
+          remediation: `Verify "${rel}" stays excluded when exporting or syncing outside this workspace.`,
+        });
+      }
+    }
+  }
+
+  // Transient report / state / trace / temp screenshot files across ALL zones (workspace, public/, dist/)
+  if (isTransientArtifactFile(base)) {
+    errors.push({
+      category: 'transient-artifact-file',
+      path: rel,
+      reason: 'Transient test state, trace, or temporary screenshot artifact must not be left in the workspace before export.',
+      remediation: `Remove "${rel}" and re-run npm run verify:portability.`,
+    });
+  }
+
+  return { errors, warnings };
+}
+
+/**
+ * Deterministic, read-only pre-export artifact hygiene scanner (`LFR-R1-02` / `LFR-R1.1`).
+ * Uses a single unified traversal across workspace, `public/`, and `dist/`.
+ * Never follows symlinks, never deletes files, and never opens, reads, parses, or prints `.env*` contents.
  */
 export function scanExportHygiene(options = {}) {
   const rootDir = path.resolve(options.rootDir || process.cwd());
+  const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : `${rootDir}${path.sep}`;
   const hasGit = Boolean(options.hasGit);
   const strictPrivateEnv = Boolean(options.strictPrivateEnv);
   const rules = Array.isArray(options.rules)
@@ -79,125 +200,77 @@ export function scanExportHygiene(options = {}) {
 
   const findings = [];
   const warnings = [];
+  const seenFindings = new Set();
+  const seenWarnings = new Set();
 
-  const addFinding = (category, relPath, reason, remediation) => {
-    findings.push({ category, path: relPath, reason, remediation });
+  const addFinding = (finding) => {
+    const key = `${finding.category}\0${finding.path}`;
+    if (seenFindings.has(key)) return;
+    seenFindings.add(key);
+    findings.push(finding);
   };
-  const addWarning = (category, relPath, reason, remediation) => {
-    warnings.push({ category, path: relPath, reason, remediation });
+  const addWarning = (warning) => {
+    const key = `${warning.category}\0${warning.path}`;
+    if (seenWarnings.has(key)) return;
+    seenWarnings.add(key);
+    warnings.push(warning);
   };
 
-  // 1. Scan public/ and dist/ reusing shared boundary rules from verify-build-security.mjs
-  for (const rootName of ['public', 'dist']) {
-    const dirAbs = path.join(rootDir, rootName);
-    if (!fs.existsSync(dirAbs) || !fs.statSync(dirAbs).isDirectory()) continue;
-    const walkPublic = (current) => {
-      for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
-        const full = path.join(current, entry.name);
-        const rel = toPosixRel(rootDir, full);
-        if (entry.isDirectory()) {
-          if (/aistudio/i.test(rel)) {
-            addFinding(
-              rootName === 'public' ? 'forbidden-public-dir' : 'forbidden-dist-dir',
-              `${rel}/`,
-              'AI Studio screenshot/artifact directory must not exist in public/ or dist/ (even when empty).',
-              `Remove "${rel}/" after confirming no application references exist; rebuild dist/ if applicable.`,
-            );
-          }
-          walkPublic(full);
-        } else if (entry.isFile()) {
-          const matchedRule = matchForbiddenPublicArtifact(rel);
-          if (matchedRule) {
-            addFinding(
-              rootName === 'public' ? 'forbidden-public-file' : 'forbidden-dist-file',
-              rel,
-              `${matchedRule.id}: ${matchedRule.reason}`,
-              matchedRule.remediation,
-            );
-          }
-        }
-      }
-    };
-    walkPublic(dirAbs);
-  }
+  const walk = (current, scanZone) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
 
-  // 2. Scan workspace root for accidental Paste_* files, private .env* files, and transient test artifacts
-  const walkWorkspace = (current) => {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+    for (const entry of entries) {
+      // Never follow symlinks outside or within the scan root
+      if (entry.isSymbolicLink()) continue;
+
       const full = path.join(current, entry.name);
-      const rel = toPosixRel(rootDir, full);
+      const resolved = path.resolve(full);
+      if (!resolved.startsWith(rootPrefix)) continue;
+
+      const rel = toPosixRel(rootDir, resolved);
       const base = entry.name;
 
       if (entry.isDirectory()) {
-        if (current === rootDir && WORKSPACE_SCAN_SKIP_DIRS.has(base)) continue;
-        if (TRANSIENT_REPORT_DIRS.has(rel)) {
-          addFinding(
-            'transient-report-dir',
-            `${rel}/`,
-            'Transient Playwright/test output directory must be removed before export or handoff.',
-            `Delete "${rel}/" after inspecting results and re-run npm run verify:portability.`,
-          );
-          continue;
-        }
-        walkWorkspace(full);
+        if (ALWAYS_SKIP_DIR_NAMES.has(base)) continue;
+        if (current === rootDir && ROOT_ONLY_SKIP_DIR_NAMES.has(base)) continue;
+
+        const nextZone =
+          current === rootDir && (base === 'public' || base === 'dist') ? base : scanZone;
+
+        const { errors: dirErrors, skipDescent } = classifyHygieneDirectory({
+          rel,
+          scanZone: nextZone,
+        });
+        for (const f of dirErrors) addFinding(f);
+        if (skipDescent) continue;
+
+        walk(resolved, nextZone);
         continue;
       }
 
       if (!entry.isFile()) continue;
 
-      // Accidental Paste_* outside intentional archive
-      if (/^Paste_/i.test(base) && !rel.startsWith(ALLOWED_PASTE_ARCHIVE_PREFIX)) {
-        addFinding(
-          'accidental-paste-artifact',
-          rel,
-          'Accidental Paste_* artifact outside docs/archive/aistudio/.',
-          `Review and remove "${rel}" (only intentional archives belong under docs/archive/aistudio/).`,
-        );
-      }
-
-      // Private .env* files (never read or print contents)
-      if (/^\.env/i.test(base) && !SAFE_ENV_TEMPLATES.has(base.toLowerCase())) {
-        const isRootLevel = !rel.includes('/');
-        const ignoredByRules = isIgnoredByGitignore(rel, rules, false);
-        const ignoredByGit = hasGit ? gitCheckIgnored(rootDir, rel) : null;
-        const trackedByGit = hasGit ? gitIsTracked(rootDir, rel) : false;
-        const safelyIgnored = hasGit ? ignoredByGit === true && !trackedByGit : ignoredByRules;
-
-        if (!isRootLevel || trackedByGit || !safelyIgnored || strictPrivateEnv) {
-          addFinding(
-            'private-env-file',
-            rel,
-            trackedByGit
-              ? 'Private .env* file is tracked by Git (contents not read).'
-              : !isRootLevel
-                ? 'Private .env* file exists inside a subdirectory (contents not read).'
-                : !safelyIgnored
-                  ? 'Private .env* file is not ignored by .gitignore (contents not read).'
-                  : 'Private .env* file present under strict export check (contents not read).',
-            `Ensure "${rel}" is excluded from exports and Git tracking; keep only .env.example in source control.`,
-          );
-        } else {
-          addWarning(
-            'private-env-root-local',
-            rel,
-            'Ignored local root .env* file detected (contents not read). Common in hosted AI Studio sandboxes, but must NOT be copied into manual exports or commits.',
-            `Verify "${rel}" stays excluded when exporting or syncing outside this workspace.`,
-          );
-        }
-      }
-
-      // Transient report / state / trace / temp screenshot files
-      if (TRANSIENT_FILE_PATTERNS.some((pat) => pat.test(base))) {
-        addFinding(
-          'transient-artifact-file',
-          rel,
-          'Transient test state, trace, or temporary screenshot artifact must not be left in the workspace before export.',
-          `Remove "${rel}" and re-run npm run verify:portability.`,
-        );
-      }
+      const { errors: fileErrors, warnings: fileWarnings } = classifyHygieneFile({
+        rel,
+        base,
+        scanZone,
+        rootDir,
+        rules,
+        hasGit,
+        strictPrivateEnv,
+      });
+      for (const f of fileErrors) addFinding(f);
+      for (const w of fileWarnings) addWarning(w);
     }
   };
-  walkWorkspace(rootDir);
+
+  walk(rootDir, 'workspace');
 
   findings.sort((a, b) => a.path.localeCompare(b.path) || a.category.localeCompare(b.category));
   warnings.sort((a, b) => a.path.localeCompare(b.path) || a.category.localeCompare(b.category));
