@@ -220,3 +220,11 @@ This document preserves all historical M04 technical debt items alongside P00.1 
   - **Owner Decision (`2026-12-24`)**: Generic Ollama belongs strictly under `P02-A`; Ollama-Ngrok coupling/9Router/ngrok hardcoding rejected.
   - **Open Baselines Unchanged**: `TD-07` (`32` advisories: `4C / 11H / 12M / 5L`), `TD-12` (`CodePreview.tsx:262,275-282,317`, `mathUtils.ts:10`), `TD-15` (`3399.12 KB` raw / `1035.67 KB` gz), `TD-17` / `TD-18` / `TD-19`. Full plan: [`docs/FEATURE_RECOVERY_PLAN.md`](./FEATURE_RECOVERY_PLAN.md).
 
+---
+
+## `LFR-R1` — CI Export Hygiene & Feature Traceability (2026-12-25)
+
+- **Hosted CI Run `51770274248`** (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`): verification job `160045718433` **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real-PG Playwright).
+- **Mitigated Locally (`TD-11` hygiene prevention)**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` + empty parent dirs (`public/favicon.svg` preserved); shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` between `scripts/verify-build-security.mjs` and new read-only `scanExportHygiene()` in `scripts/verify-portability.mjs` (plus `R53.8` fixture tests in `src/server/tests/p01ReviewR53.test.ts`); added mandatory final export hygiene check to `AGENTS.md` and `docs/engineering/AI_STUDIO_WORKFLOW.md`; added exact 100-row checklist cross-reference (`CL-001`–`CL-100`) to `FEATURE_INVENTORY.md`.
+- **Status**: Implemented locally; independent review and hosted CI pending.
+

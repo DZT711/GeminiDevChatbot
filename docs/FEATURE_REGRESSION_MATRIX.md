@@ -1,25 +1,30 @@
 # DevGenie — Feature Regression & Verification Matrix (`LFR-08`–`LFR-10`)
 
-> **Status**: `PLANNING MATRIX — DOCUMENTATION ONLY (ZERO NEW TESTS IMPLEMENTED)`  
-> **Date**: `2026-12-24`  
+> **Status**: `PLANNING MATRIX — DOCUMENTATION ONLY (EXCEPT LFR-R1-02 EXPORT HYGIENE FIXTURE TEST R53.8)`  
+> **Date**: `2026-12-25` (`LFR-R1`)  
 > **Legend**: `COVERED` (verified in existing suite) · `PARTIAL` (indirect or subset coverage) · `GAP` (missing test — required upon recovery/milestone) · `BLOCKED` (needs live DB/LLM/E2B) · `N/A`  
-> **Rule**: Never merge mocked Playwright, unit tests, and real PostgreSQL integration counts into one headline number.
+> **Rule**: Never merge mocked Playwright, unit tests, and real PostgreSQL integration counts into one headline number. Distinguish source inspection, mocked CI, real PG CI, historical observation, and prod verification.
 
 ---
 
-## 1. Current Verified CI Baseline (`5366320fee0b88c815f66166d6fcd07a0171c8b7` / Run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699))
+## 1. Current Verified CI Baselines
+
+- **Reviewed Baseline `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` / Run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248)** *(owner-supplied; live GitHub API returned HTTP `403` during `LFR-R1`)*:
+  - Verification job `160045718433`: **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png` — removed locally in `LFR-R1-01`).
+  - PostgreSQL integration job `160045718807`: **`PASSED`** (`28/28` real PostgreSQL Playwright).
+- **Prior Full-Green Code Baseline `5366320fee0b88c815f66166d6fcd07a0171c8b7` / Run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699)**:
 
 | Layer | Suite / Job | Last Verified Status | Scope |
 |---|---|---|---|
-| **Skill & Portability** | `verify:skills`, `verify:portability`, `verify-ci-coverage.mjs` | `PASS` (local + hosted) | 9 skills / 18 assets, private exclusions, CI execution drift |
-| **Typecheck & Sentinel Build** | `tsc --noEmit`, `build`, `test:build-security --require-sentinels` | `PASS` (hosted) | Zero browser secret/dev-artifact leaks |
-| **Unit & Security Suites** | `test:unit`, `test:security`, `test:sandbox-security`, `test:regressions`, `R39`–`R7.5` | `PASS` (hosted) | Secret isolation, mocked E2B `SEC-02`, pricing, authz, cancellation, pref races |
+| **Skill, Portability & Export Hygiene** | `verify:skills`, `verify:portability` (incl. `LFR-R1-02` `scanExportHygiene`), `verify-ci-coverage.mjs` | `PASS` (local; hosted `LFR-R1` pending) | 9 skills / 18 assets, private exclusions, `public/`/`dist/`/`Paste_*`/`.env*`/transient hygiene, CI execution drift |
+| **Typecheck & Sentinel Build** | `tsc --noEmit`, `build`, `test:build-security --require-sentinels` | `PASS` (hosted `51577176699`; local `LFR-R1` verified below) | Zero browser secret/dev-artifact leaks |
+| **Unit & Security Suites** | `test:unit`, `test:security`, `test:sandbox-security`, `test:regressions`, `R39`–`R7.5` (incl. `R53.8`) | `PASS` (hosted `51577176699`; `R53.8` added in `LFR-R1`) | Secret isolation, mocked E2B `SEC-02`, pricing, authz, cancellation, pref races, export hygiene |
 | **Mocked Browser E2E** | `playwright.config.ts` (`71` tests) | `PASS` (`71/71`, hosted `159409967541`) | Intercepted API/SSE UI behavior incl. `R75-PW01–04` |
 | **Real PG Backend + Concurrency** | `DB01–20`, `EDIT01–03`, `KEY-DB01–10`, `LOCK01–08`, `DBR7-03` 25x | `PASS` (hosted `159409967995`) | Owner-role PostgreSQL `16-alpine` (non-superuser RLS still **GAP**) |
-| **Real PG Browser E2E** | `playwright.db.config.ts` (`28` tests) | `PASS` (`28/28`, hosted `159409967995`) | `LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`, `LIVE-R72-PW01–08` |
+| **Real PG Browser E2E** | `playwright.db.config.ts` (`28` tests) | `PASS` (`28/28`, hosted `160045718807` & `159409967995`) | `LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`, `LIVE-R72-PW01–08` |
 | **Live External LLM / E2B / Prod Smoke** | Live Gemini / OpenAI / E2B / TinyFish | `BLOCKED` / `NOT EXECUTED` | Requires authorized outside-AI-Studio credentials |
 
-*(Local delta disclosure: `src/client/components/ChatWindow.tsx:1277-1416` composer label rename is unpushed vs `5366320` and has not run hosted CI.)*
+*(Note: Individual sub-capability rows and the exact 100-row checklist cross-reference live in [`FEATURE_INVENTORY.md`](../FEATURE_INVENTORY.md) Section 10.)*
 
 ---
 
@@ -56,6 +61,7 @@
 | `FI-SEC-03` | Startup DDL & 8-file Postgres TLS | `GAP` | `GAP` | `GAP` | `GAP` | `N/A` | **`CRITICAL GAP` (`TD-17`/`19`)** | `N/A` | `N/A` | Read-only boot check + CA TLS test (**`P01-A-06`**) |
 | `FI-SEC-04` | E2B sandbox isolation | `COVERED` | `COVERED` (`SEC-02` `28+414`) | `COVERED` (mocked) | `N/A` | `COVERED` (disabled UI) | `COVERED` | `COVERED` | `BLOCKED` (`E2B_API_KEY`) | Live E2B POC outside AI Studio (`P04`) |
 | `FI-UX-03` | `manageSessionMemory` compaction | `GAP` | `GAP` | `GAP` | `GAP` | `GAP` | `N/A` | `GAP` (premature splice) | `N/A` | Non-destructive summary commit tests (`P05`) |
+| `FI-UX-06` | Skill bootstrap, portability & export hygiene (`LFR-R1-02`) | `N/A` | `COVERED` (`R53.1–R53.8`) | `N/A` | `N/A` | `N/A` | `COVERED` (`verify-build-security` shared rules) | `N/A` | `N/A` | Re-run `verify:portability` after every edit/test cleanup |
 
 ---
 

@@ -1174,3 +1174,17 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
   - Preserved untouched: `ADR-001`–`005`, `ADR-P00-001`–`009`, all `56` `LEG-*` IDs, `P01-A-01`/`P01-A-02` accepted baselines, `P01-B-01` blueprint (Section 38), sentinel `agentActivityPersistence.test.ts`, and `186` historical production `experience_records` (`HISTORICAL_ONLY`).
 - **Status**: **`LFR-01`–`LFR-10` AUDIT & DOCUMENTATION COMPLETE — INDEPENDENT REVIEW & OWNER APPROVAL PENDING**. External Notion was **`NOTION_READ_BLOCKED`** (`HAS_NOTION_PAT=false`); zero external writes attempted.
 
+---
+
+## 45. `LFR-R1` — CI Export Hygiene & Feature Traceability Corrections (2026-12-25)
+
+- **Reviewed GitHub Baseline**: `b213c51d4e57bfa8ab777eb1850ce683a8124d8c`, hosted CI run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) *(owner-supplied; live GitHub API returned HTTP `403` during `LFR-R1`)*:
+  - Verification job `160045718433`: **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`).
+  - PostgreSQL integration job `160045718807`: **`PASSED`** (`28/28` real PostgreSQL Playwright).
+- **Scoped Workstreams Completed Locally (`LFR-R1-01`–`LFR-R1-04`)**:
+  - **`LFR-R1-01`**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` and empty parent dirs `public/assets/aistudio/`, `public/assets/`; preserved `public/favicon.svg` and `p01a01SecretIsolation.test.ts` untouched.
+  - **`LFR-R1-02`**: Exported shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` & `matchForbiddenPublicArtifact()` from `scripts/verify-build-security.mjs`; added read-only `scanExportHygiene()` to `scripts/verify-portability.mjs` (detecting forbidden `public/`/`dist/` artifacts incl. empty `aistudio` dirs, accidental `Paste_*` outside `docs/archive/aistudio/`, private `.env*` without reading contents, and transient report dirs/files); added deterministic clean/contaminated fixture test `R53.8` in `src/server/tests/p01ReviewR53.test.ts`; updated `AGENTS.md` and `docs/engineering/AI_STUDIO_WORKFLOW.md` to require a final `npm run verify:portability` export hygiene check after all edits/tests/cleanup.
+  - **`LFR-R1-03`**: Added exact **100-row checklist cross-reference** (`CL-001`–`CL-100`: `98` `☑`, `1` `◐` Retry, `1` `☐` Supabase auth) and split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md`, keeping `featureCheckList.md` unchanged.
+  - **`LFR-R1-04`**: Reconciled `docs/FEATURE_REGRESSION_MATRIX.md`, `docs/FEATURE_RECOVERY_PLAN.md`, `docs/TOOL_CAPABILITY_MATRIX.md`, `docs/LEGACY_FEATURE_AUDIT.md`, `docs/brain/CURRENT_CONTEXT.md`, `docs/TECHNICAL_DEBT.md`, and Local Brain (`Project State.md`, `Tasks.md`, `Decisions.md`), preserving Ollama-Ngrok independence and `P02-A` generic Ollama.
+- **Status**: **`LFR-R1` IMPLEMENTED LOCALLY — INDEPENDENT REVIEW & HOSTED CI PENDING**. `P01-A-03`–`P12`, Batch B, legacy recovery, and `P01-B-01` remain paused.
+

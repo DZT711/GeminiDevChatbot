@@ -305,3 +305,11 @@ last-updated:: 2026-12-18
 - **External Notion**: **`NOTION_READ_BLOCKED`** (`HAS_NOTION_PAT=false`); zero external writes executed.
 - **Paused**: Recovery implementation, Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, and `P01-B-01` code/schema changes.
 
+---
+
+## `LFR-R1` — CI Export Hygiene & Feature Traceability — 2026-12-25
+
+- **Reviewed Baseline & Hosted CI**: Commit `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` / CI [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) *(owner-supplied; live GitHub API returned HTTP `403` during `LFR-R1`)* — verification job `160045718433` **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real-PG Playwright).
+- **Local Remediation**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` & empty parent dirs; shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` between `scripts/verify-build-security.mjs` and read-only `scanExportHygiene()` in `scripts/verify-portability.mjs` (incl. `R53.8` fixture tests in `p01ReviewR53.test.ts`); added mandatory final `npm run verify:portability` export hygiene check in `AGENTS.md` & `docs/engineering/AI_STUDIO_WORKFLOW.md`; added exact 100-row checklist cross-reference (`CL-001`–`CL-100`) & split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` unchanged); reconciled companion docs.
+- **Status**: **`LFR-R1` IMPLEMENTED LOCALLY — INDEPENDENT REVIEW & HOSTED CI PENDING**. Paused milestones remain paused.
+

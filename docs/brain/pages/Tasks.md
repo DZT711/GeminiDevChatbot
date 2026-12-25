@@ -265,3 +265,13 @@ type:: [[type/task]]
 - [ ] Independent review of `LFR-01`–`LFR-10` documentation checkpoint & optional manual external Notion sync.
 - [ ] Explicit owner authorization before starting any recovery batch (`P01-C-01` → `P01-A-05` → `P01-A-06` → `P01-A-03` → `P01-A-04`), keeping `find-skills` before `P01-C` and interactive prototype approval before `P03-A`.
 
+---
+
+## `LFR-R1` — CI Export Hygiene & Feature Traceability — 2026-12-25
+
+- [x] `LFR-R1-01`: Removed unreferenced `public/assets/aistudio/image_9c563855.png` and empty `public/assets/aistudio/` + `public/assets/` (`public/favicon.svg` and `p01a01SecretIsolation.test.ts` preserved).
+- [x] `LFR-R1-02`: Shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` between `scripts/verify-build-security.mjs` and read-only `scanExportHygiene()` in `scripts/verify-portability.mjs`; added deterministic clean/contaminated fixture test `R53.8` in `src/server/tests/p01ReviewR53.test.ts`; required final `npm run verify:portability` export hygiene check in `AGENTS.md` and `docs/engineering/AI_STUDIO_WORKFLOW.md`.
+- [x] `LFR-R1-03`: Added exact 100-row checklist cross-reference (`CL-001`–`CL-100`: `98` `☑`, `1` `◐`, `1` `☐`) and split sub-capability `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` unchanged).
+- [x] `LFR-R1-04`: Reconciled `FEATURE_REGRESSION_MATRIX.md`, `FEATURE_RECOVERY_PLAN.md`, `TOOL_CAPABILITY_MATRIX.md`, `LEGACY_FEATURE_AUDIT.md`, `CURRENT_CONTEXT.md`, `IMPLEMENTATION_PLAN.md` Section 45, `TECHNICAL_DEBT.md`, and Local Brain docs.
+- [ ] Sync to Git, run hosted CI (`verify` + `persistence-integration`), and perform independent review of `LFR-R1`.
+

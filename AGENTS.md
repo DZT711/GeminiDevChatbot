@@ -15,7 +15,7 @@
 5. **No False-Green Verification**: Never weaken production security checks, soften assertions, swallow errors, or broaden fallback behavior just to turn a suite green.
 6. **Honest Status Classification**: Report every verification check separately as `PASS`, `FAIL`, `BLOCKED`, or `NOT EXECUTED`. Never merge mocked E2E, unit suites, and live integration checks into one headline count.
 7. **Environment Parity**: Clearly state runtime differences between local AI Studio snapshots and hosted GitHub Actions CI (Node/npm versions, unset `DATABASE_URL`/`E2B_API_KEY`, mocked backends, OS/browser availability).
-8. **Exported File Review**: Before claiming completion, confirm transient outputs (`test-results/`, `playwright-report/`, `blob-report/`, temp logs) are absent, dev artifacts (`.agents/`, `AGENTS.md`, `docs/brain/`) are excluded from `dist/` and server bundles, and unmodified sentinel files (e.g., `src/server/tests/agentActivityPersistence.test.ts`) retain their baseline hash.
+8. **Exported File Review & Final Hygiene Check (`LFR-R1`)**: After **all** edits, builds, and Playwright runs (and cleanup of transient dirs), run `npm run verify:portability` as the final export hygiene check. Confirm transient outputs (`test-results/`, `playwright-report/`, `blob-report/`, `playwright/.auth/`, `storageState*.json`, `playwright-state*.json`, `*.trace.zip`, `*.tmp.png`), forbidden `public/`/`dist/` AI Studio artifacts, accidental `Paste_*` files outside `docs/archive/aistudio/`, and dev artifacts (`.agents/`, `AGENTS.md`, `docs/brain/`) are excluded from `dist/` and server bundles, and unmodified sentinel files (e.g., `src/server/tests/agentActivityPersistence.test.ts`) retain their baseline hash. Never silently delete files or read/print `.env*` contents.
 9. **No Stale Evidence**: Historical CI runs and prior test outputs do **not** validate subsequent edits. Always tie evidence to the exact code revision or local workspace state inspected.
 10. **No Self-Acceptance**: Agents cannot approve or close owner-gated milestones (`P01-A-03+`, independent reviews, broad `P03-A` redesigns). Leave pending owner review clearly marked.
 11. **No Git Assumptions in Exported Snapshots**: AI Studio workspaces may lack `.git/` (`HAS_DOT_GIT=false`). Do not run `git init`, `git push`, or fabricate commit SHAs or diffs; report missing Git metadata honestly.
@@ -24,6 +24,7 @@
     - Run **`50460252496`** (`5dc9d15f74542ff0b8e456e5b75c9405526e36d0`): **`SUCCESS`** after lockfile reconciliation (R39–R45; hosted Playwright `11/11` passed in `18.6s`).
     - Run **`50461842616`** (`7d462d105a7530e3eb97aeb76e5e198a9dfbaef2`, job `155702986451`): **`FAILED`** in `test:review-r46-r48` (`Missing skill registry file: .agents/skill-registry.json` at `p01ReviewR46R48.test.ts:463`) because `.gitignore` excluded `.agents/` (fixed in `R49` via selective allowlisting).
     - Run **`50620144525`** (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 upstream `LICENSE*` files downloaded via shell tools even with `.gitignore` allowlisting (fixed in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
+    - Run **`51770274248`** (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`): verification job `160045718433` **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real-PG Playwright). Fixed locally in **`LFR-R1`** (awaiting independent review & hosted CI).
     - Prior owner-accepted baselines: `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`).
 
 ---
@@ -93,6 +94,6 @@ Because Google AI Studio workspaces operate inside a single persistent conversat
 6. Never assume Notion Brain (`docs/brain/` external mirror) is readable or writable without explicit credentials and authorization; record `NOTION_READ_BLOCKED` honestly.
 7. Separate engineering skills (`.agents/skills/*`) from runtime product Skills Lab (`SkillsView.tsx` / `activeSkillIds`) in all audits and docs.
 8. Disclose any unpushed local workspace deltas (e.g., edits absent from the latest hosted-verified GitHub commit) explicitly in reports and `CURRENT_CONTEXT.md`.
-9. Verify local links, sentinel SHA-256, `npm run verify:skills`, and `npm run verify:portability` before handing off documentation or code checkpoints.
+9. Verify local links, sentinel SHA-256, `npm run verify:skills`, and run **`npm run verify:portability` as the final export hygiene check** after all edits, builds, and test cleanup before handing off documentation or code checkpoints.
 10. Keep `CURRENT_CONTEXT.md` compact (~150–250 lines) so it stays fast and reliable as the first read of every turn.
 

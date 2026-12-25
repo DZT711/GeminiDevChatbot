@@ -46,10 +46,11 @@ Root `.gitignore` continues to narrowly allowlist `AGENTS.md` and reviewed `.age
 2. Run `npm run verify:skills` after any workflow, routing, or skill update.
 3. Run `npm run verify:portability` (or `-- --pre-bootstrap` before restoration in an initial checkout; snapshot mode honestly reports `gitTrackingVerified: false`).
 4. Run `npm run verify:ci` (`bootstrap:skills`, `verify:skills`, `verify:portability`, typecheck, unit, security, sandbox-security, regressions, R39–R45, R46–R48, R49–R52, R53, sentinel build, build-security, bundle budget, serverless smoke).
-5. Run `npx playwright test --reporter=list` and remove transient outputs (`test-results/`, `playwright-report/`, `blob-report/`).
+5. Run `npx playwright test --reporter=list` and remove transient outputs (`test-results/`, `playwright-report/`, `blob-report/`, `playwright/.auth/`, `storageState*.json`, `playwright-state*.json`, `*.trace.zip`, `*.tmp.png`).
 6. Run `node scripts/report-npm-audit.mjs` (informational baseline; never blindly run `npm audit fix --force`).
-7. Confirm `dist/`, `server-build/`, and `api/index.js` contain **no** `.agents/`, `AGENTS.md`, or `docs/brain/` files.
+7. Confirm `dist/`, `server-build/`, and `api/index.js` contain **no** `.agents/`, `AGENTS.md`, `docs/brain/`, or `aistudio` screenshot artifacts (note: AI Studio chat image uploads land in `public/assets/aistudio/` and must be removed if unreferenced).
 8. Confirm `src/server/tests/agentActivityPersistence.test.ts` remains untouched.
+9. **Final export hygiene check (`LFR-R1-02`)**: After **all** edits, builds, and test cleanup, re-run `npm run verify:portability` (use `-- --strict-env` when preparing a manual archive outside the sandbox). It checks `public/`, `dist/`, accidental `Paste_*` files outside `docs/archive/aistudio/`, private `.env*` files (never reading/printing contents), and transient Playwright artifacts without deleting files.
 
 ## 5. Historical CI Reference
 
@@ -57,6 +58,7 @@ Root `.gitignore` continues to narrowly allowlist `AGENTS.md` and reviewed `.age
 - `50460252496` (`5dc9d15f74542ff0b8e456e5b75c9405526e36d0`): **`SUCCESS`** (`R39`–`R45` lockfile reconciled; hosted Playwright `11/11` passed in `18.6s`).
 - `50461842616` (`7d462d105a7530e3eb97aeb76e5e198a9dfbaef2`, job `155702986451`): **`FAILED`** in `test:review-r46-r48` (`Missing skill registry file: .agents/skill-registry.json` at `p01ReviewR46R48.test.ts:463` due to `.gitignore` excluding `.agents/`).
 - `50620144525` (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 `LICENSE*` files while keeping `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `PROJECT_NOTES.md` files (resolved in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
+- `51770274248` (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`): verification job `160045718433` **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real-PG Playwright). Addressed locally in **`LFR-R1`**.
 
 ## 6. Reusable AI Studio Bootstrap Prompt
 
@@ -88,6 +90,6 @@ When executing authorized live model smoke checks outside Google AI Studio:
 
 - At the start of every task in a locked AI Studio conversation, read [`docs/brain/CURRENT_CONTEXT.md`](../brain/CURRENT_CONTEXT.md) first (see `AGENTS.md` Section 5).
 - Before applying targeted fixes, review affected existing features (model key-alias badges, selector/composer/context-window parity, Stop/edit/regenerate metadata, and History Archive hydration) and pair fixes with deterministic regression tests.
-- The owner-authorized **`LFR-01`–`LFR-10` Legacy Feature Audit & Recovery Documentation checkpoint** is now populated (`docs/LEGACY_FEATURE_AUDIT.md`, `docs/TOOL_CAPABILITY_MATRIX.md`, expanded `FEATURE_INVENTORY.md`, `docs/FEATURE_RECOVERY_PLAN.md`, `docs/FEATURE_REGRESSION_MATRIX.md`, `docs/brain/CURRENT_CONTEXT.md`). **Legacy recovery implementation, Batch B, `P01-A-03`–`P12`, and `P01-B-01` code/schema work remain paused** until explicitly authorized by the owner.
+- The owner-authorized **`LFR-01`–`LFR-10` Legacy Feature Audit & Recovery Documentation checkpoint** and **`LFR-R1` CI Export Hygiene & Feature Traceability corrections** (`public/assets/aistudio/image_9c563855.png` removed, `scanExportHygiene` added to `scripts/verify-portability.mjs` reusing `scripts/verify-build-security.mjs`, 100-row checklist cross-reference in `FEATURE_INVENTORY.md`, docs reconciled) are populated locally. **Legacy recovery implementation, Batch B, `P01-A-03`–`P12`, and `P01-B-01` code/schema work remain paused** until explicitly authorized by the owner.
 
 

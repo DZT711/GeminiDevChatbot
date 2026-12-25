@@ -203,3 +203,10 @@ type:: [[type/adr]]
 - **In-Place Context Refresh (`LFR-01`–`LFR-10`) Governance**: In Google AI Studio's single locked conversation, anchor every task on compact [`docs/brain/CURRENT_CONTEXT.md`](../CURRENT_CONTEXT.md) + live source inspection (`AGENTS.md` Section 5). Treat older chat turns as historical when conflicting with verified repository files. Preserve `ADR-001`–`005`, `ADR-P00-001`–`009`, all `56` `LEG-*` IDs, `P01-A-01`/`P01-A-02` accepted baselines, sentinel `agentActivityPersistence.test.ts`, and the `186` historical prod `experience_records` untouched.
 - **No Unapproved Recovery Implementation**: All `REC-01`–`REC-16` items in `docs/FEATURE_RECOVERY_PLAN.md` remain **`PROPOSED`** until owner authorization, honoring Master Plan containment order (`P01-C-01` → `P01-A-05` → `P01-A-06` → `P01-A-03` → `P01-A-04`) and mandatory `P01-C` / `P03-A` gates.
 
+---
+
+## `LFR-R1` Export Hygiene & Traceability Decisions (`2026-12-25`)
+
+- **Single Shared Public Boundary Policy (`LFR-R1-02`)**: Reuse `FORBIDDEN_PUBLIC_BOUNDARY_RULES` / `matchForbiddenPublicArtifact()` from `scripts/verify-build-security.mjs` inside `scripts/verify-portability.mjs` (`scanExportHygiene`) rather than duplicating regex rules or relying solely on `.gitignore`. Never silently delete files and never read or print `.env*` file contents. Treat ignored untracked root `.env*` files as warnings in non-strict sandbox mode and errors when nested, unignored, tracked, or under `--strict-env`.
+- **1-to-1 Historical Checklist Traceability (`LFR-R1-03`)**: Keep `featureCheckList.md` unmodified and maintain an exact 100-row cross-reference (`CL-001`–`CL-100`) in `FEATURE_INVENTORY.md`, splitting independent sub-capabilities (`FI-*-a/b/...`) and preserving duplicate entries individually so grouping never conceals regressions or missing test coverage (`GAP`).
+

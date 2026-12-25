@@ -575,6 +575,114 @@ const tests: TestCase[] = [
       assert.ok(plan.includes(REVIEWED_R53_COMMIT));
     },
   },
+  {
+    name: 'R53.8 (LFR-R1-02): Export hygiene check catches forbidden public/dist artifacts, Paste_*, private .env*, and transient outputs without deleting files',
+    run: async () => {
+      const { scanExportHygiene } = await import(portabilityModPath);
+      const { matchForbiddenPublicArtifact } = await import(
+        pathToFileURL(path.resolve(process.cwd(), 'scripts/verify-build-security.mjs')).href
+      );
+
+      // Shared rule check between verify-build-security.mjs and verify-portability.mjs
+      assert.ok(matchForbiddenPublicArtifact('public/assets/aistudio/image_9c563855.png'));
+      assert.ok(matchForbiddenPublicArtifact('dist/assets/aistudio/image_9c563855.png'));
+      assert.equal(matchForbiddenPublicArtifact('public/favicon.svg'), null);
+
+      const cleanDir = makeTmpDir('devgenie-lfr-r1-clean-');
+      try {
+        writeRel(cleanDir, '.gitignore', '.env*\n!.env.example\ntest-results/\n');
+        writeRel(cleanDir, '.env.example', 'EXAMPLE_VAR=1\n');
+        writeRel(cleanDir, 'public/favicon.svg', '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n');
+        writeRel(cleanDir, 'docs/archive/aistudio/Paste_legacy.txt', 'archived\n');
+        writeRel(cleanDir, 'src/index.ts', 'export const ok = true;\n');
+        writeRel(cleanDir, 'dist/index.html', '<html></html>\n');
+
+        const clean = scanExportHygiene({ rootDir: cleanDir, hasGit: false });
+        assert.equal(clean.ok, true, `Expected clean fixture to pass: ${JSON.stringify(clean.errors)}`);
+        assert.equal(clean.errors.length, 0);
+        assert.equal(clean.warnings.length, 0);
+      } finally {
+        fs.rmSync(cleanDir, { recursive: true, force: true });
+      }
+
+      const dirtyDir = makeTmpDir('devgenie-lfr-r1-dirty-');
+      const fakeSecret = 'SENTINEL_DO_NOT_PRINT_998877';
+      try {
+        writeRel(dirtyDir, '.gitignore', '.env*\n!.env.example\n');
+        writeRel(dirtyDir, '.env', `SECRET=${fakeSecret}\n`);
+        writeRel(dirtyDir, 'public/assets/aistudio/image_deadbeef.png', 'png');
+        writeRel(dirtyDir, 'public/Paste_accidental.txt', 'dump');
+        writeRel(dirtyDir, 'public/.env', `SECRET=${fakeSecret}\n`);
+        writeRel(dirtyDir, 'dist/assets/aistudio/image_deadbeef.png', 'png');
+        writeRel(dirtyDir, 'Paste_root.txt', 'dump');
+        writeRel(dirtyDir, 'docs/archive/aistudio/Paste_allowed.txt', 'archived');
+        writeRel(dirtyDir, 'test-results/last.json', '{}');
+        writeRel(dirtyDir, 'playwright-report/index.html', '<html></html>');
+        writeRel(dirtyDir, 'blob-report/data.zip', 'zip');
+        writeRel(dirtyDir, 'playwright/.auth/user.json', '{}');
+        writeRel(dirtyDir, 'storageState.json', '{}');
+        writeRel(dirtyDir, 'playwright-state-dev.json', '{}');
+        writeRel(dirtyDir, 'debug.trace.zip', 'zip');
+        writeRel(dirtyDir, 'capture.tmp.png', 'png');
+
+        const res = scanExportHygiene({ rootDir: dirtyDir, hasGit: false, strictPrivateEnv: false });
+        assert.equal(res.ok, false);
+
+        const errorPaths = new Set(res.errors.map((e: { path: string }) => e.path));
+        const expectedErrorPaths = [
+          'public/assets/aistudio/',
+          'public/assets/aistudio/image_deadbeef.png',
+          'public/Paste_accidental.txt',
+          'public/.env',
+          'dist/assets/aistudio/',
+          'dist/assets/aistudio/image_deadbeef.png',
+          'Paste_root.txt',
+          'test-results/',
+          'playwright-report/',
+          'blob-report/',
+          'playwright/.auth/',
+          'storageState.json',
+          'playwright-state-dev.json',
+          'debug.trace.zip',
+          'capture.tmp.png',
+        ];
+        for (const p of expectedErrorPaths) {
+          assert.ok(errorPaths.has(p), `Missing expected hygiene error for ${p}; got ${JSON.stringify([...errorPaths])}`);
+        }
+        assert.ok(!errorPaths.has('docs/archive/aistudio/Paste_allowed.txt'), 'Intentional archive must stay allowed');
+        assert.ok(
+          res.warnings.some((w: { path: string; category: string }) => w.path === '.env' && w.category === 'private-env-root-local'),
+          'Ignored root .env should emit warning in non-strict sandbox mode',
+        );
+        // Never leak secret file contents in diagnostics
+        const serialized = JSON.stringify(res);
+        assert.ok(!serialized.includes(fakeSecret), 'Diagnostics must never read or expose .env contents');
+        // Never silently delete contaminated files
+        assert.ok(fs.existsSync(path.join(dirtyDir, 'public/assets/aistudio/image_deadbeef.png')));
+        assert.ok(fs.existsSync(path.join(dirtyDir, 'test-results/last.json')));
+
+        // Strict export mode promotes root .env to error
+        const strictRes = scanExportHygiene({ rootDir: dirtyDir, hasGit: false, strictPrivateEnv: true });
+        assert.ok(strictRes.errors.some((e: { path: string }) => e.path === '.env'));
+      } finally {
+        fs.rmSync(dirtyDir, { recursive: true, force: true });
+      }
+
+      // Empty public/assets/aistudio/ directory alone must fail
+      const emptyDirCase = makeTmpDir('devgenie-lfr-r1-emptydir-');
+      try {
+        writeRel(emptyDirCase, '.gitignore', '.env*\n');
+        fs.mkdirSync(path.join(emptyDirCase, 'public/assets/aistudio'), { recursive: true });
+        const emptyRes = scanExportHygiene({ rootDir: emptyDirCase, hasGit: false });
+        assert.equal(emptyRes.ok, false);
+        assert.ok(
+          emptyRes.errors.some((e: { category: string; path: string }) => e.category === 'forbidden-public-dir' && e.path === 'public/assets/aistudio/'),
+        );
+      } finally {
+        fs.rmSync(emptyDirCase, { recursive: true, force: true });
+      }
+    },
+  },
 ];
 
 async function main() {

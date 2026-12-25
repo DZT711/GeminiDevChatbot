@@ -72,6 +72,74 @@ export function collectSensitiveEnvValues(env = process.env) {
   return candidates;
 }
 
+export const FORBIDDEN_PUBLIC_BOUNDARY_RULES = [
+  {
+    id: 'SERVER_BUNDLE_CJS',
+    reason: 'CommonJS server artifact must not be exposed in public/ or dist/.',
+    remediation: 'Remove the .cjs file from public/ and rebuild dist/.',
+    test: (rel) => rel.endsWith('.cjs'),
+  },
+  {
+    id: 'SOURCE_MAP',
+    reason: 'Source map must not be exposed in public/ or dist/.',
+    remediation: 'Remove the .map file from public/ and disable public sourcemaps before rebuilding.',
+    test: (rel) => rel.endsWith('.map'),
+  },
+  {
+    id: 'SERVER_BUILD_PATH',
+    reason: 'Server build directory artifact must not be exposed in public/ or dist/.',
+    remediation: 'Remove the server-build artifact from public/ and rebuild dist/.',
+    test: (rel) => /server-build/i.test(rel),
+  },
+  {
+    id: 'PROMPT_DUMP_PASTE',
+    reason: 'Accidental Paste_* prompt dump artifact must not be exposed in public/ or dist/.',
+    remediation: 'Remove the Paste_* file from public/ (intentional historical archives belong only under docs/archive/aistudio/) and rebuild dist/.',
+    test: (_rel, base) => /Paste_/i.test(base),
+  },
+  {
+    id: 'AISTUDIO_ARTIFACT',
+    reason: 'AI Studio screenshot/upload artifact must not exist in public/ or dist/.',
+    remediation: 'Confirm it has no application references, remove the file and empty parent directories from public/, and rebuild dist/.',
+    test: (rel) => /aistudio/i.test(rel),
+  },
+  {
+    id: 'DEV_SKILLS_DIRECTORY',
+    reason: 'Internal .agents/ engineering directory must not be exposed in public/ or dist/.',
+    remediation: 'Remove .agents/ copies from public/ and rebuild dist/.',
+    test: (rel) => /(^|[\\/])\.agents([\\/]|$)/i.test(rel),
+  },
+  {
+    id: 'AGENTS_INSTRUCTIONS',
+    reason: 'Internal AGENTS.md file must not be exposed in public/ or dist/.',
+    remediation: 'Remove AGENTS.md from public/ and rebuild dist/.',
+    test: (_rel, base) => /^AGENTS\.md$/i.test(base),
+  },
+  {
+    id: 'DEVELOPER_BRAIN_PATH',
+    reason: 'Internal docs/brain/ directory must not be exposed in public/ or dist/.',
+    remediation: 'Remove docs/brain/ copies from public/ and rebuild dist/.',
+    test: (rel) => /docs[\\/]brain([\\/]|$)/i.test(rel),
+  },
+  {
+    id: 'ENV_FILE',
+    reason: 'Environment file (.env*) must not be exposed in public/ or dist/.',
+    remediation: 'Remove the .env* file from public/ immediately (do not inspect or commit secrets) and rebuild dist/.',
+    test: (_rel, base) => /^\.env/i.test(base),
+  },
+];
+
+export function matchForbiddenPublicArtifact(relPath) {
+  const normalized = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const base = path.posix.basename(normalized);
+  for (const rule of FORBIDDEN_PUBLIC_BOUNDARY_RULES) {
+    if (rule.test(normalized, base)) {
+      return rule;
+    }
+  }
+  return null;
+}
+
 export function runBuildSecurityScan(options = {}) {
   const rootDir = path.resolve(options.rootDir || process.cwd());
   const env = options.env || process.env;
@@ -185,17 +253,7 @@ export function runBuildSecurityScan(options = {}) {
     const rel = path.relative(rootDir, df);
     const base = path.basename(df);
 
-    if (
-      rel.endsWith('.cjs') ||
-      rel.endsWith('.map') ||
-      /server-build/i.test(rel) ||
-      /Paste_/i.test(base) ||
-      /aistudio/i.test(rel) ||
-      /(^|[\\/])\.agents([\\/]|$)/i.test(rel) ||
-      /^AGENTS\.md$/i.test(base) ||
-      /docs[\\/]brain([\\/]|$)/i.test(rel) ||
-      /^\.env/i.test(base)
-    ) {
+    if (matchForbiddenPublicArtifact(rel)) {
       recordFinding('PUBLIC_ARTIFACT_BOUNDARY', `FORBIDDEN_PUBLIC_FILE:${base}`, df, 1);
     }
 

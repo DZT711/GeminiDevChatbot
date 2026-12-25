@@ -1,9 +1,10 @@
 # DevGenie — Provider, Model & Tool Capability Matrix (`LFR-09`)
 
 > **Status**: `AUDIT COMPLETE — DOCUMENTATION ONLY`  
-> **Date**: `2026-12-24`  
+> **Date**: `2026-12-25` (`LFR-R1` reconciled against baseline `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` / CI `51770274248`)  
+> **Evidence Note**: Provider/tool capabilities below are `SOURCE_CONFIRMED` unless explicitly labeled `CI_VERIFIED (mocked)` or `CI_VERIFIED (unit/security)`. DevGenie and Ollama-Ngrok remain independent projects; generic Ollama belongs solely under `P02-A`.  
 > **Classification Legend**: `AVAILABLE` · `CONDITIONALLY_AVAILABLE` · `UNSUPPORTED` · `DISABLED_BY_POLICY` · `PLACEHOLDER` · `UNVERIFIED`  
-> **Authority**: Companion to [`LEGACY_FEATURE_AUDIT.md`](./LEGACY_FEATURE_AUDIT.md) and [`FEATURE_INVENTORY.md`](../FEATURE_INVENTORY.md). Zero placeholder tools are classified as operational.
+> **Authority**: Companion to [`LEGACY_FEATURE_AUDIT.md`](./LEGACY_FEATURE_AUDIT.md) and [`FEATURE_INVENTORY.md`](../FEATURE_INVENTORY.md) (incl. split `FI-MOD-04a`–`04g` & 100-row checklist cross-reference). Zero placeholder tools are classified as operational.
 
 ---
 

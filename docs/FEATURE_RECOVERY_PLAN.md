@@ -1,9 +1,9 @@
 # DevGenie — Feature Recovery Plan (`LFR-08`–`LFR-10`)
 
 > **Status**: `PROPOSED — AWAITING INDEPENDENT REVIEW & OWNER AUTHORIZATION`  
-> **Date**: `2026-12-24`  
-> **Scope**: Planning only. **Zero production code, schema, dependency, CI, or test changes are authorized by this document.**  
-> **Canonical Roadmap**: [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md) (`P01-A-01` & `P01-A-02` accepted; `P01-A-03`–`P12`, Batch B `R57`/`R59`/`R60`, and `P01-B-01` implementation remain paused).
+> **Date**: `2026-12-25` (`LFR-R1`)  
+> **Scope**: Planning only. **Zero production code, schema, dependency, or legacy recovery changes are authorized by this document.** *(Only `LFR-R1` CI export hygiene remediation & `R53.8` fixture tests were implemented separately.)*  
+> **Canonical Roadmap**: [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md) (`P01-A-01` & `P01-A-02` accepted; `P01-A-03`–`P12`, Batch B `R57`/`R59`/`R60`, and `P01-B-01` implementation remain paused). Reviewed baseline: `b213c51d4e57bfa8ab777eb1850ce683a8124d8c` / CI [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) (`160045718433` FAILED on `public/assets/aistudio/image_9c563855.png`, fixed locally; `160045718807` PASSED `28/28`). Granular sub-capability IDs (`FI-*-a/b/...`) and the exact 100-row checklist cross-reference live in [`FEATURE_INVENTORY.md`](../FEATURE_INVENTORY.md) Section 10.
 
 ---
 
