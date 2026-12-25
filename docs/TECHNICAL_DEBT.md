@@ -202,3 +202,21 @@ This document preserves all historical M04 technical debt items alongside P00.1 
 - **Resolved Locally (`R7.5-03`)**: Behavioral preference race verification gap strengthened with deferred-promise races (`RACE01`–`RACE08`) and controlled-barrier browser E2E (`R75-PW01`–`R75-PW04`).
 - **Unchanged Debt**: Historical dependency audit baseline (`Critical: 4 | High: 11 | Moderate: 12 | Low: 5 | Total: 32`) remains tracked under `TD-07`; `npm audit fix --force` is never run automatically.
 - **Pending Hosted Verification**: Local snapshot lacks `.git/` and PostgreSQL (`HAS_DOT_GIT=false`, `DATABASE_URL` unset); hosted CI must re-run after Git sync.
+
+---
+
+## `LFR-01`–`LFR-10` Source Audit Confirmations & `5366320` Baseline (2026-12-24)
+
+- **Verified Hosted Baseline**: Commit `5366320fee0b88c815f66166d6fcd07a0171c8b7` / GitHub Actions run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699) (`SUCCESS`: job `159409967541` `71/71` mocked PW; job `159409967995` `28/28` real PG PW + `DBR7-03` `25/25`).
+- **Local Delta Disclosed**: `src/client/components/ChatWindow.tsx:1277-1416` composer label rename (`DEEP`→`MAX` / `Deep`→`Think`, internal IDs unchanged) is unpushed vs `5366320`.
+- **Newly Confirmed Source Defects / Disconnects (`DOCS ONLY — NO CODE FIXES APPLIED`)**:
+  - **`DevEngine.tsx` Prop-Bag Disconnects (origin `7b580688`)**: Skills Lab `handleUploadSkillFile` / `handleCreateCustomSkillManual` / `handleGithubImport` / `removeCustomSkill` (`:1341,1345`), Skill Edit (`:1267-1269`), **Knowledge Node Edit/Delete** (`:1261-1266,1273`), Attach Files `onDrop: () => {}` (`:1287`), and `handleKeyDown: () => {}` (`:1288`).
+  - **Ignored Server Flags**: `activeSkillIds` (`AgentAdapter.ts:45`) and `useSearch` (`:46`) have **zero reads** in `AgentIntegrationService.ts`.
+  - **Deceptive Error / Persistence Paths**: `DurableExperienceStore.ts:31-39` returns synthetic `{ id, timestamp, ...event }` on PG insert errors; `AgentIntegrationService.ts:1331-1350` unconditionally logs `AGENT_TOOL_SUCCESS` / `workspace_file_changed` / `success: true` when tools return error objects without throwing.
+  - **Placeholder Tools (`TD-16`)**: `PlanExecutionService.ts:682-703` stubs `compile_applet`, `lint_applet`, `search_web` returning `{ status: 'success' }`.
+  - **Auth / Settings / Navigation / Input Gaps**: `ProtectedRoute.tsx:21-28` fails open (`setStatus('ok')`) on non-`ApiError`; `SettingsModal.tsx:410-428` has no `else` branch for `!res.ok` on `PUT /api/auth/me`; `Sidebar.tsx` has zero session search input; `useChatSessions.ts:1659` blocks attachment-only submissions.
+  - **Memory / Context / Aux Calls (`TD-04`)**: `manageSessionMemory()` (`memoryManager.ts:12-40`) has zero callers and splices messages before unawaited `setTimeout` summarize call; `ContextBuilderAdapter.ts:25-28` hardcodes `1048576`/`8192`; `request.history` bypasses budget truncation; `800ms` autocomplete hardcodes `gemini-3.8-flash` and `AUTO` classifier/auto-RAG force Google key lookup.
+  - **Provider Adapter Gap**: `16` UI configs (`providerConfigs.ts:10-25`) vs `3` server allowlisted adapters (`llmService.ts:11`); OpenAI/OpenRouter strip non-text parts and drop tools/reasoning/`usageMetadata`.
+  - **Owner Decision (`2026-12-24`)**: Generic Ollama belongs strictly under `P02-A`; Ollama-Ngrok coupling/9Router/ngrok hardcoding rejected.
+  - **Open Baselines Unchanged**: `TD-07` (`32` advisories: `4C / 11H / 12M / 5L`), `TD-12` (`CodePreview.tsx:262,275-282,317`, `mathUtils.ts:10`), `TD-15` (`3399.12 KB` raw / `1035.67 KB` gz), `TD-17` / `TD-18` / `TD-19`. Full plan: [`docs/FEATURE_RECOVERY_PLAN.md`](./FEATURE_RECOVERY_PLAN.md).
+

@@ -84,8 +84,10 @@ When executing authorized live model smoke checks outside Google AI Studio:
 - **Never** automatically rotate keys silently, retry across unapproved providers/tiers, or expose raw/masked key secrets in logs, screenshots, CI summaries, or documentation.
 - **Never** run live model or production database tests inside Google AI Studio exported snapshot workspaces (`HAS_DOT_GIT=false`).
 
-## 8. Feature-Impact Review & `LFR-01`–`LFR-10` Planning Note (`R7.1-06`, 2026-12-23)
+## 8. Feature-Impact Review, In-Place Context Refresh & `LFR-01`–`LFR-10` Status (`2026-12-24`)
 
+- At the start of every task in a locked AI Studio conversation, read [`docs/brain/CURRENT_CONTEXT.md`](../brain/CURRENT_CONTEXT.md) first (see `AGENTS.md` Section 5).
 - Before applying targeted fixes, review affected existing features (model key-alias badges, selector/composer/context-window parity, Stop/edit/regenerate metadata, and History Archive hydration) and pair fixes with deterministic regression tests.
-- The approved `LFR-01`–`LFR-10` Legacy Feature Audit & Recovery Plan is **docs/inventory planning only**: do not populate `docs/LEGACY_FEATURE_AUDIT.md` or implement legacy recovery code until explicitly authorized by the owner.
+- The owner-authorized **`LFR-01`–`LFR-10` Legacy Feature Audit & Recovery Documentation checkpoint** is now populated (`docs/LEGACY_FEATURE_AUDIT.md`, `docs/TOOL_CAPABILITY_MATRIX.md`, expanded `FEATURE_INVENTORY.md`, `docs/FEATURE_RECOVERY_PLAN.md`, `docs/FEATURE_REGRESSION_MATRIX.md`, `docs/brain/CURRENT_CONTEXT.md`). **Legacy recovery implementation, Batch B, `P01-A-03`–`P12`, and `P01-B-01` code/schema work remain paused** until explicitly authorized by the owner.
+
 

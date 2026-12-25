@@ -1274,11 +1274,11 @@ export function ChatWindow(props: any) {
 
                             {/* Right: Controls with popups, meters & send button (outside horizontal overflow) */}
                             <div className="flex items-center gap-1 shrink-0 pb-1">
-                              {/* R4-04 Execution Mode Selector (FAST default / AUTO / DEEP) */}
+                              {/* R4-04 Response Mode Selector (internal FAST / AUTO / DEEP) */}
                               {setExecutionMode && (
                                 <div
                                   role="group"
-                                  aria-label="Execution mode"
+                                  aria-label="Response mode"
                                   className={cn(
                                     "flex items-center rounded-xl border p-0.5 shrink-0 select-none text-[10px] font-bold uppercase tracking-wider",
                                     theme === "light"
@@ -1295,10 +1295,10 @@ export function ChatWindow(props: any) {
                                       onClick={() => setExecutionMode(m)}
                                       title={
                                         m === 'FAST'
-                                          ? 'Fast mode: immediate local routing with tools available'
+                                          ? 'Fast response: immediate local routing with minimal default thinking'
                                           : m === 'AUTO'
-                                            ? 'Auto mode: balanced routing for ambiguous queries'
-                                            : 'Deep mode: deeper reasoning effort'
+                                            ? 'Auto routing: classifies ambiguous queries for balanced speed and tools'
+                                            : 'Max effort: deeper default reasoning without a routing pre-call'
                                       }
                                       className={cn(
                                         "px-2 py-1 rounded-lg transition-colors cursor-pointer",
@@ -1311,12 +1311,12 @@ export function ChatWindow(props: any) {
                                               : "text-zinc-500 hover:text-zinc-200")
                                       )}
                                     >
-                                      {m}
+                                      {m === 'DEEP' ? 'MAX' : m}
                                     </button>
                                   ))}
                                 </div>
                               )}
-                              {/* Deep Thinking Popover */}
+                              {/* Model Thinking Level Popover */}
                               <div
                                 ref={deepMenuRef}
                                 id="chat-deep-thinking-toggle"
@@ -1331,7 +1331,7 @@ export function ChatWindow(props: any) {
                                         : (theme === "light" ? "bg-transparent border-transparent hover:border-slate-200" : "bg-transparent border-transparent hover:border-white/10")
                                       )
                                 )}
-                                title={!supportsThinking ? "Reasoning is not supported for this model (cannot be changed)" : undefined}
+                                title={!supportsThinking ? "Thinking is not supported for this model (cannot be changed)" : undefined}
                               >
                                 <button
                                   type="button"
@@ -1352,10 +1352,10 @@ export function ChatWindow(props: any) {
                                         ? cn("rounded-l-xl rounded-r-none", theme === 'light' ? "text-amber-700 hover:text-amber-800 hover:bg-amber-100/50" : "text-amber-400 hover:text-amber-300 hover:bg-amber-500/10")
                                         : cn("rounded-l-xl rounded-r-none", theme === 'light' ? "text-slate-500 hover:text-slate-800 hover:bg-slate-50" : "text-zinc-500 hover:text-white hover:bg-white/5")
                                   )}
-                                  title={!supportsThinking ? "Thinking disabled (unsupported by model)" : thinkingMode !== "none" ? "Deep Thinking is active (Click to disable)" : "Click to enable Deep Thinking (Normal)"}
+                                  title={!supportsThinking ? "Thinking disabled (unsupported by model)" : thinkingMode !== "none" ? "Thinking is active (Click to disable)" : "Click to enable Thinking (Medium)"}
                                 >
                                   <Brain size={12} className={thinkingMode !== "none" && supportsThinking ? "text-amber-500" : "opacity-70"} />
-                                  <span>Deep</span>
+                                  <span>Think</span>
                                 </button>
 
                                 <button
@@ -1381,7 +1381,7 @@ export function ChatWindow(props: any) {
                                           ? "border-slate-200 hover:bg-slate-100 text-slate-500"
                                           : "border-white/10 hover:bg-white/5 text-zinc-400"
                                   )}
-                                  title={!supportsThinking ? "Reasoning level cannot be changed for this model" : "Choose reasoning level"}
+                                  title={!supportsThinking ? "Thinking level cannot be changed for this model" : "Choose thinking level"}
                                 >
                                   <span className="text-[9px] font-bold uppercase tracking-widest px-0.5">
                                     {currentThinkingLabel}
@@ -1408,7 +1408,7 @@ export function ChatWindow(props: any) {
                                     )}
                                   >
                                     <div className={cn("px-3 py-2 text-[9px] font-mono uppercase tracking-wider border-b flex items-center justify-between", theme === "light" ? "border-slate-100 text-slate-400 bg-slate-50/60" : "border-white/5 text-zinc-500 bg-white/[0.02]")}>
-                                      <span>Reasoning Level</span>
+                                      <span>Thinking Level</span>
                                       <Brain size={10} className="text-amber-500" />
                                     </div>
 

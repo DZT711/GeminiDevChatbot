@@ -78,3 +78,21 @@ npm run verify:ci
 npx playwright test --reporter=list
 node scripts/report-npm-audit.mjs
 ```
+
+---
+
+## 5. In-Place Context Refresh Policy (Single Locked AI Studio Conversation)
+
+Because Google AI Studio workspaces operate inside a single persistent conversation that cannot be reset while keeping project files, every new task MUST follow this instruction-driven refresh discipline (this does **not** erase model context or claim native AI Studio memory features):
+
+1. Read [`docs/brain/CURRENT_CONTEXT.md`](./docs/brain/CURRENT_CONTEXT.md) first to anchor on the active milestone, verified commit SHA, hosted CI baseline, unpushed local deltas, and owner decisions.
+2. Treat older chat turns as **historical** whenever they conflict with `CURRENT_CONTEXT.md`, `IMPLEMENTATION_PLAN.md`, `AGENTS.md`, or current source files.
+3. Inspect live workspace source files directly before editing or making claims about feature status.
+4. Keep `CURRENT_CONTEXT.md`, `FEATURE_INVENTORY.md`, `docs/LEGACY_FEATURE_AUDIT.md`, `docs/TOOL_CAPABILITY_MATRIX.md`, `docs/FEATURE_RECOVERY_PLAN.md`, and `docs/FEATURE_REGRESSION_MATRIX.md` aligned whenever a significant milestone, baseline commit, CI run, or owner decision changes.
+5. Never silently discard historical records, accepted baselines (`P01-A-01`, `P01-A-02`), `ADR-001`–`005`, `ADR-P00-001`–`009`, or any of the `56` `LEG-*` entries in `docs/LEGACY_ROADMAP_RECONCILIATION.md`.
+6. Never assume Notion Brain (`docs/brain/` external mirror) is readable or writable without explicit credentials and authorization; record `NOTION_READ_BLOCKED` honestly.
+7. Separate engineering skills (`.agents/skills/*`) from runtime product Skills Lab (`SkillsView.tsx` / `activeSkillIds`) in all audits and docs.
+8. Disclose any unpushed local workspace deltas (e.g., edits absent from the latest hosted-verified GitHub commit) explicitly in reports and `CURRENT_CONTEXT.md`.
+9. Verify local links, sentinel SHA-256, `npm run verify:skills`, and `npm run verify:portability` before handing off documentation or code checkpoints.
+10. Keep `CURRENT_CONTEXT.md` compact (~150–250 lines) so it stays fast and reliable as the first read of every turn.
+

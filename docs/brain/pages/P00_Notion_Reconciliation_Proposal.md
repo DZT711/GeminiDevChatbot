@@ -43,3 +43,13 @@ last-synced:: 2026-12-18
   2. **Tasks DB (`Status = Backlog`)**: Add optional consolidated long-term placeholder **`P09–P12: Tentative Platform & Research Horizon (M17 Agent Gateway, M10 Multi-Agent, M19 Agent OS, M20 Research/Fine-Tuning POCs)`** so `M10`/`M17`/`M19`/`M20` remain discoverable in Notion without premature subtasks.
   3. **Lessons & Bug Memory (`Status = Investigating`)**: Add frontend security/coupling finding summarizing **`CodePreview.tsx:242` SVG XSS / KaTeX `trust: true` / `useChatSessions.ts:13` server import / `PUT /api/user/state` stream wipe loop** (`P01-C-01`..`03` remediation).
   4. **Knowledge & Concepts (`Status = Proposed`)**: Add concise entry **`Master Implementation Plan & Legacy M01–M20 Reconciliation Summary`** referencing `/IMPLEMENTATION_PLAN.md` and `docs/LEGACY_ROADMAP_RECONCILIATION.md`.
+
+---
+
+- ## 5. External Notion Sync Delta — `2026-12-24` (`LFR-01`–`LFR-10`, Zero External Writes Executed)
+  - **Access Status**: **`NOTION_READ_BLOCKED`** (`HAS_NOTION_PAT=false`). Pages `3ebfb68a9070813fb8c9dc6e3c60d051` (Project State), `437fb68a9070818b8840c202cbc927d2` (Master Roadmap), and `440fb68a90708143bfedcceec659b21e` (R7.5 Audit) were **not** modified or read live.
+  - **Concise Delta to Apply Manually (When Authorized)**:
+    1. **Project State (`3ebfb68a...d051`)**: Record verified `main` commit `5366320fee0b88c815f66166d6fcd07a0171c8b7` / CI run `51577176699` **`SUCCESS`** (`71/71` mocked PW, `28/28` real PG PW, `DBR7-03` `25/25`); record local unpushed `ChatWindow.tsx:1277-1416` label rename (`DEEP`→`MAX`, `Deep`→`Think`); mark `LFR-01`–`LFR-10` audit docs **Complete — Pending Independent Review & Owner Approval**.
+    2. **Master Roadmap (`437fb68a...27d2`)**: Record owner decision **`2026-12-24`**: DevGenie and Ollama-Ngrok are separate independent projects (no Ollama-Ngrok milestone, no 9Router, no ngrok hardcoding; generic Ollama strictly under `P02-A`). Confirm strict containment order (`P01-C-01` → `P01-A-05` → `P01-A-06` → `P01-A-03` → `P01-A-04`) and preserved `P01-C`/`P03-A` gates.
+    3. **Knowledge / Findings**: Reference [`docs/LEGACY_FEATURE_AUDIT.md`](../../LEGACY_FEATURE_AUDIT.md), [`docs/TOOL_CAPABILITY_MATRIX.md`](../../TOOL_CAPABILITY_MATRIX.md), [`FEATURE_INVENTORY.md`](../../../FEATURE_INVENTORY.md), [`docs/FEATURE_RECOVERY_PLAN.md`](../../FEATURE_RECOVERY_PLAN.md), [`docs/FEATURE_REGRESSION_MATRIX.md`](../../FEATURE_REGRESSION_MATRIX.md), and [`docs/brain/CURRENT_CONTEXT.md`](../CURRENT_CONTEXT.md). Keep `ADR-001`–`005`, `ADR-P00-001`–`009`, all `56` `LEG-*` entries, and the `186` historical prod `experience_records` untouched.
+

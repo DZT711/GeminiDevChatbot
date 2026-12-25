@@ -292,3 +292,16 @@ last-updated:: 2026-12-18
 - **Key Changes**: `GenerationCancellationRegistry` + `resolveStopSessionId()` in `chatGenerationCoordinator.ts` wired into `useChatSessions.ts` and `ChatWindow.tsx:628` (`R7.5-01`); unconditional `test:batch-a-r7-4` and `test:batch-a-r7-5` in `.github/workflows/ci.yml`, `package.json`, `scripts/run-ci-verification.mjs`, plus `scripts/verify-ci-coverage.mjs` (`R7.5-02`); `r75Corrections.test.ts` (`CANCEL01–10`, `CI-DRIFT01–06`, `RACE01–08`) and `e2e/r75Corrections.spec.ts` (`R75-PW01–04`, mocked PW total `67` → `71`) (`R7.5-03`).
 - **Docs Sync**: Created `docs/engineering/BATCH_A_CORRECTIONS_R7_5.md`; updated `IMPLEMENTATION_PLAN.md` Section 43, `docs/TECHNICAL_DEBT.md`, and Local Brain docs.
 - **Scope Preserved**: Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, `P01-B-01`, `LFR-01`–`LFR-10` audit execution, and legacy recovery remain paused; `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`; `package-lock.json` and external Notion untouched.
+
+---
+
+## In-Place Context Refresh & `LFR-01`–`LFR-10` Legacy Feature Audit — 2026-12-24
+
+- **Compact First-Read Anchor**: [`docs/brain/CURRENT_CONTEXT.md`](../CURRENT_CONTEXT.md).
+- **Verified Hosted Baseline**: Commit `5366320fee0b88c815f66166d6fcd07a0171c8b7` (`2026-12-24T11:39:06Z`, confirmed latest on `main`) / CI run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699) **`SUCCESS`** (`verify` `159409967541`: `71/71` mocked PW, `R7.4`/`R7.5` executed; `persistence-integration` `159409967995`: `28/28` real PG PW, `DBR7-03` `25/25`).
+- **Local Unpushed Delta**: `src/client/components/ChatWindow.tsx:1277-1416` composer label rename (`DEEP`→`MAX` / `Deep`→`Think`, internal IDs unchanged; no hosted CI on this edit).
+- **Status**: **`LFR-01`–`LFR-10` AUDIT & RECOVERY DOCUMENTATION COMPLETE — INDEPENDENT REVIEW & OWNER APPROVAL PENDING** (zero production code/schema/CI/test/manifest edits).
+- **Owner Decision (`2026-12-24`)**: DevGenie and Ollama-Ngrok are completely independent projects; generic Ollama belongs solely under `P02-A`.
+- **External Notion**: **`NOTION_READ_BLOCKED`** (`HAS_NOTION_PAT=false`); zero external writes executed.
+- **Paused**: Recovery implementation, Batch B (`R57`, `R59`, `R60`), `P01-A-03`–`P12`, and `P01-B-01` code/schema changes.
+

@@ -1151,3 +1151,26 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
   - `R7.5-02`: Unconditional `npm run test:batch-a-r7-4` and `npm run test:batch-a-r7-5` steps added to `.github/workflows/ci.yml` (before sentinel build); `test:r7-5` / `test:batch-a-r7-5` added to `package.json` and `scripts/run-ci-verification.mjs`; dependency-free drift guard added at `scripts/verify-ci-coverage.mjs`.
   - `R7.5-03`: Behavioral preference race tests (`RACE01`–`RACE08`) added in `src/server/tests/r75Corrections.test.ts` and controlled-barrier browser tests (`R75-PW01`–`R75-PW04`) added in `e2e/r75Corrections.spec.ts` (mocked browser suite increased from `67` to `71`, zero existing assertions weakened).
 - **Status**: Local implementation complete; independent source review and hosted GitHub Actions CI pending. `P01-A-01`, `P01-A-02`, Batch B, `P01-A-03`–`P12`, `P01-B-01`, `LFR-01`–`LFR-10` planning checkpoint, and all prior ADRs/reconciliation entries preserved.
+
+---
+
+## 44. In-Place Context Refresh, Legacy Feature Audit (`LFR-01`–`LFR-10`) & Ollama-Ngrok Independence Decision (2026-12-24)
+
+- **Last Independently Verified GitHub Baseline**: Commit `5366320fee0b88c815f66166d6fcd07a0171c8b7` (`2026-12-24T11:39:06Z`, latest on `main`), hosted GitHub Actions run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699) (**`SUCCESS`**):
+  - Job `159409967541` (`Typecheck, Security Tests & Sentinel Build`): `success` (`71/71` mocked Playwright; `R7.4` & `R7.5` executed).
+  - Job `159409967995` (`PostgreSQL Persistence Integration (DB01–DB20 + Live Browser)`): `success` (`28/28` real PG Playwright; `DBR7-03` `25/25`).
+- **Local Unpushed Delta Disclosed**: `src/client/components/ChatWindow.tsx:1277-1416` composer label rename (`FAST | AUTO | MAX`, `Think` / `Thinking Level` popover; internal IDs unchanged) is present locally without hosted CI coverage yet.
+- **Owner Architecture Decision — Ollama-Ngrok Independence (`2026-12-24`)**: DevGenie and Ollama-Ngrok are completely independent projects. **No** dedicated Ollama-Ngrok milestone, **no** 9Router requirement, **no** shared DB/memory/lifecycle, and **no** ngrok-specific hardcoding. Generic Ollama provider support belongs strictly under **`P02-A`** ordinary provider architecture.
+- **Audit Deliverables (`DOCS ONLY — ZERO PRODUCTION CODE/SCHEMA/CI/TEST CHANGES`)**:
+  - [`docs/LEGACY_FEATURE_AUDIT.md`](./docs/LEGACY_FEATURE_AUDIT.md) — line-verified findings across all 10 domains & 6 historical commits (`6d176f3b`, `7b580688`, `81b71def`, `7a35938d`, `9fab9828`, `5366320f`).
+  - [`docs/TOOL_CAPABILITY_MATRIX.md`](./docs/TOOL_CAPABILITY_MATRIX.md) — 16 UI vs 3 server providers, auxiliary LLM calls, agent tools (`compile_applet`/`lint_applet`/`search_web`/`MCP` explicitly marked `PLACEHOLDER`).
+  - [`FEATURE_INVENTORY.md`](./FEATURE_INVENTORY.md) — expanded canonical root inventory (`FI-*`) reconciling all `100` `featureCheckList.md` items (`98` `☑`, `1` `◐`, `1` `☐`).
+  - [`docs/FEATURE_RECOVERY_PLAN.md`](./docs/FEATURE_RECOVERY_PLAN.md) — **`PROPOSED`** `REC-01`–`REC-16` recovery plan, governed auxiliary LLM policy, and model-aware context budget design.
+  - [`docs/FEATURE_REGRESSION_MATRIX.md`](./docs/FEATURE_REGRESSION_MATRIX.md) — test-layer coverage & gap matrix.
+  - [`docs/brain/CURRENT_CONTEXT.md`](./docs/brain/CURRENT_CONTEXT.md) — compact 15-section single-chat anchor + Section 5 In-Place Context Refresh policy in [`AGENTS.md`](./AGENTS.md).
+- **Strict Containment Order & Gates Preserved (`PROPOSED` Recovery Sequencing)**:
+  - **`P01-C-01`** → **`P01-A-05`** → **`P01-A-06`** → **`P01-A-03`** → **`P01-A-04`** → coordinated **`P01-B`/`P01-C`** → **`P02`** → **`P03`–`P12`**.
+  - Mandatory `find-skills` discovery check before `P01-C`; design research + owner-reviewed interactive prototype gate + visual/WCAG AA checks before broad `P03-A` redesign.
+  - Preserved untouched: `ADR-001`–`005`, `ADR-P00-001`–`009`, all `56` `LEG-*` IDs, `P01-A-01`/`P01-A-02` accepted baselines, `P01-B-01` blueprint (Section 38), sentinel `agentActivityPersistence.test.ts`, and `186` historical production `experience_records` (`HISTORICAL_ONLY`).
+- **Status**: **`LFR-01`–`LFR-10` AUDIT & DOCUMENTATION COMPLETE — INDEPENDENT REVIEW & OWNER APPROVAL PENDING**. External Notion was **`NOTION_READ_BLOCKED`** (`HAS_NOTION_PAT=false`); zero external writes attempted.
+

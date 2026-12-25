@@ -253,3 +253,15 @@ type:: [[type/task]]
 - [x] Docs & Local Brain sync (`docs/engineering/BATCH_A_CORRECTIONS_R7_5.md`, `IMPLEMENTATION_PLAN.md` Section 43, `docs/TECHNICAL_DEBT.md`, `Project State.md`, `Tasks.md`, `Decisions.md`).
 - [ ] Sync to Git, run hosted CI (`verify` `71/71` + `persistence-integration` `28/28` real PG Playwright), and perform independent source review (no external Notion writes performed).
 - [ ] Next checkpoint: `LEGACY FEATURE AUDIT AND RECOVERY PLANNING` (`LFR-01`–`LFR-10`), paused until explicit owner authorization.
+
+---
+
+## In-Place Context Refresh & `LFR-01`–`LFR-10` Audit Checkpoint — 2026-12-24
+
+- [x] Verified latest `main` commit `5366320fee0b88c815f66166d6fcd07a0171c8b7` and hosted CI `51577176699` (`SUCCESS`, jobs `159409967541` & `159409967995`) via read-only GitHub API; honestly logged Notion as `NOTION_READ_BLOCKED`.
+- [x] Completed source audit across all 10 domains + 6 historical commits (`docs/LEGACY_FEATURE_AUDIT.md`, `docs/TOOL_CAPABILITY_MATRIX.md`).
+- [x] Expanded root `FEATURE_INVENTORY.md` (`FI-*` mapping all `100` `featureCheckList.md` items), created `docs/FEATURE_RECOVERY_PLAN.md` (`REC-01`–`REC-16`), and created `docs/FEATURE_REGRESSION_MATRIX.md`.
+- [x] Created compact `docs/brain/CURRENT_CONTEXT.md`, added Section 5 In-Place Context Refresh policy to `AGENTS.md`, and synced `IMPLEMENTATION_PLAN.md` Section 44, `docs/TECHNICAL_DEBT.md`, `AI_STUDIO_WORKFLOW.md`, and Local Brain docs.
+- [ ] Independent review of `LFR-01`–`LFR-10` documentation checkpoint & optional manual external Notion sync.
+- [ ] Explicit owner authorization before starting any recovery batch (`P01-C-01` → `P01-A-05` → `P01-A-06` → `P01-A-03` → `P01-A-04`), keeping `find-skills` before `P01-C` and interactive prototype approval before `P03-A`.
+

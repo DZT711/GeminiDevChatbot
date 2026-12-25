@@ -1,0 +1,70 @@
+# DevGenie — Feature Regression & Verification Matrix (`LFR-08`–`LFR-10`)
+
+> **Status**: `PLANNING MATRIX — DOCUMENTATION ONLY (ZERO NEW TESTS IMPLEMENTED)`  
+> **Date**: `2026-12-24`  
+> **Legend**: `COVERED` (verified in existing suite) · `PARTIAL` (indirect or subset coverage) · `GAP` (missing test — required upon recovery/milestone) · `BLOCKED` (needs live DB/LLM/E2B) · `N/A`  
+> **Rule**: Never merge mocked Playwright, unit tests, and real PostgreSQL integration counts into one headline number.
+
+---
+
+## 1. Current Verified CI Baseline (`5366320fee0b88c815f66166d6fcd07a0171c8b7` / Run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699))
+
+| Layer | Suite / Job | Last Verified Status | Scope |
+|---|---|---|---|
+| **Skill & Portability** | `verify:skills`, `verify:portability`, `verify-ci-coverage.mjs` | `PASS` (local + hosted) | 9 skills / 18 assets, private exclusions, CI execution drift |
+| **Typecheck & Sentinel Build** | `tsc --noEmit`, `build`, `test:build-security --require-sentinels` | `PASS` (hosted) | Zero browser secret/dev-artifact leaks |
+| **Unit & Security Suites** | `test:unit`, `test:security`, `test:sandbox-security`, `test:regressions`, `R39`–`R7.5` | `PASS` (hosted) | Secret isolation, mocked E2B `SEC-02`, pricing, authz, cancellation, pref races |
+| **Mocked Browser E2E** | `playwright.config.ts` (`71` tests) | `PASS` (`71/71`, hosted `159409967541`) | Intercepted API/SSE UI behavior incl. `R75-PW01–04` |
+| **Real PG Backend + Concurrency** | `DB01–20`, `EDIT01–03`, `KEY-DB01–10`, `LOCK01–08`, `DBR7-03` 25x | `PASS` (hosted `159409967995`) | Owner-role PostgreSQL `16-alpine` (non-superuser RLS still **GAP**) |
+| **Real PG Browser E2E** | `playwright.db.config.ts` (`28` tests) | `PASS` (`28/28`, hosted `159409967995`) | `LIVE-DB-PW01–10`, `LIVE-R7-PW01–10`, `LIVE-R72-PW01–08` |
+| **Live External LLM / E2B / Prod Smoke** | Live Gemini / OpenAI / E2B / TinyFish | `BLOCKED` / `NOT EXECUTED` | Requires authorized outside-AI-Studio credentials |
+
+*(Local delta disclosure: `src/client/components/ChatWindow.tsx:1277-1416` composer label rename is unpushed vs `5366320` and has not run hosted CI.)*
+
+---
+
+## 2. Feature-by-Feature Regression Matrix (`FI-*`)
+
+| Inventory ID | Domain / Feature | Mock / Stub | Unit | Server Integration | Real PG (incl. RLS) | Playwright E2E | Security / Negative | Concurrency / Cancel | Prod Smoke | Primary Planned Test |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `FI-AUTH-02/06/07` | Login, Logout, JWT | `COVERED` | `COVERED` | `PARTIAL` | `COVERED` (login/key) | `COVERED` | `COVERED` (JWT/secret) | `COVERED` (`R7.5-01`) | `NOT EXECUTED` | Cross-tab logout & RBAC negative suite (`P01-A-03`) |
+| `FI-AUTH-03` | Guest login (`00000000-...`) | `PARTIAL` | `PARTIAL` | `GAP` | `GAP` | `GAP` | `GAP` (`TD-18`) | `N/A` | `N/A` | Tenant-isolation guest removal tests (`P01-A-04`) |
+| `FI-AUTH-04` | GitHub OAuth callback | `GAP` | `GAP` | `GAP` | `N/A` | `GAP` | `GAP` (CSRF/PKCE) | `N/A` | `NOT EXECUTED` | OAuth `state`/origin rejection suite (`P01-A-03`) |
+| `FI-AUTH-05` | `ProtectedRoute` fail-closed | `GAP` | `GAP` | `N/A` | `N/A` | `GAP` | `GAP` (fails open!) | `N/A` | `N/A` | Non-`ApiError` network-drop test (`P01-A-03`) |
+| `FI-CHAT-01/02` | Send & SSE Streaming | `COVERED` | `COVERED` | `COVERED` (`7/7`) | `COVERED` | `COVERED` | `PARTIAL` | `COVERED` | `BLOCKED` | `BaseStreamEvent v1` contract tests (`P02-C`) |
+| `FI-CHAT-03` | Stop Generation & Finality | `COVERED` | `COVERED` (`CANCEL01–10`, `FINAL01–21`) | `COVERED` | `COVERED` | `COVERED` | `PARTIAL` | `COVERED` | `HISTORICAL_ONLY` (R7.1) | Multi-instance PG stop test (`P01-B-02`) |
+| `FI-CHAT-04/05/06` | Retry, Edit, Revert | `COVERED` | `COVERED` | `COVERED` | `COVERED` (`EDIT01–03`) | `COVERED` | `PARTIAL` | `COVERED` (`DBR7-03`) | `NOT EXECUTED` | Durable OCC `409` conflict test (`P01-B-01`) |
+| `FI-CHAT-10` | Markdown & `<ol start>` | `PARTIAL` | `COVERED` (`MD-R72-01–08`) | `N/A` | `COVERED` (`LIVE-R7-PW02`) | `COVERED` | `PARTIAL` | `N/A` | `N/A` | Unified `ContentBlock` renderer suite (`P03-B`) |
+| `FI-CHAT-12/13` / `FI-SEC-02` | SVG / Mermaid / KaTeX / iframe XSS | `GAP` | `GAP` | `N/A` | `N/A` | `GAP` | **`CRITICAL GAP` (`TD-12`)** | `N/A` | `N/A` | XSS payload + opaque iframe tests (**`P01-C-01`**) |
+| `FI-CHAT-16` | Response mode & Think labels | `PARTIAL` | `PARTIAL` | `N/A` | `N/A` | `PARTIAL` (local delta unpushed) | `N/A` | `N/A` | `N/A` | Verify selectors + labels after push |
+| `FI-SESS-01..04/06` | Session CRUD & Persistence | `COVERED` | `COVERED` | `COVERED` | `COVERED` (`DB01–20`, `DB13`) | `COVERED` | `PARTIAL` (RLS GAP) | `COVERED` (`LOCK01–08`, `25x`) | `NOT EXECUTED` | Non-superuser RLS + keyset pagination (`P01-A-04`/`P01-B-01`) |
+| `FI-SESS-05` | Sidebar session search | `GAP` | `GAP` | `GAP` | `GAP` | `GAP` | `N/A` | `N/A` | `N/A` | Search Pinned/Unpinned/Archive (`P03-A`) |
+| `FI-INP-02` | Attachments / `onDrop` / file-only | `GAP` | `GAP` | `GAP` | `N/A` | **`GAP` (`onDrop` no-op)** | `GAP` (MIME/size) | `N/A` | `N/A` | Picker + drag-drop + paste + file-only E2E (`P01-C-02`) |
+| `FI-INP-08` | Slash commands (13 + `/sandbox`) | `GAP` | `GAP` | `GAP` | `N/A` | `GAP` | `GAP` | `N/A` | `N/A` | Per-command contract matrix (`P02-B`/`P03-C`) |
+| `FI-INP-09` | Autocomplete (`800ms` debounce) | `GAP` | `GAP` | `GAP` | `N/A` | `GAP` | `GAP` (cost/rate-limit) | `GAP` (cancel on edit) | `N/A` | Toggle + rate-limit + abort tests (`P02-A`) |
+| `FI-INP-10` | Google Search grounding (`useSearch`) | `GAP` | `GAP` | **`GAP` (not wired)** | `N/A` | `GAP` | `GAP` (SSRF/citations) | `N/A` | `N/A` | Grounded citation + off-state tests (`P02-B`) |
+| `FI-MOD-01/07` | Model switch, pricing, allowlists | `COVERED` | `COVERED` (`R46–R52`, `MODEL-R7`) | `COVERED` | `COVERED` (`KEY-DB*`) | `COVERED` (`Scenario A`, `R75-PW*`) | `COVERED` | `COVERED` (`RACE01–08`) | `NOT EXECUTED` | Full capability-registry matrix (`P02-A`) |
+| `FI-MOD-03..05` | OpenAI/OpenRouter/13 others/Ollama | `PARTIAL` | `PARTIAL` (`400` fail-closed) | `GAP` (tools/media) | `N/A` | `PARTIAL` | `COVERED` (fail-closed) | `N/A` | `BLOCKED` | Reusable Provider Contract Suite (`P02-D`) incl. generic Ollama |
+| `FI-MOD-06` | `AUTO` classifier & Auto-RAG | `PARTIAL` | `COVERED` (`ROUTE01–25`) | `GAP` (non-Google key) | `N/A` | `GAP` | `GAP` (cross-provider key) | `N/A` | `N/A` | Active-provider-only routing policy tests (`P02-A`) |
+| `FI-SKL-01..06` | Skills Lab CRUD & `activeSkillIds` | `GAP` | `GAP` | **`GAP` (ignored)** | `GAP` | **`GAP` (no-op props)** | `GAP` (GitHub import SSRF) | `N/A` | `N/A` | Full UI CRUD + prompt-injection contract tests (`P01-C-03`/`P02-B`) |
+| `FI-KNW-01..03` | Knowledge search, proposals, node edit/delete | `GAP` | `GAP` | `GAP` | `GAP` (RLS) | **`GAP` (no-op UI)** | `GAP` (tenant isolation) | `N/A` | `N/A` | Non-superuser RLS + node CRUD E2E (`P01-A-04`/`P01-C-03`/`P05`) |
+| `FI-KNW-04` | Notion Brain isolation & `DurableExperienceStore` | `GAP` | `GAP` | `GAP` | `GAP` | `N/A` | **`CRITICAL GAP` (`TD-10`)** | `N/A` | `HISTORICAL_ONLY` (`186` rows) | Invariant 17 + DB-failure fail-closed tests (**`P01-A-05`**) |
+| `FI-INT-02` | Profile `PUT /api/auth/me` | `GAP` | `GAP` | `GAP` | `GAP` | `GAP` (silent `!res.ok`) | `N/A` | `N/A` | `N/A` | HTTP `400`/`500` error feedback E2E (`P01-C-02`) |
+| `FI-INT-04` | API Keys lifecycle | `COVERED` | `COVERED` (`20/20`) | `COVERED` | `COVERED` (`KEY-DB01–10`) | `COVERED` (`KEY-PW01–08`) | `COVERED` | `COVERED` (`LOCK06`) | `NOT EXECUTED` | Non-superuser RLS check (`P01-A-04`) |
+| `FI-INT-05` | Context budgeting & truncation | `GAP` | `GAP` | `GAP` | `N/A` | `GAP` | `N/A` | `N/A` | `N/A` | Multi-model tokenizer & history-trim tests (`P02-A`) |
+| `FI-INT-06` | `compile_applet`, `lint_applet`, `search_web`, `MCP`, false-success | `GAP` | `GAP` | **`GAP` (placeholders)** | `N/A` | `GAP` | `GAP` (false success!) | `GAP` (parallel loop) | `N/A` | Real tool execution + error-payload classification (`P02-B`/`P02-D`) |
+| `FI-SEC-03` | Startup DDL & 8-file Postgres TLS | `GAP` | `GAP` | `GAP` | `GAP` | `N/A` | **`CRITICAL GAP` (`TD-17`/`19`)** | `N/A` | `N/A` | Read-only boot check + CA TLS test (**`P01-A-06`**) |
+| `FI-SEC-04` | E2B sandbox isolation | `COVERED` | `COVERED` (`SEC-02` `28+414`) | `COVERED` (mocked) | `N/A` | `COVERED` (disabled UI) | `COVERED` | `COVERED` | `BLOCKED` (`E2B_API_KEY`) | Live E2B POC outside AI Studio (`P04`) |
+| `FI-UX-03` | `manageSessionMemory` compaction | `GAP` | `GAP` | `GAP` | `GAP` | `GAP` | `N/A` | `GAP` (premature splice) | `N/A` | Non-destructive summary commit tests (`P05`) |
+
+---
+
+## 3. Feature-Impact Review Checklist (Mandatory Per `AGENTS.md` `R7.1-06`)
+
+Whenever any future fix or recovery batch touches shared chat, model, persistence, or UI code, confirm tests explicitly cover:
+1. Model key-alias badge suffixes preserved across partial updates & reload (`mergePreservingModelAlias`).
+2. Model selector label, composer chip, and max context window parity (`deriveActiveModelDisplayState`).
+3. Stop, edit, revert, regenerate metadata & History Archive hydration (`__dgMeta: 1`, `VALID_STOPPED_REASONS`).
+4. Account-switch isolation (`abortAllForAccountReset`, HMAC-scoped diagnostics purge, preference epoch reset).
+5. Non-superuser PostgreSQL RLS checks run **separately** from owner-role integration tests.
+6. Zero regression in `71` mocked Playwright tests, `28` real-PG Playwright tests, and sentinel `agentActivityPersistence.test.ts`.
