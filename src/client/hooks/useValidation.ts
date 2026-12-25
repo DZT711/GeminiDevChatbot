@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { geminiService } from "@/services/geminiService";
 import { storageService } from "@/services/storageService";
 import { Provider } from "@/services/types";
+import { isMaskedApiKey } from "../../shared/streamingProtocol";
 
 export type KeyLifecycleStatus =
   | "CREATING"
@@ -107,9 +108,14 @@ export function useValidation(apiKeys: any[], activeKeyId?: string) {
       setIsVerifyingKeyId(targetId);
       markKeyLifecycle(targetId, { status: "VERIFYING", error: undefined, reasonCode: undefined });
 
-      const isGoogle =
-        keyObj.provider === Provider.GOOGLE ||
-        String(keyObj.provider || "").toLowerCase() === "google";
+      const normalizedProvider = String(keyObj.provider || "google").trim().toLowerCase();
+      const isServerValidated =
+        normalizedProvider === "google" ||
+        normalizedProvider === "openrouter" ||
+        normalizedProvider === "openai" ||
+        normalizedProvider === "nvidia";
+      const safeKeyForCheck =
+        isServerValidated || isMaskedApiKey(keyObj.key) ? "" : (keyObj.key || "");
 
       let lastRes: Awaited<ReturnType<typeof geminiService.checkKey>> = {
         valid: false,
@@ -145,7 +151,7 @@ export function useValidation(apiKeys: any[], activeKeyId?: string) {
 
         try {
           lastRes = await geminiService.checkKey(
-            isGoogle ? "" : (keyObj.key || ""),
+            safeKeyForCheck,
             (keyObj.provider as Provider) || Provider.GOOGLE,
             keyObj.baseUrl,
             targetId,

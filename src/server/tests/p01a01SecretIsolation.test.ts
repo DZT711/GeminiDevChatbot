@@ -846,8 +846,8 @@ async function runTests() {
     );
   });
 
-  // FINAL-02: Express /api/chat fails closed on unsupported provider BEFORE key resolution or LLM init
-  await runCase('FINAL-02: POST /api/chat rejects unsupported provider (nvidia/ollama) fail-closed with UNSUPPORTED_PROVIDER', async () => {
+  // FINAL-02: Express /api/chat fails closed on unsupported provider or untrusted endpoint BEFORE key resolution or LLM init
+  await runCase('FINAL-02: POST /api/chat rejects unsupported provider (ollama) and untrusted nvidia endpoint fail-closed', async () => {
     const prevJwt = process.env.JWT_SECRET;
     process.env.JWT_SECRET = testSecretRaw;
     const app = express();
@@ -860,22 +860,35 @@ async function runTests() {
     const baseUrl = `http://127.0.0.1:${addr.port}`;
 
     try {
-      for (const badProvider of ['nvidia', 'ollama']) {
-        const res = await fetch(`${baseUrl}/api/chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
-          body: JSON.stringify({
-            prompt: 'hello',
-            provider: badProvider,
-            model: 'nvidia/nemotron-3-nano-30b-a3b',
-            customBaseUrl: 'http://127.0.0.1:9999/v1',
-          }),
-        });
-        assert.equal(res.status, 400);
-        const body = await res.json();
-        assert.equal(body.code, 'UNSUPPORTED_PROVIDER');
-        assert.equal(body.provider, badProvider);
-      }
+      const unsupportedRes = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+        body: JSON.stringify({
+          prompt: 'hello',
+          provider: 'ollama',
+          model: 'llama3.2',
+          customBaseUrl: 'http://127.0.0.1:9999/v1',
+        }),
+      });
+      assert.equal(unsupportedRes.status, 400);
+      const unsupportedBody = await unsupportedRes.json();
+      assert.equal(unsupportedBody.code, 'UNSUPPORTED_PROVIDER');
+      assert.equal(unsupportedBody.provider, 'ollama');
+
+      const untrustedRes = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenUserA}` },
+        body: JSON.stringify({
+          prompt: 'hello',
+          provider: 'nvidia',
+          model: 'nvidia/nemotron-3-ultra-550b-a55b',
+          customBaseUrl: 'http://127.0.0.1:9999/v1',
+        }),
+      });
+      assert.equal(untrustedRes.status, 400);
+      const untrustedBody = await untrustedRes.json();
+      assert.equal(untrustedBody.code, 'UNTRUSTED_ENDPOINT');
+      assert.equal(untrustedBody.provider, 'nvidia');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       if (prevJwt === undefined) delete process.env.JWT_SECRET;

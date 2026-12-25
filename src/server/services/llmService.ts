@@ -2,13 +2,19 @@ import { GoogleGenAI, Type } from '@google/genai';
 import OpenAI from 'openai';
 import { ensureGenAiStreamPatched } from '../utils/genAiStreamPatch.js';
 import {
+  OFFICIAL_NVIDIA_API_BASE,
+  OFFICIAL_OPENAI_API_BASE,
+  OFFICIAL_OPENROUTER_API_BASE,
   isExactOpenRouterBaseUrl,
   validateTrustedGoogleEndpoint,
+  validateTrustedNvidiaEndpoint,
+  validateTrustedOpenAiEndpoint,
+  validateTrustedOpenRouterEndpoint,
 } from '../lib/googleEndpointGuard.js';
 import { isMaskedApiKey } from '../../shared/streamingProtocol.js';
 import { validateApiKeyHeaderValue } from '../../shared/executionModes.js';
 
-export const SUPPORTED_SERVER_PROVIDERS = ['google', 'openai', 'openrouter'] as const;
+export const SUPPORTED_SERVER_PROVIDERS = ['google', 'openai', 'openrouter', 'nvidia'] as const;
 export type SupportedServerProvider = (typeof SUPPORTED_SERVER_PROVIDERS)[number];
 
 export class UnsupportedProviderError extends Error {
@@ -50,8 +56,8 @@ export class LLMService {
     }
     const normalizedProvider = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
 
-    // Reject explicit unsupported providers (e.g. nvidia, ollama, anthropic, unknown)
-    // immediately before any Google endpoint validation or GoogleGenAI initialization.
+    // Reject explicit unsupported providers (e.g. ollama, anthropic, unknown)
+    // immediately before any endpoint validation or client initialization.
     if (
       normalizedProvider &&
       !(SUPPORTED_SERVER_PROVIDERS as readonly string[]).includes(normalizedProvider)
@@ -59,17 +65,38 @@ export class LLMService {
       throw new UnsupportedProviderError(normalizedProvider);
     }
 
-    const isExplicitOpenAiOrOpenRouter =
+    const isExplicitOpenAiCompatible =
       normalizedProvider === 'openrouter' ||
       normalizedProvider === 'openai' ||
+      normalizedProvider === 'nvidia' ||
       (!normalizedProvider && isExactOpenRouterBaseUrl(baseUrl));
 
-    if (isExplicitOpenAiOrOpenRouter) {
-      const useOpenRouterHeaders =
-        normalizedProvider === 'openrouter' || isExactOpenRouterBaseUrl(baseUrl);
+    if (isExplicitOpenAiCompatible) {
+      const effectiveProvider =
+        normalizedProvider || (isExactOpenRouterBaseUrl(baseUrl) ? 'openrouter' : 'openai');
+      const endpointCheck =
+        effectiveProvider === 'nvidia'
+          ? validateTrustedNvidiaEndpoint(baseUrl)
+          : effectiveProvider === 'openrouter'
+            ? validateTrustedOpenRouterEndpoint(baseUrl)
+            : validateTrustedOpenAiEndpoint(baseUrl);
+      if (!endpointCheck.ok) {
+        const err: any = new Error(endpointCheck.error);
+        err.code = 'UNTRUSTED_ENDPOINT';
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const defaultBaseUrl =
+        effectiveProvider === 'nvidia'
+          ? OFFICIAL_NVIDIA_API_BASE
+          : effectiveProvider === 'openrouter'
+            ? OFFICIAL_OPENROUTER_API_BASE
+            : OFFICIAL_OPENAI_API_BASE;
+      const useOpenRouterHeaders = effectiveProvider === 'openrouter';
       const openai = new OpenAI({
         apiKey: normalizedApiKey,
-        baseURL: baseUrl || (normalizedProvider === 'openrouter' ? 'https://openrouter.ai/api/v1' : undefined),
+        baseURL: endpointCheck.normalizedBaseUrl || defaultBaseUrl,
         maxRetries: 0,
         defaultHeaders: useOpenRouterHeaders ? {
           'HTTP-Referer': 'https://aistudio.google.com',

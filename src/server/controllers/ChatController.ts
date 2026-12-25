@@ -10,6 +10,11 @@ import { encryptKey, decryptKey, CredentialDecryptionError } from '../lib/encryp
 import { CLASSIFICATION_MODEL, EMBEDDING_MODEL, DEFAULT_CHAT_MODEL, FALLBACK_CHAT_MODEL, PRO_CHAT_MODEL, FLASH_3_8_CHAT_MODEL, isThoughtSignatureModel, getThinkingConfigForModel } from '../agent/agent.config.js';
 import { di } from "../di.js";
 import { UnsupportedProviderError, isSupportedServerProvider } from '../services/llmService.js';
+import {
+  validateTrustedNvidiaEndpoint,
+  validateTrustedOpenAiEndpoint,
+  validateTrustedOpenRouterEndpoint,
+} from '../lib/googleEndpointGuard.js';
 import { formatAgentError } from '../utils/agentErrorFormatter.js';
 import { generateSafeCorrelationId, sanitizeServerErrorMessage, sanitizeServerLogEntry } from '../utils/publicError.js';
 import { getBaseUrl, txWithUser, resolveGoogleApiKey, determineRoutingStrategyDetailed, verifyControllerJwt, isAuthConfigError, type CredentialTimingBreakdown } from './utils.js';
@@ -217,6 +222,23 @@ router.post('/chat', async (req, res) => {
     }
 
     const effectiveRequestedProvider = requestedProvider || 'google';
+    if (customBaseUrl !== undefined && customBaseUrl !== null && String(customBaseUrl).trim() !== '') {
+      const endpointCheck =
+        effectiveRequestedProvider === 'nvidia'
+          ? validateTrustedNvidiaEndpoint(customBaseUrl)
+          : effectiveRequestedProvider === 'openrouter'
+            ? validateTrustedOpenRouterEndpoint(customBaseUrl)
+            : effectiveRequestedProvider === 'openai'
+              ? validateTrustedOpenAiEndpoint(customBaseUrl)
+              : null;
+      if (endpointCheck && !endpointCheck.ok) {
+        return res.status(400).json({
+          code: 'UNTRUSTED_ENDPOINT',
+          provider: effectiveRequestedProvider,
+          error: endpointCheck.error,
+        });
+      }
+    }
     if (
       effectiveRequestedProvider === 'google' &&
       typeof model === 'string' &&

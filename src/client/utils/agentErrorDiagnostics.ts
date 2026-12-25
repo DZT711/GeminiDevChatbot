@@ -189,7 +189,7 @@ export function diagnoseAgentError(err: unknown): AgentErrorDiagnosis {
       badge: 'UNSUPPORTED PROVIDER',
       title: 'Unsupported Server Provider',
       description: sanitizedRaw || 'The selected provider does not have a supported server-side execution adapter.',
-      suggestion: 'Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.',
+      suggestion: 'Select a supported server provider (Google Gemini, OpenAI, OpenRouter, or NVIDIA NIM) in Settings.',
       isRetryable: false,
       correlationId,
       rawMessage: sanitizedRaw

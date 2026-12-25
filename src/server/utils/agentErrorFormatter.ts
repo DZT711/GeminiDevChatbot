@@ -74,7 +74,7 @@ export function formatAgentError(err: unknown): FormattedAgentError {
       message: (cleanMessage && cleanMessage.length < 240 && !cleanMessage.includes('{'))
         ? cleanMessage
         : 'The selected provider does not have a supported server-side execution adapter.',
-      suggestion: 'Select a supported server provider (Google Gemini, OpenAI, or OpenRouter) in Settings.',
+      suggestion: 'Select a supported server provider (Google Gemini, OpenAI, OpenRouter, or NVIDIA NIM) in Settings.',
       isRetryable: false,
       correlationId,
       raw: cleanRaw

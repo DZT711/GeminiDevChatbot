@@ -595,7 +595,7 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
               </button>
             )}
 
-            {!isUser && !isEditing && !isLoading && (isStoppedOrError ? onRetry : onRegenerate) && (
+            {!isUser && !isEditing && !isLoading && !error && (stopped ? onRetry : onRegenerate) && (
               <button
                 type="button"
                 onClick={() => (isStoppedOrError ? onRetry?.() : onRegenerate?.())}
@@ -890,41 +890,48 @@ export const ChatMessage: React.FC<ChatMessageProps> = ({
                 </ReactMarkdown>
               )}
 
-              {!isUser && !isLoading && isStoppedOrError && (onRetry || onRegenerate) && (
-                <div
-                  className={cn(
-                    "flex flex-wrap items-center justify-between gap-2 pt-3 mt-2 border-t text-xs",
-                    theme === 'light' ? "border-slate-200 text-slate-600" : "border-zinc-800/70 text-zinc-400"
-                  )}
-                >
-                  <span>
-                    {error
-                      ? (errorStatus === 503
-                          ? 'Service temporarily unavailable (HTTP 503). Retry when ready.'
-                          : 'Response did not complete.')
-                      : stoppedReason === 'interrupted'
-                      ? 'Connection closed before response completed.'
-                      : stoppedReason === 'user_before_text'
-                      ? 'Stopped before any visible text was generated.'
-                      : stoppedReason === 'user_after_provider_complete'
-                      ? 'Display stopped after provider response had already finished.'
-                      : 'Generation was stopped.'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => (onRetry ? onRetry() : onRegenerate?.())}
+              {!isUser && !isLoading && isStoppedOrError && (onRetry || onRegenerate) && (() => {
+                const showFooterNote = Boolean(
+                  error ||
+                  (hasContent && (stoppedReason === 'interrupted' || stoppedReason === 'user_after_provider_complete'))
+                );
+                const showFooterRetry = Boolean(error);
+                if (!showFooterNote && !showFooterRetry) return null;
+
+                return (
+                  <div
                     className={cn(
-                      "inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-mono text-[11px] font-semibold border transition-colors cursor-pointer",
-                      theme === 'light'
-                        ? "bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300"
-                        : "bg-zinc-900 hover:bg-zinc-800 text-amber-300 border-zinc-700"
+                      "flex flex-wrap items-center justify-between gap-2 pt-3 mt-2 border-t text-xs",
+                      theme === 'light' ? "border-slate-200 text-slate-600" : "border-zinc-800/70 text-zinc-400"
                     )}
-                    data-testid="message-inline-retry-btn"
                   >
-                    <RefreshCw size={12} /> Retry
-                  </button>
-                </div>
-              )}
+                    <span>
+                      {error
+                        ? (errorStatus === 503
+                            ? 'Service temporarily unavailable (HTTP 503). Retry when ready.'
+                            : 'Response did not complete.')
+                        : stoppedReason === 'interrupted'
+                        ? 'Connection closed before response completed.'
+                        : 'Display stopped after provider response had already finished.'}
+                    </span>
+                    {showFooterRetry && (
+                      <button
+                        type="button"
+                        onClick={() => (onRetry ? onRetry() : onRegenerate?.())}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 px-3 py-1 rounded-lg font-mono text-[11px] font-semibold border transition-colors cursor-pointer",
+                          theme === 'light'
+                            ? "bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300"
+                            : "bg-zinc-900 hover:bg-zinc-800 text-amber-300 border-zinc-700"
+                        )}
+                        data-testid="message-inline-retry-btn"
+                      >
+                        <RefreshCw size={12} /> Retry
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
 
               {visibleAttachments.length > 0 && (
                 <div className="flex flex-col gap-2 pt-4 mt-2 border-t border-zinc-800/50">

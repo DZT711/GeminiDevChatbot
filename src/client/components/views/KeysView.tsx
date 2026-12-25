@@ -264,14 +264,11 @@ export function KeysView(props: any) {
         listKeys: (signal) =>
           apiClient.get<{ keys: SafeMaskedApiKeyRecord[] }>("/api/user/keys", { signal }),
         verifyKey: async (savedKey, signal) => {
-          const isGoogle =
-            savedKey.provider === Provider.GOOGLE ||
-            String(savedKey.provider || "").toLowerCase() === "google";
           if (verifyKeyById) {
             return await verifyKeyById(savedKey, { signal });
           }
           return await geminiService.checkKey(
-            isGoogle ? "" : "",
+            "",
             savedKey.provider as Provider,
             savedKey.baseUrl,
             savedKey.id,
@@ -1014,11 +1011,16 @@ export function KeysView(props: any) {
                                   message: `INITIATING NEURAL PROBE: CHECKING ${k.provider.toUpperCase()} CREDENTIAL...`,
                                 });
                                 try {
-                                  const isGoogle = k.provider === Provider.GOOGLE || String(k.provider || '').toLowerCase() === 'google';
+                                  const normalizedProvider = String(k.provider || 'google').trim().toLowerCase();
+                                  const isServerValidated =
+                                    normalizedProvider === 'google' ||
+                                    normalizedProvider === 'openrouter' ||
+                                    normalizedProvider === 'openai' ||
+                                    normalizedProvider === 'nvidia';
                                   const result = verifyKeyById
                                     ? await verifyKeyById(k)
                                     : await geminiService.checkKey(
-                                        isGoogle ? '' : (isMaskedApiKey(k.key) ? '' : k.key),
+                                        isServerValidated || isMaskedApiKey(k.key) ? '' : k.key,
                                         k.provider,
                                         k.baseUrl,
                                         k.id,

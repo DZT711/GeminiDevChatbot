@@ -4,7 +4,7 @@ import { ChatSession, Message, Attachment } from './chatSessionManager';
 import { apiClient } from './apiClient';
 import { storageService } from './storageService';
 import { transparencyLogger, thinkingStore } from '../utils/transparencyLogger';
-import { createSseStreamParser, type GenerationPhase } from '../../shared/streamingProtocol';
+import { createSseStreamParser, isMaskedApiKey, type GenerationPhase } from '../../shared/streamingProtocol';
 import { createStreamTelemetry, type StreamTelemetryMetrics } from '../../shared/adaptiveReveal';
 import {
   ClientLatencyTracker,
@@ -298,9 +298,42 @@ class GeminiService {
     warning?: string;
   }> {
     try {
-      if (provider === Provider.GOOGLE) {
-        const trimmedKey = typeof key === 'string' ? key.trim() : '';
-        const trimmedKeyId = typeof keyId === 'string' ? keyId.trim() : '';
+      const normalizedProvider = String(provider || Provider.GOOGLE).trim().toLowerCase();
+      const trimmedKey = typeof key === 'string' ? key.trim() : '';
+      const trimmedKeyId = typeof keyId === 'string' ? keyId.trim() : '';
+
+      const serverValidationOrigins: Record<
+        string,
+        { host: string; label: string; displayOrigin: string; allowedPaths: readonly string[] }
+      > = {
+        google: {
+          host: 'generativelanguage.googleapis.com',
+          label: 'Google API endpoint',
+          displayOrigin: 'https://generativelanguage.googleapis.com',
+          allowedPaths: ['', '/'],
+        },
+        openrouter: {
+          host: 'openrouter.ai',
+          label: 'OpenRouter API endpoint',
+          displayOrigin: 'https://openrouter.ai/api/v1',
+          allowedPaths: ['', '/', '/api/v1'],
+        },
+        openai: {
+          host: 'api.openai.com',
+          label: 'OpenAI API endpoint',
+          displayOrigin: 'https://api.openai.com/v1',
+          allowedPaths: ['', '/', '/v1'],
+        },
+        nvidia: {
+          host: 'integrate.api.nvidia.com',
+          label: 'NVIDIA NIM API endpoint',
+          displayOrigin: 'https://integrate.api.nvidia.com/v1',
+          allowedPaths: ['', '/', '/v1'],
+        },
+      };
+
+      const serverRule = serverValidationOrigins[normalizedProvider];
+      if (serverRule) {
         if (!trimmedKey && !trimmedKeyId) {
           return {
             valid: false,
@@ -309,26 +342,38 @@ class GeminiService {
             error: "API key cannot be empty",
           };
         }
+        if (!trimmedKeyId && isMaskedApiKey(trimmedKey)) {
+          return {
+            valid: false,
+            status: 'INVALID',
+            reasonCode: 'INVALID_CREDENTIALS',
+            error: 'Masked API key placeholder cannot be validated. Provide the stored keyId or a new API key.',
+          };
+        }
 
         const cleanBaseUrl = typeof baseUrl === 'string' ? baseUrl.trim() : '';
         if (cleanBaseUrl) {
           try {
             const parsed = new URL(cleanBaseUrl);
-            const validGoogleOrigin =
+            const normalizedPath =
+              parsed.pathname.length > 1 && parsed.pathname.endsWith('/')
+                ? parsed.pathname.slice(0, -1)
+                : parsed.pathname;
+            const validOrigin =
               parsed.protocol === 'https:' &&
               parsed.username === '' &&
               parsed.password === '' &&
-              parsed.hostname.toLowerCase() === 'generativelanguage.googleapis.com' &&
+              parsed.hostname.toLowerCase() === serverRule.host &&
               (parsed.port === '' || parsed.port === '443') &&
               parsed.search === '' &&
               parsed.hash === '' &&
-              (parsed.pathname === '' || parsed.pathname === '/');
-            if (!validGoogleOrigin) {
+              serverRule.allowedPaths.includes(normalizedPath);
+            if (!validOrigin) {
               return {
                 valid: false,
                 status: 'INVALID',
                 reasonCode: 'UNTRUSTED_ENDPOINT',
-                error: 'Untrusted Google API endpoint rejected. Only https://generativelanguage.googleapis.com is permitted.',
+                error: `Untrusted ${serverRule.label} rejected. Only ${serverRule.displayOrigin} is permitted.`,
               };
             }
           } catch {
@@ -336,7 +381,7 @@ class GeminiService {
               valid: false,
               status: 'INVALID',
               reasonCode: 'UNTRUSTED_ENDPOINT',
-              error: 'Invalid Google API endpoint URL.',
+              error: `Invalid ${serverRule.label} URL.`,
             };
           }
         }
@@ -353,8 +398,8 @@ class GeminiService {
 
         // Prefer keyId when validating stored credentials to avoid retransmitting raw secrets
         const payload = trimmedKeyId
-          ? { keyId: trimmedKeyId, provider, ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}) }
-          : { key: trimmedKey, provider, ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}) };
+          ? { keyId: trimmedKeyId, provider: normalizedProvider, ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}) }
+          : { key: trimmedKey, provider: normalizedProvider, ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}) };
 
         const response = await fetch('/api/keys/validate', {
           method: 'POST',
@@ -401,6 +446,14 @@ class GeminiService {
           warning: data?.warning,
         };
       } else {
+        if ((!trimmedKey && trimmedKeyId) || isMaskedApiKey(trimmedKey)) {
+          return {
+            valid: false,
+            status: 'UNVERIFIED',
+            reasonCode: 'UNSUPPORTED_PROVIDER',
+            error: `Server-side verification for stored ${normalizedProvider} keys is not yet available.`,
+          };
+        }
         const { getProvider } = await import('./providers');
         const providerInstance = getProvider(provider);
         return await providerInstance.checkKey(key);

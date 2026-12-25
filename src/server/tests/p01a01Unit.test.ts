@@ -271,10 +271,21 @@ async function main() {
   // FINAL-02: Unsupported provider fail-closed & truthful error classification
   await runCase('FINAL-02: LLMService & determineRoutingStrategy reject unsupported providers without Google fallback; formatters stay truthful', async () => {
     const svc = new LLMService();
-    for (const supported of [undefined, '', 'google', 'openai', 'openrouter']) {
+    for (const supported of [undefined, '', 'google', 'openai', 'openrouter', 'nvidia']) {
       assert.equal(isSupportedServerProvider(supported), true);
     }
-    for (const unsupported of ['nvidia', 'ollama', 'anthropic', 'unknown']) {
+    assert.throws(
+      () => svc.getClient('nvapi-unit-test-key-000111222', 'http://127.0.0.1:8080', 'nvidia'),
+      (err: any) => err?.code === 'UNTRUSTED_ENDPOINT' && err?.statusCode === 400,
+    );
+    const nvidiaClient = svc.getClient(
+      'nvapi-unit-test-key-000111222',
+      'https://integrate.api.nvidia.com/v1',
+      'nvidia',
+    );
+    assert.equal(typeof nvidiaClient?.models?.generateContentStream, 'function');
+
+    for (const unsupported of ['ollama', 'anthropic', 'unknown']) {
       assert.equal(isSupportedServerProvider(unsupported), false);
       assert.throws(
         () => svc.getClient('nvapi-unit-test-key-000111222', 'http://127.0.0.1:8080', unsupported),
@@ -284,13 +295,13 @@ async function main() {
       assert.equal(strategy, 'DIRECT_CHAT');
     }
 
-    const unsupportedDiagServer = formatAgentError(new UnsupportedProviderError('nvidia'));
+    const unsupportedDiagServer = formatAgentError(new UnsupportedProviderError('ollama'));
     assert.equal(unsupportedDiagServer.code, 'UNSUPPORTED_PROVIDER');
     assert.equal(unsupportedDiagServer.statusCode, 400);
     assert.equal(unsupportedDiagServer.isRetryable, false);
 
     const unsupportedDiagClient = diagnoseAgentError({
-      error: "Provider 'nvidia' does not have a supported server-side execution adapter (UNSUPPORTED_PROVIDER).",
+      error: "Provider 'ollama' does not have a supported server-side execution adapter (UNSUPPORTED_PROVIDER).",
     });
     assert.equal(unsupportedDiagClient.category, 'UNSUPPORTED_PROVIDER');
     assert.equal(unsupportedDiagClient.description.includes('Google AI rejected'), false);

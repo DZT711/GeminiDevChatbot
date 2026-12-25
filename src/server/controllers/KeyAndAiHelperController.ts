@@ -8,7 +8,16 @@ import {
   type VerifiedCallerIdentity,
 } from '../lib/jwtConfig.js';
 import { CredentialDecryptionError, decryptKeyStrict } from '../lib/encryption.js';
-import { validateTrustedGoogleEndpoint } from '../lib/googleEndpointGuard.js';
+import {
+  OFFICIAL_NVIDIA_API_BASE,
+  OFFICIAL_OPENAI_API_BASE,
+  OFFICIAL_OPENROUTER_API_BASE,
+  validateTrustedGoogleEndpoint,
+  validateTrustedNvidiaEndpoint,
+  validateTrustedOpenAiEndpoint,
+  validateTrustedOpenRouterEndpoint,
+  type EndpointValidationResult,
+} from '../lib/googleEndpointGuard.js';
 import { LLMService } from '../services/llmService.js';
 import { generateSafeCorrelationId, sanitizePublicErrorMessage } from '../../shared/errorSanitizer.js';
 import { isMaskedApiKey } from '../../shared/streamingProtocol.js';
@@ -74,6 +83,7 @@ export interface KeyAndAiHelperDeps {
   resolveCallerGoogleKeyRecord: (userId: string) => Promise<CallerGoogleKeyLookupResult>;
   upstreamTimeoutMs: number;
   maxConcurrentPerUser: number;
+  fetchFn?: typeof fetch;
 }
 
 export const SUGGESTED_GOOGLE_MODELS: ValidatedModelSummary[] = [
@@ -110,7 +120,8 @@ export function redactSecretFromText(message: string, secret?: string): string {
   sanitized = sanitized.replace(/([?&](?:key|api_key|token|access_token)=)[^&\s]+/gi, '$1[REDACTED]');
   sanitized = sanitized.replace(/AIza[A-Za-z0-9_-]{10,}/g, '[REDACTED_KEY]');
   sanitized = sanitized.replace(/AQ\.[A-Za-z0-9._-]{10,}/g, '[REDACTED_KEY]');
-  sanitized = sanitized.replace(/sk-(?:ant-)?[A-Za-z0-9_-]{12,}/g, '[REDACTED_KEY]');
+  sanitized = sanitized.replace(/sk-(?:ant-|or-)?[A-Za-z0-9_-]{12,}/g, '[REDACTED_KEY]');
+  sanitized = sanitized.replace(/nvapi-[A-Za-z0-9_-]{12,}/g, '[REDACTED_KEY]');
   sanitized = sanitized.replace(/enc::[A-Za-z0-9:]+/g, '[REDACTED_CIPHERTEXT]');
   sanitized = sanitizePublicErrorMessage(sanitized, 'Upstream operation failed.');
   if (sanitized.length > MAX_ERROR_MESSAGE_CHARS) {
@@ -309,12 +320,78 @@ interface ClassifiedValidationFailure {
   message: string;
 }
 
-function classifyValidationError(err: any): ClassifiedValidationFailure {
+type SupportedValidationProvider = 'google' | 'openai' | 'openrouter' | 'nvidia';
+
+const PROVIDER_DISPLAY_META: Record<
+  SupportedValidationProvider,
+  { label: string; apiLabel: string; keyLabel: string }
+> = {
+  google: { label: 'Google', apiLabel: 'Google API', keyLabel: 'Google API key' },
+  openai: { label: 'OpenAI', apiLabel: 'OpenAI API', keyLabel: 'OpenAI API key' },
+  openrouter: { label: 'OpenRouter', apiLabel: 'OpenRouter API', keyLabel: 'OpenRouter API key' },
+  nvidia: { label: 'NVIDIA NIM', apiLabel: 'NVIDIA NIM API', keyLabel: 'NVIDIA NIM API key' },
+};
+
+function isSupportedValidationProvider(value: string): value is SupportedValidationProvider {
+  return value === 'google' || value === 'openai' || value === 'openrouter' || value === 'nvidia';
+}
+
+function validateProviderEndpoint(
+  provider: SupportedValidationProvider,
+  baseUrl: unknown,
+): EndpointValidationResult {
+  if (provider === 'openrouter') return validateTrustedOpenRouterEndpoint(baseUrl);
+  if (provider === 'openai') return validateTrustedOpenAiEndpoint(baseUrl);
+  if (provider === 'nvidia') return validateTrustedNvidiaEndpoint(baseUrl);
+  return validateTrustedGoogleEndpoint(baseUrl);
+}
+
+function mapOpenAiCompatibleModels(payload: any, providerLabel: string): ValidatedModelSummary[] {
+  if (!Array.isArray(payload?.data)) return [];
+  const models: ValidatedModelSummary[] = [];
+  for (const m of payload.data) {
+    const id = typeof m?.id === 'string' ? m.id.trim() : '';
+    if (!id) continue;
+    const displayName =
+      typeof m?.name === 'string' && m.name.trim() ? m.name.trim() : id;
+    const description =
+      typeof m?.description === 'string' && m.description.trim()
+        ? m.description.trim()
+        : `Node from ${providerLabel}`;
+    models.push({
+      id,
+      displayName,
+      description,
+      supportedGenerationMethods: ['generateContent'],
+    });
+  }
+  return models;
+}
+
+async function readUpstreamErrorDetails(res: Response): Promise<string> {
+  const rawText = await res.text().catch(() => '');
+  if (!rawText) return `HTTP ${res.status}`;
+  try {
+    const parsed = JSON.parse(rawText);
+    const msg = parsed?.error?.message || parsed?.error || parsed?.message;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  } catch {
+    // Non-JSON upstream error body; fall through to HTTP status summary to avoid leaking body contents.
+  }
+  return `HTTP ${res.status}`;
+}
+
+function classifyValidationError(
+  err: any,
+  provider: SupportedValidationProvider = 'google',
+): ClassifiedValidationFailure {
+  const meta = PROVIDER_DISPLAY_META[provider];
+
   if (isTimeoutError(err)) {
     return {
       status: 'UNVERIFIED',
       reasonCode: 'TIMEOUT',
-      message: 'Google API validation probe timed out. Credential status is temporarily unverified.',
+      message: `${meta.apiLabel} validation probe timed out. Credential status is temporarily unverified.`,
     };
   }
 
@@ -322,7 +399,7 @@ function classifyValidationError(err: any): ClassifiedValidationFailure {
     return {
       status: 'UNVERIFIED',
       reasonCode: 'NETWORK_ERROR',
-      message: 'Network connectivity to Google API failed. Credential status is temporarily unverified.',
+      message: `Network connectivity to ${meta.apiLabel} failed. Credential status is temporarily unverified.`,
     };
   }
 
@@ -339,20 +416,22 @@ function classifyValidationError(err: any): ClassifiedValidationFailure {
     return {
       status: 'UNVERIFIED',
       reasonCode: 'RATE_LIMITED',
-      message: 'Google API rate limit or quota reached during probe. Credential status is unverified; retry later.',
+      message: `${meta.apiLabel} rate limit or quota reached during probe. Credential status is unverified; retry later.`,
     };
   }
 
   if (
     rawMsg.includes('API_KEY_INVALID') ||
     rawMsg.includes('API key not valid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('api key expired') ||
     statusCode === 401 ||
     rawMsg.includes('UNAUTHENTICATED')
   ) {
     return {
       status: 'INVALID',
       reasonCode: 'INVALID_CREDENTIALS',
-      message: 'Invalid Google API key. Please check your credentials.',
+      message: `Invalid ${meta.keyLabel}. Please check your credentials.`,
     };
   }
 
@@ -360,7 +439,7 @@ function classifyValidationError(err: any): ClassifiedValidationFailure {
     return {
       status: 'UNVERIFIED',
       reasonCode: 'PERMISSION_DENIED',
-      message: 'Google API denied permission for this probe or model. Check key restrictions or API enablement.',
+      message: `${meta.apiLabel} denied permission for this probe or model. Check key restrictions or API enablement.`,
     };
   }
 
@@ -374,7 +453,7 @@ function classifyValidationError(err: any): ClassifiedValidationFailure {
     return {
       status: 'UNVERIFIED',
       reasonCode: 'PROVIDER_ERROR',
-      message: `Google API returned a temporary upstream error${statusCode ? ` (HTTP ${statusCode})` : ''}. Credential status is unverified.`,
+      message: `${meta.apiLabel} returned a temporary upstream error${statusCode ? ` (HTTP ${statusCode})` : ''}. Credential status is unverified.`,
     };
   }
 
@@ -382,14 +461,14 @@ function classifyValidationError(err: any): ClassifiedValidationFailure {
     return {
       status: 'UNVERIFIED',
       reasonCode: 'BAD_REQUEST',
-      message: 'Google API rejected the probe request shape (HTTP 400) without confirming an invalid key.',
+      message: `${meta.apiLabel} rejected the probe request shape (HTTP 400) without confirming an invalid key.`,
     };
   }
 
   return {
     status: 'UNVERIFIED',
     reasonCode: 'UNKNOWN_ERROR',
-    message: 'Google API verification probe could not complete. Please retry.',
+    message: `${meta.apiLabel} verification probe could not complete. Please retry.`,
   };
 }
 
@@ -518,6 +597,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
     resolveCallerGoogleKeyRecord: partialDeps.resolveCallerGoogleKeyRecord ?? defaultResolveCallerGoogleKeyRecord,
     upstreamTimeoutMs: partialDeps.upstreamTimeoutMs ?? 30_000,
     maxConcurrentPerUser: partialDeps.maxConcurrentPerUser ?? 6,
+    fetchFn: partialDeps.fetchFn ?? ((input, init) => globalThis.fetch(input, init)),
   };
 
   const activeRequestsByUser = new Map<string, number>();
@@ -675,7 +755,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
 
     const { key, keyId, provider = 'google', baseUrl } = req.body || {};
     const normalizedProvider = typeof provider === 'string' ? provider.trim().toLowerCase() : 'google';
-    if (normalizedProvider !== 'google') {
+    if (!isSupportedValidationProvider(normalizedProvider)) {
       return res.status(400).json({
         valid: false,
         status: 'INVALID',
@@ -684,7 +764,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
       });
     }
 
-    const endpointCheck = validateTrustedGoogleEndpoint(baseUrl);
+    const endpointCheck = validateProviderEndpoint(normalizedProvider, baseUrl);
     if (!endpointCheck.ok) {
       return res.status(400).json({
         valid: false,
@@ -710,6 +790,14 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
         status: 'INVALID',
         reasonCode: 'EMPTY_KEY',
         error: 'API key cannot be empty',
+      });
+    }
+    if (trimmedKey && isMaskedApiKey(trimmedKey)) {
+      return res.status(400).json({
+        valid: false,
+        status: 'INVALID',
+        reasonCode: 'INVALID_CREDENTIALS',
+        error: 'Masked API key placeholder cannot be validated. Provide the stored keyId or a new API key.',
       });
     }
 
@@ -746,16 +834,16 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
       }
 
       const storedProvider = (lookup.provider || 'google').trim().toLowerCase();
-      if (storedProvider !== 'google') {
+      if (storedProvider !== normalizedProvider) {
         return res.status(400).json({
           valid: false,
           status: 'INVALID',
           reasonCode: 'PROVIDER_MISMATCH',
-          error: 'Stored credential is not compatible with the Google provider.',
+          error: `Stored credential is not compatible with the ${PROVIDER_DISPLAY_META[normalizedProvider].label} provider.`,
         });
       }
 
-      const storedEndpointCheck = validateTrustedGoogleEndpoint(lookup.baseUrl);
+      const storedEndpointCheck = validateProviderEndpoint(normalizedProvider, lookup.baseUrl);
       if (!storedEndpointCheck.ok) {
         return res.status(400).json({
           valid: false,
@@ -790,6 +878,199 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
     };
 
     try {
+      const providerFetch = deps.fetchFn!;
+
+      if (normalizedProvider === 'openrouter') {
+        const apiBase = trustedBaseUrl || OFFICIAL_OPENROUTER_API_BASE;
+        const headers = {
+          Authorization: `Bearer ${candidateKey}`,
+          Accept: 'application/json',
+          'X-Title': 'DevGenie',
+        };
+
+        try {
+          await runUpstream(async (signal) => {
+            const keyRes = await providerFetch(`${apiBase}/key`, {
+              method: 'GET',
+              headers,
+              redirect: 'manual',
+              signal,
+            });
+            if (!keyRes.ok) {
+              const message = await readUpstreamErrorDetails(keyRes);
+              const err: any = new Error(message);
+              err.status = keyRes.status;
+              throw err;
+            }
+          });
+        } catch (keyErr: any) {
+          if (isCancelledError(keyErr)) {
+            if (!res.writableEnded) {
+              return res.status(499).json({
+                valid: false,
+                status: 'UNVERIFIED',
+                reasonCode: 'UNKNOWN_ERROR',
+                code: 'REQUEST_CANCELLED',
+                error: 'Validation request was cancelled.',
+              });
+            }
+            return;
+          }
+          const classified = classifyValidationError(keyErr, 'openrouter');
+          console.warn(
+            '[KeyValidation] OpenRouter probe failed:',
+            classified.reasonCode,
+            redactSecretFromText(keyErr?.message || 'Unknown error', candidateKey),
+          );
+          return res.json({
+            valid: false,
+            status: classified.status,
+            reasonCode: classified.reasonCode,
+            error: classified.message,
+          });
+        }
+
+        try {
+          const models = await runUpstream(async (signal) => {
+            const modelsRes = await providerFetch(`${apiBase}/models`, {
+              method: 'GET',
+              headers,
+              redirect: 'manual',
+              signal,
+            });
+            if (!modelsRes.ok) {
+              const message = await readUpstreamErrorDetails(modelsRes);
+              const err: any = new Error(message);
+              err.status = modelsRes.status;
+              throw err;
+            }
+            const json = await modelsRes.json().catch(() => null);
+            return mapOpenAiCompatibleModels(json, 'OpenRouter');
+          });
+
+          if (models.length > 0) {
+            return res.json({
+              valid: true,
+              status: 'VALID' satisfies ValidationStatus,
+              reasonCode: 'MODELS_DISCOVERED' satisfies ValidationReasonCode,
+              models,
+              discoveredModels: models,
+            });
+          }
+
+          return res.json({
+            valid: true,
+            status: 'VALID' satisfies ValidationStatus,
+            reasonCode: 'PROBE_VERIFIED' satisfies ValidationReasonCode,
+            discoveredModels: [],
+            warning:
+              'Credential verified with OpenRouter; live model discovery returned an empty list.',
+          });
+        } catch (modelsErr: any) {
+          if (isCancelledError(modelsErr)) {
+            if (!res.writableEnded) {
+              return res.status(499).json({
+                valid: false,
+                status: 'UNVERIFIED',
+                reasonCode: 'UNKNOWN_ERROR',
+                code: 'REQUEST_CANCELLED',
+                error: 'Validation request was cancelled.',
+              });
+            }
+            return;
+          }
+          console.warn(
+            '[KeyValidation] OpenRouter model discovery unavailable after key verification:',
+            redactSecretFromText(modelsErr?.message || 'Unknown error', candidateKey),
+          );
+          return res.json({
+            valid: true,
+            status: 'VALID' satisfies ValidationStatus,
+            reasonCode: 'PROBE_VERIFIED' satisfies ValidationReasonCode,
+            discoveredModels: [],
+            warning:
+              'Credential verified with OpenRouter; live model discovery is temporarily unavailable.',
+          });
+        }
+      }
+
+      if (normalizedProvider === 'openai' || normalizedProvider === 'nvidia') {
+        const meta = PROVIDER_DISPLAY_META[normalizedProvider];
+        const apiBase =
+          trustedBaseUrl ||
+          (normalizedProvider === 'nvidia' ? OFFICIAL_NVIDIA_API_BASE : OFFICIAL_OPENAI_API_BASE);
+        try {
+          const models = await runUpstream(async (signal) => {
+            const modelsRes = await providerFetch(`${apiBase}/models`, {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${candidateKey}`,
+                Accept: 'application/json',
+              },
+              redirect: 'manual',
+              signal,
+            });
+            if (!modelsRes.ok) {
+              const message = await readUpstreamErrorDetails(modelsRes);
+              const err: any = new Error(message);
+              err.status = modelsRes.status;
+              throw err;
+            }
+            const json = await modelsRes.json().catch(() => null);
+            return mapOpenAiCompatibleModels(json, meta.label);
+          });
+
+          const nvidiaNote =
+            normalizedProvider === 'nvidia'
+              ? ' Note: NVIDIA NIM /v1/models does not always confirm chat inference entitlements.'
+              : undefined;
+
+          if (models.length > 0) {
+            return res.json({
+              valid: true,
+              status: 'VALID' satisfies ValidationStatus,
+              reasonCode: 'MODELS_DISCOVERED' satisfies ValidationReasonCode,
+              models,
+              discoveredModels: models,
+              ...(nvidiaNote ? { warning: nvidiaNote.trim() } : {}),
+            });
+          }
+
+          return res.json({
+            valid: true,
+            status: 'VALID' satisfies ValidationStatus,
+            reasonCode: 'PROBE_VERIFIED' satisfies ValidationReasonCode,
+            discoveredModels: [],
+            warning: `Credential verified with ${meta.label}; live model discovery returned an empty list.${nvidiaNote ?? ''}`,
+          });
+        } catch (providerErr: any) {
+          if (isCancelledError(providerErr)) {
+            if (!res.writableEnded) {
+              return res.status(499).json({
+                valid: false,
+                status: 'UNVERIFIED',
+                reasonCode: 'UNKNOWN_ERROR',
+                code: 'REQUEST_CANCELLED',
+                error: 'Validation request was cancelled.',
+              });
+            }
+            return;
+          }
+          const classified = classifyValidationError(providerErr, normalizedProvider);
+          console.warn(
+            `[KeyValidation] ${meta.label} probe failed:`,
+            classified.reasonCode,
+            redactSecretFromText(providerErr?.message || 'Unknown error', candidateKey),
+          );
+          return res.json({
+            valid: false,
+            status: classified.status,
+            reasonCode: classified.reasonCode,
+            error: classified.message,
+          });
+        }
+      }
+
       const ai = deps.llmService.getClient(candidateKey, trustedBaseUrl, 'google');
 
       try {
@@ -854,7 +1135,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
           return;
         }
         if (!isUnsupportedListProbeError(listError)) {
-          const classified = classifyValidationError(listError);
+          const classified = classifyValidationError(listError, 'google');
           console.warn(
             '[KeyValidation] Probe failed:',
             classified.reasonCode,
@@ -898,7 +1179,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
             }
             return;
           }
-          const classified = classifyValidationError(probeError);
+          const classified = classifyValidationError(probeError, 'google');
           console.warn(
             '[KeyValidation] Fallback probe failed:',
             classified.reasonCode,
@@ -924,7 +1205,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
         }
         return;
       }
-      const classified = classifyValidationError(err);
+      const classified = classifyValidationError(err, normalizedProvider);
       const correlationId = generateSafeCorrelationId('key');
       console.error(
         '[KeyValidation] Unexpected error:',
