@@ -170,7 +170,23 @@ export class LLMService {
             );
 
             for await (const chunk of stream) {
-              const text = chunk.choices[0]?.delta?.content || '';
+              if (params.config?.abortSignal?.aborted) {
+                break;
+              }
+              const delta = chunk.choices?.[0]?.delta as
+                | { content?: string | null; reasoning_content?: string | null; reasoning?: string | null }
+                | undefined;
+              const reasoning =
+                (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) ||
+                (typeof delta?.reasoning === 'string' && delta.reasoning) ||
+                '';
+              if (reasoning) {
+                yield {
+                  text: '',
+                  candidates: [{ content: { parts: [{ thought: true, text: reasoning }] } }],
+                };
+              }
+              const text = typeof delta?.content === 'string' ? delta.content : '';
               if (text) {
                 yield {
                   text,

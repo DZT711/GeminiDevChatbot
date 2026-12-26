@@ -231,6 +231,7 @@ export function useChatInteractions(options: any) {
   const pendingLocalSessionsAtRef = useRef<number>(0);
   const editingSessionsRef = useRef<Set<string>>(new Set());
   const regeneratingSessionsRef = useRef<Set<string>>(new Set());
+  const supersededAssistantIdsBySessionRef = useRef<Map<string, string[]>>(new Map());
   currentSessionIdRef.current = currentSessionId;
   messagesRef.current = Array.isArray(messages) ? messages : [];
   // Guard sessionsRef against stale React render snapshots overwriting a synchronous persistSessionSnapshot write.
@@ -345,6 +346,7 @@ export function useChatInteractions(options: any) {
       latencyTracker?: ClientLatencyTracker;
       operationType?: PersistenceOperationType;
       skipUiStateUpdate?: boolean;
+      supersededMessageIds?: string[];
     },
   ): Promise<boolean> => {
     const tracker = syncTrackerRef.current;
@@ -374,9 +376,13 @@ export function useChatInteractions(options: any) {
     const lt = options?.latencyTracker;
     if (syncUserStateImmediate && targetSession) {
       // R7-02: Send ONLY the single changed session with `partial: true` (never the entire history list).
-      const payloadSession = options?.authoritativeMessages
-        ? { ...targetSession, authoritativeMessages: true }
-        : targetSession;
+      const payloadSession: any = { ...targetSession };
+      if (options?.authoritativeMessages) {
+        payloadSession.authoritativeMessages = true;
+      }
+      if (options?.supersededMessageIds && options.supersededMessageIds.length > 0) {
+        payloadSession.supersededMessageIds = options.supersededMessageIds;
+      }
       lt?.markPersistenceStart();
       try {
         const ok = await syncUserStateImmediate({
@@ -525,11 +531,30 @@ export function useChatInteractions(options: any) {
     // keep the stopped recovery snapshot until server ACK confirms durability.
     if (result.shouldPersist) {
       const opType: PersistenceOperationType = outcome === 'stopped' ? 'chat_stop' : 'chat_completion';
+      const pendingSupersededIds =
+        outcome === 'completed'
+          ? supersededAssistantIdsBySessionRef.current.get(binding.sessionId)
+          : undefined;
       void persistSessionSnapshot(binding.sessionId, result.messages, undefined, {
         writeRecovery: true,
         latencyTracker: runTracker,
         operationType: opType,
+        ...(pendingSupersededIds && pendingSupersededIds.length > 0
+          ? { supersededMessageIds: pendingSupersededIds }
+          : {}),
       }).then((persistedOk) => {
+        if (persistedOk && pendingSupersededIds && pendingSupersededIds.length > 0) {
+          const currentPending = supersededAssistantIdsBySessionRef.current.get(binding.sessionId);
+          if (currentPending) {
+            const clearedSet = new Set(pendingSupersededIds);
+            const remaining = currentPending.filter((id) => !clearedSet.has(id));
+            if (remaining.length > 0) {
+              supersededAssistantIdsBySessionRef.current.set(binding.sessionId, remaining);
+            } else {
+              supersededAssistantIdsBySessionRef.current.delete(binding.sessionId);
+            }
+          }
+        }
         if (!persistedOk && outcome === 'stopped') {
           setValidationStatus?.({
             type: 'error',
@@ -1041,6 +1066,13 @@ export function useChatInteractions(options: any) {
           return;
         }
         setValidationStatus?.(null);
+        const supersededId = currentMsgs[targetIdx]?.id;
+        if (typeof supersededId === 'string' && supersededId.trim()) {
+          const existing = supersededAssistantIdsBySessionRef.current.get(activeSid) || [];
+          if (!existing.includes(supersededId)) {
+            supersededAssistantIdsBySessionRef.current.set(activeSid, [...existing, supersededId]);
+          }
+        }
         const nextSessions = mergeMessagesIntoSessionList(sessionsRef.current, activeSid, baseMessages);
         const maxUpdated = nextSessions.reduce((max, s) => Math.max(max, Number(s?.updatedAt || 0)), 0);
         pendingLocalSessionsAtRef.current = Math.max(pendingLocalSessionsAtRef.current, maxUpdated);
@@ -3238,23 +3270,38 @@ useEffect(() => {
   }, [input, customSkills, activeSkillIds]);
 
 useEffect(() => {
+    const trimmed = input.trim();
+    if (trimmed.length < 3 || trimmed.startsWith('/')) {
+      setAutocompleteSuggestion("");
+      return;
+    }
+    const activeKey = apiKeys.find((k) => k.id === activeKeyId);
+    if (activeKey && String(activeKey.provider || 'google').toLowerCase() !== 'google') {
+      setAutocompleteSuggestion("");
+      return;
+    }
+
     let isMounted = true;
+    const abortController = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const activeKey = apiKeys.find((k) => k.id === activeKeyId);
         const suggestion = await geminiService.generateAutocomplete(
           input,
           toUsableCustomKey(activeKey?.key),
+          abortController.signal,
         );
-        if (isMounted) {
+        if (isMounted && !abortController.signal.aborted) {
           setAutocompleteSuggestion(suggestion);
         }
       } catch (e) {
-        if (isMounted) setAutocompleteSuggestion("");
+        if (isMounted && !abortController.signal.aborted) {
+          setAutocompleteSuggestion("");
+        }
       }
     }, 800);
     return () => {
       isMounted = false;
+      abortController.abort();
       clearTimeout(timer);
     };
   }, [input, activeKeyId, apiKeys]);

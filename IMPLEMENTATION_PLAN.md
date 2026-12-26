@@ -1241,5 +1241,16 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
   - Added `N21`–`N25` regression suites in `src/server/tests/brainLearningSync.test.ts` (`36/36` passing).
 - **Status**: **`IMPLEMENTED LOCALLY — PENDING FINAL INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI AND OWNER ACCEPTANCE`**.
 
+---
 
+## 49. Bounded Maintenance: `PRC-02` Production Reliability & Targeted Corrections (2026-12-26)
 
+- **Classification**: **Bounded Maintenance / Production Reliability Correction** (does **not** authorize `P01-B`, `P01-C`, `P02`, `P03`, or any subsequent milestone; preserves `LFR-R1` / `LFR-R1.2` as **`ACCEPTED / CLOSED`**).
+- **Authoritative Baseline (`OWNER_SUPPLIED` / `INDEPENDENT_REVIEWER_SUPPLIED`)**: `7adad70860e3f85f733eef9af31f3a84a6813996` / Hosted CI [`51944225570`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51944225570) **`SUCCESS`**.
+- **Authorized Workstreams Locally Corrected**:
+  - `PRC-02-01` (`HIGH`): Stop → Retry → Reload duplicate assistant response guards across `ChatController.ts`, `AgentIntegrationService.ts`, `ConversationMessageService.ts`, `UserController.ts`, and `useChatSessions.ts` (zero schema changes; existing `authoritativeMessages` safety preserved).
+  - `PRC-02-02` (`MEDIUM`): Autocomplete bounded timeout (`autocompleteTimeoutMs <= 8s`), client `AbortController`, and slash/min-length/Google-provider gating across `KeyAndAiHelperController.ts`, `geminiService.ts`, and `useChatSessions.ts`.
+  - `PRC-02-03` (`MEDIUM`): Ephemeral `thought: true` surfacing for `delta.reasoning_content` / `delta.reasoning` (never persisted) + mid-stream `abortSignal` check in `llmService.ts`.
+  - `PRC-02-04` (`MEDIUM`): Flex/scroll containment on `DevEngine.tsx` and `Sidebar.tsx` preventing outer shell `scrollTop` header clipping at `1363×936` (`ChatWindow.tsx` protected and untouched).
+- **Regression Suite**: `src/server/tests/prc02Reliability.test.ts` (`13/13 PASS`; CI wiring into `package.json`/`.github/workflows/ci.yml` deferred because those files were outside `PRC-02` authorization).
+- **Status**: **`IMPLEMENTED LOCALLY — PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI, PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.

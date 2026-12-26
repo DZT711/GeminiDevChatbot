@@ -108,6 +108,7 @@ export interface CanonicalMessageInput {
   toolCallId?: string;
   parentMessageId?: string;
   createdAt?: Date;
+  preventDuplicateChatFinalForParent?: boolean;
 }
 
 export interface GetSessionMessagesOptions {
@@ -193,6 +194,33 @@ export class ConversationMessageService {
     // Store in-memory immediately for guaranteed availability, honoring stopped finality (R7-03).
     const sessionList = this.inMemoryMessages.get(input.sessionId) || [];
     const existingIndex = sessionList.findIndex((m) => m.id === messageId);
+    const shouldCheckChatFinalSibling =
+      input.preventDuplicateChatFinalForParent === true &&
+      interactionType === 'CHAT' &&
+      messageRole === 'ASSISTANT' &&
+      responseCode === 'CHAT_FINAL' &&
+      Boolean(input.parentMessageId);
+
+    const isStoppedMessage = (attachments: unknown): boolean => {
+      const meta = decodeMessageMetaFromAttachments(attachments);
+      return meta.stopped === true || meta.generationPhase === 'stopped';
+    };
+
+    if (shouldCheckChatFinalSibling && existingIndex === -1) {
+      const existingSibling = sessionList.find(
+        (m) =>
+          m.id !== messageId &&
+          m.interactionType === 'CHAT' &&
+          m.messageRole === 'ASSISTANT' &&
+          m.responseCode === 'CHAT_FINAL' &&
+          m.parentMessageId === input.parentMessageId &&
+          !isStoppedMessage(m.attachments),
+      );
+      if (existingSibling) {
+        return existingSibling;
+      }
+    }
+
     let resultMessage: CanonicalMessage = canonicalMsg;
     if (existingIndex >= 0) {
       const existingInMem = sessionList[existingIndex];
@@ -280,27 +308,111 @@ export class ConversationMessageService {
 
       try {
         await this.ensureSessionExists(input.sessionId, input.userId);
-        await db.insert(messages).values(rowValues).onConflictDoUpdate({
-          target: messages.id,
-          set: {
-            content: sql`excluded.content`,
-            modelUsed: modelUsedUpdateSql,
-            imageUrl: sql`COALESCE(excluded.image_url, messages.image_url)`,
-            videoUrl: sql`COALESCE(excluded.video_url, messages.video_url)`,
-            attachments: attachmentsUpdateSql,
-            rating: sql`COALESCE(excluded.rating, messages.rating)`,
-            interactionType: sql`excluded.interaction_type`,
-            messageRole: sql`excluded.message_role`,
-            messageKind: sql`excluded.message_kind`,
-            responseCode: sql`excluded.response_code`,
-            surface: sql`COALESCE(excluded.surface, messages.surface)`,
-            executionId: sql`COALESCE(excluded.execution_id, messages.execution_id)`,
-            planId: sql`COALESCE(excluded.plan_id, messages.plan_id)`,
-            toolCallId: sql`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
-            parentMessageId: sql`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
-          },
-          setWhere: notStoppedGuardSql,
-        });
+        if (shouldCheckChatFinalSibling && input.parentMessageId) {
+          const siblingLockKey = `${input.sessionId}:${input.parentMessageId}`;
+          const dbSibling = await db.transaction(async (tx) => {
+            await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${siblingLockKey}))`);
+            const existingRows = await tx
+              .select()
+              .from(messages)
+              .where(
+                and(
+                  eq(messages.sessionId, input.sessionId),
+                  eq(messages.parentMessageId, input.parentMessageId!),
+                  eq(messages.interactionType, 'CHAT'),
+                  eq(messages.responseCode, 'CHAT_FINAL'),
+                  sql`${messages.id} <> ${messageId}`,
+                  sql`NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array'
+                           THEN COALESCE(${messages.attachments}, '[]'::jsonb)
+                           ELSE '[]'::jsonb
+                      END
+                    ) AS elem
+                    WHERE (elem->>'__dgMeta') = '1'
+                      AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
+                  )`,
+                ),
+              )
+              .limit(1);
+            if (existingRows.length > 0) {
+              return existingRows[0];
+            }
+            await tx.insert(messages).values(rowValues).onConflictDoUpdate({
+              target: messages.id,
+              set: {
+                content: sql`excluded.content`,
+                modelUsed: modelUsedUpdateSql,
+                imageUrl: sql`COALESCE(excluded.image_url, messages.image_url)`,
+                videoUrl: sql`COALESCE(excluded.video_url, messages.video_url)`,
+                attachments: attachmentsUpdateSql,
+                rating: sql`COALESCE(excluded.rating, messages.rating)`,
+                interactionType: sql`excluded.interaction_type`,
+                messageRole: sql`excluded.message_role`,
+                messageKind: sql`excluded.message_kind`,
+                responseCode: sql`excluded.response_code`,
+                surface: sql`COALESCE(excluded.surface, messages.surface)`,
+                executionId: sql`COALESCE(excluded.execution_id, messages.execution_id)`,
+                planId: sql`COALESCE(excluded.plan_id, messages.plan_id)`,
+                toolCallId: sql`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
+                parentMessageId: sql`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
+              },
+              setWhere: notStoppedGuardSql,
+            });
+            return null;
+          });
+          if (dbSibling) {
+            const list = this.inMemoryMessages.get(input.sessionId) || [];
+            this.inMemoryMessages.set(
+              input.sessionId,
+              list.filter((m) => m.id !== messageId),
+            );
+            this.dbAvailable = true;
+            return {
+              id: dbSibling.id,
+              sessionId: dbSibling.sessionId,
+              role: dbSibling.role,
+              content: dbSibling.content,
+              modelUsed: dbSibling.modelUsed,
+              imageUrl: dbSibling.imageUrl,
+              videoUrl: dbSibling.videoUrl,
+              attachments: dbSibling.attachments,
+              rating: dbSibling.rating,
+              interactionType: (dbSibling.interactionType || 'UNKNOWN') as InteractionType,
+              messageRole: (dbSibling.messageRole || 'ASSISTANT') as MessageRole,
+              messageKind: (dbSibling.messageKind || 'UNKNOWN') as MessageKind,
+              responseCode: (dbSibling.responseCode || 'UNKNOWN') as ResponseCode,
+              surface: (dbSibling.surface || 'UNKNOWN') as Surface,
+              executionId: dbSibling.executionId,
+              planId: dbSibling.planId,
+              toolCallId: dbSibling.toolCallId,
+              parentMessageId: dbSibling.parentMessageId,
+              createdAt: dbSibling.createdAt ? new Date(dbSibling.createdAt) : new Date(),
+            };
+          }
+        } else {
+          await db.insert(messages).values(rowValues).onConflictDoUpdate({
+            target: messages.id,
+            set: {
+              content: sql`excluded.content`,
+              modelUsed: modelUsedUpdateSql,
+              imageUrl: sql`COALESCE(excluded.image_url, messages.image_url)`,
+              videoUrl: sql`COALESCE(excluded.video_url, messages.video_url)`,
+              attachments: attachmentsUpdateSql,
+              rating: sql`COALESCE(excluded.rating, messages.rating)`,
+              interactionType: sql`excluded.interaction_type`,
+              messageRole: sql`excluded.message_role`,
+              messageKind: sql`excluded.message_kind`,
+              responseCode: sql`excluded.response_code`,
+              surface: sql`COALESCE(excluded.surface, messages.surface)`,
+              executionId: sql`COALESCE(excluded.execution_id, messages.execution_id)`,
+              planId: sql`COALESCE(excluded.plan_id, messages.plan_id)`,
+              toolCallId: sql`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
+              parentMessageId: sql`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
+            },
+            setWhere: notStoppedGuardSql,
+          });
+        }
         this.dbAvailable = true;
       } catch (insertErr: any) {
         // If error is foreign key violation on session_id, re-ensure session and retry once

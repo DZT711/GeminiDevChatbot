@@ -1512,46 +1512,56 @@ DO NOT merely answer with speculative or assumed textual output without running 
             // Canonical persistence of assistant final message (ONE durable DB record)
             // R7-03: Also check abortController.signal.aborted so a late abort skips overwriting client-stopped text.
             if (request.sessionId && !activeExecution.cancelled && !abortController.signal.aborted) {
-                try {
-                    const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
-                    const isAgent = (request.interactionType === 'AGENT') || Boolean(request.workspaceId);
-                    const targetInteractionType = (request.interactionType === 'AGENT' || request.interactionType === 'CHAT')
-                        ? request.interactionType
-                        : (isAgent ? 'AGENT' : 'CHAT');
-                    const targetResponseCode = targetInteractionType === 'AGENT' ? 'AGENT_FINAL' : 'CHAT_FINAL';
+                if (!externalSignal?.aborted && !res?.destroyed && !res?.writableEnded) {
+                    try {
+                        const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
+                        const isAgent = (request.interactionType === 'AGENT') || Boolean(request.workspaceId);
+                        const targetInteractionType = (request.interactionType === 'AGENT' || request.interactionType === 'CHAT')
+                            ? request.interactionType
+                            : (isAgent ? 'AGENT' : 'CHAT');
+                        const targetResponseCode = targetInteractionType === 'AGENT' ? 'AGENT_FINAL' : 'CHAT_FINAL';
 
-                    const pStart = monotonicNowMs();
-                    const savedMessage = await di.conversationMessageService.saveMessage({
-                        id: asstMsgId,
-                        sessionId: request.sessionId,
-                        userId: request.userId,
-                        role: 'model',
-                        messageRole: 'ASSISTANT',
-                        interactionType: targetInteractionType,
-                        messageKind: targetInteractionType === 'AGENT' ? 'AGENT_RESPONSE' : 'CHAT_RESPONSE',
-                        responseCode: targetResponseCode,
-                        surface: request.surface || targetInteractionType,
-                        content: accumulatedFinalText,
-                        modelUsed: activeModel,
-                        executionId: executionId,
-                        planId: request.codingContext?.planContext?.planId,
-                        parentMessageId: request.userMessageId || `user-${executionId}`
-                    });
-                    persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
-                    if (!activeExecution.cancelled && !abortController.signal.aborted) {
-                        sendEvent('message_saved', savedMessage);
+                        const pStart = monotonicNowMs();
+                        const savedMessage = await di.conversationMessageService.saveMessage({
+                            id: asstMsgId,
+                            sessionId: request.sessionId,
+                            userId: request.userId,
+                            role: 'model',
+                            messageRole: 'ASSISTANT',
+                            interactionType: targetInteractionType,
+                            messageKind: targetInteractionType === 'AGENT' ? 'AGENT_RESPONSE' : 'CHAT_RESPONSE',
+                            responseCode: targetResponseCode,
+                            surface: request.surface || targetInteractionType,
+                            content: accumulatedFinalText,
+                            modelUsed: activeModel,
+                            executionId: executionId,
+                            planId: request.codingContext?.planContext?.planId,
+                            parentMessageId: request.userMessageId || `user-${executionId}`,
+                            preventDuplicateChatFinalForParent: targetInteractionType === 'CHAT' && targetResponseCode === 'CHAT_FINAL',
+                        });
+                        persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
+                        if (
+                            !activeExecution.cancelled &&
+                            !abortController.signal.aborted &&
+                            !externalSignal?.aborted &&
+                            !res?.destroyed &&
+                            !res?.writableEnded &&
+                            savedMessage.id === asstMsgId
+                        ) {
+                            sendEvent('message_saved', savedMessage);
+                        }
+                    } catch (saveErr) {
+                        console.warn('[AgentIntegrationService] Assistant message persistence notice:', sanitizeServerLogEntry(saveErr, {
+                            correlationId: requestId,
+                            stage: 'assistant_message_persist',
+                            provider: effectiveProvider,
+                            model: activeModel,
+                        }));
                     }
-                } catch (saveErr) {
-                    console.warn('[AgentIntegrationService] Assistant message persistence notice:', sanitizeServerLogEntry(saveErr, {
-                        correlationId: requestId,
-                        stage: 'assistant_message_persist',
-                        provider: effectiveProvider,
-                        model: activeModel,
-                    }));
                 }
             }
 
-            if (request.sessionId && !activeExecution.cancelled) {
+            if (request.sessionId && !activeExecution.cancelled && !abortController.signal.aborted && !externalSignal?.aborted) {
                 try {
                     await di.agentSessionService.setStatus(request.sessionId, 'IDLE', request.userId);
                 } catch (statusErr) {
@@ -1677,7 +1687,14 @@ DO NOT merely answer with speculative or assumed textual output without running 
             });
 
             // Canonical persistence of error assistant message
-            if (request.sessionId && !activeExecution.cancelled) {
+            if (
+                request.sessionId &&
+                !activeExecution.cancelled &&
+                !abortController.signal.aborted &&
+                !externalSignal?.aborted &&
+                !res?.destroyed &&
+                !res?.writableEnded
+            ) {
                 try {
                     const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
                     const isAgent = (request.interactionType === 'AGENT') || Boolean(request.workspaceId);

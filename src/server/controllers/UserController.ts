@@ -1842,8 +1842,8 @@ router.put('/user/state', async (req, res) => {
             // Remove messages that were explicitly truncated/deleted in this newer authoritative session snapshot.
             // Never delete messages during partial/keepalive writes unless explicitly marked authoritative.
             const shouldPruneSessionMessages = !isPartialWrite || s.authoritativeMessages === true;
+            const incomingMsgIdSet = new Set(incomingMessageIds);
             if (shouldPruneSessionMessages) {
-              const incomingMsgIdSet = new Set(incomingMessageIds);
               const removedMsgIds = existingMsgs.map((em) => em.id).filter((id) => !incomingMsgIdSet.has(id));
               if (removedMsgIds.length > 0) {
                 const delStart = nowPerfMs();
@@ -1851,6 +1851,25 @@ router.put('/user/state', async (req, res) => {
                 messageWriteMs += elapsedPerfMs(delStart);
                 queryCount += 1;
                 affectedRowCount += removedMsgIds.length;
+              }
+            } else if (Array.isArray(s.supersededMessageIds) && s.supersededMessageIds.length > 0) {
+              // PRC-02-01: Delete only explicitly superseded retry targets scoped strictly to this session.
+              const rawSupersededIds: string[] = [];
+              for (const rawId of s.supersededMessageIds) {
+                if (typeof rawId === 'string') {
+                  const trimmed = rawId.trim();
+                  if (trimmed.length > 0 && !incomingMsgIdSet.has(trimmed)) {
+                    rawSupersededIds.push(trimmed);
+                  }
+                }
+              }
+              const safeSupersededIds = Array.from(new Set(rawSupersededIds)).slice(0, 20);
+              if (safeSupersededIds.length > 0) {
+                const delStart = nowPerfMs();
+                await tx.delete(messages).where(and(eq(messages.sessionId, s.id), inArray(messages.id, safeSupersededIds)));
+                messageWriteMs += elapsedPerfMs(delStart);
+                queryCount += 1;
+                affectedRowCount += safeSupersededIds.length;
               }
             }
           }

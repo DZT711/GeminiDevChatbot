@@ -1374,7 +1374,7 @@ export default function DevEngine() {
     <div
       {...getRootProps()}
       className={cn(
-        "flex h-screen text-[#e0e0e0] font-sans overflow-hidden transition-all duration-500",
+        "flex h-screen min-h-0 text-[#e0e0e0] font-sans overflow-hidden transition-all duration-500",
         theme === "midnight" && "bg-surface-dark",
         theme === "cyberpunk" &&
           "bg-[#050505] text-[#00ffcc] selection:bg-[#00ffcc] selection:text-black",
@@ -1388,7 +1388,7 @@ export default function DevEngine() {
       <Sidebar {...sidebarProps} />
 
       {/* Main Content Area */}
-      <main className="flex-1 flex flex-col min-w-0 bg-transparent relative">
+      <main className="flex-1 flex flex-col min-w-0 min-h-0 h-full overflow-hidden bg-transparent relative">
         {/* Toggle Sidebar Button */}
         <button
           onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)}

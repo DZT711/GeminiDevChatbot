@@ -52,6 +52,22 @@ type:: [[type/lesson]]
     - **Mistake**: Fallback parsing (`Array.isArray(res?.results) ? res.results : []` and `res?.has_more !== true`) in `PRC-01.1-F02` converted absent, null, or malformed pagination responses into successful empty results and allowed blind external writes.
     - **Prevention Rule**: Validate every page response (`object`, `results` array, boolean `has_more`, valid non-empty/non-repeated cursor, terminal cursor consistency, and identifiable records) before permitting any external lesson or audit writes; abort atomically with `QUERY_FAILED` on any failure.
     - **Guard**: `src/server/services/brain/lessonSyncHelper.ts` (`validatePaginationPageResponse`, `enumerateAllDatabaseRecords`, `fetchExistingLessonRecords`), `src/server/tests/brainLearningSync.test.ts` (`N23`, `N24`, `N25`).
+  - **Guard Deleted-Row Assistant Resurrection Across Stop → Retry** (`2026-12-26`, `[Locally Verified — PRC-02; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `ON CONFLICT (id) DO UPDATE ... WHERE notStoppedGuardSql` cannot stop a late server `saveMessage(asst-1)` from re-inserting `asst-1` after `regenerate` physically deleted `asst-1`, and `ChatController` listened to `req.on('close')` post-`express.json()` instead of `req.on('aborted')` + `res.on('close')`.
+    - **Prevention Rule**: Re-check `externalSignal?.aborted`, `res?.destroyed`, and `res?.writableEnded` before persisting assistant/error messages; use `req.on('aborted')` + `res.on('close')`; guard `CHAT_FINAL` inserts against duplicate non-stopped siblings per `(sessionId, parentMessageId)` with `pg_advisory_xact_lock`; and prune explicit `supersededMessageIds` scoped to `sessionId` on retry completion.
+    - **Guard**: `src/server/controllers/ChatController.ts`, `src/server/services/agentIntegration/AgentIntegrationService.ts`, `src/server/services/message/ConversationMessageService.ts`, `src/server/controllers/UserController.ts`, `src/client/hooks/useChatSessions.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC02-01A`–`01E`).
+  - **Abort & Provider-Gate Inline Autocomplete Requests** (`2026-12-26`, `[Locally Verified — PRC-02; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: Inline autocomplete fired 800ms after every keystroke with no `AbortController`, forwarded non-Google active keys to a hardcoded Gemini endpoint, and shared the 30s heavy-operation server timeout (producing ~31s HTTP 504s).
+    - **Prevention Rule**: Always abort superseded client autocomplete requests on cleanup, gate Google-only endpoints against non-Google active keys and short/slash prompts, and assign a tighter bounded server timeout (`autocompleteTimeoutMs <= 8s`).
+    - **Guard**: `src/client/hooks/useChatSessions.ts`, `src/client/services/geminiService.ts`, `src/server/controllers/KeyAndAiHelperController.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC02-02A`–`02B`).
+  - **Surface Ephemeral Reasoning Deltas on OpenAI-Compatible Streams** (`2026-12-26`, `[Locally Verified — PRC-02; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `llmService.ts` read only `delta.content`, silently dropping `delta.reasoning_content`/`delta.reasoning` from reasoning models and leaving clients looking stalled while waiting for the first public token.
+    - **Prevention Rule**: Yield `delta.reasoning_content`/`delta.reasoning` as ephemeral `{ thought: true }` parts (never persisted) and check `abortSignal?.aborted` inside the `for await` chunk loop.
+    - **Guard**: `src/server/services/llmService.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC02-03A`–`03B`).
+  - **Constrain Full-Height Flex Shells to Prevent `overflow-hidden` Header Clipping** (`2026-12-26`, `[Locally Verified — PRC-02; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `<aside>` and `<main>` lacked `h-full min-h-0 overflow-hidden`, letting tall model lists push `<aside>` to `scrollHeight: 1026` inside a `936px` `overflow-hidden` root so browser focus/scroll could shift outer `scrollTop` and clip the header off-screen.
+    - **Prevention Rule**: Place `min-h-0` on full-height flex shells, `h-full min-h-0 overflow-hidden` on both `<aside>` and `<main>`, and scroll only designated inner panes (`flex-1 min-h-0 overflow-y-auto`).
+    - **Guard**: `src/client/pages/DevEngine.tsx`, `src/client/components/Sidebar.tsx`, `src/server/tests/prc02Reliability.test.ts` (`PRC02-04A`).
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

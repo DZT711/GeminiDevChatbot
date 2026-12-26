@@ -705,15 +705,19 @@ class GeminiService {
     return data.skill;
   }
 
-  async generateAutocomplete(prompt: string, customKey?: string): Promise<string> {
-    if (!prompt || prompt.length < 3) return '';
+  async generateAutocomplete(prompt: string, customKey?: string, signal?: AbortSignal): Promise<string> {
+    if (!prompt || prompt.trim().length < 3 || signal?.aborted) return '';
     const token = storageService.getSessionToken() || storageService.getItem('session');
     if (!token) return '';
     try {
-      const data = await apiClient.post<{ suggestion: string }>('/api/ai/autocomplete', {
-        prompt,
-        customKey: customKey || undefined,
-      });
+      const data = await apiClient.post<{ suggestion: string }>(
+        '/api/ai/autocomplete',
+        {
+          prompt,
+          customKey: customKey || undefined,
+        },
+        { signal },
+      );
       return data?.suggestion || '';
     } catch {
       return '';

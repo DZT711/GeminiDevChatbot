@@ -316,5 +316,15 @@ type:: [[type/task]]
 - [ ] **Protected test baseline acceptance** for `src/server/tests/p01a01SecretIsolation.test.ts` (`7013446d...d160`).
 - [ ] **`P01-C-01` and all later milestones remain paused** until explicit owner authorization.
 
+---
 
+## Bounded Maintenance: `PRC-02` Production Reliability & Targeted Corrections — 2026-12-26
 
+- [x] `PRC-02-01` (`HIGH`): Stop/Retry/Reload duplicate assistant response guards (`ChatController.ts`, `AgentIntegrationService.ts`, `ConversationMessageService.ts`, `UserController.ts`, `useChatSessions.ts`).
+- [x] `PRC-02-02` (`MEDIUM`): Autocomplete bounded server timeout (`<= 8s`), client `AbortController`, slash/min-length guards, and non-Google provider gating (`KeyAndAiHelperController.ts`, `geminiService.ts`, `useChatSessions.ts`).
+- [x] `PRC-02-03` (`MEDIUM`): OpenAI-compatible reasoning stream deltas emitted as ephemeral `thought: true` parts (never persisted) + mid-stream `abortSignal` check (`llmService.ts`).
+- [x] `PRC-02-04` (`MEDIUM`): Desktop `1363×936` flex/scroll containment fixes (`DevEngine.tsx`, `Sidebar.tsx`; protected `ChatWindow.tsx` untouched).
+- [x] Added deterministic regression suite `src/server/tests/prc02Reliability.test.ts` (`13/13 PASS`); all 5 protected SHA-256 hashes verified unchanged.
+- [ ] **CI Registration Follow-Up (Requires Authorization)**: Wire `prc02Reliability.test.ts` into `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml` (untouched per `PRC-02` boundary).
+- [ ] **Independent source review, exact-commit hosted CI (incl. real PG & Chromium Playwright), production requalification & owner acceptance**.
+- [ ] **`P01-B`, `P01-C`, `P02`, `P03`, and all later milestones remain paused** until explicit owner authorization.

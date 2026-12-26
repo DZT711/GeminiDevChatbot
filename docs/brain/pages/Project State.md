@@ -408,4 +408,15 @@ last-updated:: 2026-12-26
   - **Regression Coverage (`src/server/tests/brainLearningSync.test.ts`)**: Preserved all `31` existing tests and added `N21`–`N25` (`36/36` passing).
 - **Status**: **`IMPLEMENTED LOCALLY — PENDING FINAL INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI AND OWNER ACCEPTANCE`** (`LFR-R1` remains `ACCEPTED / CLOSED`; no new product milestone started).
 
+---
 
+## `PRC-02` — Production Reliability & Targeted Corrections (`2026-12-26`)
+
+- **Baseline (`OWNER_SUPPLIED` / `INDEPENDENT_REVIEWER_SUPPLIED`)**: `7adad70860e3f85f733eef9af31f3a84a6813996` / Hosted CI [`51944225570`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51944225570) **`SUCCESS`**.
+- **Targeted Fixes Implemented Locally (Pending Independent Source Review, Exact-Commit Hosted CI, Production Requalification & Owner Acceptance)**:
+  - **`PRC-02-01` (`HIGH` — Stop → Retry → Reload Duplicate Responses)**: `ChatController.ts` listens to `req.on('aborted')` + `res.on('close')`; `AgentIntegrationService.ts` guards assistant/error persistence, `message_saved`, and `IDLE` status against `externalSignal?.aborted || res?.destroyed || res?.writableEnded` and passes `preventDuplicateChatFinalForParent`; `ConversationMessageService.ts` blocks duplicate non-stopped `CHAT_FINAL` siblings per `(sessionId, parentMessageId)` in memory and atomically in PG (`pg_advisory_xact_lock`); `UserController.ts` + `useChatSessions.ts` track and prune explicit `supersededMessageIds` scoped strictly to `sessionId` on retry completion.
+  - **`PRC-02-02` (`MEDIUM` — Autocomplete HTTP 504)**: `KeyAndAiHelperController.ts` introduces `autocompleteTimeoutMs` (default `Math.min(upstreamTimeoutMs, 8_000)`); `geminiService.ts` forwards `AbortSignal`; `useChatSessions.ts` aborts stale requests and skips Google autocomplete for short/slash prompts or non-Google active keys.
+  - **`PRC-02-03` (`MEDIUM` — Streaming Reliability & Reasoning Chunks)**: `llmService.ts` surfaces OpenAI-compatible `delta.reasoning_content` / `delta.reasoning` as ephemeral `{ thought: true }` parts (never persisted), guards `choices?.[0]?.delta`, and checks `abortSignal?.aborted` inside the stream loop.
+  - **`PRC-02-04` (`MEDIUM` — Desktop `1363×936` Header Clipping)**: `DevEngine.tsx` adds `min-h-0` on root and `min-h-0 h-full overflow-hidden` on `<main>`; `Sidebar.tsx` adds `h-full min-h-0 overflow-hidden` on `<aside>`, scrollable `flex-1 min-h-0 overflow-y-auto` nav wrapper, `shrink-0` footer, and `max-h-40` model list (`ChatWindow.tsx` protected and untouched).
+- **Local Verification**: `npx tsx src/server/tests/prc02Reliability.test.ts` **`13/13 PASS`**, `npm run typecheck` **`PASS`**, `npm run verify:ci` **`PASS`**, `node scripts/verify-ci-coverage.mjs` **`PASS`**, `npx playwright test --list` **`71 tests in 8 files`**. Real PG & Playwright browser execution **`BLOCKED`** locally (`DATABASE_URL` & Chromium absent).
+- **CI-Registration Gap Disclosed**: `prc02Reliability.test.ts` is not yet wired into `package.json` or `.github/workflows/ci.yml` (both files untouched per `PRC-02` scope boundary).

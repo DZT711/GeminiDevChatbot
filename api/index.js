@@ -1657,7 +1657,18 @@ var init_llmService = __esm({
                   requestOptions
                 );
                 for await (const chunk of stream) {
-                  const text2 = chunk.choices[0]?.delta?.content || "";
+                  if (params.config?.abortSignal?.aborted) {
+                    break;
+                  }
+                  const delta = chunk.choices?.[0]?.delta;
+                  const reasoning = typeof delta?.reasoning_content === "string" && delta.reasoning_content || typeof delta?.reasoning === "string" && delta.reasoning || "";
+                  if (reasoning) {
+                    yield {
+                      text: "",
+                      candidates: [{ content: { parts: [{ thought: true, text: reasoning }] } }]
+                    };
+                  }
+                  const text2 = typeof delta?.content === "string" ? delta.content : "";
                   if (text2) {
                     yield {
                       text: text2,
@@ -15859,6 +15870,19 @@ var init_ConversationMessageService = __esm({
         };
         const sessionList = this.inMemoryMessages.get(input.sessionId) || [];
         const existingIndex = sessionList.findIndex((m) => m.id === messageId);
+        const shouldCheckChatFinalSibling = input.preventDuplicateChatFinalForParent === true && interactionType === "CHAT" && messageRole === "ASSISTANT" && responseCode === "CHAT_FINAL" && Boolean(input.parentMessageId);
+        const isStoppedMessage = (attachments) => {
+          const meta = decodeMessageMetaFromAttachments(attachments);
+          return meta.stopped === true || meta.generationPhase === "stopped";
+        };
+        if (shouldCheckChatFinalSibling && existingIndex === -1) {
+          const existingSibling = sessionList.find(
+            (m) => m.id !== messageId && m.interactionType === "CHAT" && m.messageRole === "ASSISTANT" && m.responseCode === "CHAT_FINAL" && m.parentMessageId === input.parentMessageId && !isStoppedMessage(m.attachments)
+          );
+          if (existingSibling) {
+            return existingSibling;
+          }
+        }
         let resultMessage = canonicalMsg;
         if (existingIndex >= 0) {
           const existingInMem = sessionList[existingIndex];
@@ -15932,27 +15956,107 @@ var init_ConversationMessageService = __esm({
       END`;
           try {
             await this.ensureSessionExists(input.sessionId, input.userId);
-            await db.insert(messages).values(rowValues).onConflictDoUpdate({
-              target: messages.id,
-              set: {
-                content: sql4`excluded.content`,
-                modelUsed: modelUsedUpdateSql,
-                imageUrl: sql4`COALESCE(excluded.image_url, messages.image_url)`,
-                videoUrl: sql4`COALESCE(excluded.video_url, messages.video_url)`,
-                attachments: attachmentsUpdateSql,
-                rating: sql4`COALESCE(excluded.rating, messages.rating)`,
-                interactionType: sql4`excluded.interaction_type`,
-                messageRole: sql4`excluded.message_role`,
-                messageKind: sql4`excluded.message_kind`,
-                responseCode: sql4`excluded.response_code`,
-                surface: sql4`COALESCE(excluded.surface, messages.surface)`,
-                executionId: sql4`COALESCE(excluded.execution_id, messages.execution_id)`,
-                planId: sql4`COALESCE(excluded.plan_id, messages.plan_id)`,
-                toolCallId: sql4`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
-                parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
-              },
-              setWhere: notStoppedGuardSql
-            });
+            if (shouldCheckChatFinalSibling && input.parentMessageId) {
+              const siblingLockKey = `${input.sessionId}:${input.parentMessageId}`;
+              const dbSibling = await db.transaction(async (tx) => {
+                await tx.execute(sql4`SELECT pg_advisory_xact_lock(hashtext(${siblingLockKey}))`);
+                const existingRows = await tx.select().from(messages).where(
+                  and2(
+                    eq3(messages.sessionId, input.sessionId),
+                    eq3(messages.parentMessageId, input.parentMessageId),
+                    eq3(messages.interactionType, "CHAT"),
+                    eq3(messages.responseCode, "CHAT_FINAL"),
+                    sql4`${messages.id} <> ${messageId}`,
+                    sql4`NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array'
+                           THEN COALESCE(${messages.attachments}, '[]'::jsonb)
+                           ELSE '[]'::jsonb
+                      END
+                    ) AS elem
+                    WHERE (elem->>'__dgMeta') = '1'
+                      AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
+                  )`
+                  )
+                ).limit(1);
+                if (existingRows.length > 0) {
+                  return existingRows[0];
+                }
+                await tx.insert(messages).values(rowValues).onConflictDoUpdate({
+                  target: messages.id,
+                  set: {
+                    content: sql4`excluded.content`,
+                    modelUsed: modelUsedUpdateSql,
+                    imageUrl: sql4`COALESCE(excluded.image_url, messages.image_url)`,
+                    videoUrl: sql4`COALESCE(excluded.video_url, messages.video_url)`,
+                    attachments: attachmentsUpdateSql,
+                    rating: sql4`COALESCE(excluded.rating, messages.rating)`,
+                    interactionType: sql4`excluded.interaction_type`,
+                    messageRole: sql4`excluded.message_role`,
+                    messageKind: sql4`excluded.message_kind`,
+                    responseCode: sql4`excluded.response_code`,
+                    surface: sql4`COALESCE(excluded.surface, messages.surface)`,
+                    executionId: sql4`COALESCE(excluded.execution_id, messages.execution_id)`,
+                    planId: sql4`COALESCE(excluded.plan_id, messages.plan_id)`,
+                    toolCallId: sql4`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
+                    parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
+                  },
+                  setWhere: notStoppedGuardSql
+                });
+                return null;
+              });
+              if (dbSibling) {
+                const list = this.inMemoryMessages.get(input.sessionId) || [];
+                this.inMemoryMessages.set(
+                  input.sessionId,
+                  list.filter((m) => m.id !== messageId)
+                );
+                this.dbAvailable = true;
+                return {
+                  id: dbSibling.id,
+                  sessionId: dbSibling.sessionId,
+                  role: dbSibling.role,
+                  content: dbSibling.content,
+                  modelUsed: dbSibling.modelUsed,
+                  imageUrl: dbSibling.imageUrl,
+                  videoUrl: dbSibling.videoUrl,
+                  attachments: dbSibling.attachments,
+                  rating: dbSibling.rating,
+                  interactionType: dbSibling.interactionType || "UNKNOWN",
+                  messageRole: dbSibling.messageRole || "ASSISTANT",
+                  messageKind: dbSibling.messageKind || "UNKNOWN",
+                  responseCode: dbSibling.responseCode || "UNKNOWN",
+                  surface: dbSibling.surface || "UNKNOWN",
+                  executionId: dbSibling.executionId,
+                  planId: dbSibling.planId,
+                  toolCallId: dbSibling.toolCallId,
+                  parentMessageId: dbSibling.parentMessageId,
+                  createdAt: dbSibling.createdAt ? new Date(dbSibling.createdAt) : /* @__PURE__ */ new Date()
+                };
+              }
+            } else {
+              await db.insert(messages).values(rowValues).onConflictDoUpdate({
+                target: messages.id,
+                set: {
+                  content: sql4`excluded.content`,
+                  modelUsed: modelUsedUpdateSql,
+                  imageUrl: sql4`COALESCE(excluded.image_url, messages.image_url)`,
+                  videoUrl: sql4`COALESCE(excluded.video_url, messages.video_url)`,
+                  attachments: attachmentsUpdateSql,
+                  rating: sql4`COALESCE(excluded.rating, messages.rating)`,
+                  interactionType: sql4`excluded.interaction_type`,
+                  messageRole: sql4`excluded.message_role`,
+                  messageKind: sql4`excluded.message_kind`,
+                  responseCode: sql4`excluded.response_code`,
+                  surface: sql4`COALESCE(excluded.surface, messages.surface)`,
+                  executionId: sql4`COALESCE(excluded.execution_id, messages.execution_id)`,
+                  planId: sql4`COALESCE(excluded.plan_id, messages.plan_id)`,
+                  toolCallId: sql4`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
+                  parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
+                },
+                setWhere: notStoppedGuardSql
+              });
+            }
             this.dbAvailable = true;
           } catch (insertErr) {
             if (insertErr?.code === "23503" && String(insertErr?.detail || insertErr?.message).includes("sessions")) {
@@ -20217,42 +20321,45 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
       };
       sendEvent("metadata", telemetryPayload);
       if (request.sessionId && !activeExecution.cancelled && !abortController.signal.aborted) {
-        try {
-          const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
-          const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
-          const targetInteractionType = request.interactionType === "AGENT" || request.interactionType === "CHAT" ? request.interactionType : isAgent ? "AGENT" : "CHAT";
-          const targetResponseCode = targetInteractionType === "AGENT" ? "AGENT_FINAL" : "CHAT_FINAL";
-          const pStart = monotonicNowMs();
-          const savedMessage = await di.conversationMessageService.saveMessage({
-            id: asstMsgId,
-            sessionId: request.sessionId,
-            userId: request.userId,
-            role: "model",
-            messageRole: "ASSISTANT",
-            interactionType: targetInteractionType,
-            messageKind: targetInteractionType === "AGENT" ? "AGENT_RESPONSE" : "CHAT_RESPONSE",
-            responseCode: targetResponseCode,
-            surface: request.surface || targetInteractionType,
-            content: accumulatedFinalText,
-            modelUsed: activeModel,
-            executionId,
-            planId: request.codingContext?.planContext?.planId,
-            parentMessageId: request.userMessageId || `user-${executionId}`
-          });
-          persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
-          if (!activeExecution.cancelled && !abortController.signal.aborted) {
-            sendEvent("message_saved", savedMessage);
+        if (!externalSignal?.aborted && !res?.destroyed && !res?.writableEnded) {
+          try {
+            const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
+            const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
+            const targetInteractionType = request.interactionType === "AGENT" || request.interactionType === "CHAT" ? request.interactionType : isAgent ? "AGENT" : "CHAT";
+            const targetResponseCode = targetInteractionType === "AGENT" ? "AGENT_FINAL" : "CHAT_FINAL";
+            const pStart = monotonicNowMs();
+            const savedMessage = await di.conversationMessageService.saveMessage({
+              id: asstMsgId,
+              sessionId: request.sessionId,
+              userId: request.userId,
+              role: "model",
+              messageRole: "ASSISTANT",
+              interactionType: targetInteractionType,
+              messageKind: targetInteractionType === "AGENT" ? "AGENT_RESPONSE" : "CHAT_RESPONSE",
+              responseCode: targetResponseCode,
+              surface: request.surface || targetInteractionType,
+              content: accumulatedFinalText,
+              modelUsed: activeModel,
+              executionId,
+              planId: request.codingContext?.planContext?.planId,
+              parentMessageId: request.userMessageId || `user-${executionId}`,
+              preventDuplicateChatFinalForParent: targetInteractionType === "CHAT" && targetResponseCode === "CHAT_FINAL"
+            });
+            persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
+            if (!activeExecution.cancelled && !abortController.signal.aborted && !externalSignal?.aborted && !res?.destroyed && !res?.writableEnded && savedMessage.id === asstMsgId) {
+              sendEvent("message_saved", savedMessage);
+            }
+          } catch (saveErr) {
+            console.warn("[AgentIntegrationService] Assistant message persistence notice:", sanitizeServerLogEntry(saveErr, {
+              correlationId: requestId,
+              stage: "assistant_message_persist",
+              provider: effectiveProvider,
+              model: activeModel
+            }));
           }
-        } catch (saveErr) {
-          console.warn("[AgentIntegrationService] Assistant message persistence notice:", sanitizeServerLogEntry(saveErr, {
-            correlationId: requestId,
-            stage: "assistant_message_persist",
-            provider: effectiveProvider,
-            model: activeModel
-          }));
         }
       }
-      if (request.sessionId && !activeExecution.cancelled) {
+      if (request.sessionId && !activeExecution.cancelled && !abortController.signal.aborted && !externalSignal?.aborted) {
         try {
           await di.agentSessionService.setStatus(request.sessionId, "IDLE", request.userId);
         } catch (statusErr) {
@@ -20367,7 +20474,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           totalMs: totalErrMs
         }
       });
-      if (request.sessionId && !activeExecution.cancelled) {
+      if (request.sessionId && !activeExecution.cancelled && !abortController.signal.aborted && !externalSignal?.aborted && !res?.destroyed && !res?.writableEnded) {
         try {
           const asstMsgId = request.assistantMessageId || `asst-${executionId}`;
           const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
@@ -20758,7 +20865,7 @@ router.post("/chat", async (req, res) => {
         clientAbortController.abort();
       }
     };
-    req.on("close", onClientDisconnect);
+    req.on("aborted", onClientDisconnect);
     res.on("close", onClientDisconnect);
     if (!res.writableEnded && !res.destroyed) {
       res.write(": sse connected\n\n");
@@ -20774,7 +20881,7 @@ router.post("/chat", async (req, res) => {
     }
     cleanupStreamLifecycle = () => {
       clearInterval(heartbeatInterval);
-      req.off("close", onClientDisconnect);
+      req.off("aborted", onClientDisconnect);
       res.off("close", onClientDisconnect);
     };
     const sendEvent = (type, data) => {
@@ -25014,8 +25121,8 @@ router6.put("/user/state", async (req, res) => {
               affectedRowCount += msgsToInsert.length;
             }
             const shouldPruneSessionMessages = !isPartialWrite || s.authoritativeMessages === true;
+            const incomingMsgIdSet = new Set(incomingMessageIds);
             if (shouldPruneSessionMessages) {
-              const incomingMsgIdSet = new Set(incomingMessageIds);
               const removedMsgIds = existingMsgs.map((em) => em.id).filter((id) => !incomingMsgIdSet.has(id));
               if (removedMsgIds.length > 0) {
                 const delStart = nowPerfMs();
@@ -25023,6 +25130,24 @@ router6.put("/user/state", async (req, res) => {
                 messageWriteMs += elapsedPerfMs(delStart);
                 queryCount += 1;
                 affectedRowCount += removedMsgIds.length;
+              }
+            } else if (Array.isArray(s.supersededMessageIds) && s.supersededMessageIds.length > 0) {
+              const rawSupersededIds = [];
+              for (const rawId of s.supersededMessageIds) {
+                if (typeof rawId === "string") {
+                  const trimmed = rawId.trim();
+                  if (trimmed.length > 0 && !incomingMsgIdSet.has(trimmed)) {
+                    rawSupersededIds.push(trimmed);
+                  }
+                }
+              }
+              const safeSupersededIds = Array.from(new Set(rawSupersededIds)).slice(0, 20);
+              if (safeSupersededIds.length > 0) {
+                const delStart = nowPerfMs();
+                await tx.delete(messages).where(and3(eq11(messages.sessionId, s.id), inArray7(messages.id, safeSupersededIds)));
+                messageWriteMs += elapsedPerfMs(delStart);
+                queryCount += 1;
+                affectedRowCount += safeSupersededIds.length;
               }
             }
           }
@@ -26624,6 +26749,7 @@ function createKeyAndAiHelperRouter(partialDeps = {}) {
     resolveOwnedKeyRecord: partialDeps.resolveOwnedKeyRecord ?? defaultResolveOwnedKeyRecord,
     resolveCallerGoogleKeyRecord: partialDeps.resolveCallerGoogleKeyRecord ?? defaultResolveCallerGoogleKeyRecord,
     upstreamTimeoutMs: partialDeps.upstreamTimeoutMs ?? 3e4,
+    autocompleteTimeoutMs: partialDeps.autocompleteTimeoutMs ?? Math.min(partialDeps.upstreamTimeoutMs ?? 3e4, 8e3),
     maxConcurrentPerUser: partialDeps.maxConcurrentPerUser ?? 6,
     fetchFn: partialDeps.fetchFn ?? ((input, init) => globalThis.fetch(input, init))
   };
@@ -27287,7 +27413,7 @@ Do not include quotes or intro phrases.
 `,
           config: { abortSignal: signal }
         }),
-        deps.upstreamTimeoutMs,
+        deps.autocompleteTimeoutMs ?? deps.upstreamTimeoutMs,
         disconnect.signal
       );
       pendingUpstreamSettlement = tracked.settledPromise;

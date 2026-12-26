@@ -23,7 +23,7 @@ export function Sidebar(props: any) {
       {/* Sidebar - Context & Skills Navigation */}
       <aside
         className={cn(
-          "border-r flex flex-col shrink-0 transition-all duration-300 relative",
+          "border-r flex flex-col shrink-0 h-full min-h-0 overflow-hidden transition-all duration-300 relative",
           theme === "midnight" && "bg-[#08080a] border-white/5",
           theme === "cyberpunk" && "bg-[#050505] border-[#00ffcc]/20",
           theme === "monochrome" && "bg-white border-black/10",
@@ -33,7 +33,7 @@ export function Sidebar(props: any) {
             : "w-64 opacity-100",
         )}
       >
-        <div className="p-6">
+        <div className="p-6 flex-1 min-h-0 overflow-y-auto custom-scrollbar">
           <div className="flex items-center justify-between mb-8 group">
             <div
               className="flex items-center gap-2 cursor-pointer"
@@ -373,8 +373,8 @@ export function Sidebar(props: any) {
           </AnimatePresence>
         </div>
 
-        <div className="mt-auto p-4 border-t border-border-dim bg-[#0a0a0c] space-y-4">
-          <div className="space-y-3 max-h-64 overflow-y-auto custom-scrollbar pr-2 mb-4">
+        <div className="mt-auto shrink-0 p-4 border-t border-border-dim bg-[#0a0a0c] space-y-4">
+          <div className="space-y-3 max-h-40 overflow-y-auto custom-scrollbar pr-2 mb-4">
             <div className="flex items-center justify-between mb-2 sticky top-0 bg-[#0a0a0c] z-10 py-1">
               <div className="flex items-center gap-2">
                 <div className="w-1.5 h-1.5 rounded-full bg-cyan-500 animate-pulse shadow-[0_0_8px_rgba(6,182,212,0.5)]" />

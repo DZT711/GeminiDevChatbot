@@ -302,7 +302,7 @@ router.post('/chat', async (req, res) => {
         clientAbortController.abort();
       }
     };
-    req.on('close', onClientDisconnect);
+    req.on('aborted', onClientDisconnect);
     res.on('close', onClientDisconnect);
 
     // Emit immediate handshake comment so intermediaries release the response stream right away.
@@ -322,7 +322,7 @@ router.post('/chat', async (req, res) => {
 
     cleanupStreamLifecycle = () => {
       clearInterval(heartbeatInterval);
-      req.off('close', onClientDisconnect);
+      req.off('aborted', onClientDisconnect);
       res.off('close', onClientDisconnect);
     };
 

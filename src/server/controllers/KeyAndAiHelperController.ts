@@ -82,6 +82,7 @@ export interface KeyAndAiHelperDeps {
   resolveOwnedKeyRecord: (userId: string, keyId: string) => Promise<OwnedKeyLookupResult>;
   resolveCallerGoogleKeyRecord: (userId: string) => Promise<CallerGoogleKeyLookupResult>;
   upstreamTimeoutMs: number;
+  autocompleteTimeoutMs?: number;
   maxConcurrentPerUser: number;
   fetchFn?: typeof fetch;
 }
@@ -596,6 +597,7 @@ export function createKeyAndAiHelperRouter(partialDeps: Partial<KeyAndAiHelperDe
     resolveOwnedKeyRecord: partialDeps.resolveOwnedKeyRecord ?? defaultResolveOwnedKeyRecord,
     resolveCallerGoogleKeyRecord: partialDeps.resolveCallerGoogleKeyRecord ?? defaultResolveCallerGoogleKeyRecord,
     upstreamTimeoutMs: partialDeps.upstreamTimeoutMs ?? 30_000,
+    autocompleteTimeoutMs: partialDeps.autocompleteTimeoutMs ?? Math.min(partialDeps.upstreamTimeoutMs ?? 30_000, 8_000),
     maxConcurrentPerUser: partialDeps.maxConcurrentPerUser ?? 6,
     fetchFn: partialDeps.fetchFn ?? ((input, init) => globalThis.fetch(input, init)),
   };
@@ -1338,7 +1340,7 @@ Do not include quotes or intro phrases.
 `,
             config: { abortSignal: signal },
           }),
-        deps.upstreamTimeoutMs,
+        deps.autocompleteTimeoutMs ?? deps.upstreamTimeoutMs,
         disconnect.signal,
       );
       pendingUpstreamSettlement = tracked.settledPromise;
