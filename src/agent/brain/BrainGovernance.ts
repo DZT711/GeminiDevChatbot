@@ -60,7 +60,11 @@ export class BrainGovernance {
     // Redact API tokens, secrets, Bearer tokens
     sanitized = sanitized.replace(/ntn_[a-zA-Z0-9_\-]+/g, '[REDACTED_NOTION_TOKEN]');
     sanitized = sanitized.replace(/secret_[a-zA-Z0-9_\-]+/g, '[REDACTED_SECRET]');
-    sanitized = sanitized.replace(/AIzaSy[a-zA-Z0-9_\-]{33}/g, '[REDACTED_API_KEY]');
+    sanitized = sanitized.replace(/AIza[a-zA-Z0-9_\-]{10,}/g, '[REDACTED_API_KEY]');
+    sanitized = sanitized.replace(/AQ\.[a-zA-Z0-9._\-]{10,}/g, '[REDACTED_API_KEY]');
+    sanitized = sanitized.replace(/sk-(?:ant-|or-|proj-)?[a-zA-Z0-9_\-]{12,}/g, '[REDACTED_API_KEY]');
+    sanitized = sanitized.replace(/nvapi-[a-zA-Z0-9_\-]{12,}/g, '[REDACTED_API_KEY]');
+    sanitized = sanitized.replace(/enc::[a-zA-Z0-9:]+/g, '[REDACTED_CIPHERTEXT]');
     sanitized = sanitized.replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, 'Bearer [REDACTED_TOKEN]');
     sanitized = sanitized.replace(/password\s*[:=]\s*['"][^'"]+['"]/gi, 'password=[REDACTED]');
     sanitized = sanitized.replace(/api[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi, 'api_key=[REDACTED]');

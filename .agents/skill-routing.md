@@ -22,3 +22,8 @@
 2. Update SHA-256 checksums only after inspecting upstream file contents and license terms.
 3. Run `npm run verify:skills` after any edit to `.agents/skill-registry.json`, `.agents/skill-routing.md`, or `.agents/skills/*`.
 4. Never vendor unreviewed third-party executable scripts (`.py`, `.sh`, `.js`, binaries) or store secrets in `.agents/`.
+
+## Local Project Playbooks (Repo-Owned, Outside Upstream Registry)
+
+- **Post-task self-learning (`self-learning`)**: Read [`docs/engineering/SELF_LEARNING_SKILL.md`](../docs/engineering/SELF_LEARNING_SKILL.md) and [`docs/brain/pages/Lessons.md`](../docs/brain/pages/Lessons.md). Check prior lessons before fixing matching defects, append a concise lesson (`Mistake`, `Prevention Rule`, `Guard`) after any bug fix, regression, CI failure, or avoidable mistake, and sync sanitized lessons to Notion via `npx tsx scripts/sync-lessons-to-notion.ts --from-lessons` when configured.
+

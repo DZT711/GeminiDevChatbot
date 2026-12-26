@@ -246,3 +246,72 @@ Recorded from owner-supplied production smoke test on deployed SHA `a71dfab20efd
 | **`PROD-04`** | **LOW / PRODUCT ALIGNMENT** | Landing page code snippet (`src/client/pages/Landing.tsx:92-93`) | Existing Python library usage examples (`pip install geminidevchatbot`, `import GeminiDevChatbot`) should be reviewed against the Multi-Provider Cloud Agent direction. | Open (`[UNRESOLVED]`) | Align snippet with actual web/API/agent product surface during approved landing polish. |
 
 *(Unverified production scenarios preserved in [`brain/pages/Project State.md`](./brain/pages/Project%20State.md): real GitHub/Google OAuth, live model inference, real agent execution, cross-session authenticated conversation persistence, personal API credential handling, and external service operations.)*
+
+---
+
+## Provider Recovery Production Evidence & `PRC-01` Debt Reconciliation — 2026-12-26
+
+> **Evidence Classification**: **`OWNER_SUPPLIED_INDEPENDENT_PRODUCTION_EVIDENCE`** — supplied by the project owner via an external independent reviewer against production **`https://gemini-dev-chatbot.vercel.app`** (`READY`, exact deployment SHA **`ee6ac9a65547ecbb2b051bfed2f681c351584902`**, Vercel SHA association confirmed independently). The local AI Studio snapshot (`HAS_DOT_GIT=false`) did **not** personally execute these production calls.  
+> **Prior Accepted Baseline Preserved**: `LFR-R1` / `LFR-R1.2` (`a71dfab20efd2dc7e24a7debc6e392f411bfc026`, CI [`51833560829`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829) `SUCCESS`; closure docs commit `c4ed090ffea673bc3fd103392af5e6da1d233f11`). `PROD-01`–`PROD-04` above remain preserved unchanged.
+
+### 1. Independent Production Test Outcomes (`PR-01`–`PR-07`)
+
+| Test ID | Scenario | Provider / Model (Mode) | Outcome | Key Observations & Boundaries |
+|---|---|---|---|---|
+| **`PR-01`** | NVIDIA NIM inference | `nvidia` / `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` (`FAST`) | **`PASS`** | Real model response via server adapter; prior `UNSUPPORTED_PROVIDER` not reproduced for tested model only. |
+| **`PR-02`** | Stop before first response (`N73`) | `nvidia` (32-line synthetic prompt) | **`PASS`** | Entered waiting state; single `"Stopped before a response was generated."` notice; exactly 1 Retry button; duplicate stopped UI not reproduced; Admin Console recorded stopped outcome. |
+| **`PR-03`** | Retry after stop (`N73 Retry`) | `nvidia` | **`PASS`** | Manual Retry produced complete response (`N73-BEGIN` & `N73-END`); Admin Console recorded completed retry. *(Note: diagnostics `Retries: 0` counts automatic provider retries, not manual user-triggered Retry.)* |
+| **`PR-04`** | OpenRouter inference (`O84`) | `openrouter` / `~recursive/flint-latest:free` | **`PASS`** | Complete output (`O84-BEGIN` & `O84-END`), Admin Console `Outcome: completed`; prior `API KEY INVALID` not reproduced for tested credential. Does **not** prove all saved OpenRouter keys/models are valid. **OpenRouter mid-generation cancellation remains `NOT_VERIFIED`** (response finished before Stop took effect). |
+| **`PR-05`** | NVIDIA partial stream cancel (`N74`) | `nvidia` / `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` (75-line prompt) | **`PASS`** *(client-side)* | Multiple incremental updates observed; Stop preserved partial content without `DONE74`; 1 Retry button; Admin Console `Outcome: stopped`; browser cancel latency `4 ms`. *(Does **not** prove upstream provider compute/billing stopped in 4 ms; upstream cancellation propagation remains `NOT_VERIFIED`.)* |
+| **`PR-06`** | Provider switching | `NVIDIA NIM → OpenRouter → NVIDIA NIM` | **`PASS`** | Original provider/model restored; not proof of every provider pair. |
+| **`PR-07`** | Admin Console diagnostics | Authenticated Admin Console | **`PASS`** *(success/stop)* | Logged start, stop, retry completion, OpenRouter completion, browser timings, persistence acks. **Error-path diagnostic completeness remains `NOT_VERIFIED`**. |
+
+### 2. Observed Individual Production Browser Measurements *(Non-Benchmark)*
+
+Single-sample observations (not averages, SLOs, or percentiles). Browser performance clocks and server high-resolution clocks remain separate domains and must not be summed directly:
+
+| Metric | Measurement A — NVIDIA `N74` (Stopped partial) | Measurement B — OpenRouter `O84` (Completed) |
+|---|---|---|
+| Submit to Dispatch | `0 ms` | `1 ms` |
+| Client Headers | `2308 ms` | `2164 ms` |
+| First SSE Event | `2410 ms` | `3931 ms` |
+| First Public Text | `178845 ms` | `59672 ms` |
+| First DOM Commit | `86 ms` | `1452 ms` |
+| Submit to DOM Commit | `178931 ms` | `61125 ms` |
+| Estimated Post-Commit Frame | `0 ms` | `1597 ms` |
+| Total Visible | `180880 ms` | `72303 ms` |
+| Persistence Ack | `3245 ms` | `5094 ms` |
+| Cancel Latency | `4 ms` | `Unavailable` |
+| Server Timing | `Unavailable` *(stopped request)* | Not reported here |
+
+*Interpretation*: Early SSE events do not guarantee immediate public text. The gap between first SSE event and first public text requires separate investigation (provider queueing, reasoning vs. public output, upstream TTFT, server forwarding, event handling, client rendering) — do not attribute the full delay solely to the provider without further evidence.
+
+### 3. `PRC-01` Technical Debt Entries
+
+| ID | Priority | Status | Evidence & Summary | Next Step |
+|---|---|---|---|---|
+| **`SEC-01`** | **HIGH** | **`RESOLVED LOCALLY — HOSTED CONFIRMATION PENDING`** | Three unreferenced AI Studio screenshot artifacts (`image_096d4d1c.png`, `image_5d0dfa25.png`, `image_7fcc8b44.png`) committed under `public/assets/aistudio/` (plus stale `dist/` copies) violated `LFR-R1` policy. Removed in `PRC-01`; local `test:security` and `verify:portability` pass. *(No evidence asserts screenshots contained exposed credentials.)* | Hosted CI verification & redeploy confirmation on corrected commit. |
+| **`PERF-01`** | **HIGH / INVESTIGATION** | **Open (`[UNRESOLVED]`)** | High observed time to first public text: NVIDIA `N74` `178845 ms`, OpenRouter `O84` `59672 ms` (vs. early SSE headers/events). | Later authorized investigation: queueing, reasoning vs. public output, upstream TTFT, forwarding, buffering, rendering. |
+| **`PERF-02`** | **MEDIUM-HIGH / INVESTIGATION** | **Open (`[UNRESOLVED]`)** | OpenRouter catalog showed `458` mapped models; multiple browser interaction timeouts during provider/model navigation. Root cause unconfirmed (list render, re-renders, computation, automation overhead, or network). | Later authorized investigation (reconciles/merges `PROD-09`). |
+| **`PERF-03`** | **MEDIUM / INVESTIGATION** | **Open (`[UNRESOLVED]`)** | Elevated persistence acknowledgement latency: NVIDIA `N74` `3245 ms`, OpenRouter `O84` `5094 ms`. | Investigate separately from inference/rendering latency in a later task. |
+| **`OBS-01`** | **MEDIUM** | **Open (`[UNRESOLVED]`)** | Server timing was unavailable in Admin Console diagnostics for observed stopped NVIDIA request `N74`. *(Does not prove upstream cancellation failed.)* | Assess stopped-request server timing emission later. |
+| **`UI-01`** | **LOW** | **Open (`[UNRESOLVED]`)** | Transient `Stop Generation` control briefly appeared after message entered stopped state before disappearing. Distinct from fixed duplicate `Retry` button issue. | Investigate transient lifecycle/UI transition later. |
+
+### 4. Historical Production Findings Reconciliation (`PROD-05`–`PROD-10`)
+
+| ID | Description | Reconciled Status | Evidence Basis |
+|---|---|---|---|
+| **`PROD-05`** | State synchronization stale warning | **Open** | Not separately re-verified in `PR-01`–`PR-07`. |
+| **`PROD-06`** | NVIDIA server adapter unavailable (`UNSUPPORTED_PROVIDER`) | **Resolved for tested NVIDIA configuration** | `PR-01`/`PR-02`/`PR-03`/`PR-05` succeeded on `ee6ac9a65547ecbb2b051bfed2f681c351584902`. |
+| **`PROD-07`** | Masked API key validation failure | **Corrected in implementation; not reproduced in tested flow** | Covered by `providerKeyValidation.test.ts` (`9/9`) & `KeyAndAiHelperController.ts:795-802`; universal credential lifecycle qualification still unverified. |
+| **`PROD-08`** | OpenRouter inference failure (`API KEY INVALID`) | **Resolved for tested OpenRouter configuration** | `PR-04` (`~recursive/flint-latest:free`) completed; not proof for all saved keys/models. |
+| **`PROD-09`** | OpenRouter UI responsiveness | **Open / linked with `PERF-02`** | `458` mapped models and navigation timeouts observed in testing. |
+| **`PROD-10`** | Admin Debug error information loss | **Open** | Error-path diagnostic completeness remains unverified post-recovery (`PR-07`). |
+
+### 5. Protected Test Baseline Discrepancy (`p01a01SecretIsolation.test.ts`)
+
+- **Previous accepted SHA-256**: `b391db6f32c239ae6d61399324ca0e88b062f8b22a26e0510f843bb2a4b7c451`
+- **Current SHA-256 (pre- and post-`PRC-01`, preserved byte-for-byte)**: `7013446d6482a38d1d512095fd3d1d23564157d14fc7fbc3cad334c31396d160`
+- **Reason (pre-existing in provider recovery commit `ee6ac9a65547ecbb2b051bfed2f681c351584902`)**: `FINAL-02` updated from rejecting `nvidia` as `UNSUPPORTED_PROVIDER` to rejecting `ollama` as `400 UNSUPPORTED_PROVIDER` and untrusted `nvidia` `customBaseUrl` as `400 UNTRUSTED_ENDPOINT`.
+- **Governance Status**: **`PENDING INDEPENDENT REVIEW & PROTECTED BASELINE ACCEPTANCE`** (not reverted and not self-accepted in `PRC-01`).
+

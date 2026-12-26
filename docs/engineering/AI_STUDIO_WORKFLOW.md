@@ -50,7 +50,11 @@ Root `.gitignore` continues to narrowly allowlist `AGENTS.md` and reviewed `.age
 6. Run `node scripts/report-npm-audit.mjs` (informational baseline; never blindly run `npm audit fix --force`).
 7. Confirm `dist/`, `server-build/`, and `api/index.js` contain **no** `.agents/`, `AGENTS.md`, `docs/brain/`, or `aistudio` screenshot artifacts (note: AI Studio chat image uploads land in `public/assets/aistudio/` and must be removed if unreferenced).
 8. Confirm `src/server/tests/agentActivityPersistence.test.ts` remains untouched.
-9. **Final export hygiene check (`LFR-R1-02`)**: After **all** edits, builds, and test cleanup, re-run `npm run verify:portability` (use `-- --strict-env` when preparing a manual archive outside the sandbox). It checks `public/`, `dist/`, accidental `Paste_*` files outside `docs/archive/aistudio/`, private `.env*` files (never reading/printing contents), and transient Playwright artifacts without deleting files.
+9. **Final export hygiene check (`LFR-R1-02` / `PRC-01-B`)**:
+   - Treat user-uploaded screenshots as task context unless explicitly intended as application assets; never place reference screenshots into publicly served application directories (`public/` or `dist/`).
+   - Inspect newly introduced `public/` assets before handoff.
+   - After **all** implementation, documentation edits, builds, and test cleanup, execute `npm run verify:portability` as the final repository verification command (use `-- --strict-env` when preparing a manual archive outside the sandbox). It checks `public/`, `dist/`, accidental `Paste_*` files outside `docs/archive/aistudio/`, private `.env*` files (never reading/printing contents), and transient Playwright artifacts without deleting files.
+   - Explicitly resolve any failed security or export hygiene check or report it as a blocker; never claim the workspace is ready for export while a known forbidden public artifact remains.
 
 ## 5. Historical CI Reference
 

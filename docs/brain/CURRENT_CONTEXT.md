@@ -1,18 +1,17 @@
 # DevGenie — Current Context Snapshot (`CURRENT_CONTEXT.md`)
 
-> **Last Updated**: `2026-12-25` (`LFR-R1` / `LFR-R1.2` **`ACCEPTED / CLOSED`**; strategic roadmap reconciled in `docs/PRODUCT_ROADMAP.md` as **`PROPOSED`**)  
+> **Last Updated**: `2026-12-26` (`PRC-01` cleanup & evidence sync complete locally; `LFR-R1` / `LFR-R1.2` remains **`ACCEPTED / CLOSED`**; provider recovery `ee6ac9a6` has owner-supplied production evidence and awaits independent source review, protected test baseline acceptance & exact-commit hosted CI)  
 > **Purpose**: Authoritative compact context sheet for Google AI Studio's single locked conversation. Read this first at the start of every task; treat older chat turns as historical background when they conflict with verified files below.
 
 ## 1. Project Identity
 - **Name**: **DevGenie** — Universal Personal Cloud AI Agent (personal-first, public-ready; cloud-first, chat-first, model-agnostic), preserving verified `M01–M06` `src/agent/` core internally.
 - **Repository**: `https://github.com/DZT711/GeminiDevChatbot` (`main`)
-- **Local Workspace**: Exported Google AI Studio snapshot (`HAS_DOT_GIT=false`, Node `v22.24.0`, npm `10.9.9`, `HAS_NOTION_PAT=false`, `HAS_DB_URL=false`, `HAS_GH=false`).
+- **Local Workspace**: Exported Google AI Studio snapshot (`HAS_DOT_GIT=false`, Node `v22.24.0`, `DATABASE_URL`/`E2B_API_KEY` absent).
 
 ## 2. Current Active Status & Mode
-- **Latest Closed Checkpoint**: **`LFR-R1` — CI Export Hygiene & Feature Traceability (`ACCEPTED / CLOSED`, `2026-12-25`)**
-  - `LFR-R1` (`LFR-R1-01`–`04`): **`ACCEPTED / CLOSED`**
-  - `LFR-R1.1` (`9168505c`): **`ACCEPTED AS SUPERSEDED CORRECTIVE ITERATION`**
-  - `LFR-R1.2` (`a71dfab2`): **`ACCEPTED / CLOSED`**
+- **Latest Formally Accepted Checkpoint**: **`LFR-R1` / `LFR-R1.2` (`ACCEPTED / CLOSED`, `2026-12-25`)** — Commit `a71dfab20efd2dc7e24a7debc6e392f411bfc026`, closure docs commit `c4ed090ffea673bc3fd103392af5e6da1d233f11`.
+- **Current Provider Recovery Implementation**: Commit **`ee6ac9a65547ecbb2b051bfed2f681c351584902`** (deployed `READY` at `https://gemini-dev-chatbot.vercel.app`, SHA confirmed via Vercel). Status: **`IMPLEMENTED & PRODUCTION-OBSERVED — PENDING INDEPENDENT SOURCE REVIEW, PROTECTED TEST BASELINE ACCEPTANCE, AND EXACT-COMMIT HOSTED CI`**.
+- **Active Cleanup Task**: **`PRC-01`** (removed 3 unreferenced `public/assets/aistudio/image_*.png` artifacts + matching `dist/` copies & empty parent dirs; restored passing local `test:security` & `verify:portability`; zero runtime/test edits).
 - **Strategic Roadmap**: [`docs/PRODUCT_ROADMAP.md`](../PRODUCT_ROADMAP.md) — **`PROPOSED / PENDING OWNER APPROVAL`**.
 - **Paused Workstreams**: Legacy recovery implementation (`REC-01`–`16`), `P01-A-03`–`P12`, `P01-B-01/02`, `P01-C-01..04`, and Batch B (`R57`, `R59`, `R60`) remain **paused** until explicit owner authorization.
 
@@ -20,50 +19,52 @@
 - **`P00`** (`APPROVED 2026-12-16`): `ADR-P00-001`–`009`, `P00–P12` roadmap (`P09–P12` tentative), `56` unique `LEG-*` IDs.
 - **`P01-A-01`** (`ACCEPTED 2026-12-17`): Commit `d0a438743092be044285e7a4cf44dbfbd112279f` / CI `49842962887`.
 - **`P01-A-02`** (`ACCEPTED 2026-12-18`): Commit `0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`.
-- **`LFR-R1` / `LFR-R1.2`** (`ACCEPTED / CLOSED 2026-12-25` — *owner-supplied independent evidence; unauthenticated locally because `HAS_DOT_GIT=false`*):
-  - **Accepted Commit**: `a71dfab20efd2dc7e24a7debc6e392f411bfc026`
-  - **Hosted CI Run [`51833560829`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829)** (`#27`): **`SUCCESS`** — Job `160247710096` (`verify`: `SUCCESS`), Job `160247710463` (`persistence-integration`: `SUCCESS`); mocked PW, real-PG PW, client build, bundle report, and Vercel status `SUCCESS`.
-  - **Independent Scanner Matrix**: Original **`16/16 PASS`**, extended **`20/20 PASS`** (`LFR-R1-F01` & `LFR-R1.1-F01` `RESOLVED`).
-  - **Production Smoke Test (`a71dfab2`, `READY`, `https://gemini-dev-chatbot.vercel.app`)**: **`12/13 PASS — PASS WITH MINOR FINDINGS`**, zero app console errors. Non-blocking **`PROD-01`** (broken Gemini logo, `PS13` `FAIL`), **`PROD-02`** (mixed branding), **`PROD-03`** (`"#"` social links), **`PROD-04`** (Python snippet alignment) recorded in `docs/TECHNICAL_DEBT.md` (unattributed to `LFR-R1`).
-  - **Historical Failure Preserved**: Run [`51770274248`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51770274248) (`b213c51d`) remains historical only (`160045718433` **`FAILURE`**, `160045718807` **`SUCCESS`**).
-  - **Prior Full-Green Batch A Baseline**: `5366320fee0b88c815f66166d6fcd07a0171c8b7` / Run [`51577176699`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51577176699) (`71/71` mocked PW + `28/28` real PG PW + `DBR7-03` `25/25`).
+- **`LFR-R1` / `LFR-R1.2`** (`ACCEPTED / CLOSED 2026-12-25` — *owner-supplied independent evidence*): Commit `a71dfab20efd2dc7e24a7debc6e392f411bfc026` / CI [`51833560829`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51833560829) (`SUCCESS`), scanner matrix **`20/20 PASS`**, smoke test **`12/13 PASS`** (`PROD-01`–`04` preserved).
+- **Provider Recovery (`ee6ac9a6` — *`OWNER_SUPPLIED_INDEPENDENT_PRODUCTION_EVIDENCE`*)**:
+  - `PR-01` NVIDIA NIM inference (`nemotron-3-nano-omni-30b-a3b-reasoning`, `FAST`): **`PASS`**.
+  - `PR-02` Stop before first response (`N73`): **`PASS`** (single stopped notice + 1 Retry button).
+  - `PR-03` Retry after stop (`N73 Retry`): **`PASS`** (`N73-BEGIN`..`N73-END`).
+  - `PR-04` OpenRouter inference (`O84`, `~recursive/flint-latest:free`): **`PASS`** (mid-generation cancel **`NOT_VERIFIED`**).
+  - `PR-05` NVIDIA partial cancel (`N74`): **`PASS`** client-side (`4 ms` browser cancel; upstream cancel propagation **`NOT_VERIFIED`**).
+  - `PR-06` Provider switching (`NVIDIA → OpenRouter → NVIDIA`): **`PASS`**.
+  - `PR-07` Admin Console diagnostics: **`PASS`** for success/stop paths (error-path completeness **`NOT_VERIFIED`**).
+  - Details & individual browser timings: [`docs/TECHNICAL_DEBT.md`](../TECHNICAL_DEBT.md).
+- **Protected Test Baseline Discrepancy**: `src/server/tests/p01a01SecretIsolation.test.ts` changed pre-`PRC-01` in `ee6ac9a6` (`b391db6f...c451` → `7013446d...d160`) to cover `ollama` `UNSUPPORTED_PROVIDER` + untrusted `nvidia` `UNTRUSTED_ENDPOINT`. Preserved byte-for-byte; pending independent review.
+- **Historical Failures Preserved**: Run `51770274248` (`b213c51d`) remains historical only; prior full-green Batch A baseline `5366320f` / CI `51577176699`.
 
-## 4. What `LFR-R1` Delivered (Closed)
-1. **`LFR-R1-01`**: Removed unreferenced `public/assets/aistudio/image_9c563855.png` & empty parent dirs (`public/favicon.svg` preserved).
-2. **`LFR-R1-02` + `LFR-R1.1` + `LFR-R1.2`**: Shared `FORBIDDEN_PUBLIC_BOUNDARY_RULES` in `scripts/verify-build-security.mjs` reused by unified symlink-safe deduplicated read-only `scanExportHygiene()` in `scripts/verify-portability.mjs` (workspace-scoped `WORKSPACE_SKIP_DIR_NAMES`, full `public/`/`dist/` scanning, `R53.8`–`R53.11`).
-3. **`LFR-R1-03` / `LFR-R1-04`**: Exact 100-row checklist cross-reference (`CL-001`–`CL-100`: `98` `☑`, `1` `◐`, `1` `☐`) & split `FI-*` IDs in `FEATURE_INVENTORY.md` (`featureCheckList.md` untouched); docs reconciled.
-4. *(Note: Continuing operational requirement to run `npm run verify:portability` remains active.)*
+## 4. `PRC-01` Cleanup & Export Hygiene Status (`2026-12-26`)
+- Removed `public/assets/aistudio/{image_096d4d1c,image_5d0dfa25,image_7fcc8b44}.png`, matching `dist/` copies, and empty parent directories (`public/favicon.svg` preserved; 0 runtime references).
+- `SEC-01` **`RESOLVED LOCALLY — HOSTED CONFIRMATION PENDING`**.
+- Local `npm run test:security` (`17/17`), `providerKeyValidation.test.ts` (`9/9`), `test:unit` (`11/11`), `test:regressions` (`22/22`), `test:review-r53` (`11/11`), `test:credential-registration` (`23/23`), and `verify:portability` verified locally (see `PRC-01` report).
 
 ## 5. Key Owner Architecture Decisions
-- **DevGenie ↔ Ollama-Ngrok Independence (`2026-12-24`)**: Completely separate projects. **No** dedicated Ollama-Ngrok milestone, **no** 9Router requirement, **no** shared DB/memory/lifecycle, **no** ngrok hardcoding. Generic Ollama belongs strictly under **`P02-A`**.
+- **DevGenie ↔ Ollama-Ngrok Independence (`2026-12-24`)**: Completely separate projects. Generic Ollama belongs strictly under **`P02-A`**.
 - **Master Plan Containment Order**: `P01-C-01` → `P01-A-05` → `P01-A-06` → `P01-A-03` → `P01-A-04` → coordinated `P01-B`/`P01-C` → `P02` → `P03`–`P12`.
 - **Mandatory Gates**: `find-skills` discovery before `P01-C`; design research + owner-reviewed interactive prototype + visual/WCAG AA checks before broad `P03-A` redesign.
-- **API Key Testing Policy (`2026-12-23`)**: One approved free Google Flash Lite credential per live smoke flow outside AI Studio; never rotate silently or expose keys.
-- **Historical Data Protection**: Preserve `ADR-001`–`005`, `ADR-P00-001`–`009`, all `56` `LEG-*` entries, sentinel `agentActivityPersistence.test.ts` (`f1d26799...96809`), and all `186` historical prod `experience_records` untouched.
+- **Historical Data Protection**: Preserve `ADR-001`–`005`, `ADR-P00-001`–`009`, all `56` `LEG-*` IDs, `CL-001`–`CL-100` (`98/1/1`), sentinel `agentActivityPersistence.test.ts` (`f1d26799...96809`), and all `186` historical prod `experience_records` untouched.
 
 ## 6. Hard Operational Constraints
 - Runtime flags unchanged: `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`.
 - Never execute live model/DB/cloud-sandbox calls inside AI Studio (`HAS_DOT_GIT=false`).
-- Never claim native AI Studio auto-loading; use `bootstrap:skills` → `verify:skills` → `verify:portability`.
-- Never write to external Notion; never run `git init`, `git push`, `npm audit fix --force`, or self-accept milestones.
+- Never push, deploy, write to external Notion during `PRC-01`, run `git init`, `npm audit fix --force`, or self-accept milestones.
 - Keep `docs/brain/`, `.agents/`, and `AGENTS.md` excluded from runtime prompts and `dist/` (`ADR-P00-002` / Invariant 17).
-- Distinguish **engineering skills** (`.agents/skills/*`, 9 Markdown skills) from **runtime Skills Lab** (`SkillsView.tsx` / `activeSkillIds`).
+- User-uploaded screenshots are task context unless explicitly intended as application assets — never leave them in `public/` or `dist/`.
 
-## 7. Known Blockers & Unverified Production Scenarios
-- **`NOTION_READ_BLOCKED`**: `HAS_NOTION_PAT=false`; external Notion pages untouched.
-- **Local Snapshot Limits**: `DATABASE_URL`, `E2B_API_KEY`, Docker, `gh` CLI, and local Chromium binary absent.
-- **Unverified Prod Scenarios (`a71dfab2`)**: Real GitHub/Google OAuth, live model inference, real agent execution, cross-session authenticated persistence, personal API credential handling, and external service operations.
-- **Open Baselines**: `TD-07` `npm audit` (`32` advisories: `4C / 11H / 12M / 5L`); `TD-11` (startup secrets/provenance in `P01-A-06`); `TD-12` (XSS); `TD-15` startup JS (`3399.12 KB` raw / `1035.67 KB` gz vs `<= 400 KB` gz target).
+## 7. Open Investigations & Pending Gates
+- **Pending Acceptance**: Independent source review of `ee6ac9a6` + `PRC-01`, protected test baseline acceptance for `p01a01SecretIsolation.test.ts`, exact-commit hosted CI, and redeploy verification after screenshot cleanup.
+- **New `PRC-01` Investigation Debt (`docs/TECHNICAL_DEBT.md`)**: `PERF-01` (high TTFT to public text: `178845 ms` / `59672 ms`), `PERF-02` / `PROD-09` (OpenRouter `458` models UI latency), `PERF-03` (persistence ack `3245 ms` / `5094 ms`), `OBS-01` (missing server timing on stopped request), `UI-01` (transient Stop control after stopped state).
+- **Reconciled Historical Findings**: `PROD-06` resolved for tested NVIDIA; `PROD-08` resolved for tested OpenRouter; `PROD-07` corrected in code / not reproduced in tested flow; `PROD-05`, `PROD-09`, `PROD-10`, and `PROD-01`–`04` remain open.
+- **Open Baselines**: `TD-07` (`32` advisories), `TD-10` (runtime Notion Brain + `DurableExperienceStore`), `TD-11` (startup secrets/provenance), `TD-12` (XSS), `TD-15` (bundle size), `TD-17`/`18`/`19`.
 
 ## 8. Top Confirmed Audit Findings (`LFR-01`–`LFR-10` — Still Open Until Authorized)
-1. **Security Containment (`P01-C-01` / `P01-A-05` / `P01-A-06` / `P01-A-03`)**: `CodePreview.tsx` & `mathUtils.ts` XSS/iframe (`TD-12`); `USE_NOTION_BRAIN_LEARNING=true` (`AgentFeatureFlags.ts:12`) + `DurableExperienceStore.ts:31-39` synthetic success on DB error; startup DDL + 8-file `rejectUnauthorized: false`; `ProtectedRoute.tsx:21-28` fails open on non-`ApiError`.
-2. **Disconnected UI Prop-Bag (`7b580688`)**: `DevEngine.tsx:1261-1345` passes no-op / `(window as any).*` props for Skills Lab, Knowledge Node Edit/Delete, Attach Files `onDrop`, and `handleKeyDown`.
-3. **Ignored Flags & Stubs**: `activeSkillIds` / `useSearch` unread in `AgentIntegrationService.ts`; `compile_applet`/`lint_applet`/`search_web` stubs in `PlanExecutionService.ts:682-703`; unconditional `AGENT_TOOL_SUCCESS` logging.
-4. **Providers & Context**: `16` UI configs (`providerConfigs.ts`) vs `3` server adapters (`llmService.ts`); `800ms` autocomplete & Google-key `AUTO`/auto-RAG; `chars/4` + hardcoded `1048576`/`8192`; unbudgeted `request.history`.
-5. **UX Gaps**: File-only submit blocked (`useChatSessions.ts:1659`); silent `!res.ok` (`SettingsModal.tsx:410-428`); no `Sidebar` search; unused `manageSessionMemory()`.
+1. **Security Containment (`P01-C-01` / `P01-A-05` / `P01-A-06` / `P01-A-03`)**: `CodePreview.tsx` & `mathUtils.ts` XSS/iframe (`TD-12`); `USE_NOTION_BRAIN_LEARNING=true` + `DurableExperienceStore.ts:31-39` synthetic success on DB error; startup DDL + 8-file `rejectUnauthorized: false`; `ProtectedRoute.tsx:21-28` fails open.
+2. **Disconnected UI Prop-Bag**: `DevEngine.tsx:1261-1345` passes no-op props for Skills Lab, Knowledge Node Edit/Delete, `onDrop`, and `handleKeyDown`.
+3. **Ignored Flags & Stubs**: `activeSkillIds` / `useSearch` unread in `AgentIntegrationService.ts`; `compile_applet`/`lint_applet`/`search_web` stubs; unconditional `AGENT_TOOL_SUCCESS` logging.
+4. **Providers & Context**: `16` UI configs vs **`4` server adapters** (`google`, `openai`, `openrouter`, `nvidia` — text/streaming only for OpenAI-compatible; tools/media/usage still unimplemented); `800ms` autocomplete & Google-key `AUTO`/auto-RAG; `chars/4` token heuristic.
+5. **UX Gaps**: File-only submit blocked; silent `!res.ok` in `SettingsModal.tsx`; no `Sidebar` search; unused `manageSessionMemory()`.
 
 ## 9. Next Proposed Owner Decision (Do NOT Execute Without Approval)
-- Review [`docs/PRODUCT_ROADMAP.md`](../PRODUCT_ROADMAP.md) (`DEC-PROP-01`–`05`) and authorize **one** scoped next task — recommended: **`P01-C-01`** (client XSS containment, `TD-12`) preceded by the mandatory `find-skills` discovery check, followed next by **`P01-A-05`** (`USE_NOTION_BRAIN_LEARNING=false` + fail-closed `DurableExperienceStore`).
+- Complete independent review + exact-commit hosted CI for provider recovery & `PRC-01`, then review [`docs/PRODUCT_ROADMAP.md`](../PRODUCT_ROADMAP.md) (`DEC-PROP-01`–`05`). Recommended next milestone remains **`P01-C-01`** (client XSS containment, `TD-12`) after mandatory `find-skills` check.
 
 ## 10. Deferred / Paused Milestones
 - `P01-A-03`–`06`, `P01-B-01/02`, `P01-C-01..04`, Batch B (`R57`, `R59`, `R60`), `P02`–`P08`, tentative `P09`–`P12`, `/video` (`501`), and `PROD-01`–`04` landing polish.
@@ -77,5 +78,5 @@
 
 ## 12. Evidence Freshness & Single-Chat Rules
 - Always tie claims to exact commit SHAs, run IDs, line numbers, and fresh command outputs; historical CI runs never validate later edits.
-- Label checks separately as `PASS`, `FAIL`, `BLOCKED`, `NOT EXECUTED`, `OWNER_SUPPLIED_CI`, or `HISTORICAL_ONLY`.
+- Label checks separately as `PASS`, `FAIL`, `BLOCKED`, `NOT EXECUTED`, `OWNER_SUPPLIED_INDEPENDENT_PRODUCTION_EVIDENCE`, `OWNER_SUPPLIED_CI`, or `HISTORICAL_ONLY`.
 - Never trust old conversation turns over `CURRENT_CONTEXT.md` and live workspace source.

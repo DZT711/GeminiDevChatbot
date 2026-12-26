@@ -1201,3 +1201,17 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
   8. Formal owner-authorized closure & strategic roadmap reconciliation (`2026-12-25`).
 - **Strategic Roadmap Reconciliation (`PROPOSED — PENDING OWNER APPROVAL`)**: See single canonical document [`docs/PRODUCT_ROADMAP.md`](./docs/PRODUCT_ROADMAP.md) covering architecture assessment (`C05`), milestone reconciliation (`C06`), workspace strategy (`C07`), hybrid multi-provider strategy (`C08`), cloud agent execution (`C09`), MVP vertical slice comparison (`C10`), horizon roadmap (`C11`), and top 5 owner decisions (`C12`).
 - **Continuing Scope Boundary**: Operational requirement to run `npm run verify:portability` remains active. `P01-A-03`–`P12`, `P01-B-01/02`, `P01-C-01..04`, Batch B (`R57`, `R59`, `R60`), and legacy recovery implementation remain **paused** until explicit owner authorization.
+
+---
+
+## 46. Bounded Maintenance: Provider Recovery & `PRC-01` Cleanup / Production Evidence Sync (2026-12-26)
+
+- **Classification**: **Bounded Maintenance Work** (does **not** create a new approved product milestone, does **not** activate `P01-C-01`–`P12`, and keeps `LFR-R1` / `LFR-R1.2` **`ACCEPTED / CLOSED`** at `a71dfab20efd2dc7e24a7debc6e392f411bfc026` / closure docs `c4ed090ffea673bc3fd103392af5e6da1d233f11`).
+- **Provider Recovery Implementation (`ee6ac9a65547ecbb2b051bfed2f681c351584902`)**:
+  - Deployed `READY` on `https://gemini-dev-chatbot.vercel.app` (exact SHA confirmed independently via Vercel).
+  - Source-confirmed additions: server-side key validation for `openrouter`, `openai`, and `nvidia` (`POST /api/keys/validate`, masked placeholder rejection, `PROVIDER_MISMATCH`, official HTTPS endpoint guards); `nvidia` added to `SUPPORTED_SERVER_PROVIDERS` (`['google', 'openai', 'openrouter', 'nvidia']`) with fail-closed `UNTRUSTED_ENDPOINT`; duplicate stopped UI & Retry suppression in `ChatMessage.tsx`.
+  - Protected test discrepancy preserved byte-for-byte: `src/server/tests/p01a01SecretIsolation.test.ts` (`b391db6f...c451` → `7013446d...d160`), pending independent review & baseline acceptance.
+- **Independent Production Evidence (`OWNER_SUPPLIED_INDEPENDENT_PRODUCTION_EVIDENCE`)**: Full `PR-01`–`PR-07` outcomes, individual browser timing observations, `SEC-01`, `PERF-01`–`03`, `OBS-01`, `UI-01`, and `PROD-05`–`10` reconciliation live canonically in [`docs/TECHNICAL_DEBT.md`](./docs/TECHNICAL_DEBT.md).
+- **`PRC-01` Cleanup Scope**: Removed three unreferenced AI Studio screenshot artifacts (`public/assets/aistudio/image_{096d4d1c,5d0dfa25,7fcc8b44}.png`), matching stale `dist/` copies, and empty parent directories; preserved `public/favicon.svg`, all runtime code, and all tests; added minimal screenshot/handoff clarification to [`docs/engineering/AI_STUDIO_WORKFLOW.md`](./docs/engineering/AI_STUDIO_WORKFLOW.md).
+- **Status**: **`LOCAL CLEANUP & EVIDENCE SYNC COMPLETE — PENDING INDEPENDENT SOURCE REVIEW, PROTECTED TEST BASELINE ACCEPTANCE, AND EXACT-COMMIT HOSTED CI`**.
+

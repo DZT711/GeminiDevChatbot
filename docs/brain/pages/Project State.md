@@ -1,6 +1,6 @@
 title:: Project State
 type:: [[type/project]]
-last-updated:: 2026-12-25
+last-updated:: 2026-12-26
 
 - # Project State: DevGenie
 
@@ -348,10 +348,37 @@ last-updated:: 2026-12-25
 
 ---
 
-## Capability Status Summary (`2026-12-25` — Strictly Separated)
+## Capability Status Summary (`2026-12-26` — Strictly Separated)
 
-- **Accepted / Closed**: `P00` (`ADR-P00-001`–`009`), `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d1686` / CI `50281544767`), `LFR-R1` & `LFR-R1.2` (`a71dfab2` / CI `51833560829`; `LFR-R1.1` accepted as superseded corrective iteration), `LFR-01`–`LFR-10` audit documentation.
-- **Incomplete / Open Defects**: `TD-12` client XSS (`P01-C-01`), `TD-10` runtime Notion Brain + synthetic `DurableExperienceStore` (`P01-A-05`), `TD-17`/`TD-19` startup DDL & 8-file TLS (`P01-A-06`), `TD-09`/`TD-18` `ProtectedRoute`/OAuth/SSRF/guest UUID/RLS (`P01-A-03`/`04`), `TD-11` startup secrets/provenance (`P01-A-06`), `TD-14`/`TD-15` bundle & prop-bag disconnects, `TD-16` 16 UI vs 3 server providers & stub tools, `TD-07` `32` `npm audit` advisories, `PROD-01`–`04` (`LOW`).
+- **Accepted / Closed**: `P00` (`ADR-P00-001`–`009`), `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d1686` / CI `50281544767`), `LFR-R1` & `LFR-R1.2` (`a71dfab2` / CI `51833560829`; closure docs `c4ed090f`; `LFR-R1.1` accepted as superseded corrective iteration), `LFR-01`–`LFR-10` audit documentation.
+- **Pending Independent Source Review & Hosted CI**: Provider Recovery (`ee6ac9a65547ecbb2b051bfed2f681c351584902`, prod `READY` at `https://gemini-dev-chatbot.vercel.app`) and `PRC-01` artifact cleanup / evidence sync (local security & regression verification only; awaiting independent source review, protected test baseline acceptance for `p01a01SecretIsolation.test.ts`, and exact-commit hosted CI).
+- **Incomplete / Open Defects**: `TD-12` client XSS (`P01-C-01`), `TD-10` runtime Notion Brain + synthetic `DurableExperienceStore` (`P01-A-05`), `TD-17`/`TD-19` startup DDL & 8-file TLS (`P01-A-06`), `TD-09`/`TD-18` `ProtectedRoute`/OAuth/SSRF/guest UUID/RLS (`P01-A-03`/`04`), `TD-11` startup secrets/provenance (`P01-A-06`), `TD-14`/`TD-15` bundle & prop-bag disconnects, `TD-16` 16 UI vs 4 server providers (`google`, `openai`, `openrouter`, `nvidia` — 12 unsupported) & stub tools, `TD-07` `32` `npm audit` advisories, `PROD-01`–`04` (`LOW`, preserved), plus `PRC-01` reconciled production findings (`SEC-01`, `PERF-01`–`03`, `OBS-01`, `UI-01`, `PROD-05`–`10` — see [`docs/TECHNICAL_DEBT.md`](../../TECHNICAL_DEBT.md)).
 - **Proposed *(Pending Owner Approval — [`docs/PRODUCT_ROADMAP.md`](../../PRODUCT_ROADMAP.md))***: Workspace Option B, Hybrid Multi-Provider Gateway, MVP Candidate C (Cited Web Research & Structured Report), `DEC-PROP-01`–`05`, and `REC-01`–`16`.
 - **Deferred / Paused**: `P01-A-03`–`P12`, `P01-B-01/02`, `P01-C-01..04`, Batch B (`R57`, `R59`, `R60`), `/video` (`501`), Full Computer Use (`DEF-01`), tentative `P09`–`P12`.
-- **Unverified Locally / In Prod**: Live PostgreSQL RLS (non-superuser role), live E2B sandbox (`E2B_API_KEY` absent), live LLM inference, real GitHub/Google OAuth, cross-session authenticated prod persistence, personal API credential handling, external Notion (`NOTION_READ_BLOCKED`).
+- **Unverified Locally / In Prod**: Live PostgreSQL RLS (non-superuser role), live E2B sandbox (`E2B_API_KEY` absent), real GitHub/Google OAuth, OpenAI live production inference, 12 unsupported UI provider adapters, cross-session authenticated prod persistence outside `ee6ac9a6` owner-supplied provider recovery checks, external Notion (`NOTION_READ_BLOCKED`).
+
+---
+
+## Provider Recovery Production Evidence & PRC-01 Cleanup (`2026-12-26`)
+
+- **Baseline & Deployment**:
+  - Implementation commit: `ee6ac9a65547ecbb2b051bfed2f681c351584902` (production `https://gemini-dev-chatbot.vercel.app`, status `READY`, Vercel SHA association confirmed by independent reviewer).
+  - Prior accepted `LFR-R1` / `LFR-R1.2`: `a71dfab20efd2dc7e24a7debc6e392f411bfc026` (hosted CI `51833560829` `SUCCESS`; closure docs `c4ed090ffea673bc3fd103392af5e6da1d233f11`).
+  - Workspace mode: `HAS_DOT_GIT=false` (source inspection & local verification only; no Git metadata fabricated).
+- **PRC-01 Cleanup Summary**:
+  - Removed 3 unintended AI Studio screenshot artifacts from `public/assets/aistudio/` (`image_096d4d1c.png`, `image_5d0dfa25.png`, `image_7fcc8b44.png`), matching stale `dist/assets/aistudio/` copies, and empty parent directories (`public/assets/aistudio/`, `public/assets/`, `dist/assets/aistudio/`).
+  - Confirmed `0` runtime references to the 3 filenames; `public/` now contains only `favicon.svg`.
+  - Restored passing local `npm run test:security` (`17/17 PASS`).
+- **Pre-Existing Protected Test Baseline Note**:
+  - `src/server/tests/p01a01SecretIsolation.test.ts` differs from prior accepted hash `b391db6f32c239ae6d61399324ca0e88b062f8b22a26e0510f843bb2a4b7c451`; current SHA-256 `7013446d6482a38d1d512095fd3d1d23564157d14fc7fbc3cad334c31396d160` originated in `ee6ac9a6` to validate fail-closed rejection of `ollama` (`400 UNSUPPORTED_PROVIDER`) and untrusted `nvidia` endpoints (`400 UNTRUSTED_ENDPOINT`). Unchanged during `PRC-01`; pending explicit owner baseline acceptance.
+- **Full Evidence & Debt Record**: See [`docs/TECHNICAL_DEBT.md`](../../TECHNICAL_DEBT.md) for `PR-01`–`PR-07`, non-benchmark Measurements A & B, `SEC-01`, `PERF-01`–`03`, `OBS-01`, `UI-01`, and `PROD-05`–`10` reconciliation (`PROD-01`–`04` preserved).
+
+### Provider Verification Matrix (`ee6ac9a6` / `PRC-01`)
+
+| Provider | Server Support | Source Inspected | Local Unit/Regression | Production Evidence (`OWNER_SUPPLIED_INDEPENDENT_PRODUCTION_EVIDENCE`) | Status & Scope Caveats |
+|---|---|---|---|---|---|
+| **Google Gemini** (`google`) | Supported (`llmService.ts:17`) | `SOURCE_CONFIRMED` (`attempts: 1`, endpoint guard) | `LOCAL_TEST_VERIFIED` | `HISTORICAL_ONLY` (not part of `PR-01`–`PR-07` live re-run; `PS13` logo broken tracked as `PROD-01`) | Primary adapter; full native SDK features intact |
+| **NVIDIA NIM** (`nvidia`) | Supported (`llmService.ts:17`, added in `ee6ac9a6`) | `SOURCE_CONFIRMED` (text/streaming only, `maxRetries: 0`, endpoint guard) | `LOCAL_TEST_VERIFIED` (`UNTRUSTED_ENDPOINT` rejected fail-closed; key validation & credential registration pass) | `PRODUCTION_OBSERVED` (`PR-01`–`PR-07`: validation, streaming, cancellation, retry observed) | OpenAI-compatible text/streaming only; no tools/reasoning/`usageMetadata` |
+| **OpenRouter** (`openrouter`) | Supported (`llmService.ts:17`) | `SOURCE_CONFIRMED` (text/streaming only, `maxRetries: 0`, masked-key & provider-mismatch guards) | `LOCAL_TEST_VERIFIED` | `PRODUCTION_OBSERVED` (`PR-01`–`PR-07`: validation, streaming, cancellation, retry, `429` error truthfulness observed) | OpenAI-compatible text/streaming only; no tools/reasoning/`usageMetadata` |
+| **OpenAI** (`openai`) | Supported (`llmService.ts:17`) | `SOURCE_CONFIRMED` (text/streaming only, `maxRetries: 0`) | `LOCAL_TEST_VERIFIED` | `NOT_VERIFIED` in production (`ee6ac9a6` tests covered NVIDIA NIM & OpenRouter) | OpenAI-compatible text/streaming only; no tools/reasoning/`usageMetadata` |
+| **12 Other UI Provider Configs** (incl. `ollama`) | Unsupported (`llmService.ts:17`) | `SOURCE_CONFIRMED` (`400 UNSUPPORTED_PROVIDER`) | `LOCAL_TEST_VERIFIED` (`FINAL-02` rejects `ollama` fail-closed) | `NOT_VERIFIED` | `UNSUPPORTED` — tracked under `TD-16` / `P02-A` |

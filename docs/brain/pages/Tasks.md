@@ -277,3 +277,16 @@ type:: [[type/task]]
 - [x] `LFR-R1-04` & Formal Closure (`2026-12-25`): Reconciled companion docs with owner-supplied hosted CI `51833560829` (`SUCCESS`), independent scanner verification (`16/16` + `20/20 PASS`), production smoke test (`12/13 PASS`, `PROD-01`–`04` logged in `docs/TECHNICAL_DEBT.md`), and created proposed strategic roadmap [`docs/PRODUCT_ROADMAP.md`](../../PRODUCT_ROADMAP.md). *(Historical CI `51770274248` preserved as historical failure evidence only.)*
 - [ ] **Owner Review of Proposed Roadmap (`DEC-PROP-01`–`05`)**: Authorize the next single scoped batch (recommended: `P01-C-01` after `find-skills` discovery check; all paused/future milestones remain unchecked and unauthorized).
 - [ ] **Optional Low-Priority Landing Polish (`PROD-01`–`04`)**: Unscheduled; pending owner brand decision (`DEC-PROP-04`).
+
+---
+
+## Bounded Maintenance: Provider Recovery & `PRC-01` — 2026-12-26
+
+- [x] Provider recovery implementation (`ee6ac9a65547ecbb2b051bfed2f681c351584902`, `READY` on Vercel): OpenRouter/OpenAI/NVIDIA key validation, NVIDIA server chat adapter, duplicate stopped UI/Retry suppression.
+- [x] Independent production testing (`OWNER_SUPPLIED_INDEPENDENT_PRODUCTION_EVIDENCE`, [`docs/TECHNICAL_DEBT.md`](../../TECHNICAL_DEBT.md)): `PR-01` NVIDIA inference `PASS`, `PR-02` `N73` stop-before-text `PASS`, `PR-03` `N73 Retry` `PASS`, `PR-04` OpenRouter `O84` `PASS` (mid-gen cancel `NOT_VERIFIED`), `PR-05` `N74` partial cancel `PASS` client-side (upstream cancel `NOT_VERIFIED`), `PR-06` provider switch `PASS`, `PR-07` Admin Console success/stop diagnostics `PASS` (error-path `NOT_VERIFIED`).
+- [x] `PRC-01` cleanup & evidence sync: removed `public/assets/aistudio/image_{096d4d1c,5d0dfa25,7fcc8b44}.png`, matching `dist/` copies & empty parent dirs (`public/favicon.svg` preserved); minimal screenshot/handoff clarification in `docs/engineering/AI_STUDIO_WORKFLOW.md`; synced Local Brain & `docs/TECHNICAL_DEBT.md`.
+- [ ] **Independent source review & protected test baseline acceptance** (`src/server/tests/p01a01SecretIsolation.test.ts`: `b391db6f...c451` → `7013446d...d160`).
+- [ ] **Exact-commit hosted CI & corrected deployment verification** for `SEC-01` cleanup and provider recovery.
+- [ ] **Open investigation debt** (`docs/TECHNICAL_DEBT.md`): `PERF-01` (TTFT to public text), `PERF-02` / `PROD-09` (OpenRouter `458` models UI latency), `PERF-03` (persistence ack latency), `OBS-01` (missing stopped server timing), `UI-01` (transient Stop control), `PROD-05`, `PROD-10`.
+- [ ] **`P01-C-01` and all later milestones remain paused** until explicit owner authorization.
+

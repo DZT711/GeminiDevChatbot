@@ -97,3 +97,18 @@ Because Google AI Studio workspaces operate inside a single persistent conversat
 9. Verify local links, sentinel SHA-256, `npm run verify:skills`, and run **`npm run verify:portability` as the final export hygiene check** after all edits, builds, and test cleanup before handing off documentation or code checkpoints.
 10. Keep `CURRENT_CONTEXT.md` compact (~150–250 lines) so it stays fast and reliable as the first read of every turn.
 
+---
+
+## 6. Post-Task Self-Learning & Autonomous Memory Management Rule
+
+> **Standing Owner Authorization (`2026-12-26`)**: The project owner authorizes the agent to **read, write, deduplicate, consolidate, archive stale entries, and sync** developer memory (`docs/brain/pages/Lessons.md` and Notion **Lessons & Bug Memory** / **Agent Learning Log** via `scripts/sync-lessons-to-notion.ts`) automatically on **every task** without asking per edit. Runtime isolation (`ADR-P00-002` / Invariant 17) remains strictly enforced.
+
+To avoid repeating mistakes across tasks inside this workspace:
+
+1. **Before matching edits**, skim [`docs/brain/pages/Lessons.md`](./docs/brain/pages/Lessons.md) for relevant prior mistakes and prevention rules (especially for auth/keys, provider adapters, persistence, CI hygiene, and shared UI components).
+2. **After every task** (bug fix, regression, CI failure, feature change, or avoidable mistake), follow [`docs/engineering/SELF_LEARNING_SKILL.md`](./docs/engineering/SELF_LEARNING_SKILL.md) to keep memory accurate and lean:
+   - Append one concise, factual lesson (`Mistake`, `Prevention Rule`, `Guard`) when a reusable pitfall, root cause, or constraint was uncovered.
+   - Deduplicate overlapping entries, tighten outdated rules, and move superseded entries to an archived subsection instead of letting stale prose pile up (never delete verified history silently).
+3. **Sync to Notion Cloud Brain automatically (when configured)**: Run `npx tsx scripts/sync-lessons-to-notion.ts --from-lessons --dry-run` to confirm sanitized output, then `npx tsx scripts/sync-lessons-to-notion.ts --from-lessons` to persist missing lessons (deduplicated by title) into Notion **Lessons & Bug Memory** with an **Agent Learning Log** audit entry. Report `NOTION_SYNC_SKIPPED` honestly when `NOTION_PAT` or the DB map is unavailable.
+4. **Promote repeated mistakes to automated guards**: if a lesson occurs twice or more, enforce it with a deterministic regression test, strict type check, or fail-closed runtime guard rather than prose alone.
+5. **Strict safety & isolation boundaries**: never write API keys, tokens, `.env` values, raw chat transcripts, or PII to `Lessons.md` or Notion; never bypass `BrainGovernance.sanitizeForBrain()`; never modify `src/server/tests/agentActivityPersistence.test.ts`; and never inject `Lessons.md`, `docs/brain/`, or `SELF_LEARNING_SKILL.md` into user-facing runtime chat prompts or `dist/`.
