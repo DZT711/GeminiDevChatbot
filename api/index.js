@@ -934,6 +934,12 @@ function decodeMessageMetaFromAttachments(attachments) {
   if (isValidGenerationPhase(raw.generationPhase)) {
     meta.generationPhase = raw.generationPhase;
   }
+  if (typeof raw.retryOfMessageId === "string" && raw.retryOfMessageId.trim().length > 0) {
+    meta.retryOfMessageId = raw.retryOfMessageId.trim().slice(0, 255);
+  }
+  if (typeof raw.retryAttemptAt === "number" && Number.isFinite(raw.retryAttemptAt) && raw.retryAttemptAt > 0) {
+    meta.retryAttemptAt = Math.floor(raw.retryAttemptAt);
+  }
   return meta;
 }
 function encodeMessageMetaIntoAttachments(attachments, meta) {
@@ -981,6 +987,14 @@ function encodeMessageMetaIntoAttachments(attachments, meta) {
   }
   if (isValidGenerationPhase(meta.generationPhase)) {
     envelope.generationPhase = meta.generationPhase;
+    hasMeta = true;
+  }
+  if (typeof meta.retryOfMessageId === "string" && meta.retryOfMessageId.trim().length > 0) {
+    envelope.retryOfMessageId = meta.retryOfMessageId.trim().slice(0, 255);
+    hasMeta = true;
+  }
+  if (typeof meta.retryAttemptAt === "number" && Number.isFinite(meta.retryAttemptAt) && meta.retryAttemptAt > 0) {
+    envelope.retryAttemptAt = Math.floor(meta.retryAttemptAt);
     hasMeta = true;
   }
   if (!hasMeta) {
@@ -1090,6 +1104,18 @@ function mergePersistedMessageMeta(existingMeta, incomingRaw, options) {
           base.generationPhase = value;
         }
         break;
+      case "retryOfMessageId":
+        if (typeof value === "string" && value.trim().length > 0) {
+          base.retryOfMessageId = value.trim().slice(0, 255);
+        } else if (value === "") {
+          delete base.retryOfMessageId;
+        }
+        break;
+      case "retryAttemptAt":
+        if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+          base.retryAttemptAt = Math.floor(value);
+        }
+        break;
     }
   }
   return base;
@@ -1172,7 +1198,9 @@ var init_streamingProtocol = __esm({
       "thoughtDurationSeconds",
       "isFallback",
       "generationId",
-      "generationPhase"
+      "generationPhase",
+      "retryOfMessageId",
+      "retryAttemptAt"
     ];
     ROLE_SORT_ORDER = {
       user: 0,
@@ -1661,13 +1689,6 @@ var init_llmService = __esm({
                     break;
                   }
                   const delta = chunk.choices?.[0]?.delta;
-                  const reasoning = typeof delta?.reasoning_content === "string" && delta.reasoning_content || typeof delta?.reasoning === "string" && delta.reasoning || "";
-                  if (reasoning) {
-                    yield {
-                      text: "",
-                      candidates: [{ content: { parts: [{ thought: true, text: reasoning }] } }]
-                    };
-                  }
                   const text2 = typeof delta?.content === "string" ? delta.content : "";
                   if (text2) {
                     yield {
@@ -15672,6 +15693,139 @@ function evaluateGenerationFinality(existingMeta, incomingMeta, options) {
   }
   return { allowOverwrite: true };
 }
+function selectValidatedSupersededIds(params) {
+  const rejected = [];
+  const hasBareIds = Array.isArray(params.rawBareIds) && params.rawBareIds.length > 0;
+  if (!Array.isArray(params.rawTargets) || params.rawTargets.length === 0) {
+    if (hasBareIds) {
+      rejected.push({ reason: "bare_superseded_ids_rejected" });
+    }
+    return { targetIds: [], rejected };
+  }
+  if (params.isKeepalive || params.operationType !== "chat_completion") {
+    rejected.push({ reason: "disallowed_operation_type" });
+    return { targetIds: [], rejected };
+  }
+  const existingById = new Map(params.existingMsgs.map((m) => [m.id, m]));
+  const incomingById = new Map(params.incomingMsgs.map((m) => [m.id, m]));
+  const incomingIds = new Set(incomingById.keys());
+  const sortedExisting = [...params.existingMsgs].sort((a, b) => {
+    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return (Number.isFinite(tA) ? tA : 0) - (Number.isFinite(tB) ? tB : 0);
+  });
+  const approved = /* @__PURE__ */ new Set();
+  const boundedTargets = params.rawTargets.slice(0, MAX_SUPERSEDED_TARGETS_PER_REQUEST);
+  for (const raw of boundedTargets) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      rejected.push({ reason: "invalid_descriptor" });
+      continue;
+    }
+    const rec = raw;
+    const targetId = typeof rec.targetAssistantId === "string" ? rec.targetAssistantId.trim() : "";
+    const parentId = typeof rec.parentUserMessageId === "string" ? rec.parentUserMessageId.trim() : "";
+    const replacementId = typeof rec.replacementAssistantId === "string" ? rec.replacementAssistantId.trim() : "";
+    const generationId = typeof rec.generationId === "string" ? rec.generationId.trim() : "";
+    if (!targetId || !parentId || !replacementId || !generationId) {
+      rejected.push({ id: targetId || void 0, reason: "missing_required_fields" });
+      continue;
+    }
+    if (targetId === replacementId || targetId === parentId || replacementId === parentId) {
+      rejected.push({ id: targetId, reason: "self_or_parent_target" });
+      continue;
+    }
+    if (incomingIds.has(targetId)) {
+      rejected.push({ id: targetId, reason: "target_present_in_incoming" });
+      continue;
+    }
+    const existingTarget = existingById.get(targetId);
+    if (!existingTarget) {
+      rejected.push({ id: targetId, reason: "target_not_found" });
+      continue;
+    }
+    if (existingTarget.sessionId !== params.sessionId) {
+      rejected.push({ id: targetId, reason: "cross_session_target" });
+      continue;
+    }
+    if (existingTarget.role !== "model" || existingTarget.messageRole !== "ASSISTANT" || existingTarget.interactionType !== "CHAT") {
+      rejected.push({ id: targetId, reason: "target_not_chat_assistant" });
+      continue;
+    }
+    const targetMeta = decodeMessageMetaFromAttachments(existingTarget.attachments);
+    if (targetMeta.generationId && targetMeta.generationId === generationId) {
+      rejected.push({ id: targetId, reason: "target_matches_replacement_generation" });
+      continue;
+    }
+    const parentRow = incomingById.get(parentId) || existingById.get(parentId);
+    if (!parentRow || parentRow.role !== "user") {
+      rejected.push({ id: targetId, reason: "parent_user_message_not_found" });
+      continue;
+    }
+    if (existingTarget.parentMessageId) {
+      if (existingTarget.parentMessageId !== parentId) {
+        rejected.push({ id: targetId, reason: "parent_message_mismatch" });
+        continue;
+      }
+    } else {
+      const parentIdx = sortedExisting.findIndex((m) => m.id === parentId);
+      const targetIdx = sortedExisting.findIndex((m) => m.id === targetId);
+      if (parentIdx === -1 || targetIdx <= parentIdx) {
+        rejected.push({ id: targetId, reason: "legacy_parent_unverifiable" });
+        continue;
+      }
+      const hasInterveningUser = sortedExisting.slice(parentIdx + 1, targetIdx).some((m) => m.role === "user");
+      if (hasInterveningUser) {
+        rejected.push({ id: targetId, reason: "cross_turn_target_rejected" });
+        continue;
+      }
+    }
+    const replacement = incomingById.get(replacementId);
+    if (!replacement || replacement.role !== "model" || replacement.messageRole && replacement.messageRole !== "ASSISTANT" || replacement.interactionType && replacement.interactionType !== "CHAT" || replacement.stopped === true || replacement.generationId !== generationId || replacement.parentMessageId && replacement.parentMessageId !== parentId) {
+      rejected.push({ id: targetId, reason: "invalid_or_missing_replacement" });
+      continue;
+    }
+    approved.add(targetId);
+  }
+  return { targetIds: Array.from(approved), rejected };
+}
+function evaluateChatFinalSiblingWrite(existing, incoming) {
+  if (!existing) {
+    return { action: "insert", reason: "no_existing_sibling" };
+  }
+  if (existing.id === incoming.id) {
+    return { action: "insert", reason: "same_message_id" };
+  }
+  const existingGen = typeof existing.generationId === "string" && existing.generationId.length > 0 ? existing.generationId : void 0;
+  const incomingGen = typeof incoming.generationId === "string" && incoming.generationId.length > 0 ? incoming.generationId : void 0;
+  const existingRetryOf = typeof existing.retryOfMessageId === "string" && existing.retryOfMessageId.length > 0 ? existing.retryOfMessageId : void 0;
+  const incomingRetryOf = typeof incoming.retryOfMessageId === "string" && incoming.retryOfMessageId.length > 0 ? incoming.retryOfMessageId : void 0;
+  const existingAttemptAt = typeof existing.retryAttemptAt === "number" && Number.isFinite(existing.retryAttemptAt) && existing.retryAttemptAt > 0 ? existing.retryAttemptAt : void 0;
+  const incomingAttemptAt = typeof incoming.retryAttemptAt === "number" && Number.isFinite(incoming.retryAttemptAt) && incoming.retryAttemptAt > 0 ? incoming.retryAttemptAt : void 0;
+  if (existingRetryOf === incoming.id) {
+    return { action: "reject_stale_sibling", reason: "existing_retry_supersedes_incoming" };
+  }
+  if (incomingRetryOf === existing.id) {
+    if (existingAttemptAt !== void 0 && incomingAttemptAt !== void 0 && existingAttemptAt > incomingAttemptAt) {
+      return { action: "reject_stale_sibling", reason: "existing_attempt_newer" };
+    }
+    return { action: "replace_existing_with_retry", reason: "incoming_explicit_retry_of_existing" };
+  }
+  if (existingAttemptAt !== void 0 && incomingAttemptAt !== void 0) {
+    if (incomingAttemptAt > existingAttemptAt && incomingGen && existingGen && incomingGen !== existingGen) {
+      return { action: "replace_existing_with_retry", reason: "incoming_newer_retry_attempt" };
+    }
+    if (existingAttemptAt > incomingAttemptAt) {
+      return { action: "reject_stale_sibling", reason: "existing_attempt_newer" };
+    }
+  }
+  if ((existingRetryOf || existingAttemptAt !== void 0) && !incomingRetryOf && incomingAttemptAt === void 0) {
+    return { action: "reject_stale_sibling", reason: "existing_is_authorized_retry_incoming_untagged" };
+  }
+  if (incomingRetryOf && incomingAttemptAt !== void 0 && !existingRetryOf && existingAttemptAt === void 0 && incomingGen && (!existingGen || existingGen !== incomingGen)) {
+    return { action: "replace_existing_with_retry", reason: "incoming_authorized_retry_beats_untagged" };
+  }
+  return { action: "reject_ambiguous_sibling", reason: "insufficient_ordering_proof" };
+}
 function normalizeDiagScope(scope) {
   if (typeof scope === "string" && scope.length > 0 && scope.length <= 64) {
     return scope;
@@ -15750,7 +15904,7 @@ function getRecentPersistenceDiagnostics(scope) {
   const bucket = touchBucket(scopeKey, false);
   return bucket ? [...bucket] : [];
 }
-var VALID_PERSISTENCE_OPERATIONS, DIAGNOSTICS_SCOPE, DEFAULT_LOCAL_DIAG_SCOPE, MAX_DIAGNOSTIC_ACCOUNTS, MAX_RECENT_DIAGNOSTICS, scopedDiagnosticsBuckets, listeners;
+var VALID_PERSISTENCE_OPERATIONS, DIAGNOSTICS_SCOPE, DEFAULT_LOCAL_DIAG_SCOPE, MAX_DIAGNOSTIC_ACCOUNTS, MAX_RECENT_DIAGNOSTICS, MAX_SUPERSEDED_TARGETS_PER_REQUEST, scopedDiagnosticsBuckets, listeners;
 var init_persistenceDiagnostics = __esm({
   "src/shared/persistenceDiagnostics.ts"() {
     init_streamingProtocol();
@@ -15774,13 +15928,14 @@ var init_persistenceDiagnostics = __esm({
     DEFAULT_LOCAL_DIAG_SCOPE = "__local__";
     MAX_DIAGNOSTIC_ACCOUNTS = 100;
     MAX_RECENT_DIAGNOSTICS = 25;
+    MAX_SUPERSEDED_TARGETS_PER_REQUEST = 20;
     scopedDiagnosticsBuckets = /* @__PURE__ */ new Map();
     listeners = /* @__PURE__ */ new Set();
   }
 });
 
 // src/server/services/message/ConversationMessageService.ts
-import { eq as eq3, and as and2, sql as sql4, asc } from "drizzle-orm";
+import { eq as eq3, and as and2, sql as sql4, asc, inArray } from "drizzle-orm";
 function toCanonicalEnvelope(msg) {
   return {
     messageId: msg.id,
@@ -15847,6 +16002,14 @@ var init_ConversationMessageService = __esm({
         }
         const surface = input.surface || (interactionType === "AGENT" ? "AGENT" : "CHAT");
         const createdAt = input.createdAt || /* @__PURE__ */ new Date();
+        const baseIncomingAttachments = Array.isArray(input.attachments) ? input.attachments : [];
+        const baseIncomingMeta = decodeMessageMetaFromAttachments(baseIncomingAttachments);
+        const hasRetryMetaOverride = typeof input.retryOfMessageId === "string" && input.retryOfMessageId.trim().length > 0 && !baseIncomingMeta.retryOfMessageId || typeof input.retryAttemptAt === "number" && Number.isFinite(input.retryAttemptAt) && input.retryAttemptAt > 0 && !baseIncomingMeta.retryAttemptAt;
+        const normalizedAttachments = hasRetryMetaOverride ? encodeMessageMetaIntoAttachments(baseIncomingAttachments, {
+          ...baseIncomingMeta,
+          ...typeof input.retryOfMessageId === "string" && input.retryOfMessageId.trim().length > 0 ? { retryOfMessageId: input.retryOfMessageId.trim().slice(0, 255) } : {},
+          ...typeof input.retryAttemptAt === "number" && Number.isFinite(input.retryAttemptAt) && input.retryAttemptAt > 0 ? { retryAttemptAt: Math.floor(input.retryAttemptAt) } : {}
+        }) : baseIncomingAttachments;
         const canonicalMsg = {
           id: messageId,
           sessionId: input.sessionId,
@@ -15855,7 +16018,7 @@ var init_ConversationMessageService = __esm({
           modelUsed: input.modelUsed || null,
           imageUrl: input.imageUrl || null,
           videoUrl: input.videoUrl || null,
-          attachments: input.attachments || [],
+          attachments: normalizedAttachments,
           rating: typeof input.rating === "number" ? input.rating : null,
           interactionType,
           messageRole,
@@ -15868,174 +16031,201 @@ var init_ConversationMessageService = __esm({
           parentMessageId: input.parentMessageId || null,
           createdAt
         };
-        const sessionList = this.inMemoryMessages.get(input.sessionId) || [];
-        const existingIndex = sessionList.findIndex((m) => m.id === messageId);
+        const incomingMeta = decodeMessageMetaFromAttachments(normalizedAttachments);
         const shouldCheckChatFinalSibling = input.preventDuplicateChatFinalForParent === true && interactionType === "CHAT" && messageRole === "ASSISTANT" && responseCode === "CHAT_FINAL" && Boolean(input.parentMessageId);
         const isStoppedMessage = (attachments) => {
           const meta = decodeMessageMetaFromAttachments(attachments);
           return meta.stopped === true || meta.generationPhase === "stopped";
         };
-        if (shouldCheckChatFinalSibling && existingIndex === -1) {
-          const existingSibling = sessionList.find(
-            (m) => m.id !== messageId && m.interactionType === "CHAT" && m.messageRole === "ASSISTANT" && m.responseCode === "CHAT_FINAL" && m.parentMessageId === input.parentMessageId && !isStoppedMessage(m.attachments)
-          );
-          if (existingSibling) {
-            return existingSibling;
+        const applyInMemoryCommit = (replacedSiblingId) => {
+          const existingList = this.inMemoryMessages.get(input.sessionId) || [];
+          const sessionList = replacedSiblingId ? existingList.filter((m) => m.id !== replacedSiblingId) : [...existingList];
+          const existingIndex = sessionList.findIndex((m) => m.id === messageId);
+          if (existingIndex >= 0) {
+            const existingInMem = sessionList[existingIndex];
+            const existingMeta = decodeMessageMetaFromAttachments(existingInMem.attachments);
+            const finality = evaluateGenerationFinality(existingMeta, {
+              stopped: incomingMeta.stopped,
+              generationId: incomingMeta.generationId,
+              generationPhase: incomingMeta.generationPhase
+            });
+            if (!finality.allowOverwrite) {
+              return existingInMem;
+            }
+            const preservedMeta = normalizedAttachments.some((a) => isInternalMetaAttachment(a)) ? normalizedAttachments : Array.isArray(existingInMem.attachments) ? existingInMem.attachments : [];
+            const mergedMessage = {
+              ...existingInMem,
+              ...canonicalMsg,
+              modelUsed: mergePreservingModelAlias(existingInMem.modelUsed, canonicalMsg.modelUsed),
+              attachments: normalizedAttachments.length > 0 ? normalizedAttachments : preservedMeta
+            };
+            sessionList[existingIndex] = mergedMessage;
+            this.inMemoryMessages.set(input.sessionId, sessionList);
+            return mergedMessage;
           }
-        }
-        let resultMessage = canonicalMsg;
-        if (existingIndex >= 0) {
-          const existingInMem = sessionList[existingIndex];
-          const existingMeta = decodeMessageMetaFromAttachments(existingInMem.attachments);
-          const incomingMeta = decodeMessageMetaFromAttachments(input.attachments);
-          const finality = evaluateGenerationFinality(existingMeta, {
-            stopped: incomingMeta.stopped,
-            generationId: incomingMeta.generationId,
-            generationPhase: incomingMeta.generationPhase
-          });
-          if (!finality.allowOverwrite) {
-            return existingInMem;
-          }
-          const incomingAttachments = Array.isArray(input.attachments) ? input.attachments : [];
-          const preservedMeta = incomingAttachments.some((a) => isInternalMetaAttachment(a)) ? incomingAttachments : Array.isArray(existingInMem.attachments) ? existingInMem.attachments : [];
-          const mergedMessage = {
-            ...existingInMem,
-            ...canonicalMsg,
-            modelUsed: mergePreservingModelAlias(existingInMem.modelUsed, canonicalMsg.modelUsed),
-            attachments: incomingAttachments.length > 0 ? incomingAttachments : preservedMeta
-          };
-          sessionList[existingIndex] = mergedMessage;
-          resultMessage = mergedMessage;
-        } else {
           sessionList.push(canonicalMsg);
+          this.inMemoryMessages.set(input.sessionId, sessionList);
+          return canonicalMsg;
+        };
+        const mapDbRowToCanonical = (row) => ({
+          id: row.id,
+          sessionId: row.sessionId,
+          role: row.role,
+          content: row.content,
+          modelUsed: row.modelUsed,
+          imageUrl: row.imageUrl,
+          videoUrl: row.videoUrl,
+          attachments: row.attachments,
+          rating: row.rating,
+          interactionType: row.interactionType || "UNKNOWN",
+          messageRole: row.messageRole || "ASSISTANT",
+          messageKind: row.messageKind || "UNKNOWN",
+          responseCode: row.responseCode || "UNKNOWN",
+          surface: row.surface || "UNKNOWN",
+          executionId: row.executionId,
+          planId: row.planId,
+          toolCallId: row.toolCallId,
+          parentMessageId: row.parentMessageId,
+          createdAt: row.createdAt ? new Date(row.createdAt) : /* @__PURE__ */ new Date()
+        });
+        if (!this.isDbUsable()) {
+          const memList = this.inMemoryMessages.get(input.sessionId) || [];
+          const existingIndex = memList.findIndex((m) => m.id === messageId);
+          if (shouldCheckChatFinalSibling && existingIndex === -1) {
+            const existingSibling = memList.find(
+              (m) => m.id !== messageId && m.interactionType === "CHAT" && m.messageRole === "ASSISTANT" && m.responseCode === "CHAT_FINAL" && m.parentMessageId === input.parentMessageId && !isStoppedMessage(m.attachments)
+            );
+            if (existingSibling) {
+              const existingSiblingMeta = decodeMessageMetaFromAttachments(existingSibling.attachments);
+              const decision = evaluateChatFinalSiblingWrite(
+                {
+                  id: existingSibling.id,
+                  generationId: existingSiblingMeta.generationId,
+                  retryOfMessageId: existingSiblingMeta.retryOfMessageId,
+                  retryAttemptAt: existingSiblingMeta.retryAttemptAt,
+                  createdAtMs: existingSibling.createdAt ? new Date(existingSibling.createdAt).getTime() : null
+                },
+                {
+                  id: messageId,
+                  generationId: incomingMeta.generationId,
+                  retryOfMessageId: incomingMeta.retryOfMessageId ?? input.retryOfMessageId ?? null,
+                  retryAttemptAt: incomingMeta.retryAttemptAt ?? input.retryAttemptAt ?? null,
+                  createdAtMs: createdAt.getTime()
+                }
+              );
+              if (decision.action === "replace_existing_with_retry") {
+                return applyInMemoryCommit(existingSibling.id);
+              }
+              return existingSibling;
+            }
+          }
+          return applyInMemoryCommit();
         }
-        this.inMemoryMessages.set(input.sessionId, sessionList);
-        if (this.isDbUsable()) {
-          const incomingAttachments = Array.isArray(input.attachments) ? input.attachments : [];
-          const hasExplicitIncomingAttachments = incomingAttachments.length > 0;
-          const rowValues = {
-            id: messageId,
-            sessionId: input.sessionId,
-            role,
-            content: input.content || "",
-            modelUsed: input.modelUsed || null,
-            imageUrl: input.imageUrl || null,
-            videoUrl: input.videoUrl || null,
-            attachments: incomingAttachments,
-            rating: typeof input.rating === "number" ? input.rating : null,
-            interactionType,
-            messageRole,
-            messageKind,
-            responseCode,
-            surface,
-            executionId: input.executionId || null,
-            planId: input.planId || null,
-            toolCallId: input.toolCallId || null,
-            parentMessageId: input.parentMessageId || null,
-            createdAt
-          };
-          const notStoppedGuardSql = sql4`${messages.sessionId} = excluded.session_id AND NOT EXISTS (
-        SELECT 1 FROM jsonb_array_elements(
-          CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array'
-               THEN COALESCE(${messages.attachments}, '[]'::jsonb)
-               ELSE '[]'::jsonb
-          END
-        ) AS elem
-        WHERE (elem->>'__dgMeta') = '1'
-          AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
-      )`;
-          const attachmentsUpdateSql = hasExplicitIncomingAttachments ? sql4`excluded.attachments` : sql4`CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array' AND jsonb_array_length(COALESCE(${messages.attachments}, '[]'::jsonb)) > 0 THEN ${messages.attachments} ELSE excluded.attachments END`;
-          const modelUsedUpdateSql = sql4`CASE
-        WHEN excluded.model_used IS NULL OR excluded.model_used = '' THEN ${messages.modelUsed}
-        WHEN ${messages.modelUsed} IS NOT NULL
-             AND position(' (' in ${messages.modelUsed}) > 0
-             AND position(' (' in excluded.model_used) = 0
-             AND split_part(${messages.modelUsed}, ' (', 1) = excluded.model_used
-        THEN ${messages.modelUsed}
-        ELSE excluded.model_used
-      END`;
-          try {
-            await this.ensureSessionExists(input.sessionId, input.userId);
-            if (shouldCheckChatFinalSibling && input.parentMessageId) {
-              const siblingLockKey = `${input.sessionId}:${input.parentMessageId}`;
-              const dbSibling = await db.transaction(async (tx) => {
-                await tx.execute(sql4`SELECT pg_advisory_xact_lock(hashtext(${siblingLockKey}))`);
-                const existingRows = await tx.select().from(messages).where(
+        const hasExplicitIncomingAttachments = normalizedAttachments.length > 0;
+        const rowValues = {
+          id: messageId,
+          sessionId: input.sessionId,
+          role,
+          content: input.content || "",
+          modelUsed: input.modelUsed || null,
+          imageUrl: input.imageUrl || null,
+          videoUrl: input.videoUrl || null,
+          attachments: normalizedAttachments,
+          rating: typeof input.rating === "number" ? input.rating : null,
+          interactionType,
+          messageRole,
+          messageKind,
+          responseCode,
+          surface,
+          executionId: input.executionId || null,
+          planId: input.planId || null,
+          toolCallId: input.toolCallId || null,
+          parentMessageId: input.parentMessageId || null,
+          createdAt
+        };
+        const notStoppedGuardSql = sql4`${messages.sessionId} = excluded.session_id AND NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array'
+             THEN COALESCE(${messages.attachments}, '[]'::jsonb)
+             ELSE '[]'::jsonb
+        END
+      ) AS elem
+      WHERE (elem->>'__dgMeta') = '1'
+        AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
+    )`;
+        const attachmentsUpdateSql = hasExplicitIncomingAttachments ? sql4`excluded.attachments` : sql4`CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array' AND jsonb_array_length(COALESCE(${messages.attachments}, '[]'::jsonb)) > 0 THEN ${messages.attachments} ELSE excluded.attachments END`;
+        const modelUsedUpdateSql = sql4`CASE
+      WHEN excluded.model_used IS NULL OR excluded.model_used = '' THEN ${messages.modelUsed}
+      WHEN ${messages.modelUsed} IS NOT NULL
+           AND position(' (' in ${messages.modelUsed}) > 0
+           AND position(' (' in excluded.model_used) = 0
+           AND split_part(${messages.modelUsed}, ' (', 1) = excluded.model_used
+      THEN ${messages.modelUsed}
+      ELSE excluded.model_used
+    END`;
+        try {
+          await this.ensureSessionExists(input.sessionId, input.userId);
+          if (shouldCheckChatFinalSibling && input.parentMessageId) {
+            const siblingLockKey = `${input.sessionId}:${input.parentMessageId}`;
+            const txOutcome = await db.transaction(async (tx) => {
+              await tx.execute(sql4`SELECT id FROM sessions WHERE id = ${input.sessionId} FOR NO KEY UPDATE`);
+              await tx.execute(sql4`SELECT pg_advisory_xact_lock(hashtext(${siblingLockKey}))`);
+              const existingRows = await tx.select().from(messages).where(
+                and2(
+                  eq3(messages.sessionId, input.sessionId),
+                  eq3(messages.parentMessageId, input.parentMessageId),
+                  eq3(messages.interactionType, "CHAT"),
+                  eq3(messages.responseCode, "CHAT_FINAL"),
+                  sql4`${messages.id} <> ${messageId}`,
+                  sql4`NOT EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array'
+                         THEN COALESCE(${messages.attachments}, '[]'::jsonb)
+                         ELSE '[]'::jsonb
+                    END
+                  ) AS elem
+                  WHERE (elem->>'__dgMeta') = '1'
+                    AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
+                )`
+                )
+              );
+              const replacedIds = [];
+              for (const existingRow of existingRows) {
+                const existingRowMeta = decodeMessageMetaFromAttachments(existingRow.attachments);
+                const decision = evaluateChatFinalSiblingWrite(
+                  {
+                    id: existingRow.id,
+                    generationId: existingRowMeta.generationId,
+                    retryOfMessageId: existingRowMeta.retryOfMessageId,
+                    retryAttemptAt: existingRowMeta.retryAttemptAt,
+                    createdAtMs: existingRow.createdAt ? new Date(existingRow.createdAt).getTime() : null
+                  },
+                  {
+                    id: messageId,
+                    generationId: incomingMeta.generationId,
+                    retryOfMessageId: incomingMeta.retryOfMessageId ?? input.retryOfMessageId ?? null,
+                    retryAttemptAt: incomingMeta.retryAttemptAt ?? input.retryAttemptAt ?? null,
+                    createdAtMs: createdAt.getTime()
+                  }
+                );
+                if (decision.action === "replace_existing_with_retry") {
+                  replacedIds.push(existingRow.id);
+                } else {
+                  return { kind: "rejected", winner: existingRow };
+                }
+              }
+              if (replacedIds.length > 0) {
+                await tx.delete(messages).where(
                   and2(
                     eq3(messages.sessionId, input.sessionId),
-                    eq3(messages.parentMessageId, input.parentMessageId),
-                    eq3(messages.interactionType, "CHAT"),
-                    eq3(messages.responseCode, "CHAT_FINAL"),
-                    sql4`${messages.id} <> ${messageId}`,
-                    sql4`NOT EXISTS (
-                    SELECT 1 FROM jsonb_array_elements(
-                      CASE WHEN jsonb_typeof(COALESCE(${messages.attachments}, '[]'::jsonb)) = 'array'
-                           THEN COALESCE(${messages.attachments}, '[]'::jsonb)
-                           ELSE '[]'::jsonb
-                      END
-                    ) AS elem
-                    WHERE (elem->>'__dgMeta') = '1'
-                      AND ((elem->>'stopped') = 'true' OR (elem->>'generationPhase') = 'stopped')
-                  )`
+                    inArray(messages.id, replacedIds),
+                    eq3(messages.role, "model"),
+                    eq3(messages.messageRole, "ASSISTANT"),
+                    eq3(messages.interactionType, "CHAT")
                   )
-                ).limit(1);
-                if (existingRows.length > 0) {
-                  return existingRows[0];
-                }
-                await tx.insert(messages).values(rowValues).onConflictDoUpdate({
-                  target: messages.id,
-                  set: {
-                    content: sql4`excluded.content`,
-                    modelUsed: modelUsedUpdateSql,
-                    imageUrl: sql4`COALESCE(excluded.image_url, messages.image_url)`,
-                    videoUrl: sql4`COALESCE(excluded.video_url, messages.video_url)`,
-                    attachments: attachmentsUpdateSql,
-                    rating: sql4`COALESCE(excluded.rating, messages.rating)`,
-                    interactionType: sql4`excluded.interaction_type`,
-                    messageRole: sql4`excluded.message_role`,
-                    messageKind: sql4`excluded.message_kind`,
-                    responseCode: sql4`excluded.response_code`,
-                    surface: sql4`COALESCE(excluded.surface, messages.surface)`,
-                    executionId: sql4`COALESCE(excluded.execution_id, messages.execution_id)`,
-                    planId: sql4`COALESCE(excluded.plan_id, messages.plan_id)`,
-                    toolCallId: sql4`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
-                    parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
-                  },
-                  setWhere: notStoppedGuardSql
-                });
-                return null;
-              });
-              if (dbSibling) {
-                const list = this.inMemoryMessages.get(input.sessionId) || [];
-                this.inMemoryMessages.set(
-                  input.sessionId,
-                  list.filter((m) => m.id !== messageId)
                 );
-                this.dbAvailable = true;
-                return {
-                  id: dbSibling.id,
-                  sessionId: dbSibling.sessionId,
-                  role: dbSibling.role,
-                  content: dbSibling.content,
-                  modelUsed: dbSibling.modelUsed,
-                  imageUrl: dbSibling.imageUrl,
-                  videoUrl: dbSibling.videoUrl,
-                  attachments: dbSibling.attachments,
-                  rating: dbSibling.rating,
-                  interactionType: dbSibling.interactionType || "UNKNOWN",
-                  messageRole: dbSibling.messageRole || "ASSISTANT",
-                  messageKind: dbSibling.messageKind || "UNKNOWN",
-                  responseCode: dbSibling.responseCode || "UNKNOWN",
-                  surface: dbSibling.surface || "UNKNOWN",
-                  executionId: dbSibling.executionId,
-                  planId: dbSibling.planId,
-                  toolCallId: dbSibling.toolCallId,
-                  parentMessageId: dbSibling.parentMessageId,
-                  createdAt: dbSibling.createdAt ? new Date(dbSibling.createdAt) : /* @__PURE__ */ new Date()
-                };
               }
-            } else {
-              await db.insert(messages).values(rowValues).onConflictDoUpdate({
+              await tx.insert(messages).values(rowValues).onConflictDoUpdate({
                 target: messages.id,
                 set: {
                   content: sql4`excluded.content`,
@@ -16056,39 +16246,80 @@ var init_ConversationMessageService = __esm({
                 },
                 setWhere: notStoppedGuardSql
               });
-            }
+              const [persisted] = await tx.select().from(messages).where(and2(eq3(messages.id, messageId), eq3(messages.sessionId, input.sessionId))).limit(1);
+              return { kind: "committed", replacedIds, persisted: persisted || null };
+            });
             this.dbAvailable = true;
-          } catch (insertErr) {
-            if (insertErr?.code === "23503" && String(insertErr?.detail || insertErr?.message).includes("sessions")) {
-              try {
-                await this.ensureSessionExists(input.sessionId, input.userId);
-                await db.insert(messages).values(rowValues).onConflictDoUpdate({
-                  target: messages.id,
-                  set: {
-                    content: sql4`excluded.content`,
-                    modelUsed: modelUsedUpdateSql,
-                    attachments: attachmentsUpdateSql,
-                    interactionType: sql4`excluded.interaction_type`,
-                    messageRole: sql4`excluded.message_role`,
-                    messageKind: sql4`excluded.message_kind`,
-                    responseCode: sql4`excluded.response_code`
-                  },
-                  setWhere: notStoppedGuardSql
-                });
-                this.dbAvailable = true;
-              } catch (retryErr) {
-                this.dbAvailable = false;
-                this.lastDbCheck = Date.now();
-                console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErr?.message || retryErr);
-              }
-            } else {
+            if (txOutcome.kind === "rejected") {
+              const winner = mapDbRowToCanonical(txOutcome.winner);
+              const list = (this.inMemoryMessages.get(input.sessionId) || []).filter((m) => m.id !== messageId);
+              if (!list.some((m) => m.id === winner.id)) list.push(winner);
+              this.inMemoryMessages.set(input.sessionId, list);
+              return winner;
+            }
+            const replacedSet = new Set(txOutcome.replacedIds);
+            const committed = txOutcome.persisted ? mapDbRowToCanonical(txOutcome.persisted) : canonicalMsg;
+            const filtered = (this.inMemoryMessages.get(input.sessionId) || []).filter(
+              (m) => !replacedSet.has(m.id) && m.id !== messageId
+            );
+            filtered.push(committed);
+            this.inMemoryMessages.set(input.sessionId, filtered);
+            return committed;
+          }
+          await db.insert(messages).values(rowValues).onConflictDoUpdate({
+            target: messages.id,
+            set: {
+              content: sql4`excluded.content`,
+              modelUsed: modelUsedUpdateSql,
+              imageUrl: sql4`COALESCE(excluded.image_url, messages.image_url)`,
+              videoUrl: sql4`COALESCE(excluded.video_url, messages.video_url)`,
+              attachments: attachmentsUpdateSql,
+              rating: sql4`COALESCE(excluded.rating, messages.rating)`,
+              interactionType: sql4`excluded.interaction_type`,
+              messageRole: sql4`excluded.message_role`,
+              messageKind: sql4`excluded.message_kind`,
+              responseCode: sql4`excluded.response_code`,
+              surface: sql4`COALESCE(excluded.surface, messages.surface)`,
+              executionId: sql4`COALESCE(excluded.execution_id, messages.execution_id)`,
+              planId: sql4`COALESCE(excluded.plan_id, messages.plan_id)`,
+              toolCallId: sql4`COALESCE(excluded.tool_call_id, messages.tool_call_id)`,
+              parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
+            },
+            setWhere: notStoppedGuardSql
+          });
+          this.dbAvailable = true;
+          return applyInMemoryCommit();
+        } catch (insertErr) {
+          if (insertErr?.code === "23503" && String(insertErr?.detail || insertErr?.message).includes("sessions")) {
+            try {
+              await this.ensureSessionExists(input.sessionId, input.userId);
+              await db.insert(messages).values(rowValues).onConflictDoUpdate({
+                target: messages.id,
+                set: {
+                  content: sql4`excluded.content`,
+                  modelUsed: modelUsedUpdateSql,
+                  attachments: attachmentsUpdateSql,
+                  interactionType: sql4`excluded.interaction_type`,
+                  messageRole: sql4`excluded.message_role`,
+                  messageKind: sql4`excluded.message_kind`,
+                  responseCode: sql4`excluded.response_code`
+                },
+                setWhere: notStoppedGuardSql
+              });
+              this.dbAvailable = true;
+              return applyInMemoryCommit();
+            } catch (retryErr) {
               this.dbAvailable = false;
               this.lastDbCheck = Date.now();
-              console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErr?.message || insertErr);
+              console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErr?.message || retryErr);
+              return canonicalMsg;
             }
           }
+          this.dbAvailable = false;
+          this.lastDbCheck = Date.now();
+          console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErr?.message || insertErr);
+          return canonicalMsg;
         }
-        return resultMessage;
       }
       /**
        * Retrieves messages for a session in chronological order, with optional user scoping.
@@ -16096,6 +16327,7 @@ var init_ConversationMessageService = __esm({
       async getSessionMessages(sessionId, userId, options) {
         if (!sessionId) return [];
         let dbMessages = [];
+        let dbReadSucceeded = false;
         if (this.isDbUsable()) {
           try {
             if (userId && userId !== "default_user") {
@@ -16118,6 +16350,7 @@ var init_ConversationMessageService = __esm({
             }
             const rows = await query;
             this.dbAvailable = true;
+            dbReadSucceeded = true;
             dbMessages = rows.map((r) => ({
               id: r.id,
               sessionId: r.sessionId,
@@ -16145,19 +16378,13 @@ var init_ConversationMessageService = __esm({
             console.warn(`[ConversationMessageService] DB message query fallback for ${sessionId}:`, dbErr instanceof Error ? dbErr.message : dbErr);
           }
         }
-        const memList = this.inMemoryMessages.get(sessionId) || [];
-        const mergedMap = /* @__PURE__ */ new Map();
-        for (const m of dbMessages) {
-          mergedMap.set(m.id, m);
-        }
-        for (const m of memList) {
-          if (!mergedMap.has(m.id)) {
-            mergedMap.set(m.id, m);
-          } else {
-            mergedMap.set(m.id, { ...mergedMap.get(m.id), ...m });
+        if (dbReadSucceeded) {
+          if (!options?.interactionType && !options?.surface && !options?.limit) {
+            this.inMemoryMessages.set(sessionId, dbMessages);
           }
+          return dbMessages;
         }
-        let allMessages = Array.from(mergedMap.values()).sort(
+        let allMessages = [...this.inMemoryMessages.get(sessionId) || []].sort(
           (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
         );
         if (options?.interactionType) {
@@ -19073,6 +19300,7 @@ init_SandboxContract();
 init_sandboxConfig();
 init_WorkspaceService();
 init_executionModes();
+init_streamingProtocol();
 function monotonicNowMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
@@ -20328,6 +20556,12 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             const targetInteractionType = request.interactionType === "AGENT" || request.interactionType === "CHAT" ? request.interactionType : isAgent ? "AGENT" : "CHAT";
             const targetResponseCode = targetInteractionType === "AGENT" ? "AGENT_FINAL" : "CHAT_FINAL";
             const pStart = monotonicNowMs();
+            const assistantMetaAttachments = encodeMessageMetaIntoAttachments([], {
+              ...request.generationId ? { generationId: request.generationId } : {},
+              generationPhase: "done",
+              ...request.retryOfMessageId ? { retryOfMessageId: request.retryOfMessageId } : {},
+              ...request.retryAttemptAt ? { retryAttemptAt: request.retryAttemptAt } : {}
+            });
             const savedMessage = await di.conversationMessageService.saveMessage({
               id: asstMsgId,
               sessionId: request.sessionId,
@@ -20340,10 +20574,13 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               surface: request.surface || targetInteractionType,
               content: accumulatedFinalText,
               modelUsed: activeModel,
+              attachments: assistantMetaAttachments,
               executionId,
               planId: request.codingContext?.planContext?.planId,
               parentMessageId: request.userMessageId || `user-${executionId}`,
-              preventDuplicateChatFinalForParent: targetInteractionType === "CHAT" && targetResponseCode === "CHAT_FINAL"
+              preventDuplicateChatFinalForParent: targetInteractionType === "CHAT" && targetResponseCode === "CHAT_FINAL",
+              ...request.retryOfMessageId ? { retryOfMessageId: request.retryOfMessageId } : {},
+              ...request.retryAttemptAt ? { retryAttemptAt: request.retryAttemptAt } : {}
             });
             persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
             if (!activeExecution.cancelled && !abortController.signal.aborted && !externalSignal?.aborted && !res?.destroyed && !res?.writableEnded && savedMessage.id === asstMsgId) {
@@ -20582,7 +20819,10 @@ var AgentAdapter = class _AgentAdapter {
       surface,
       userMessageId: reqBody.userMessageId,
       assistantMessageId: reqBody.assistantMessageId,
-      parentMessageId: reqBody.parentMessageId
+      parentMessageId: reqBody.parentMessageId,
+      generationId: typeof reqBody.generationId === "string" && reqBody.generationId.trim() ? reqBody.generationId.trim().slice(0, 128) : void 0,
+      retryOfMessageId: typeof reqBody.retryOfMessageId === "string" && reqBody.retryOfMessageId.trim() ? reqBody.retryOfMessageId.trim().slice(0, 255) : void 0,
+      retryAttemptAt: typeof reqBody.retryAttemptAt === "number" && Number.isFinite(reqBody.retryAttemptAt) && reqBody.retryAttemptAt > 0 ? Math.floor(reqBody.retryAttemptAt) : void 0
     };
   }
   static fromChatRequest(reqBody, model = DEFAULT_CHAT_MODEL, userId = "default_user", apiKey = "default_key") {
@@ -25131,23 +25371,41 @@ router6.put("/user/state", async (req, res) => {
                 queryCount += 1;
                 affectedRowCount += removedMsgIds.length;
               }
-            } else if (Array.isArray(s.supersededMessageIds) && s.supersededMessageIds.length > 0) {
-              const rawSupersededIds = [];
-              for (const rawId of s.supersededMessageIds) {
-                if (typeof rawId === "string") {
-                  const trimmed = rawId.trim();
-                  if (trimmed.length > 0 && !incomingMsgIdSet.has(trimmed)) {
-                    rawSupersededIds.push(trimmed);
-                  }
-                }
-              }
-              const safeSupersededIds = Array.from(new Set(rawSupersededIds)).slice(0, 20);
-              if (safeSupersededIds.length > 0) {
+            } else if (Array.isArray(s.supersededTargets) && s.supersededTargets.length > 0 || Array.isArray(s.supersededMessageIds) && s.supersededMessageIds.length > 0) {
+              const validation = selectValidatedSupersededIds({
+                operationType: diagOpType,
+                isKeepalive: isKeepaliveWrite,
+                sessionId: s.id,
+                rawTargets: s.supersededTargets,
+                rawBareIds: s.supersededMessageIds,
+                existingMsgs,
+                incomingMsgs: preparedMessages.map((pm) => {
+                  const pmMeta = decodeMessageMetaFromAttachments(pm.attachments);
+                  return {
+                    id: pm.id,
+                    role: pm.role,
+                    messageRole: pm.messageRole,
+                    interactionType: pm.interactionType,
+                    parentMessageId: pm.parentMessageId,
+                    generationId: pmMeta.generationId ?? null,
+                    stopped: pmMeta.stopped === true || pmMeta.generationPhase === "stopped"
+                  };
+                })
+              });
+              if (validation.targetIds.length > 0) {
                 const delStart = nowPerfMs();
-                await tx.delete(messages).where(and3(eq11(messages.sessionId, s.id), inArray7(messages.id, safeSupersededIds)));
+                await tx.delete(messages).where(
+                  and3(
+                    eq11(messages.sessionId, s.id),
+                    inArray7(messages.id, validation.targetIds),
+                    eq11(messages.role, "model"),
+                    eq11(messages.messageRole, "ASSISTANT"),
+                    eq11(messages.interactionType, "CHAT")
+                  )
+                );
                 messageWriteMs += elapsedPerfMs(delStart);
                 queryCount += 1;
-                affectedRowCount += safeSupersededIds.length;
+                affectedRowCount += validation.targetIds.length;
               }
             }
           }

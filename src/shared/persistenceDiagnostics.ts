@@ -248,6 +248,421 @@ export function hasDurableStoppedFlag(attachments: unknown): boolean {
   return meta.stopped === true || meta.generationPhase === 'stopped';
 }
 
+export interface SupersededTargetDescriptor {
+  targetAssistantId: string;
+  parentUserMessageId: string;
+  replacementAssistantId: string;
+  generationId: string;
+}
+
+export interface TrackedRunSupersession {
+  runId: number;
+  sessionId: string;
+  targetAssistantId: string;
+  parentUserMessageId: string;
+  generationId: string;
+  registeredAt: number;
+}
+
+/**
+ * Pure run-scoped retry supersession tracker (PRC-02-F01).
+ * Replaces unsafe session-wide Maps so failed, cancelled, stopped, or unrelated
+ * prompts can NEVER inherit an earlier retry's superseded assistant message ID.
+ */
+export class RunScopedSupersessionTracker {
+  private readonly byRunId = new Map<number, TrackedRunSupersession>();
+
+  public registerForRun(params: {
+    runId: number;
+    sessionId: string;
+    targetAssistantId: string;
+    parentUserMessageId: string;
+    generationId: string;
+    registeredAt?: number;
+  }): boolean {
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+    const targetAssistantId = typeof params.targetAssistantId === 'string' ? params.targetAssistantId.trim() : '';
+    const parentUserMessageId = typeof params.parentUserMessageId === 'string' ? params.parentUserMessageId.trim() : '';
+    const generationId = typeof params.generationId === 'string' ? params.generationId.trim() : '';
+    if (
+      !Number.isFinite(params.runId) ||
+      !sessionId ||
+      !targetAssistantId ||
+      !parentUserMessageId ||
+      !generationId ||
+      targetAssistantId === parentUserMessageId
+    ) {
+      return false;
+    }
+    this.byRunId.set(params.runId, {
+      runId: params.runId,
+      sessionId,
+      targetAssistantId,
+      parentUserMessageId,
+      generationId,
+      registeredAt: typeof params.registeredAt === 'number' && Number.isFinite(params.registeredAt)
+        ? Math.floor(params.registeredAt)
+        : Date.now(),
+    });
+    return true;
+  }
+
+  public getForRun(runId: number): TrackedRunSupersession | undefined {
+    const entry = this.byRunId.get(runId);
+    return entry ? { ...entry } : undefined;
+  }
+
+  /**
+   * Consumes and ALWAYS clears the run's supersession binding on any terminal outcome.
+   * Returns a structured descriptor strictly when the retry completed cleanly with a
+   * matching replacement assistant message and parent user message.
+   */
+  public consumeForTerminal(params: {
+    runId: number;
+    sessionId: string;
+    generationId: string;
+    outcome: 'completed' | 'stopped' | 'interrupted' | 'error';
+    messages: ReadonlyArray<{
+      id?: string;
+      role?: string;
+      messageRole?: string;
+      interactionType?: string;
+      generationId?: string;
+      stopped?: boolean;
+    }>;
+  }): SupersededTargetDescriptor | undefined {
+    const entry = this.byRunId.get(params.runId);
+    if (!entry) return undefined;
+    // Always remove on any terminal state so stale retry targets can never leak.
+    this.byRunId.delete(params.runId);
+
+    if (params.outcome !== 'completed') return undefined;
+    if (entry.sessionId !== params.sessionId) return undefined;
+    if (entry.generationId !== params.generationId) return undefined;
+    if (!Array.isArray(params.messages) || params.messages.length === 0) return undefined;
+
+    // Never emit a supersession descriptor if the old target is still in the snapshot.
+    if (params.messages.some((m) => m?.id === entry.targetAssistantId)) {
+      return undefined;
+    }
+
+    const parentExists = params.messages.some(
+      (m) => m?.id === entry.parentUserMessageId && m?.role === 'user',
+    );
+    if (!parentExists) return undefined;
+
+    const replacement = params.messages.find(
+      (m) =>
+        m?.id &&
+        m.id !== entry.targetAssistantId &&
+        m.role === 'model' &&
+        (m.messageRole === undefined || m.messageRole === 'ASSISTANT') &&
+        (m.interactionType === undefined || m.interactionType === 'CHAT') &&
+        m.stopped !== true &&
+        m.generationId === entry.generationId,
+    );
+    if (!replacement || !replacement.id) return undefined;
+
+    return {
+      targetAssistantId: entry.targetAssistantId,
+      parentUserMessageId: entry.parentUserMessageId,
+      replacementAssistantId: replacement.id,
+      generationId: entry.generationId,
+    };
+  }
+
+  public clearForSession(sessionId: string): number {
+    let cleared = 0;
+    for (const [runId, entry] of this.byRunId.entries()) {
+      if (entry.sessionId === sessionId) {
+        this.byRunId.delete(runId);
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
+  public clearAll(): void {
+    this.byRunId.clear();
+  }
+
+  public size(): number {
+    return this.byRunId.size;
+  }
+}
+
+export interface SupersessionValidationResult {
+  targetIds: string[];
+  rejected: Array<{ id?: string; reason: string }>;
+}
+
+const MAX_SUPERSEDED_TARGETS_PER_REQUEST = 20;
+
+/**
+ * Fail-closed server-side validation for retry supersession deletion requests (PRC-02-F01).
+ *
+ * Treats all client-supplied IDs as untrusted intent. Only allows deleting persisted
+ * CHAT ASSISTANT rows inside the exact locked session when:
+ * - The request is an explicit non-keepalive `chat_completion` write.
+ * - Target ID is structured (`SupersededTargetDescriptor`), NOT in the incoming snapshot,
+ *   exists in the same session, and has `role='model'`, `messageRole='ASSISTANT'`, `interactionType='CHAT'`.
+ * - Target's persisted `parentMessageId` matches `parentUserMessageId` (or if legacy null,
+ *   target sits directly after `parentUserMessageId` with no intervening user message).
+ * - Target is NOT the same generation as the incoming replacement.
+ * - Replacement message exists in the incoming snapshot with matching `replacementAssistantId`,
+ *   `generationId`, `role='model'`, `messageRole='ASSISTANT'`, `interactionType='CHAT'`, `stopped !== true`,
+ *   and matching `parentMessageId` when supplied.
+ */
+export function selectValidatedSupersededIds(params: {
+  operationType: PersistenceOperationType;
+  isKeepalive: boolean;
+  sessionId: string;
+  rawTargets: unknown;
+  rawBareIds?: unknown;
+  existingMsgs: ReadonlyArray<{
+    id: string;
+    sessionId: string;
+    role?: string | null;
+    messageRole?: string | null;
+    interactionType?: string | null;
+    parentMessageId?: string | null;
+    attachments?: unknown;
+    createdAt?: Date | string | number | null;
+  }>;
+  incomingMsgs: ReadonlyArray<{
+    id: string;
+    role?: string | null;
+    messageRole?: string | null;
+    interactionType?: string | null;
+    parentMessageId?: string | null;
+    generationId?: string | null;
+    stopped?: boolean | null;
+  }>;
+}): SupersessionValidationResult {
+  const rejected: Array<{ id?: string; reason: string }> = [];
+
+  const hasBareIds = Array.isArray(params.rawBareIds) && params.rawBareIds.length > 0;
+  if (!Array.isArray(params.rawTargets) || params.rawTargets.length === 0) {
+    if (hasBareIds) {
+      rejected.push({ reason: 'bare_superseded_ids_rejected' });
+    }
+    return { targetIds: [], rejected };
+  }
+
+  if (params.isKeepalive || params.operationType !== 'chat_completion') {
+    rejected.push({ reason: 'disallowed_operation_type' });
+    return { targetIds: [], rejected };
+  }
+
+  const existingById = new Map(params.existingMsgs.map((m) => [m.id, m]));
+  const incomingById = new Map(params.incomingMsgs.map((m) => [m.id, m]));
+  const incomingIds = new Set(incomingById.keys());
+
+  const sortedExisting = [...params.existingMsgs].sort((a, b) => {
+    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return (Number.isFinite(tA) ? tA : 0) - (Number.isFinite(tB) ? tB : 0);
+  });
+
+  const approved = new Set<string>();
+  const boundedTargets = params.rawTargets.slice(0, MAX_SUPERSEDED_TARGETS_PER_REQUEST);
+
+  for (const raw of boundedTargets) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      rejected.push({ reason: 'invalid_descriptor' });
+      continue;
+    }
+    const rec = raw as Record<string, unknown>;
+    const targetId = typeof rec.targetAssistantId === 'string' ? rec.targetAssistantId.trim() : '';
+    const parentId = typeof rec.parentUserMessageId === 'string' ? rec.parentUserMessageId.trim() : '';
+    const replacementId = typeof rec.replacementAssistantId === 'string' ? rec.replacementAssistantId.trim() : '';
+    const generationId = typeof rec.generationId === 'string' ? rec.generationId.trim() : '';
+
+    if (!targetId || !parentId || !replacementId || !generationId) {
+      rejected.push({ id: targetId || undefined, reason: 'missing_required_fields' });
+      continue;
+    }
+    if (targetId === replacementId || targetId === parentId || replacementId === parentId) {
+      rejected.push({ id: targetId, reason: 'self_or_parent_target' });
+      continue;
+    }
+    if (incomingIds.has(targetId)) {
+      rejected.push({ id: targetId, reason: 'target_present_in_incoming' });
+      continue;
+    }
+
+    const existingTarget = existingById.get(targetId);
+    if (!existingTarget) {
+      rejected.push({ id: targetId, reason: 'target_not_found' });
+      continue;
+    }
+    if (existingTarget.sessionId !== params.sessionId) {
+      rejected.push({ id: targetId, reason: 'cross_session_target' });
+      continue;
+    }
+    if (
+      existingTarget.role !== 'model' ||
+      existingTarget.messageRole !== 'ASSISTANT' ||
+      existingTarget.interactionType !== 'CHAT'
+    ) {
+      rejected.push({ id: targetId, reason: 'target_not_chat_assistant' });
+      continue;
+    }
+
+    const targetMeta = decodeMessageMetaFromAttachments(existingTarget.attachments);
+    if (targetMeta.generationId && targetMeta.generationId === generationId) {
+      rejected.push({ id: targetId, reason: 'target_matches_replacement_generation' });
+      continue;
+    }
+
+    // Verify parent user message exists in the session (incoming or existing).
+    const parentRow = incomingById.get(parentId) || existingById.get(parentId);
+    if (!parentRow || parentRow.role !== 'user') {
+      rejected.push({ id: targetId, reason: 'parent_user_message_not_found' });
+      continue;
+    }
+
+    // Validate persisted parent binding (or strict adjacency when legacy parentMessageId is null).
+    if (existingTarget.parentMessageId) {
+      if (existingTarget.parentMessageId !== parentId) {
+        rejected.push({ id: targetId, reason: 'parent_message_mismatch' });
+        continue;
+      }
+    } else {
+      const parentIdx = sortedExisting.findIndex((m) => m.id === parentId);
+      const targetIdx = sortedExisting.findIndex((m) => m.id === targetId);
+      if (parentIdx === -1 || targetIdx <= parentIdx) {
+        rejected.push({ id: targetId, reason: 'legacy_parent_unverifiable' });
+        continue;
+      }
+      const hasInterveningUser = sortedExisting
+        .slice(parentIdx + 1, targetIdx)
+        .some((m) => m.role === 'user');
+      if (hasInterveningUser) {
+        rejected.push({ id: targetId, reason: 'cross_turn_target_rejected' });
+        continue;
+      }
+    }
+
+    // Validate matching replacement assistant row in the incoming snapshot.
+    const replacement = incomingById.get(replacementId);
+    if (
+      !replacement ||
+      replacement.role !== 'model' ||
+      (replacement.messageRole && replacement.messageRole !== 'ASSISTANT') ||
+      (replacement.interactionType && replacement.interactionType !== 'CHAT') ||
+      replacement.stopped === true ||
+      replacement.generationId !== generationId ||
+      (replacement.parentMessageId && replacement.parentMessageId !== parentId)
+    ) {
+      rejected.push({ id: targetId, reason: 'invalid_or_missing_replacement' });
+      continue;
+    }
+
+    approved.add(targetId);
+  }
+
+  return { targetIds: Array.from(approved), rejected };
+}
+
+export type ChatFinalSiblingAction =
+  | 'insert'
+  | 'replace_existing_with_retry'
+  | 'reject_stale_sibling'
+  | 'reject_ambiguous_sibling';
+
+export interface ChatFinalSiblingCandidate {
+  id: string;
+  generationId?: string | null;
+  retryOfMessageId?: string | null;
+  retryAttemptAt?: number | null;
+  createdAtMs?: number | null;
+}
+
+/**
+ * Semantic ordering policy for non-stopped CHAT_FINAL siblings sharing (sessionId, parentMessageId) (PRC-02-F02).
+ *
+ * Strictly rejects BOTH naive first-writer-wins (which lets an old response block an authorized retry)
+ * AND naive last-writer-wins (which lets a late stale response overwrite an authorized newer retry).
+ */
+export function evaluateChatFinalSiblingWrite(
+  existing: ChatFinalSiblingCandidate | null | undefined,
+  incoming: ChatFinalSiblingCandidate,
+): { action: ChatFinalSiblingAction; reason: string } {
+  if (!existing) {
+    return { action: 'insert', reason: 'no_existing_sibling' };
+  }
+  if (existing.id === incoming.id) {
+    return { action: 'insert', reason: 'same_message_id' };
+  }
+
+  const existingGen = typeof existing.generationId === 'string' && existing.generationId.length > 0
+    ? existing.generationId
+    : undefined;
+  const incomingGen = typeof incoming.generationId === 'string' && incoming.generationId.length > 0
+    ? incoming.generationId
+    : undefined;
+  const existingRetryOf = typeof existing.retryOfMessageId === 'string' && existing.retryOfMessageId.length > 0
+    ? existing.retryOfMessageId
+    : undefined;
+  const incomingRetryOf = typeof incoming.retryOfMessageId === 'string' && incoming.retryOfMessageId.length > 0
+    ? incoming.retryOfMessageId
+    : undefined;
+  const existingAttemptAt = typeof existing.retryAttemptAt === 'number' && Number.isFinite(existing.retryAttemptAt) && existing.retryAttemptAt > 0
+    ? existing.retryAttemptAt
+    : undefined;
+  const incomingAttemptAt = typeof incoming.retryAttemptAt === 'number' && Number.isFinite(incoming.retryAttemptAt) && incoming.retryAttemptAt > 0
+    ? incoming.retryAttemptAt
+    : undefined;
+
+  // Case A: Existing row is already the authorized retry that superseded incoming.
+  if (existingRetryOf === incoming.id) {
+    return { action: 'reject_stale_sibling', reason: 'existing_retry_supersedes_incoming' };
+  }
+
+  // Case B: Incoming explicitly supersedes the existing sibling (retry wrote after old row).
+  if (incomingRetryOf === existing.id) {
+    if (
+      existingAttemptAt !== undefined &&
+      incomingAttemptAt !== undefined &&
+      existingAttemptAt > incomingAttemptAt
+    ) {
+      return { action: 'reject_stale_sibling', reason: 'existing_attempt_newer' };
+    }
+    return { action: 'replace_existing_with_retry', reason: 'incoming_explicit_retry_of_existing' };
+  }
+
+  // Distinct retryAttemptAt timestamps (explicit retry ordering metadata present on BOTH).
+  if (existingAttemptAt !== undefined && incomingAttemptAt !== undefined) {
+    if (incomingAttemptAt > existingAttemptAt && incomingGen && existingGen && incomingGen !== existingGen) {
+      return { action: 'replace_existing_with_retry', reason: 'incoming_newer_retry_attempt' };
+    }
+    if (existingAttemptAt > incomingAttemptAt) {
+      return { action: 'reject_stale_sibling', reason: 'existing_attempt_newer' };
+    }
+  }
+
+  // Existing is an explicit retry while incoming carries NO retry authorization -> stale old attempt loses.
+  if ((existingRetryOf || existingAttemptAt !== undefined) && !incomingRetryOf && incomingAttemptAt === undefined) {
+    return { action: 'reject_stale_sibling', reason: 'existing_is_authorized_retry_incoming_untagged' };
+  }
+
+  // Incoming is an explicit retry for the same turn targeting an untagged older row with a different generationId.
+  if (
+    incomingRetryOf &&
+    incomingAttemptAt !== undefined &&
+    !existingRetryOf &&
+    existingAttemptAt === undefined &&
+    incomingGen &&
+    (!existingGen || existingGen !== incomingGen)
+  ) {
+    return { action: 'replace_existing_with_retry', reason: 'incoming_authorized_retry_beats_untagged' };
+  }
+
+  // Fail closed when ordering proof is missing or ambiguous (never naive last-writer-wins).
+  return { action: 'reject_ambiguous_sibling', reason: 'insufficient_ordering_proof' };
+}
+
 const scopedDiagnosticsBuckets = new Map<string, PersistenceTimingSummary[]>();
 const listeners = new Set<(latest: PersistenceTimingSummary | null) => void>();
 

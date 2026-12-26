@@ -88,6 +88,8 @@ export interface PersistedMessageMeta {
   isFallback?: boolean;
   generationId?: string;
   generationPhase?: GenerationPhase;
+  retryOfMessageId?: string;
+  retryAttemptAt?: number;
 }
 
 interface InternalMetaEnvelope extends PersistedMessageMeta {
@@ -215,6 +217,18 @@ export function decodeMessageMetaFromAttachments(attachments: unknown): Persiste
     meta.generationPhase = raw.generationPhase;
   }
 
+  if (typeof raw.retryOfMessageId === 'string' && raw.retryOfMessageId.trim().length > 0) {
+    meta.retryOfMessageId = raw.retryOfMessageId.trim().slice(0, 255);
+  }
+
+  if (
+    typeof raw.retryAttemptAt === 'number' &&
+    Number.isFinite(raw.retryAttemptAt) &&
+    raw.retryAttemptAt > 0
+  ) {
+    meta.retryAttemptAt = Math.floor(raw.retryAttemptAt);
+  }
+
   return meta;
 }
 
@@ -298,6 +312,20 @@ export function encodeMessageMetaIntoAttachments(
     hasMeta = true;
   }
 
+  if (typeof meta.retryOfMessageId === 'string' && meta.retryOfMessageId.trim().length > 0) {
+    envelope.retryOfMessageId = meta.retryOfMessageId.trim().slice(0, 255);
+    hasMeta = true;
+  }
+
+  if (
+    typeof meta.retryAttemptAt === 'number' &&
+    Number.isFinite(meta.retryAttemptAt) &&
+    meta.retryAttemptAt > 0
+  ) {
+    envelope.retryAttemptAt = Math.floor(meta.retryAttemptAt);
+    hasMeta = true;
+  }
+
   if (!hasMeta) {
     return userAttachments;
   }
@@ -331,6 +359,8 @@ const PERSISTED_META_KEYS: readonly PersistedMessageMetaKey[] = [
   'isFallback',
   'generationId',
   'generationPhase',
+  'retryOfMessageId',
+  'retryAttemptAt',
 ];
 
 export interface MergeMessageMetaOptions {
@@ -458,6 +488,18 @@ export function mergePersistedMessageMeta(
       case 'generationPhase':
         if (isValidGenerationPhase(value)) {
           base.generationPhase = value;
+        }
+        break;
+      case 'retryOfMessageId':
+        if (typeof value === 'string' && value.trim().length > 0) {
+          base.retryOfMessageId = value.trim().slice(0, 255);
+        } else if (value === '') {
+          delete base.retryOfMessageId;
+        }
+        break;
+      case 'retryAttemptAt':
+        if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+          base.retryAttemptAt = Math.floor(value);
         }
         break;
     }

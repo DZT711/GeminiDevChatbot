@@ -533,6 +533,8 @@ class GeminiService {
       onMetadata?: (metadata: any) => void;
       onDiagnostics?: (snapshot: ChatDiagnosticsSnapshot) => void;
       generationId?: string;
+      retryOfMessageId?: string;
+      retryAttemptAt?: number;
       latencyTracker?: ClientLatencyTracker;
     } = {},
     onChunk?: (chunk: string) => void
@@ -560,6 +562,9 @@ class GeminiService {
       userMessageId: config.userMessageId,
       assistantMessageId: config.assistantMessageId,
       parentMessageId: config.parentMessageId,
+      generationId: config.generationId,
+      retryOfMessageId: config.retryOfMessageId,
+      retryAttemptAt: config.retryAttemptAt,
       interactionType: config.interactionType,
       surface: config.surface,
       executionMode: config.executionMode || 'FAST',

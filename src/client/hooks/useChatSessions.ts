@@ -49,9 +49,11 @@ import {
   unregisterLatencyTracker,
 } from "@/services/latencyDiagnostics";
 import {
+  RunScopedSupersessionTracker,
   clearPersistenceDiagnostics,
   recordPersistenceDiagnostics,
   type PersistenceOperationType,
+  type SupersededTargetDescriptor,
 } from "../../shared/persistenceDiagnostics";
 
 function toUsableCustomKey(key?: string): string | undefined {
@@ -223,6 +225,7 @@ export function useChatInteractions(options: any) {
     prevUserIdRef.current = nextUserId;
     if (prevUserId !== null && prevUserId !== nextUserId) {
       cancellationRegistryRef.current.abortAllForAccountReset();
+      runSupersessionTrackerRef.current.clearAll();
       abortControllerRef.current = null;
     }
   }, [user?.id, abortControllerRef]);
@@ -231,7 +234,7 @@ export function useChatInteractions(options: any) {
   const pendingLocalSessionsAtRef = useRef<number>(0);
   const editingSessionsRef = useRef<Set<string>>(new Set());
   const regeneratingSessionsRef = useRef<Set<string>>(new Set());
-  const supersededAssistantIdsBySessionRef = useRef<Map<string, string[]>>(new Map());
+  const runSupersessionTrackerRef = useRef<RunScopedSupersessionTracker>(new RunScopedSupersessionTracker());
   currentSessionIdRef.current = currentSessionId;
   messagesRef.current = Array.isArray(messages) ? messages : [];
   // Guard sessionsRef against stale React render snapshots overwriting a synchronous persistSessionSnapshot write.
@@ -346,7 +349,7 @@ export function useChatInteractions(options: any) {
       latencyTracker?: ClientLatencyTracker;
       operationType?: PersistenceOperationType;
       skipUiStateUpdate?: boolean;
-      supersededMessageIds?: string[];
+      supersededTargets?: SupersededTargetDescriptor[];
     },
   ): Promise<boolean> => {
     const tracker = syncTrackerRef.current;
@@ -380,8 +383,8 @@ export function useChatInteractions(options: any) {
       if (options?.authoritativeMessages) {
         payloadSession.authoritativeMessages = true;
       }
-      if (options?.supersededMessageIds && options.supersededMessageIds.length > 0) {
-        payloadSession.supersededMessageIds = options.supersededMessageIds;
+      if (options?.supersededTargets && options.supersededTargets.length > 0) {
+        payloadSession.supersededTargets = options.supersededTargets;
       }
       lt?.markPersistenceStart();
       try {
@@ -529,32 +532,24 @@ export function useChatInteractions(options: any) {
     // Always persist the originating session cleanly without touching another session's view.
     // R7-03: Distinguish generation outcome (`stopped` / `completed`) from persistence outcome;
     // keep the stopped recovery snapshot until server ACK confirms durability.
+    // Consume and ALWAYS clear any run-scoped retry supersession binding on terminal outcome (PRC-02-F01).
+    const consumedSupersession = runSupersessionTrackerRef.current.consumeForTerminal({
+      runId,
+      sessionId: binding.sessionId,
+      generationId: binding.generationId,
+      outcome,
+      messages: result.messages,
+    });
     if (result.shouldPersist) {
       const opType: PersistenceOperationType = outcome === 'stopped' ? 'chat_stop' : 'chat_completion';
-      const pendingSupersededIds =
-        outcome === 'completed'
-          ? supersededAssistantIdsBySessionRef.current.get(binding.sessionId)
-          : undefined;
       void persistSessionSnapshot(binding.sessionId, result.messages, undefined, {
         writeRecovery: true,
         latencyTracker: runTracker,
         operationType: opType,
-        ...(pendingSupersededIds && pendingSupersededIds.length > 0
-          ? { supersededMessageIds: pendingSupersededIds }
+        ...(opType === 'chat_completion' && consumedSupersession
+          ? { supersededTargets: [consumedSupersession] }
           : {}),
       }).then((persistedOk) => {
-        if (persistedOk && pendingSupersededIds && pendingSupersededIds.length > 0) {
-          const currentPending = supersededAssistantIdsBySessionRef.current.get(binding.sessionId);
-          if (currentPending) {
-            const clearedSet = new Set(pendingSupersededIds);
-            const remaining = currentPending.filter((id) => !clearedSet.has(id));
-            if (remaining.length > 0) {
-              supersededAssistantIdsBySessionRef.current.set(binding.sessionId, remaining);
-            } else {
-              supersededAssistantIdsBySessionRef.current.delete(binding.sessionId);
-            }
-          }
-        }
         if (!persistedOk && outcome === 'stopped') {
           setValidationStatus?.({
             type: 'error',
@@ -1067,17 +1062,28 @@ export function useChatInteractions(options: any) {
         }
         setValidationStatus?.(null);
         const supersededId = currentMsgs[targetIdx]?.id;
-        if (typeof supersededId === 'string' && supersededId.trim()) {
-          const existing = supersededAssistantIdsBySessionRef.current.get(activeSid) || [];
-          if (!existing.includes(supersededId)) {
-            supersededAssistantIdsBySessionRef.current.set(activeSid, [...existing, supersededId]);
-          }
-        }
+        const parentUserMsgId = baseMessages[baseMessages.length - 1]?.id;
+        const retryAttemptAt = Date.now();
+        const retryContext =
+          typeof supersededId === 'string' &&
+          supersededId.trim() &&
+          typeof parentUserMsgId === 'string' &&
+          parentUserMsgId.trim()
+            ? {
+                targetAssistantId: supersededId.trim(),
+                parentUserMessageId: parentUserMsgId.trim(),
+                retryAttemptAt,
+              }
+            : undefined;
         const nextSessions = mergeMessagesIntoSessionList(sessionsRef.current, activeSid, baseMessages);
         const maxUpdated = nextSessions.reduce((max, s) => Math.max(max, Number(s?.updatedAt || 0)), 0);
         pendingLocalSessionsAtRef.current = Math.max(pendingLocalSessionsAtRef.current, maxUpdated);
         sessionsRef.current = nextSessions;
         setSessions((prev: ChatSession[]) => mergeMessagesIntoSessionList(prev, activeSid, baseMessages));
+        messagesRef.current = baseMessages;
+        setMessages(baseMessages);
+        void handleSubmit(undefined, baseMessages, retryContext);
+        return;
       }
       messagesRef.current = baseMessages;
       setMessages(baseMessages);
@@ -1679,6 +1685,11 @@ export function useChatInteractions(options: any) {
   const handleSubmit = async (
     e?: React.FormEvent,
     overrideMessages?: Message[],
+    retryContext?: {
+      targetAssistantId: string;
+      parentUserMessageId: string;
+      retryAttemptAt: number;
+    },
   ) => {
     e?.preventDefault();
     const targetInput = overrideMessages
@@ -1693,6 +1704,9 @@ export function useChatInteractions(options: any) {
     // Immediately update UI for the active session without globally blocking other sessions
     setIsLoading(true);
     if (!overrideMessages) {
+      if (activeSid) {
+        runSupersessionTrackerRef.current.clearForSession(activeSid);
+      }
       setInput("");
       const currentAttachments = [...attachments];
       // Keep repo attachments in the UI for persistence
@@ -2195,6 +2209,16 @@ export function useChatInteractions(options: any) {
         provider: snapshot.provider,
         keyId: snapshot.keyId || undefined,
       });
+      if (retryContext && retryContext.parentUserMessageId === retryBinding.userMessageId) {
+        runSupersessionTrackerRef.current.registerForRun({
+          runId: retryBinding.runId,
+          sessionId: retryBinding.sessionId,
+          targetAssistantId: retryContext.targetAssistantId,
+          parentUserMessageId: retryContext.parentUserMessageId,
+          generationId: retryBinding.generationId,
+          registeredAt: retryContext.retryAttemptAt,
+        });
+      }
       const retryRevealCtrl = createAdaptiveRevealController({
         reducedMotion: getPrefersReducedMotion(),
       });
@@ -2261,6 +2285,12 @@ export function useChatInteractions(options: any) {
             userMessageId: retryBinding.userMessageId,
             assistantMessageId: retryBinding.assistantMessageId,
             generationId: retryBinding.generationId,
+            ...(retryContext && retryContext.parentUserMessageId === retryBinding.userMessageId
+              ? {
+                  retryOfMessageId: retryContext.targetAssistantId,
+                  retryAttemptAt: retryContext.retryAttemptAt,
+                }
+              : {}),
             latencyTracker: retryLatencyTracker,
             interactionType: 'CHAT',
             surface: 'CHAT',

@@ -67,6 +67,8 @@
     "verify:serverless-smoke": "node scripts/verify-serverless-smoke.mjs",
     "test:provider-key-validation": "tsx src/server/tests/providerKeyValidation.test.ts",
     "test:brain-learning-sync": "tsx src/server/tests/brainLearningSync.test.ts",
+    "test:prc02-reliability": "tsx src/server/tests/prc02Reliability.test.ts",
+    "test:prc02-pg": "tsx src/server/tests/prc02Postgres.test.ts",
     "verify:ci": "node scripts/run-ci-verification.mjs"
   },
   "dependencies": {

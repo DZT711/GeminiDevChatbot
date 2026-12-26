@@ -322,9 +322,12 @@ type:: [[type/task]]
 
 - [x] `PRC-02-01` (`HIGH`): Stop/Retry/Reload duplicate assistant response guards (`ChatController.ts`, `AgentIntegrationService.ts`, `ConversationMessageService.ts`, `UserController.ts`, `useChatSessions.ts`).
 - [x] `PRC-02-02` (`MEDIUM`): Autocomplete bounded server timeout (`<= 8s`), client `AbortController`, slash/min-length guards, and non-Google provider gating (`KeyAndAiHelperController.ts`, `geminiService.ts`, `useChatSessions.ts`).
-- [x] `PRC-02-03` (`MEDIUM`): OpenAI-compatible reasoning stream deltas emitted as ephemeral `thought: true` parts (never persisted) + mid-stream `abortSignal` check (`llmService.ts`).
+- [x] `PRC-02-03` (`MEDIUM`): Mid-stream `abortSignal` check kept; synthetic `{ thought: true }` emission for unverified raw OpenAI-compatible reasoning deltas reverted in `PRC-02.1` (`F04`).
 - [x] `PRC-02-04` (`MEDIUM`): Desktop `1363×936` flex/scroll containment fixes (`DevEngine.tsx`, `Sidebar.tsx`; protected `ChatWindow.tsx` untouched).
-- [x] Added deterministic regression suite `src/server/tests/prc02Reliability.test.ts` (`13/13 PASS`); all 5 protected SHA-256 hashes verified unchanged.
-- [ ] **CI Registration Follow-Up (Requires Authorization)**: Wire `prc02Reliability.test.ts` into `package.json`, `scripts/run-ci-verification.mjs`, and `.github/workflows/ci.yml` (untouched per `PRC-02` boundary).
-- [ ] **Independent source review, exact-commit hosted CI (incl. real PG & Chromium Playwright), production requalification & owner acceptance**.
+- [x] `PRC-02.1-F01` (`HIGH`): `RunScopedSupersessionTracker` + fail-closed `selectValidatedSupersededIds` using finality-preserved attachment metadata.
+- [x] `PRC-02.1-F02` (`HIGH`): Semantic `evaluateChatFinalSiblingWrite` retry ordering via `__dgMeta` lineage, DB-first cache writes, DB-authoritative `getSessionMessages`, and session-row-first lock order.
+- [x] `PRC-02.1-F03` (`HIGH`): Behavioral `src/server/tests/prc02Reliability.test.ts` (`22/22 PASS`, incl. `CI-PRC02-01`–`08`), `src/server/tests/prc02Postgres.test.ts` (`PRC02-PG-01`–`08`), `e2e/prc02Reliability.spec.ts` (`PRC02-PW01`–`PW03`), and registration across `package.json`, `scripts/run-ci-verification.mjs`, `scripts/verify-ci-coverage.mjs`, and `.github/workflows/ci.yml`.
+- [x] `PRC-02.1-F04` (`MEDIUM`): Zero reasoning sentinel leakage & incremental content barrier verified.
+- [ ] **Schema-level Case E-cancelled turn fencing**: `BLOCKED_PENDING_OWNER_APPROVAL` (requires DB migration).
+- [ ] **Independent source review, exact-commit hosted CI (incl. `test:prc02-pg` & Chromium `e2e/prc02Reliability.spec.ts`), production requalification & owner acceptance** (`PRC-02` remains `OPEN`).
 - [ ] **`P01-B`, `P01-C`, `P02`, `P03`, and all later milestones remain paused** until explicit owner authorization.

@@ -1250,7 +1250,11 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
 - **Authorized Workstreams Locally Corrected**:
   - `PRC-02-01` (`HIGH`): Stop → Retry → Reload duplicate assistant response guards across `ChatController.ts`, `AgentIntegrationService.ts`, `ConversationMessageService.ts`, `UserController.ts`, and `useChatSessions.ts` (zero schema changes; existing `authoritativeMessages` safety preserved).
   - `PRC-02-02` (`MEDIUM`): Autocomplete bounded timeout (`autocompleteTimeoutMs <= 8s`), client `AbortController`, and slash/min-length/Google-provider gating across `KeyAndAiHelperController.ts`, `geminiService.ts`, and `useChatSessions.ts`.
-  - `PRC-02-03` (`MEDIUM`): Ephemeral `thought: true` surfacing for `delta.reasoning_content` / `delta.reasoning` (never persisted) + mid-stream `abortSignal` check in `llmService.ts`.
+  - `PRC-02-03` (`MEDIUM`): Mid-stream `abortSignal` check retained; unverified synthetic `{ thought: true }` emission for raw OpenAI-compatible reasoning deltas reverted in **`PRC-02.1` (`F04`)**.
   - `PRC-02-04` (`MEDIUM`): Flex/scroll containment on `DevEngine.tsx` and `Sidebar.tsx` preventing outer shell `scrollTop` header clipping at `1363×936` (`ChatWindow.tsx` protected and untouched).
-- **Regression Suite**: `src/server/tests/prc02Reliability.test.ts` (`13/13 PASS`; CI wiring into `package.json`/`.github/workflows/ci.yml` deferred because those files were outside `PRC-02` authorization).
-- **Status**: **`IMPLEMENTED LOCALLY — PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI, PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
+- **`PRC-02.1` Independent Review Corrections (2026-12-26, baseline `96ddf2ae` / CI `51963460420`)**:
+  - `F01`: `RunScopedSupersessionTracker` + fail-closed `selectValidatedSupersededIds` using finality-preserved attachment metadata.
+  - `F02`: Semantic `evaluateChatFinalSiblingWrite` + `__dgMeta` retry lineage + DB-first cache writes + DB-authoritative `getSessionMessages` + session-row-first lock order (`Case E-cancelled` schema fencing `BLOCKED_PENDING_OWNER_APPROVAL`).
+  - `F03`: Behavioral `src/server/tests/prc02Reliability.test.ts` (`22/22 PASS`, incl. `CI-PRC02-01`–`08`), `src/server/tests/prc02Postgres.test.ts` (`PRC02-PG-01`–`08`), `e2e/prc02Reliability.spec.ts` (`PRC02-PW01`–`PW03`), registered in `package.json`, `scripts/run-ci-verification.mjs`, `scripts/verify-ci-coverage.mjs`, and `.github/workflows/ci.yml`.
+  - `F04`: Reverted unverified raw reasoning propagation; verified zero sentinel leakage & incremental content delivery barrier.
+- **Status**: **`IMPLEMENTED LOCALLY — PRC-02 REMAINS OPEN PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI, PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.

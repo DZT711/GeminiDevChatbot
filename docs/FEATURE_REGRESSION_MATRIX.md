@@ -73,4 +73,4 @@ Whenever any future fix or recovery batch touches shared chat, model, persistenc
 3. Stop, edit, revert, regenerate metadata & History Archive hydration (`__dgMeta: 1`, `VALID_STOPPED_REASONS`).
 4. Account-switch isolation (`abortAllForAccountReset`, HMAC-scoped diagnostics purge, preference epoch reset).
 5. Non-superuser PostgreSQL RLS checks run **separately** from owner-role integration tests.
-6. Zero regression in `71` mocked Playwright tests, `28` real-PG Playwright tests, and sentinel `agentActivityPersistence.test.ts`.
+6. Zero regression in `74` mocked Playwright tests (incl. `e2e/prc02Reliability.spec.ts`), `28` real-PG Playwright tests, `test:prc02-reliability` / `test:prc02-pg` (pending hosted CI execution), and sentinel `agentActivityPersistence.test.ts`.

@@ -74,7 +74,16 @@ export class AgentAdapter {
             surface,
             userMessageId: reqBody.userMessageId,
             assistantMessageId: reqBody.assistantMessageId,
-            parentMessageId: reqBody.parentMessageId
+            parentMessageId: reqBody.parentMessageId,
+            generationId: typeof reqBody.generationId === 'string' && reqBody.generationId.trim()
+                ? reqBody.generationId.trim().slice(0, 128)
+                : undefined,
+            retryOfMessageId: typeof reqBody.retryOfMessageId === 'string' && reqBody.retryOfMessageId.trim()
+                ? reqBody.retryOfMessageId.trim().slice(0, 255)
+                : undefined,
+            retryAttemptAt: typeof reqBody.retryAttemptAt === 'number' && Number.isFinite(reqBody.retryAttemptAt) && reqBody.retryAttemptAt > 0
+                ? Math.floor(reqBody.retryAttemptAt)
+                : undefined,
         };
     }
 

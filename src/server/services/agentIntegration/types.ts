@@ -61,6 +61,9 @@ export interface AgentRequest {
     userMessageId?: string;
     assistantMessageId?: string;
     parentMessageId?: string;
+    generationId?: string;
+    retryOfMessageId?: string;
+    retryAttemptAt?: number;
 }
 
 export interface AgentResponse {

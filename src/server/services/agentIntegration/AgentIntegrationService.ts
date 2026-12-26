@@ -37,6 +37,7 @@ import {
   normalizeExecutionMode,
   type GenerationTimingReport,
 } from '../../../shared/executionModes.js';
+import { encodeMessageMetaIntoAttachments } from '../../../shared/streamingProtocol.js';
 
 function monotonicNowMs(): number {
     return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -1522,6 +1523,12 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         const targetResponseCode = targetInteractionType === 'AGENT' ? 'AGENT_FINAL' : 'CHAT_FINAL';
 
                         const pStart = monotonicNowMs();
+                        const assistantMetaAttachments = encodeMessageMetaIntoAttachments([], {
+                            ...(request.generationId ? { generationId: request.generationId } : {}),
+                            generationPhase: 'done',
+                            ...(request.retryOfMessageId ? { retryOfMessageId: request.retryOfMessageId } : {}),
+                            ...(request.retryAttemptAt ? { retryAttemptAt: request.retryAttemptAt } : {}),
+                        });
                         const savedMessage = await di.conversationMessageService.saveMessage({
                             id: asstMsgId,
                             sessionId: request.sessionId,
@@ -1534,10 +1541,13 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             surface: request.surface || targetInteractionType,
                             content: accumulatedFinalText,
                             modelUsed: activeModel,
+                            attachments: assistantMetaAttachments,
                             executionId: executionId,
                             planId: request.codingContext?.planContext?.planId,
                             parentMessageId: request.userMessageId || `user-${executionId}`,
                             preventDuplicateChatFinalForParent: targetInteractionType === 'CHAT' && targetResponseCode === 'CHAT_FINAL',
+                            ...(request.retryOfMessageId ? { retryOfMessageId: request.retryOfMessageId } : {}),
+                            ...(request.retryAttemptAt ? { retryAttemptAt: request.retryAttemptAt } : {}),
                         });
                         persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
                         if (

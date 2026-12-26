@@ -174,18 +174,8 @@ export class LLMService {
                 break;
               }
               const delta = chunk.choices?.[0]?.delta as
-                | { content?: string | null; reasoning_content?: string | null; reasoning?: string | null }
+                | { content?: string | null }
                 | undefined;
-              const reasoning =
-                (typeof delta?.reasoning_content === 'string' && delta.reasoning_content) ||
-                (typeof delta?.reasoning === 'string' && delta.reasoning) ||
-                '';
-              if (reasoning) {
-                yield {
-                  text: '',
-                  candidates: [{ content: { parts: [{ thought: true, text: reasoning }] } }],
-                };
-              }
               const text = typeof delta?.content === 'string' ? delta.content : '';
               if (text) {
                 yield {

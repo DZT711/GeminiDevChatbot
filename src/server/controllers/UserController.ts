@@ -27,6 +27,7 @@ import {
   measureUtf8PayloadBytes,
   normalizeOperationType,
   recordPersistenceDiagnostics,
+  selectValidatedSupersededIds,
   type PersistenceOperationType,
   type SyncOutcome,
 } from '../../shared/persistenceDiagnostics.js';
@@ -1852,24 +1853,49 @@ router.put('/user/state', async (req, res) => {
                 queryCount += 1;
                 affectedRowCount += removedMsgIds.length;
               }
-            } else if (Array.isArray(s.supersededMessageIds) && s.supersededMessageIds.length > 0) {
-              // PRC-02-01: Delete only explicitly superseded retry targets scoped strictly to this session.
-              const rawSupersededIds: string[] = [];
-              for (const rawId of s.supersededMessageIds) {
-                if (typeof rawId === 'string') {
-                  const trimmed = rawId.trim();
-                  if (trimmed.length > 0 && !incomingMsgIdSet.has(trimmed)) {
-                    rawSupersededIds.push(trimmed);
-                  }
-                }
-              }
-              const safeSupersededIds = Array.from(new Set(rawSupersededIds)).slice(0, 20);
-              if (safeSupersededIds.length > 0) {
+            } else if (
+              (Array.isArray(s.supersededTargets) && s.supersededTargets.length > 0) ||
+              (Array.isArray(s.supersededMessageIds) && s.supersededMessageIds.length > 0)
+            ) {
+              // PRC-02-F01: Treat client supersession metadata as untrusted intent.
+              // Reject bare supersededMessageIds (fail closed) and validate every structured target
+              // atomically inside this locked session transaction against persisted DB rows.
+              const validation = selectValidatedSupersededIds({
+                operationType: diagOpType,
+                isKeepalive: isKeepaliveWrite,
+                sessionId: s.id,
+                rawTargets: s.supersededTargets,
+                rawBareIds: s.supersededMessageIds,
+                existingMsgs,
+                incomingMsgs: preparedMessages.map((pm) => {
+                  const pmMeta = decodeMessageMetaFromAttachments(pm.attachments);
+                  return {
+                    id: pm.id,
+                    role: pm.role,
+                    messageRole: pm.messageRole,
+                    interactionType: pm.interactionType,
+                    parentMessageId: pm.parentMessageId,
+                    generationId: pmMeta.generationId ?? null,
+                    stopped: pmMeta.stopped === true || pmMeta.generationPhase === 'stopped',
+                  };
+                }),
+              });
+              if (validation.targetIds.length > 0) {
                 const delStart = nowPerfMs();
-                await tx.delete(messages).where(and(eq(messages.sessionId, s.id), inArray(messages.id, safeSupersededIds)));
+                await tx
+                  .delete(messages)
+                  .where(
+                    and(
+                      eq(messages.sessionId, s.id),
+                      inArray(messages.id, validation.targetIds),
+                      eq(messages.role, 'model'),
+                      eq(messages.messageRole, 'ASSISTANT'),
+                      eq(messages.interactionType, 'CHAT'),
+                    ),
+                  );
                 messageWriteMs += elapsedPerfMs(delStart);
                 queryCount += 1;
-                affectedRowCount += safeSupersededIds.length;
+                affectedRowCount += validation.targetIds.length;
               }
             }
           }

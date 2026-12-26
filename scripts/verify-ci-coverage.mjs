@@ -27,6 +27,20 @@ export const DEFAULT_REQUIRED_CI_SUITES = [
     localCiScripts: ['test:brain-learning-sync'],
     hostedCiScripts: ['test:brain-learning-sync'],
   },
+  {
+    id: 'PRC02_RELIABILITY',
+    packageScripts: ['test:prc02-reliability'],
+    localCiScripts: ['test:prc02-reliability'],
+    hostedCiScripts: ['test:prc02-reliability'],
+    hostedJobName: 'verify',
+  },
+  {
+    id: 'PRC02_PG',
+    packageScripts: ['test:prc02-pg'],
+    localCiScripts: [],
+    hostedCiScripts: ['test:prc02-pg'],
+    hostedJobName: 'persistence-integration',
+  },
 ];
 
 function stripJsComments(source) {
@@ -191,11 +205,18 @@ export function verifyCiCoverage({
   const errors = [];
   const scripts = packageJson?.scripts || {};
   const strippedLocalCi = stripJsComments(ciVerificationSource || '');
-  const verifySteps = extractWorkflowJobSteps(workflowYaml || '', jobName);
-
-  const summaryStepIndex = verifySteps.findIndex((step) =>
-    step.runLines.some((line) => line.includes('GITHUB_STEP_SUMMARY')),
-  );
+  const stepsByJobCache = new Map();
+  const getJobSteps = (targetJob) => {
+    if (!stepsByJobCache.has(targetJob)) {
+      const steps = extractWorkflowJobSteps(workflowYaml || '', targetJob);
+      const summaryIndex = steps.findIndex((step) =>
+        step.runLines.some((line) => line.includes('GITHUB_STEP_SUMMARY')),
+      );
+      stepsByJobCache.set(targetJob, { steps, summaryIndex });
+    }
+    return stepsByJobCache.get(targetJob);
+  };
+  const { steps: verifySteps } = getJobSteps(jobName);
 
   for (const suite of requiredSuites) {
     // 1. Check package.json scripts
@@ -215,25 +236,27 @@ export function verifyCiCoverage({
     }
 
     // 3. Check hosted GitHub Actions execution (before summary, non-bypassed, non-continue-on-error)
+    const targetJobName = suite.hostedJobName || jobName;
+    const { steps: targetSteps, summaryIndex: targetSummaryIndex } = getJobSteps(targetJobName);
     for (const hostedScript of suite.hostedCiScripts) {
-      const matchIndex = verifySteps.findIndex((step) => {
+      const matchIndex = targetSteps.findIndex((step) => {
         if (step.runLines.some((line) => line.includes('GITHUB_STEP_SUMMARY'))) return false;
         return step.runLines.some((line) => isExecutableNpmRunLine(line, hostedScript));
       });
       if (matchIndex === -1) {
         errors.push(
-          `[${suite.id}] Script "${hostedScript}" has NO executable run step in .github/workflows/ci.yml job "${jobName}" (comments/echo/summary text do not count)`,
+          `[${suite.id}] Script "${hostedScript}" has NO executable run step in .github/workflows/ci.yml job "${targetJobName}" (comments/echo/summary text do not count)`,
         );
         continue;
       }
-      const step = verifySteps[matchIndex];
+      const step = targetSteps[matchIndex];
       if (step.continueOnError) {
         errors.push(`[${suite.id}] Hosted step "${step.name}" running "${hostedScript}" must NOT set continue-on-error: true`);
       }
       if (isBypassIfCondition(step.ifCond)) {
         errors.push(`[${suite.id}] Hosted step "${step.name}" running "${hostedScript}" has disallowed bypass condition: "${step.ifCond}"`);
       }
-      if (summaryStepIndex !== -1 && matchIndex > summaryStepIndex) {
+      if (targetSummaryIndex !== -1 && matchIndex > targetSummaryIndex) {
         errors.push(`[${suite.id}] Hosted step "${step.name}" running "${hostedScript}" executes AFTER the CI summary step`);
       }
     }
