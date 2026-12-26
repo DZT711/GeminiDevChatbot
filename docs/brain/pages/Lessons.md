@@ -44,6 +44,14 @@ type:: [[type/lesson]]
     - **Mistake**: Commit `ca4fb679` was described narrowly as documentation/cleanup even though it modified `20` paths including `AGENTS.md`, `.agents/skill-routing.md`, generated `api/index.js`, `Decisions.md`, `Lessons.md`, `SELF_LEARNING_SKILL.md`, `sync-lessons-to-notion.ts`, and `BrainGovernance.ts`.
     - **Prevention Rule**: Inventory every modified, added, deleted, and build-regenerated path before writing a final report or Local Brain summary, and explicitly separate docs changes from governance, script, runtime, test, and generated-bundle changes.
     - **Guard**: `AGENTS.md` (Section 1 principle 8 & Section 5), `docs/brain/CURRENT_CONTEXT.md`.
+  - **Durable Deduplication Identity Must Survive Serialization and Truncation** (`2026-12-26`, `[Verified]`)
+    - **Mistake**: Matching only the stored 120-character truncated title and reusable rule (`PRC-01.1-F01`) collapsed distinct long-title lessons with identical prefixes and rules into a false duplicate skip.
+    - **Prevention Rule**: Preserve a stable sanitized title-derived identity tag (`[id:<12hex>]` in `Evidence` for unambiguous >120-char titles) across process restarts and destination serialization, and flag ambiguous legacy truncated or redaction-colliding records for review instead of silently merging them.
+    - **Guard**: `src/server/services/brain/lessonSyncHelper.ts` (`computeCanonicalLessonIdentity`, `classifyLessonAgainstExisting`), `src/server/tests/brainLearningSync.test.ts` (`N21`, `N22`, `N25`).
+  - **Malformed External Enumeration Responses Must Never Mean Empty Success** (`2026-12-26`, `[Verified]`)
+    - **Mistake**: Fallback parsing (`Array.isArray(res?.results) ? res.results : []` and `res?.has_more !== true`) in `PRC-01.1-F02` converted absent, null, or malformed pagination responses into successful empty results and allowed blind external writes.
+    - **Prevention Rule**: Validate every page response (`object`, `results` array, boolean `has_more`, valid non-empty/non-repeated cursor, terminal cursor consistency, and identifiable records) before permitting any external lesson or audit writes; abort atomically with `QUERY_FAILED` on any failure.
+    - **Guard**: `src/server/services/brain/lessonSyncHelper.ts` (`validatePaginationPageResponse`, `enumerateAllDatabaseRecords`, `fetchExistingLessonRecords`), `src/server/tests/brainLearningSync.test.ts` (`N23`, `N24`, `N25`).
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

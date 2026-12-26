@@ -23,8 +23,11 @@ import type { BrainCandidateLearning } from '../../agent/brain/BrainTypes.js';
 import { NotionBrainService } from '../services/brain/NotionBrainService.js';
 import {
   MAX_NOTION_TITLE_LENGTH,
+  classifyLessonAgainstExisting,
   computeCanonicalLessonIdentity,
   enumerateAllDatabaseRecords,
+  extractLessonIdentityTag,
+  extractNotionRichText,
   extractNotionTitleText,
   parseLessonsMarkdown,
   syncLessonsWithService,
@@ -671,6 +674,381 @@ async function run() {
     assert.equal(summary.created, 1);
     assert.equal(summary.auditFailures, 1);
     assert.equal(summary.status, 'PARTIAL_FAILURE');
+  });
+
+  // ── PRC-01.2: Durable Lesson Identity & Fail-Closed Pagination (N21–N25) ───
+
+  await runCase('N21', 'Shared >120-char prefix with identical reusable rule creates both distinct lessons in either order', async () => {
+    const sharedPrefix = 'S'.repeat(125);
+    const lessonA: ParsedLesson = {
+      title: `${sharedPrefix} Alpha`,
+      summary: 'Test lesson summary',
+      reusableRule: 'Use the same guard for both branches.',
+      evidence: 'alpha fixture',
+    };
+    const lessonB: ParsedLesson = {
+      ...lessonA,
+      title: `${sharedPrefix} Beta`,
+      evidence: 'beta fixture',
+    };
+
+    const runForward = createMockBrainService({ recordsDb: [] });
+    const summaryFwd = await syncLessonsWithService([lessonA, lessonB], runForward.service);
+    assert.equal(summaryFwd.status, 'OK');
+    assert.equal(summaryFwd.created, 2);
+    assert.equal(summaryFwd.skipped, 0);
+    assert.equal(summaryFwd.ambiguous, 0);
+    assert.equal(summaryFwd.failed, 0);
+    const fwdLessons = runForward.createdRecords.filter((r) => r.databaseId === 'db-lessons');
+    const fwdAudits = runForward.createdRecords.filter((r) => r.databaseId === 'db-log');
+    assert.equal(fwdLessons.length, 2);
+    assert.equal(fwdAudits.length, 2);
+
+    const tagA = extractLessonIdentityTag(extractNotionRichText({ properties: fwdLessons[0].properties }, 'Evidence'));
+    const tagB = extractLessonIdentityTag(extractNotionRichText({ properties: fwdLessons[1].properties }, 'Evidence'));
+    assert.ok(tagA && /^[a-f0-9]{12}$/.test(tagA), 'Lesson A must persist a safe 12-hex title identity tag');
+    assert.ok(tagB && /^[a-f0-9]{12}$/.test(tagB), 'Lesson B must persist a safe 12-hex title identity tag');
+    assert.notEqual(tagA, tagB);
+
+    const runReversed = createMockBrainService({ recordsDb: [] });
+    const summaryRev = await syncLessonsWithService([lessonB, lessonA], runReversed.service);
+    assert.equal(summaryRev.status, 'OK');
+    assert.equal(summaryRev.created, 2);
+    assert.equal(summaryRev.skipped, 0);
+    assert.equal(summaryRev.ambiguous, 0);
+    assert.equal(summaryRev.failed, 0);
+    const revLessons = runReversed.createdRecords.filter((r) => r.databaseId === 'db-lessons');
+    const revTagB = extractLessonIdentityTag(extractNotionRichText({ properties: revLessons[0].properties }, 'Evidence'));
+    const revTagA = extractLessonIdentityTag(extractNotionRichText({ properties: revLessons[1].properties }, 'Evidence'));
+    assert.equal(revTagA, tagA);
+    assert.equal(revTagB, tagB);
+  });
+
+  await runCase('N22', 'Cross-run serialized identity persistence, idempotency, identical rule+evidence, and legacy ambiguity handling', async () => {
+    const sharedPrefix = 'L'.repeat(126);
+    const lessonA: ParsedLesson = {
+      title: `${sharedPrefix} Alpha`,
+      summary: 'Persistent long title A',
+      reusableRule: 'Shared guard rule for distinct lessons.',
+      evidence: 'shared-evidence-ref',
+    };
+    const lessonB: ParsedLesson = {
+      title: `${sharedPrefix} Beta`,
+      summary: 'Persistent long title B',
+      reusableRule: 'Shared guard rule for distinct lessons.',
+      evidence: 'shared-evidence-ref',
+    };
+
+    const serializeCreated = (id: string, props: Record<string, unknown>) => ({
+      id,
+      properties: {
+        Name: { title: [{ plain_text: extractNotionTitleText({ properties: props }) }] },
+        'Reusable Rule': { rich_text: [{ plain_text: extractNotionRichText({ properties: props }, 'Reusable Rule') }] },
+        Evidence: { rich_text: [{ plain_text: extractNotionRichText({ properties: props }, 'Evidence') }] },
+      },
+    });
+
+    // Run 1: persist serialized Notion rows (identical rule AND identical evidence!)
+    const persistedStore: unknown[] = [];
+    const makeFreshInstance = () => {
+      const mock = createMockBrainService({ recordsDb: persistedStore });
+      const baseCreate = mock.provider.createRecord.bind(mock.provider);
+      mock.provider.createRecord = async (dbId, props, children) => {
+        const res = await baseCreate(dbId, props, children);
+        if (dbId === 'db-lessons') {
+          persistedStore.push(serializeCreated((res as any).id, props));
+        }
+        return res;
+      };
+      return mock;
+    };
+
+    const m1 = makeFreshInstance();
+    const run1 = await syncLessonsWithService([lessonA, lessonB], m1.service);
+    assert.equal(run1.status, 'OK');
+    assert.equal(run1.created, 2);
+    assert.equal(persistedStore.length, 2);
+
+    // Run 2: brand-new service instance reading ONLY serialized Notion rows
+    const m2 = makeFreshInstance();
+    const run2 = await syncLessonsWithService([lessonA, lessonB], m2.service);
+    assert.equal(run2.status, 'OK');
+    assert.equal(run2.created, 0);
+    assert.equal(run2.skipped, 2);
+    assert.equal(run2.ambiguous, 0);
+    assert.equal(m2.createdRecords.length, 0); // zero lesson writes & zero audit writes
+
+    // Run 3: reversed order on another fresh instance
+    const m3 = makeFreshInstance();
+    const run3 = await syncLessonsWithService([lessonB, lessonA], m3.service);
+    assert.equal(run3.status, 'OK');
+    assert.equal(run3.created, 0);
+    assert.equal(run3.skipped, 2);
+    assert.equal(m3.createdRecords.length, 0);
+
+    // Adding extra evidence to the SAME long safe title stays idempotent (no duplicate spam)
+    const m4 = makeFreshInstance();
+    const run4 = await syncLessonsWithService(
+      [{ ...lessonA, evidence: 'shared-evidence-ref; second-observation-ref' }],
+      m4.service,
+    );
+    assert.equal(run4.created, 0);
+    assert.equal(run4.skipped, 1);
+    assert.equal(run4.ambiguous, 0);
+    assert.equal(m4.createdRecords.length, 0);
+
+    // Unicode + whitespace normalization + multi-fragment persisted title match
+    const unicodeTitle = `  ${'U'.repeat(122)}   Café   Alpha  `;
+    const m5Store: unknown[] = [];
+    const m5a = createMockBrainService({ recordsDb: m5Store });
+    const m5BaseCreate = m5a.provider.createRecord.bind(m5a.provider);
+    m5a.provider.createRecord = async (dbId, props, children) => {
+      const res = await m5BaseCreate(dbId, props, children);
+      if (dbId === 'db-lessons') {
+        const titleStr = extractNotionTitleText({ properties: props });
+        m5Store.push({
+          id: (res as any).id,
+          properties: {
+            Name: { title: [{ plain_text: titleStr.slice(0, 50) }, { plain_text: titleStr.slice(50) }] },
+            'Reusable Rule': { rich_text: [{ plain_text: extractNotionRichText({ properties: props }, 'Reusable Rule') }] },
+            Evidence: { rich_text: [{ plain_text: extractNotionRichText({ properties: props }, 'Evidence') }] },
+          },
+        });
+      }
+      return res;
+    };
+    const uRun1 = await syncLessonsWithService(
+      [{ title: unicodeTitle, summary: 'Unicode long test', reusableRule: 'Normalize consistently.', evidence: 'unicode-ev' }],
+      m5a.service,
+    );
+    assert.equal(uRun1.created, 1);
+    const m5b = createMockBrainService({ recordsDb: m5Store });
+    const uRun2 = await syncLessonsWithService(
+      [{ title: `${'u'.repeat(122)} cafe\u0301 alpha`, summary: 'Unicode long test', reusableRule: 'Normalize consistently.', evidence: 'unicode-ev' }],
+      m5b.service,
+    );
+    assert.equal(uRun2.created, 0);
+    assert.equal(uRun2.skipped, 1);
+
+    // Legacy truncated record with matching rule AND matching evidence -> confirmed_duplicate
+    const legacyMatch = classifyLessonAgainstExisting(computeCanonicalLessonIdentity(lessonA), {
+      id: 'legacy-1',
+      title: lessonA.title.slice(0, 120),
+      reusableRule: lessonA.reusableRule,
+      evidence: lessonA.evidence,
+    });
+    assert.equal(legacyMatch, 'confirmed_duplicate');
+
+    // Legacy truncated record with matching rule AND DIFFERENT evidence -> ambiguous (REVIEW_REQUIRED, 0 writes)
+    const mLegacyAmb = createMockBrainService({
+      recordsDb: [makeNotionLessonRecord('legacy-amb', lessonA.title.slice(0, 120), lessonA.reusableRule, 'different-legacy-evidence')],
+    });
+    const ambSummary = await syncLessonsWithService([lessonA], mLegacyAmb.service);
+    assert.equal(ambSummary.status, 'REVIEW_REQUIRED');
+    assert.equal(ambSummary.ambiguous, 1);
+    assert.equal(ambSummary.skipped, 0);
+    assert.equal(ambSummary.created, 0);
+    assert.equal(mLegacyAmb.createdRecords.length, 0);
+    assert.match(ambSummary.candidates[0].reason, /LESSON_IDENTITY_AMBIGUOUS/);
+
+    // Short unambiguous title preserves compatible existing matching
+    const mShort = createMockBrainService({
+      recordsDb: [makeNotionLessonRecord('short-1', 'Short Classic Title', 'Short rule.', 'old-short-ev')],
+    });
+    const shortRes = await syncLessonsWithService(
+      [{ title: 'Short Classic Title', summary: 'Updated short summary', reusableRule: 'Short rule.', evidence: 'new-short-ev' }],
+      mShort.service,
+    );
+    assert.equal(shortRes.status, 'OK');
+    assert.equal(shortRes.skipped, 1);
+    assert.equal(shortRes.created, 0);
+    assert.equal(mShort.createdRecords.length, 0);
+  });
+
+  await runCase('N23', 'Malformed initial pagination responses fail closed with zero writes (19 invalid + 4 valid controls)', async () => {
+    const invalidFixtures: Array<{ label: string; response: unknown; code: RegExp }> = [
+      { label: 'undefined', response: undefined, code: /PAGINATION_INVALID_RESPONSE/ },
+      { label: 'null', response: null, code: /PAGINATION_INVALID_RESPONSE/ },
+      { label: 'empty_object', response: {}, code: /PAGINATION_INVALID_RESULTS/ },
+      { label: 'array', response: [], code: /PAGINATION_INVALID_RESPONSE/ },
+      { label: 'string', response: 'invalid', code: /PAGINATION_INVALID_RESPONSE/ },
+      { label: 'number', response: 42, code: /PAGINATION_INVALID_RESPONSE/ },
+      { label: 'results_null', response: { results: null, has_more: false }, code: /PAGINATION_INVALID_RESULTS/ },
+      { label: 'results_object', response: { results: {}, has_more: false }, code: /PAGINATION_INVALID_RESULTS/ },
+      { label: 'results_string', response: { results: 'invalid', has_more: false }, code: /PAGINATION_INVALID_RESULTS/ },
+      { label: 'missing_has_more', response: { results: [] }, code: /PAGINATION_INVALID_HAS_MORE/ },
+      { label: 'has_more_null', response: { results: [], has_more: null }, code: /PAGINATION_INVALID_HAS_MORE/ },
+      { label: 'has_more_string', response: { results: [], has_more: 'false' }, code: /PAGINATION_INVALID_HAS_MORE/ },
+      { label: 'has_more_zero', response: { results: [], has_more: 0 }, code: /PAGINATION_INVALID_HAS_MORE/ },
+      { label: 'has_more_one', response: { results: [], has_more: 1 }, code: /PAGINATION_INVALID_HAS_MORE/ },
+      { label: 'has_more_true_no_cursor', response: { results: [], has_more: true }, code: /PAGINATION_MISSING_CURSOR/ },
+      { label: 'has_more_true_empty_cursor', response: { results: [], has_more: true, next_cursor: '' }, code: /PAGINATION_MISSING_CURSOR/ },
+      { label: 'has_more_true_ws_cursor', response: { results: [], has_more: true, next_cursor: '   ' }, code: /PAGINATION_MISSING_CURSOR/ },
+      { label: 'contradictory_terminal_cursor', response: { results: [], has_more: false, next_cursor: 'unexpected' }, code: /PAGINATION_INVALID_CURSOR/ },
+      { label: 'error_payload', response: { object: 'error', status: 500, code: 'internal_server_error', message: `fail ${SYNTHETIC_MARKERS.notion}` }, code: /PAGINATION_INVALID_RESPONSE/ },
+    ];
+
+    for (const fx of invalidFixtures) {
+      const mock = createMockBrainService({});
+      mock.provider.queryDatabase = async () => fx.response;
+      const summary = await syncLessonsWithService([sampleLesson(23)], mock.service);
+      assert.equal(summary.status, 'QUERY_FAILED', `${fx.label} must return QUERY_FAILED`);
+      assert.match(summary.error || '', fx.code, `${fx.label} error code mismatch`);
+      assert.equal(summary.created, 0, `${fx.label} must create 0 lessons`);
+      assert.equal(mock.createdRecords.length, 0, `${fx.label} must make 0 lesson/audit writes`);
+      assertContainsNoSyntheticSecrets(summary, `N23-${fx.label}`);
+    }
+
+    // Valid negative controls (4 cases)
+    const validControls: Array<{ label: string; pages: unknown[]; expectedCount: number; expectedPages: number }> = [
+      { label: 'empty_terminal', pages: [{ results: [], has_more: false, next_cursor: null }], expectedCount: 0, expectedPages: 1 },
+      { label: 'empty_terminal_absent_cursor', pages: [{ results: [], has_more: false }], expectedCount: 0, expectedPages: 1 },
+      { label: 'non_empty_terminal', pages: [{ results: [makeNotionLessonRecord('ok-1', 'Valid One')], has_more: false, next_cursor: null }], expectedCount: 1, expectedPages: 1 },
+      {
+        label: 'empty_intermediate_multipage',
+        pages: [
+          { results: [makeNotionLessonRecord('ok-a', 'Page A')], has_more: true, next_cursor: 'cur-2' },
+          { results: [], has_more: true, next_cursor: 'cur-3' },
+          { results: [makeNotionLessonRecord('ok-b', 'Page B')], has_more: false, next_cursor: null },
+        ],
+        expectedCount: 2,
+        expectedPages: 3,
+      },
+    ];
+    for (const vc of validControls) {
+      const mock = createMockBrainService({});
+      let idx = 0;
+      mock.provider.queryDatabase = async () => vc.pages[idx++];
+      const res = await enumerateAllDatabaseRecords(mock.provider, 'db-lessons');
+      assert.equal(res.records.length, vc.expectedCount, `${vc.label} record count`);
+      assert.equal(res.pagesFetched, vc.expectedPages, `${vc.label} pagesFetched`);
+    }
+  });
+
+  await runCase('N24', 'Malformed second or third page aborts enumeration atomically with zero writes (8 failure modes + positive control)', async () => {
+    const laterFailures: Array<{ label: string; failAtPage: 2 | 3; pageOrThrow: unknown | Error; code: RegExp }> = [
+      { label: 'p2_missing_results', failAtPage: 2, pageOrThrow: { has_more: false }, code: /PAGINATION_INVALID_RESULTS/ },
+      { label: 'p2_null_results', failAtPage: 2, pageOrThrow: { results: null, has_more: false }, code: /PAGINATION_INVALID_RESULTS/ },
+      { label: 'p2_missing_has_more', failAtPage: 2, pageOrThrow: { results: [] }, code: /PAGINATION_INVALID_HAS_MORE/ },
+      { label: 'p2_invalid_has_more', failAtPage: 2, pageOrThrow: { results: [], has_more: 'no' }, code: /PAGINATION_INVALID_HAS_MORE/ },
+      { label: 'p2_missing_cursor', failAtPage: 2, pageOrThrow: { results: [], has_more: true, next_cursor: '' }, code: /PAGINATION_MISSING_CURSOR/ },
+      { label: 'p2_repeated_cursor', failAtPage: 2, pageOrThrow: { results: [], has_more: true, next_cursor: 'cur-2' }, code: /PAGINATION_REPEATED_CURSOR/ },
+      { label: 'p3_provider_throw', failAtPage: 3, pageOrThrow: new Error(`Boom ${SYNTHETIC_MARKERS.openai}`), code: /\[REDACTED_API_KEY\]/ },
+      { label: 'p3_unidentifiable_record', failAtPage: 3, pageOrThrow: { results: [{ id: 'broken-row', properties: {} }], has_more: false, next_cursor: null }, code: /PAGINATION_INVALID_RECORD/ },
+    ];
+
+    for (const lf of laterFailures) {
+      const mock = createMockBrainService({});
+      let calls = 0;
+      mock.provider.queryDatabase = async () => {
+        calls += 1;
+        if (calls === 1) return { results: [makeNotionLessonRecord('p1', 'Page One')], has_more: true, next_cursor: 'cur-2' };
+        if (lf.failAtPage === 3 && calls === 2) return { results: [makeNotionLessonRecord('p2', 'Page Two')], has_more: true, next_cursor: 'cur-3' };
+        if (lf.pageOrThrow instanceof Error) throw lf.pageOrThrow;
+        return lf.pageOrThrow;
+      };
+      const summary = await syncLessonsWithService([sampleLesson(24)], mock.service);
+      assert.equal(calls, lf.failAtPage, `${lf.label} query count`);
+      assert.equal(summary.status, 'QUERY_FAILED', `${lf.label} status`);
+      assert.match(summary.error || '', lf.code, `${lf.label} error diagnostic`);
+      assert.equal(summary.created, 0, `${lf.label} created count`);
+      assert.equal(mock.createdRecords.length, 0, `${lf.label} must produce 0 lesson/audit writes`);
+      assertContainsNoSyntheticSecrets(summary, `N24-${lf.label}`);
+    }
+
+    // Positive control: valid 3-page enumeration succeeds and creates lesson
+    const okMock = createMockBrainService({});
+    let okCalls = 0;
+    okMock.provider.queryDatabase = async () => {
+      okCalls += 1;
+      if (okCalls === 1) return { results: [makeNotionLessonRecord('p1', 'Page One')], has_more: true, next_cursor: 'cur-2' };
+      if (okCalls === 2) return { results: [makeNotionLessonRecord('p2', 'Page Two')], has_more: true, next_cursor: 'cur-3' };
+      return { results: [makeNotionLessonRecord('p3', 'Page Three')], has_more: false, next_cursor: null };
+    };
+    const okRes = await syncLessonsWithService([sampleLesson(24)], okMock.service);
+    assert.equal(okCalls, 3);
+    assert.equal(okRes.status, 'OK');
+    assert.equal(okRes.pagesFetched, 3);
+    assert.equal(okRes.existingCount, 3);
+    assert.equal(okRes.created, 1);
+  });
+
+  await runCase('N25', 'Combined sanitization, durable identity, redaction collision safety, dry-run & query safety', async () => {
+    const beyondPrefix = 'B'.repeat(130);
+    const crossingPrefix = 'C'.repeat(115);
+
+    const beyondSecretA: ParsedLesson = {
+      title: `${beyondPrefix} ${SYNTHETIC_MARKERS.openai}`,
+      summary: 'Secret beyond 120 chars A',
+      reusableRule: 'Shared rule for redacted collision check.',
+      evidence: 'redacted-ev-a',
+    };
+    const beyondSecretB: ParsedLesson = {
+      title: `${beyondPrefix} ${SYNTHETIC_MARKERS.openrouter}`,
+      summary: 'Secret beyond 120 chars B',
+      reusableRule: 'Shared rule for redacted collision check.',
+      evidence: 'redacted-ev-b',
+    };
+    const crossingLesson: ParsedLesson = {
+      title: `${crossingPrefix} ${SYNTHETIC_MARKERS.nvidia} tail`,
+      summary: 'Boundary crossing lesson',
+      reusableRule: 'Redact before hashing or slicing.',
+      evidence: `Evidence referencing ${SYNTHETIC_MARKERS.notion}`,
+    };
+
+    // Dry-run makes zero queries and zero writes, flags redacted collision honestly as ambiguous
+    const dryMock = createMockBrainService({});
+    const dry = await syncLessonsWithService([beyondSecretA, beyondSecretB, crossingLesson], dryMock.service, { dryRun: true });
+    assert.equal(dry.status, 'DRY_RUN');
+    assert.equal(dryMock.queryCalls.length, 0);
+    assert.equal(dryMock.createdRecords.length, 0);
+    assert.equal(dry.ambiguous, 1);
+    assertContainsNoSyntheticSecrets(dry, 'N25 dry-run');
+
+    // Sync persists crossing lesson safely, flags redacted collision as REVIEW_REQUIRED without merging
+    const cap = captureConsole();
+    try {
+      const store: unknown[] = [];
+      const mock = createMockBrainService({ recordsDb: store });
+      const baseCreate = mock.provider.createRecord.bind(mock.provider);
+      mock.provider.createRecord = async (dbId, props, children) => {
+        const res = await baseCreate(dbId, props, children);
+        if (dbId === 'db-lessons') {
+          store.push({
+            id: (res as any).id,
+            properties: {
+              Name: { title: [{ plain_text: extractNotionTitleText({ properties: props }) }] },
+              'Reusable Rule': { rich_text: [{ plain_text: extractNotionRichText({ properties: props }, 'Reusable Rule') }] },
+              Evidence: { rich_text: [{ plain_text: extractNotionRichText({ properties: props }, 'Evidence') }] },
+            },
+          });
+        }
+        return res;
+      };
+
+      const res = await syncLessonsWithService([beyondSecretA, beyondSecretB, crossingLesson], mock.service);
+      assert.equal(res.status, 'REVIEW_REQUIRED');
+      assert.equal(res.created, 2); // beyondSecretA + crossingLesson
+      assert.equal(res.ambiguous, 1); // beyondSecretB flagged ambiguous (no silent merge!)
+      assertContainsNoSyntheticSecrets(mock.createdRecords, 'N25 persisted payloads');
+      assertContainsNoSyntheticSecrets(res, 'N25 summary');
+      assertContainsNoSyntheticSecrets(cap.getOutput(), 'N25 console output');
+
+      // Malformed pagination carrying sensitive synthetic cursor/payload leaks zero secrets & performs zero writes
+      const badMock = createMockBrainService({});
+      badMock.provider.queryDatabase = async () => ({
+        results: [{ id: 'bad', properties: { Name: { title: [{ plain_text: SYNTHETIC_MARKERS.github }] } } }],
+        has_more: false,
+        next_cursor: `SECRET_CURSOR_${SYNTHETIC_MARKERS.notion}`,
+      });
+      const badRes = await syncLessonsWithService([crossingLesson], badMock.service);
+      assert.equal(badRes.status, 'QUERY_FAILED');
+      assert.equal(badMock.createdRecords.length, 0);
+      assertContainsNoSyntheticSecrets(badRes, 'N25 bad pagination');
+      assert.equal(String(badRes.error || '').includes('SECRET_CURSOR_'), false, 'raw cursor must never leak in diagnostic');
+    } finally {
+      cap.restore();
+    }
   });
 
   // ── Developer Brain Parser & Isolation Checks ──────────────────────────────

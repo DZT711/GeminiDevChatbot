@@ -51,13 +51,13 @@ async function main() {
   if (dryRun) {
     const summary = await syncLessonsWithService(lessons, null, { dryRun: true });
     console.log(
-      `[DRY RUN] Parsed ${summary.parsed} lesson(s): approved=${summary.approved}, rejected=${summary.rejected}, duplicates=${summary.skipped}`,
+      `[DRY RUN] Parsed ${summary.parsed} lesson(s): approved=${summary.approved}, rejected=${summary.rejected}, duplicates=${summary.skipped}, ambiguous=${summary.ambiguous}`,
     );
     for (const c of summary.candidates) {
       console.log(`  - ${c.title} | approved=${c.approved} | action=${c.action}`);
       console.log(`    Rule: ${c.reusableRule}`);
       console.log(`    Evidence: ${c.evidence}`);
-      if (!c.approved || c.action === 'dry_run_duplicate') {
+      if (!c.approved || c.action === 'dry_run_duplicate' || c.action === 'dry_run_ambiguous') {
         console.log(`    Reason: ${c.reason}`);
       }
     }
@@ -80,6 +80,8 @@ async function main() {
   for (const c of summary.candidates) {
     if (c.action === 'skipped') {
       console.log(`SKIP (${c.reason}): ${c.title}`);
+    } else if (c.action === 'ambiguous') {
+      console.warn(`AMBIGUOUS (${c.reason}): ${c.title}`);
     } else if (c.action === 'rejected') {
       console.log(`REJECTED (${c.reason}): ${c.title}`);
     } else if (c.action === 'created') {
@@ -90,9 +92,9 @@ async function main() {
   }
 
   console.log(
-    `Notion Lessons Sync Summary: status=${summary.status}, parsed=${summary.parsed}, approved=${summary.approved}, rejected=${summary.rejected}, existing=${summary.existingCount}, pages=${summary.pagesFetched}, created=${summary.created}, skipped=${summary.skipped}, failed=${summary.failed}, auditFailures=${summary.auditFailures}`,
+    `Notion Lessons Sync Summary: status=${summary.status}, parsed=${summary.parsed}, approved=${summary.approved}, rejected=${summary.rejected}, existing=${summary.existingCount}, pages=${summary.pagesFetched}, created=${summary.created}, skipped=${summary.skipped}, ambiguous=${summary.ambiguous}, failed=${summary.failed}, auditFailures=${summary.auditFailures}`,
   );
-  if (summary.failed > 0 || summary.auditFailures > 0) {
+  if (summary.failed > 0 || summary.auditFailures > 0 || summary.ambiguous > 0) {
     process.exitCode = 1;
   }
 }

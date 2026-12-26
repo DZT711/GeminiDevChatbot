@@ -1229,4 +1229,17 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
   - `PRC-F05`: Recorded 6 reusable lessons in `docs/brain/pages/Lessons.md` and reconciled Local Brain / `docs/TECHNICAL_DEBT.md`.
 - **Status**: **`IMPLEMENTED LOCALLY — PENDING INDEPENDENT REVIEW AND EXACT-COMMIT HOSTED CI`**.
 
+---
+
+## 48. Bounded Maintenance: `PRC-01.2` Notion Sync Final Corrections (2026-12-26)
+
+- **Classification**: **Bounded Maintenance / Corrective Patch** (does **not** advance the product roadmap, does **not** start `P01-C-01`–`P12`, and preserves `LFR-R1` / `LFR-R1.2` as **`ACCEPTED / CLOSED`**).
+- **Reviewed Baseline (`OWNER_SUPPLIED_INDEPENDENT_REVIEW_EVIDENCE`)**: `157757fd590b1051fb8175cb0e303561ef878a69` / Hosted CI run `31` (`51941866909`) **`SUCCESS`** (`71/71` mocked PW, `28/28` real PG PW, `9/9` provider validation, `31/31` brain learning sync).
+- **Authorized Findings Locally Resolved**:
+  - `PRC-01.1-F01`: Durable sanitized `[id:<12hex>]` tag persisted inside `Evidence` for unambiguous >120-char titles (short titles untouched, zero schema change), cross-run idempotency, and `REVIEW_REQUIRED` / `LESSON_IDENTITY_AMBIGUOUS` handling.
+  - `PRC-01.1-F02`: Strict fail-closed pagination validation (`validatePaginationPageResponse` + record validation in `fetchExistingLessonRecords`) with atomic zero-write abort on any failure.
+  - Added `N21`–`N25` regression suites in `src/server/tests/brainLearningSync.test.ts` (`36/36` passing).
+- **Status**: **`IMPLEMENTED LOCALLY — PENDING FINAL INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI AND OWNER ACCEPTANCE`**.
+
+
 

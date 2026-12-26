@@ -327,4 +327,14 @@ Single-sample observations (not averages, SLOs, or percentiles). Browser perform
 - **Unchanged Open Debt**: `PERF-01`–`03`, `OBS-01`, `UI-01`, `PROD-01`–`05`, `PROD-09`–`10`, `TD-07`–`TD-20`, and `p01a01SecretIsolation.test.ts` baseline discrepancy remain open/preserved unchanged.
 - **Notion Brain Evidence URLs (preserved, not duplicated)**: `https://app.notion.com/p/442fb68a907081f5bbc3e533c4c43ad8`, `https://app.notion.com/p/442fb68a9070818f8b4dfbb69b391da5`.
 
+### 7. `PRC-01.2` Notion Sync Final Corrections (`2026-12-26`)
+
+- **Hosted CI Run `31` / ID [`51941866909`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51941866909) (`157757fd590b1051fb8175cb0e303561ef878a69`, `OWNER_SUPPLIED_INDEPENDENT_REVIEW_EVIDENCE`)**: **`SUCCESS`** (`71/71` mocked PW, `28/28` real PG PW, `PW06`/`PW08` `PASS`, `9/9` provider validation, `31/31` brain learning sync, 6 lessons + 6 audits confirmed in Notion).
+- **Finding Closure Status (Locally Corrected — Pending Final Independent Review, Exact-Commit Hosted CI & Owner Acceptance)**:
+  - **`PRC-01.1-F01` (`MEDIUM`)**: Historical collision between distinct >120-char titles sharing prefix and reusable rule (reproduced pre-fix: `created: 1, skipped: 1`). Locally resolved via durable sanitized `[id:<12hex>]` tag persisted inside `Evidence` for unambiguous >120-char titles (short titles unchanged, zero schema change), cross-run idempotency, and conservative `REVIEW_REQUIRED` / `LESSON_IDENTITY_AMBIGUOUS` classification for legacy truncated or redaction-colliding records (`N21`, `N22`, `N25` `PASS`).
+  - **`PRC-01.1-F02` (`MEDIUM`)**: Historical fail-open pagination treating `{}`, `{ results: null, has_more: false }`, missing `has_more`, or malformed page 2 as empty success (reproduced pre-fix: `status: OK, writes: 1`). Locally resolved via strict per-page and per-record validation aborting atomically with `QUERY_FAILED` and zero external writes (`N23`, `N24`, `N25` `PASS`).
+- **Unchanged Open Debt**: `PERF-01`–`03`, `OBS-01`, `UI-01`, `PROD-01`–`05`, `PROD-09`–`10`, `TD-07`–`TD-20`, and `p01a01SecretIsolation.test.ts` baseline discrepancy remain open/preserved unchanged.
+- **Additional Change-Control Reference**: `https://app.notion.com/p/442fb68a90708182b924c46ce4f58a11`.
+
+
 

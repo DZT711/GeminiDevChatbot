@@ -303,4 +303,18 @@ type:: [[type/task]]
 - [ ] **Protected test baseline acceptance** for `src/server/tests/p01a01SecretIsolation.test.ts` (`7013446d...d160`).
 - [ ] **`P01-C-01` and all later milestones remain paused** until explicit owner authorization.
 
+---
+
+## Bounded Maintenance: `PRC-01.2` Notion Sync Final Corrections — 2026-12-26
+
+- [x] Reproduced `PRC-01.1-F01` (`created: 1, skipped: 1`) and `PRC-01.1-F02` Fixtures A/B/C/missing-`has_more` (`status: OK, writes: 1`) pre-fix against `157757fd` source state.
+- [x] `PRC-01.1-F01`: Implemented durable sanitized `[id:<12hex>]` tag for unambiguous >120-char titles (short titles unchanged, zero schema change), cross-run idempotency, and `REVIEW_REQUIRED` / `LESSON_IDENTITY_AMBIGUOUS` handling (`src/server/services/brain/lessonSyncHelper.ts`, `scripts/sync-lessons-to-notion.ts`).
+- [x] `PRC-01.1-F02`: Implemented strict fail-closed pagination validation (`validatePaginationPageResponse` + record validation in `fetchExistingLessonRecords`) with atomic zero-write abort on any page failure.
+- [x] Added `N21`–`N25` regression groups to `src/server/tests/brainLearningSync.test.ts` (`36/36` passing, preserving all `31` prior tests untouched).
+- [x] Recorded 2 durable lessons in `docs/brain/pages/Lessons.md` and reconciled Local Brain / `docs/TECHNICAL_DEBT.md` / `IMPLEMENTATION_PLAN.md` Section 48.
+- [ ] **Final independent review, exact-commit hosted CI, post-deploy smoke & owner acceptance** for provider recovery, `PRC-01`, `PRC-01.1`, and `PRC-01.2`.
+- [ ] **Protected test baseline acceptance** for `src/server/tests/p01a01SecretIsolation.test.ts` (`7013446d...d160`).
+- [ ] **`P01-C-01` and all later milestones remain paused** until explicit owner authorization.
+
+
 

@@ -397,3 +397,15 @@ last-updated:: 2026-12-26
   - `PRC-F05`: Recorded 6 reusable lessons in `docs/brain/pages/Lessons.md` and reconciled Local Brain / `docs/TECHNICAL_DEBT.md` / `IMPLEMENTATION_PLAN.md` Section 47.
 - **Status**: **`IMPLEMENTED LOCALLY — PENDING INDEPENDENT REVIEW AND EXACT-COMMIT HOSTED CI`** (`LFR-R1` remains `ACCEPTED / CLOSED`; no new product milestone started).
 
+---
+
+## `PRC-01.2` — Notion Sync Final Corrections (`2026-12-26`)
+
+- **Reviewed `PRC-01.1` Baseline (`OWNER_SUPPLIED_INDEPENDENT_REVIEW_EVIDENCE`)**: `157757fd590b1051fb8175cb0e303561ef878a69` (`READY` on Vercel). Hosted CI run `31` / ID [`51941866909`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51941866909) **`SUCCESS`** (`71/71` mocked PW, `28/28` real PG PW, `PW06`/`PW08` `PASS`, `9/9` provider validation, `31/31` brain learning sync, 6 lessons + 6 audits confirmed in Notion).
+- **Targeted Fixes Implemented Locally (Pending Final Independent Review, Exact-Commit Hosted CI & Owner Acceptance)**:
+  - **`PRC-01.1-F01` (`MEDIUM`)**: Durable sanitized `[id:<12hex>]` tag persisted inside `Evidence` for unambiguous >120-char titles (short titles untouched, zero schema change), cross-run serialization idempotency, and conservative `REVIEW_REQUIRED` / `LESSON_IDENTITY_AMBIGUOUS` handling for legacy truncated or redaction-colliding records.
+  - **`PRC-01.1-F02` (`MEDIUM`)**: Strict fail-closed pagination validation (`validatePaginationPageResponse` + record structure/title validation in `fetchExistingLessonRecords`) rejecting non-object/error payloads, non-array `results`, non-boolean `has_more`, missing/whitespace/repeated/contradictory cursors, and unidentifiable records with zero lesson/audit writes.
+  - **Regression Coverage (`src/server/tests/brainLearningSync.test.ts`)**: Preserved all `31` existing tests and added `N21`–`N25` (`36/36` passing).
+- **Status**: **`IMPLEMENTED LOCALLY — PENDING FINAL INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI AND OWNER ACCEPTANCE`** (`LFR-R1` remains `ACCEPTED / CLOSED`; no new product milestone started).
+
+
