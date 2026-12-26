@@ -315,3 +315,16 @@ Single-sample observations (not averages, SLOs, or percentiles). Browser perform
 - **Reason (pre-existing in provider recovery commit `ee6ac9a65547ecbb2b051bfed2f681c351584902`)**: `FINAL-02` updated from rejecting `nvidia` as `UNSUPPORTED_PROVIDER` to rejecting `ollama` as `400 UNSUPPORTED_PROVIDER` and untrusted `nvidia` `customBaseUrl` as `400 UNTRUSTED_ENDPOINT`.
 - **Governance Status**: **`PENDING INDEPENDENT REVIEW & PROTECTED BASELINE ACCEPTANCE`** (not reverted and not self-accepted in `PRC-01`).
 
+### 6. `PRC-01.1` Independent Review Findings Reconciliation (`2026-12-26`)
+
+- **Hosted CI Run `30` / ID [`51938789863`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51938789863) (`ca4fb679f3430cea4576774a3b1a91159d30b434`, `OWNER_SUPPLIED_CI`)**: **`FAILURE`** — Job 1 (`160584340616`, mocked Playwright) **`69 passed, 2 failed, 71 total`** (`PW06`, `PW08`); Job 2 (`160584340378`, PostgreSQL Persistence Integration) **`SUCCESS`**. Preserved historically without overwrite.
+- **Finding Closure Status (Local — Pending Independent Review & Exact-Commit Hosted CI)**:
+  - **`PRC-F01` (`HIGH / BLOCKING`)**: Fixed stale header `message-retry-btn` locators in `e2e/batchACorrectionsR1.spec.ts` (`PW06`, `PW08`) to error-card-scoped `message-inline-retry-btn`. Local browser execution `BLOCKED` (Chromium absent); discovery `PASS` (`71/71`).
+  - **`PRC-F02` (`HIGH`)**: Fixed unsanitized `title.slice(0, 120)` and raw error/audit logging via centralized `BrainGovernance` sanitization-before-truncation + independent `NotionBrainService` write/audit boundary (`SAN01`–`SAN09` `PASS`).
+  - **`PRC-F03` (`MEDIUM`)**: Implemented full Notion cursor pagination (fail-closed) and shared safe canonical identity in `src/server/services/brain/lessonSyncHelper.ts` (`N01`–`N20` `PASS`).
+  - **`PRC-F04` (`MEDIUM`)**: Wired `test:provider-key-validation` (`9/9`) and `test:brain-learning-sync` (`31/31`) into `package.json`, `scripts/run-ci-verification.mjs`, `.github/workflows/ci.yml`, and `scripts/verify-ci-coverage.mjs` drift guard.
+  - **`PRC-F05`**: Reconciled `ca4fb679` actual changed-file scope (**`20` paths**, not docs-only — included `AGENTS.md`, `.agents/skill-routing.md`, generated `api/index.js`, `Decisions.md`, `Lessons.md`, `SELF_LEARNING_SKILL.md`, `sync-lessons-to-notion.ts`, `BrainGovernance.ts`) and added 6 reusable lessons to `docs/brain/pages/Lessons.md`.
+- **Unchanged Open Debt**: `PERF-01`–`03`, `OBS-01`, `UI-01`, `PROD-01`–`05`, `PROD-09`–`10`, `TD-07`–`TD-20`, and `p01a01SecretIsolation.test.ts` baseline discrepancy remain open/preserved unchanged.
+- **Notion Brain Evidence URLs (preserved, not duplicated)**: `https://app.notion.com/p/442fb68a907081f5bbc3e533c4c43ad8`, `https://app.notion.com/p/442fb68a9070818f8b4dfbb69b391da5`.
+
+

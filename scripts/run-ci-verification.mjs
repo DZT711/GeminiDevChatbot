@@ -330,6 +330,22 @@ export function runCiVerification() {
     USE_EXECUTION_TOOLS: 'false',
   });
 
+  runStep('Provider key validation & endpoint guard suite (OpenRouter / OpenAI / NVIDIA NIM)', npmCmd, ['run', 'test:provider-key-validation'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
+  runStep('Brain sanitization, Notion pagination & deduplication suite (PRC-01.1)', npmCmd, ['run', 'test:brain-learning-sync'], {
+    NODE_ENV: 'test',
+    JWT_SECRET: syntheticJwtSecret,
+    ENCRYPTION_MASTER_KEY: syntheticEncryptionKey,
+    ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+    USE_EXECUTION_TOOLS: 'false',
+  });
+
   runStep('Clean build artifacts', nodeCmd, ['scripts/clean.mjs']);
 
   runStep('Production build with synthetic secret sentinels', npmCmd, ['run', 'build'], {

@@ -267,7 +267,9 @@ test.describe('Batch A Independent Review Corrections R1 (PW01–PW14)', () => {
     await expect(stopBtn).toBeVisible({ timeout: 5000 });
     await stopBtn.click();
 
-    await expect(page.getByTestId('message-stopped-badge')).toBeVisible({ timeout: 5000 });
+    await expect(page.getByTestId('message-stopped-badge')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.getByTestId('message-retry-btn')).toHaveCount(1);
+    await expect(page.getByTestId('message-inline-retry-btn')).toHaveCount(0);
     await page.waitForTimeout(600);
     const mainText = await page.locator('main').innerText();
     expect(mainText).toContain('ALPHA_START');
@@ -337,7 +339,9 @@ test.describe('Batch A Independent Review Corrections R1 (PW01–PW14)', () => {
     await page.reload();
     await openSessionFromHistory(page, 'List 80 numbered items');
     await expect(page.getByRole('main').getByText('List 80 numbered items')).toBeVisible({ timeout: 10000 });
-    await expect(page.getByTestId('message-stopped-badge')).toBeVisible({ timeout: 5000 });
+    await expect(page.getByTestId('message-stopped-badge')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.getByTestId('message-retry-btn')).toHaveCount(1);
+    await expect(page.getByTestId('message-inline-retry-btn')).toHaveCount(0);
   });
 
   test('PW06: DGA56 — failed edit 2+3 -> 2+4 preserves edited prompt & history without duplicating 5 across reload', async ({ page }) => {
@@ -369,18 +373,38 @@ test.describe('Batch A Independent Review Corrections R1 (PW01–PW14)', () => {
     await page.getByRole('button', { name: /^send$/i }).first().click();
 
     await expect(page.getByText('2+4')).toBeVisible({ timeout: 5000 });
-    await expect(page.getByTestId('message-retry-btn')).toBeVisible({ timeout: 8000 });
+    const failedCard = page.locator('div.group').filter({
+      hasText: 'Service temporarily unavailable (HTTP 503). Retry when ready.',
+    });
+    await expect(failedCard).toHaveCount(1, { timeout: 8000 });
+    await expect(failedCard.getByTestId('message-inline-retry-btn')).toHaveCount(1);
+    await expect(failedCard.getByTestId('message-inline-retry-btn')).toBeVisible();
+    await expect(failedCard.getByTestId('message-retry-btn')).toHaveCount(0);
+    await expect(page.getByTestId('message-retry-btn')).toHaveCount(0);
+
+    const userCard = page.locator('div.group').filter({
+      has: page.getByTestId('message-history-btn'),
+    });
+    await expect(userCard).toHaveCount(1);
+    await expect(userCard.getByTestId('message-retry-btn')).toHaveCount(0);
+    await expect(userCard.getByTestId('message-inline-retry-btn')).toHaveCount(0);
+    await expect(userCard.getByTestId('message-regenerate-btn')).toHaveCount(0);
+
     await page.waitForTimeout(500);
 
     const savedState = backend.getState();
     const s = savedState.sessions.find((x: any) => x.id === 'sess-dga56') as any;
     expect(s.messages.some((m: any) => m.content === '2+4')).toBe(true);
     expect(s.messages.some((m: any) => m.id === 'a-1')).toBe(false);
+    expect(s.messages.some((m: any) => m.role === 'model' && m.content === '5')).toBe(false);
 
     await page.reload();
     await openSessionFromHistory(page, 'Arithmetic');
     await expect(page.getByText('2+4')).toBeVisible({ timeout: 10000 });
     await expect(page.getByTestId('message-history-btn')).toBeVisible({ timeout: 5000 });
+    await expect(failedCard).toHaveCount(1, { timeout: 5000 });
+    await expect(failedCard.getByTestId('message-inline-retry-btn')).toHaveCount(1);
+    await expect(failedCard.getByTestId('message-retry-btn')).toHaveCount(0);
   });
 
   test('PW07: successful edit 2+4 -> 6 keeps edit history across reload', async ({ page }) => {
@@ -412,6 +436,9 @@ test.describe('Batch A Independent Review Corrections R1 (PW01–PW14)', () => {
       (window as any).__r1CloseStream(0, true);
     });
     await expect(page.getByText('6', { exact: true }).first()).toBeVisible({ timeout: 5000 });
+    await expect(page.getByTestId('message-regenerate-btn')).toHaveCount(1);
+    await expect(page.getByTestId('message-retry-btn')).toHaveCount(0);
+    await expect(page.getByTestId('message-inline-retry-btn')).toHaveCount(0);
     await page.waitForTimeout(400);
 
     await page.reload();
@@ -437,10 +464,29 @@ test.describe('Batch A Independent Review Corrections R1 (PW01–PW14)', () => {
     });
     await openChatApp(page);
     await openSessionFromHistory(page, 'Retry Edited');
-    await page.getByTestId('message-retry-btn').first().click();
+    const failedCard = page.locator('div.group').filter({
+      hasText: 'Service temporarily unavailable (HTTP 503). Retry when ready.',
+    });
+    await expect(failedCard).toHaveCount(1, { timeout: 8000 });
+    await expect(failedCard.getByTestId('message-inline-retry-btn')).toHaveCount(1);
+    await expect(failedCard.getByTestId('message-inline-retry-btn')).toBeVisible();
+    await expect(failedCard.getByTestId('message-retry-btn')).toHaveCount(0);
+
+    await failedCard.getByTestId('message-inline-retry-btn').click();
     await page.waitForFunction(() => (window as any).__r1ChatPrompts.length >= 1);
     const prompts: string[] = await page.evaluate(() => (window as any).__r1ChatPrompts);
-    expect(prompts[prompts.length - 1]).toContain('2+4');
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('2+4');
+    expect(prompts[0]).not.toContain('2+3');
+
+    await page.waitForFunction(() => (window as any).__r1ChatStreams.length === 1);
+    await page.evaluate(() => {
+      (window as any).__r1EmitChunk(0, '6');
+      (window as any).__r1CloseStream(0, true);
+    });
+    await expect(page.getByText('6', { exact: true }).first()).toBeVisible({ timeout: 5000 });
+    await expect(page.getByTestId('message-inline-retry-btn')).toHaveCount(0);
+    await expect(page.getByTestId('message-regenerate-btn')).toHaveCount(1);
   });
 
   test('PW09: switching session during streaming preserves originating session output', async ({ page }) => {
@@ -486,7 +532,8 @@ test.describe('Batch A Independent Review Corrections R1 (PW01–PW14)', () => {
 
     await expect(page.getByTestId('message-stopped-badge')).toContainText('INTERRUPTED', { timeout: 5000 });
     await expect(page.getByText('Connection closed before response completed.')).toBeVisible({ timeout: 5000 });
-    await expect(page.getByTestId('message-retry-btn')).toBeVisible({ timeout: 5000 });
+    await expect(page.getByTestId('message-retry-btn')).toHaveCount(1, { timeout: 5000 });
+    await expect(page.getByTestId('message-inline-retry-btn')).toHaveCount(0);
   });
 
   test('PW11: stale PUT acknowledgement keeps recovery snapshot dirty instead of clearing it', async ({ page }) => {

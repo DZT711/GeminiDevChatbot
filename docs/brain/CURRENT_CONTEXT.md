@@ -1,6 +1,6 @@
 # DevGenie — Current Context Snapshot (`CURRENT_CONTEXT.md`)
 
-> **Last Updated**: `2026-12-26` (`PRC-01` cleanup & evidence sync complete locally; `LFR-R1` / `LFR-R1.2` remains **`ACCEPTED / CLOSED`**; provider recovery `ee6ac9a6` has owner-supplied production evidence and awaits independent source review, protected test baseline acceptance & exact-commit hosted CI)  
+> **Last Updated**: `2026-12-26` (`PRC-01.1` targeted corrections implemented locally; `LFR-R1` / `LFR-R1.2` remains **`ACCEPTED / CLOSED`**; provider recovery `ee6ac9a6`, `PRC-01` `ca4fb679` (`20` actual paths — not docs-only), and `PRC-01.1` await independent review & exact-commit hosted CI)  
 > **Purpose**: Authoritative compact context sheet for Google AI Studio's single locked conversation. Read this first at the start of every task; treat older chat turns as historical background when they conflict with verified files below.
 
 ## 1. Project Identity
@@ -11,7 +11,8 @@
 ## 2. Current Active Status & Mode
 - **Latest Formally Accepted Checkpoint**: **`LFR-R1` / `LFR-R1.2` (`ACCEPTED / CLOSED`, `2026-12-25`)** — Commit `a71dfab20efd2dc7e24a7debc6e392f411bfc026`, closure docs commit `c4ed090ffea673bc3fd103392af5e6da1d233f11`.
 - **Current Provider Recovery Implementation**: Commit **`ee6ac9a65547ecbb2b051bfed2f681c351584902`** (deployed `READY` at `https://gemini-dev-chatbot.vercel.app`, SHA confirmed via Vercel). Status: **`IMPLEMENTED & PRODUCTION-OBSERVED — PENDING INDEPENDENT SOURCE REVIEW, PROTECTED TEST BASELINE ACCEPTANCE, AND EXACT-COMMIT HOSTED CI`**.
-- **Active Cleanup Task**: **`PRC-01`** (removed 3 unreferenced `public/assets/aistudio/image_*.png` artifacts + matching `dist/` copies & empty parent dirs; restored passing local `test:security` & `verify:portability`; zero runtime/test edits).
+- **Independently Reviewed `PRC-01` Commit**: **`ca4fb679f3430cea4576774a3b1a91159d30b434`** (`READY` on Vercel; **actual scope was `20` paths**, not docs-only — included `AGENTS.md`, `.agents/skill-routing.md`, generated `api/index.js`, `Decisions.md`, `Lessons.md`, `SELF_LEARNING_SKILL.md`, `sync-lessons-to-notion.ts`, `BrainGovernance.ts`). Hosted CI run `30` / ID [`51938789863`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51938789863) (`OWNER_SUPPLIED_CI`): **`FAILURE`** (Job 1 `160584340616` failed mocked Playwright `69/71` on `PW06`/`PW08`; Job 2 `160584340378` PG integration `SUCCESS`).
+- **Active Corrective Task**: **`PRC-01.1`** — fixed `PW06`/`PW08` error-card-scoped Retry selectors (`PRC-F01`), centralized sanitization-before-truncation (`PRC-F02`), full Notion cursor pagination + safe canonical identity (`PRC-F03`), CI coverage + drift guard for `providerKeyValidation` & `brainLearningSync` (`PRC-F04`), and Local Brain/lesson reconciliation (`PRC-F05`).
 - **Strategic Roadmap**: [`docs/PRODUCT_ROADMAP.md`](../PRODUCT_ROADMAP.md) — **`PROPOSED / PENDING OWNER APPROVAL`**.
 - **Paused Workstreams**: Legacy recovery implementation (`REC-01`–`16`), `P01-A-03`–`P12`, `P01-B-01/02`, `P01-C-01..04`, and Batch B (`R57`, `R59`, `R60`) remain **paused** until explicit owner authorization.
 
@@ -32,10 +33,11 @@
 - **Protected Test Baseline Discrepancy**: `src/server/tests/p01a01SecretIsolation.test.ts` changed pre-`PRC-01` in `ee6ac9a6` (`b391db6f...c451` → `7013446d...d160`) to cover `ollama` `UNSUPPORTED_PROVIDER` + untrusted `nvidia` `UNTRUSTED_ENDPOINT`. Preserved byte-for-byte; pending independent review.
 - **Historical Failures Preserved**: Run `51770274248` (`b213c51d`) remains historical only; prior full-green Batch A baseline `5366320f` / CI `51577176699`.
 
-## 4. `PRC-01` Cleanup & Export Hygiene Status (`2026-12-26`)
-- Removed `public/assets/aistudio/{image_096d4d1c,image_5d0dfa25,image_7fcc8b44}.png`, matching `dist/` copies, and empty parent directories (`public/favicon.svg` preserved; 0 runtime references).
-- `SEC-01` **`RESOLVED LOCALLY — HOSTED CONFIRMATION PENDING`**.
-- Local `npm run test:security` (`17/17`), `providerKeyValidation.test.ts` (`9/9`), `test:unit` (`11/11`), `test:regressions` (`22/22`), `test:review-r53` (`11/11`), `test:credential-registration` (`23/23`), and `verify:portability` verified locally (see `PRC-01` report).
+## 4. `PRC-01` & `PRC-01.1` Status (`2026-12-26`)
+- **`PRC-01`**: Removed `public/assets/aistudio/{image_096d4d1c,image_5d0dfa25,image_7fcc8b44}.png`, matching `dist/` copies, and empty parent directories (`public/favicon.svg` preserved; `SEC-01` **`RESOLVED LOCALLY — HOSTED CONFIRMATION PENDING`**).
+- **`PRC-01.1`**: Resolved independent review findings `PRC-F01`–`PRC-F05` locally (error-card-scoped `message-inline-retry-btn` in `PW06`/`PW08`; redaction-before-truncation across `BrainGovernance.ts`, `NotionBrainService.ts`, `sync-lessons-to-notion.ts`; cursor pagination + safe canonical identity in `lessonSyncHelper.ts`; `test:provider-key-validation` & `test:brain-learning-sync` wired into `package.json`, `run-ci-verification.mjs`, `.github/workflows/ci.yml`, and `verify-ci-coverage.mjs`; Local Brain & lessons reconciled).
+- **Preserved Historical CI Failures**: Run `51770274248` (`b213c51d`, forbidden `public/` screenshot) and Run `51938789863` (`ca4fb679`, Job 1 `160584340616` mocked PW `69/71`, Job 2 `160584340378` PG `SUCCESS`).
+- **Existing Notion Evidence URLs (preserved, not duplicated)**: `https://app.notion.com/p/442fb68a907081f5bbc3e533c4c43ad8`, `https://app.notion.com/p/442fb68a9070818f8b4dfbb69b391da5`.
 
 ## 5. Key Owner Architecture Decisions
 - **DevGenie ↔ Ollama-Ngrok Independence (`2026-12-24`)**: Completely separate projects. Generic Ollama belongs strictly under **`P02-A`**.
@@ -51,7 +53,7 @@
 - User-uploaded screenshots are task context unless explicitly intended as application assets — never leave them in `public/` or `dist/`.
 
 ## 7. Open Investigations & Pending Gates
-- **Pending Acceptance**: Independent source review of `ee6ac9a6` + `PRC-01`, protected test baseline acceptance for `p01a01SecretIsolation.test.ts`, exact-commit hosted CI, and redeploy verification after screenshot cleanup.
+- **Pending Acceptance**: Independent source review of `ee6ac9a6`, `PRC-01` (`ca4fb679`), and `PRC-01.1`; protected test baseline acceptance for `p01a01SecretIsolation.test.ts`; exact-commit hosted CI (including mocked PW `71/71`, `test:provider-key-validation`, `test:brain-learning-sync`); and redeploy verification.
 - **New `PRC-01` Investigation Debt (`docs/TECHNICAL_DEBT.md`)**: `PERF-01` (high TTFT to public text: `178845 ms` / `59672 ms`), `PERF-02` / `PROD-09` (OpenRouter `458` models UI latency), `PERF-03` (persistence ack `3245 ms` / `5094 ms`), `OBS-01` (missing server timing on stopped request), `UI-01` (transient Stop control after stopped state).
 - **Reconciled Historical Findings**: `PROD-06` resolved for tested NVIDIA; `PROD-08` resolved for tested OpenRouter; `PROD-07` corrected in code / not reproduced in tested flow; `PROD-05`, `PROD-09`, `PROD-10`, and `PROD-01`–`04` remain open.
 - **Open Baselines**: `TD-07` (`32` advisories), `TD-10` (runtime Notion Brain + `DurableExperienceStore`), `TD-11` (startup secrets/provenance), `TD-12` (XSS), `TD-15` (bundle size), `TD-17`/`18`/`19`.

@@ -290,3 +290,17 @@ type:: [[type/task]]
 - [ ] **Open investigation debt** (`docs/TECHNICAL_DEBT.md`): `PERF-01` (TTFT to public text), `PERF-02` / `PROD-09` (OpenRouter `458` models UI latency), `PERF-03` (persistence ack latency), `OBS-01` (missing stopped server timing), `UI-01` (transient Stop control), `PROD-05`, `PROD-10`.
 - [ ] **`P01-C-01` and all later milestones remain paused** until explicit owner authorization.
 
+---
+
+## Bounded Maintenance: `PRC-01.1` Targeted Corrections & Self-Learning Hardening — 2026-12-26
+
+- [x] `PRC-F01`: Updated `e2e/batchACorrectionsR1.spec.ts` (`PW06`, `PW08`) to target error-card-scoped `message-inline-retry-btn`, preserving assertions and stopped-turn header Retry tests (`ChatMessage.tsx` and `useChatSessions.ts` untouched).
+- [x] `PRC-F02`: Centralized redaction-before-truncation across `BrainGovernance.ts`, `NotionBrainService.ts`, and `sync-lessons-to-notion.ts` (titles, audit payloads, IDs, diagnostics, empty-after-redaction rejection).
+- [x] `PRC-F03`: Implemented full Notion cursor pagination (`startCursor`/`start_cursor`, fail-closed) and shared safe canonical identity in `src/server/services/brain/lessonSyncHelper.ts`.
+- [x] `PRC-F04`: Wired `test:provider-key-validation` (`9/9`) and `test:brain-learning-sync` (`31/31`) into `package.json`, `scripts/run-ci-verification.mjs`, `.github/workflows/ci.yml`, and `scripts/verify-ci-coverage.mjs`.
+- [x] `PRC-F05`: Recorded 6 reusable lessons in `docs/brain/pages/Lessons.md` and reconciled `ca4fb679` (`20` actual paths), CI `51938789863` (`69/71` mocked PW failure, PG `SUCCESS`), and Local Brain docs.
+- [ ] **Independent review & exact-commit hosted CI** for `ee6ac9a6`, `PRC-01`, and `PRC-01.1` (including hosted Playwright `71/71`, since local Chromium is absent).
+- [ ] **Protected test baseline acceptance** for `src/server/tests/p01a01SecretIsolation.test.ts` (`7013446d...d160`).
+- [ ] **`P01-C-01` and all later milestones remain paused** until explicit owner authorization.
+
+

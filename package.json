@@ -65,6 +65,8 @@
     "test:build-security": "node scripts/verify-build-security.mjs",
     "verify:bundle": "node scripts/verify-bundle-size.mjs",
     "verify:serverless-smoke": "node scripts/verify-serverless-smoke.mjs",
+    "test:provider-key-validation": "tsx src/server/tests/providerKeyValidation.test.ts",
+    "test:brain-learning-sync": "tsx src/server/tests/brainLearningSync.test.ts",
     "verify:ci": "node scripts/run-ci-verification.mjs"
   },
   "dependencies": {

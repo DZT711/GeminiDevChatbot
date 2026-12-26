@@ -15,6 +15,18 @@ export const DEFAULT_REQUIRED_CI_SUITES = [
     localCiScripts: ['test:r7-5'],
     hostedCiScripts: ['test:batch-a-r7-5'],
   },
+  {
+    id: 'PROVIDER_KEY_VALIDATION',
+    packageScripts: ['test:provider-key-validation'],
+    localCiScripts: ['test:provider-key-validation'],
+    hostedCiScripts: ['test:provider-key-validation'],
+  },
+  {
+    id: 'BRAIN_LEARNING_SYNC',
+    packageScripts: ['test:brain-learning-sync'],
+    localCiScripts: ['test:brain-learning-sync'],
+    hostedCiScripts: ['test:brain-learning-sync'],
+  },
 ];
 
 function stripJsComments(source) {

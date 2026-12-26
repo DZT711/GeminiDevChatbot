@@ -382,3 +382,18 @@ last-updated:: 2026-12-26
 | **OpenRouter** (`openrouter`) | Supported (`llmService.ts:17`) | `SOURCE_CONFIRMED` (text/streaming only, `maxRetries: 0`, masked-key & provider-mismatch guards) | `LOCAL_TEST_VERIFIED` | `PRODUCTION_OBSERVED` (`PR-01`–`PR-07`: validation, streaming, cancellation, retry, `429` error truthfulness observed) | OpenAI-compatible text/streaming only; no tools/reasoning/`usageMetadata` |
 | **OpenAI** (`openai`) | Supported (`llmService.ts:17`) | `SOURCE_CONFIRMED` (text/streaming only, `maxRetries: 0`) | `LOCAL_TEST_VERIFIED` | `NOT_VERIFIED` in production (`ee6ac9a6` tests covered NVIDIA NIM & OpenRouter) | OpenAI-compatible text/streaming only; no tools/reasoning/`usageMetadata` |
 | **12 Other UI Provider Configs** (incl. `ollama`) | Unsupported (`llmService.ts:17`) | `SOURCE_CONFIRMED` (`400 UNSUPPORTED_PROVIDER`) | `LOCAL_TEST_VERIFIED` (`FINAL-02` rejects `ollama` fail-closed) | `NOT_VERIFIED` | `UNSUPPORTED` — tracked under `TD-16` / `P02-A` |
+
+---
+
+## `PRC-01.1` — Targeted Corrections & Self-Learning Hardening (`2026-12-26`)
+
+- **Reviewed `PRC-01` Baseline**: `ca4fb679f3430cea4576774a3b1a91159d30b434` (actual changed-file scope was **`20` paths**, including `AGENTS.md`, `.agents/skill-routing.md`, generated `api/index.js`, `Decisions.md`, `Lessons.md`, `SELF_LEARNING_SKILL.md`, `sync-lessons-to-notion.ts`, `BrainGovernance.ts` — not docs-only).
+- **Owner-Supplied Hosted CI Run `30` (`51938789863`)**: **`FAILURE`** — Job 1 (`160584340616`, mocked Playwright) **`69 passed, 2 failed, 71 total`** (`PW06`, `PW08`); Job 2 (`160584340378`, PostgreSQL Persistence Integration) **`SUCCESS`**. Preserved historically without overwrite.
+- **Targeted Fixes Implemented Locally (Pending Independent Review & Hosted CI)**:
+  - `PRC-F01`: Fixed stale header `message-retry-btn` locators in `e2e/batchACorrectionsR1.spec.ts` (`PW06`, `PW08`) to error-card-scoped `message-inline-retry-btn` (`ChatMessage.tsx` and `useChatSessions.ts` untouched). Local browser execution `BLOCKED` (Chromium binary absent); discovery passes (`71/71`).
+  - `PRC-F02`: Centralized redaction-before-truncation across `BrainGovernance.ts`, `NotionBrainService.ts`, and `sync-lessons-to-notion.ts` (titles, audit entries, IDs, diagnostics, empty-after-redaction rejection).
+  - `PRC-F03`: Implemented full Notion cursor pagination (`startCursor`/`start_cursor`, fail-closed on missing/repeated cursor or query failure) and shared safe canonical identity in `src/server/services/brain/lessonSyncHelper.ts`.
+  - `PRC-F04`: Integrated `test:provider-key-validation` (`9/9`) and `test:brain-learning-sync` (`31/31`) into `package.json`, `scripts/run-ci-verification.mjs`, `.github/workflows/ci.yml`, and `scripts/verify-ci-coverage.mjs`.
+  - `PRC-F05`: Recorded 6 reusable lessons in `docs/brain/pages/Lessons.md` and reconciled Local Brain / `docs/TECHNICAL_DEBT.md` / `IMPLEMENTATION_PLAN.md` Section 47.
+- **Status**: **`IMPLEMENTED LOCALLY — PENDING INDEPENDENT REVIEW AND EXACT-COMMIT HOSTED CI`** (`LFR-R1` remains `ACCEPTED / CLOSED`; no new product milestone started).
+

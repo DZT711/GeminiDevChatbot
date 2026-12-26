@@ -67,7 +67,7 @@ export class NotionBrainService {
         }
       }
     } catch (e) {
-      console.warn('[NotionBrainService] Could not load database map file:', e);
+      console.warn('[NotionBrainService] Could not load database map file:', BrainGovernance.sanitizeDiagnostic(e));
     }
   }
 
@@ -133,7 +133,7 @@ export class NotionBrainService {
             }
           }
         } catch (e) {
-          console.warn('[NotionBrainService] Non-fatal error reading Architecture DB:', e);
+          console.warn('[NotionBrainService] Non-fatal error reading Architecture DB:', BrainGovernance.sanitizeDiagnostic(e));
         }
       }
 
@@ -152,7 +152,7 @@ export class NotionBrainService {
             }
           }
         } catch (e) {
-          console.warn('[NotionBrainService] Non-fatal error reading Lessons DB:', e);
+          console.warn('[NotionBrainService] Non-fatal error reading Lessons DB:', BrainGovernance.sanitizeDiagnostic(e));
         }
       }
 
@@ -172,7 +172,7 @@ export class NotionBrainService {
             }
           }
         } catch (e) {
-          console.warn('[NotionBrainService] Non-fatal error reading Decisions DB:', e);
+          console.warn('[NotionBrainService] Non-fatal error reading Decisions DB:', BrainGovernance.sanitizeDiagnostic(e));
         }
       }
 
@@ -191,7 +191,7 @@ export class NotionBrainService {
             }
           }
         } catch (e) {
-          console.warn('[NotionBrainService] Non-fatal error reading Flows DB:', e);
+          console.warn('[NotionBrainService] Non-fatal error reading Flows DB:', BrainGovernance.sanitizeDiagnostic(e));
         }
       }
 
@@ -222,7 +222,7 @@ export class NotionBrainService {
       this.cache.set(cacheKey, { data: summary, timestamp: Date.now() });
       return summary;
     } catch (error) {
-      console.warn('[NotionBrainService] Non-fatal error reading Brain context:', error);
+      console.warn('[NotionBrainService] Non-fatal error reading Brain context:', BrainGovernance.sanitizeDiagnostic(error));
       return null;
     }
   }
@@ -234,69 +234,74 @@ export class NotionBrainService {
   public async writeCandidateLearning(
     candidate: BrainCandidateLearning
   ): Promise<BrainWriteResult> {
+    const safeCandidate = BrainGovernance.sanitizeCandidate(candidate);
+
     if (!this.isConfigured()) {
       return {
         success: false,
-        targetDatabase: candidate.targetDatabase,
+        targetDatabase: safeCandidate.targetDatabase,
         error: 'Notion Brain is not configured.'
       };
     }
 
     try {
-      // 1. Evaluate candidate through governance policy
-      const decision = BrainGovernance.evaluateCandidate(candidate);
+      // 1. Evaluate sanitized candidate through governance policy
+      const decision = BrainGovernance.evaluateCandidate(safeCandidate);
 
       // If rejected, audit the rejection and exit safely
       if (!decision.approved) {
-        console.log(`[NotionBrainService] Candidate learning rejected: ${decision.reason}`);
-        const auditLog = BrainGovernance.createAuditLog(candidate, decision, candidate.targetDatabase);
+        console.log(`[NotionBrainService] Candidate learning rejected: ${BrainGovernance.sanitizeDiagnostic(decision.reason)}`);
+        const auditLog = BrainGovernance.createAuditLog(safeCandidate, decision, safeCandidate.targetDatabase);
         const auditId = await this.recordAuditLog(auditLog);
         return {
           success: false,
-          targetDatabase: candidate.targetDatabase,
+          targetDatabase: safeCandidate.targetDatabase,
           auditLogId: auditId || undefined,
           error: decision.reason
         };
       }
 
       // 2. Resolve target database ID
-      const targetDbId = this.resolveDatabaseId(candidate.targetDatabase);
+      const targetDbId = this.resolveDatabaseId(safeCandidate.targetDatabase);
       if (!targetDbId) {
-        throw new Error(`Target database "${candidate.targetDatabase}" not found in database map.`);
+        throw new Error(`Target database "${safeCandidate.targetDatabase}" not found in database map.`);
       }
 
-      // 3. Prepare sanitized payload for target database
-      const sanitizedSummary = BrainGovernance.sanitizeForBrain(candidate.summary);
-      const sanitizedEvidence = BrainGovernance.sanitizeForBrain(candidate.evidence);
+      // 3. Build Notion payload strictly from sanitized fields
+      const safeTitle = safeCandidate.title;
+      const safeSummary = safeCandidate.summary;
+      const safeEvidence = safeCandidate.evidence;
+      const safeRule = safeCandidate.reusableRule || safeSummary;
+      const safeSources = safeCandidate.sourceFiles?.join(', ') || 'Source verification';
       let pageProperties: Record<string, unknown> = {};
 
-      if (candidate.targetDatabase === 'Lessons & Bug Memory') {
+      if (safeCandidate.targetDatabase === 'Lessons & Bug Memory') {
         pageProperties = {
-          Name: { title: [{ text: { content: candidate.title } }] },
+          Name: { title: [{ text: { content: safeTitle } }] },
           Status: { select: { name: 'Resolved' } },
           Date: { date: { start: new Date().toISOString().split('T')[0] } },
-          'Reusable Rule': { rich_text: [{ text: { content: candidate.reusableRule || sanitizedSummary } }] },
-          Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
+          'Reusable Rule': { rich_text: [{ text: { content: safeRule } }] },
+          Evidence: { rich_text: [{ text: { content: safeEvidence } }] }
         };
-      } else if (candidate.targetDatabase === 'Knowledge & Concepts') {
+      } else if (safeCandidate.targetDatabase === 'Knowledge & Concepts') {
         pageProperties = {
-          Name: { title: [{ text: { content: candidate.title } }] },
+          Name: { title: [{ text: { content: safeTitle } }] },
           Type: { select: { name: 'Invariant' } },
-          Confidence: { select: { name: candidate.confidence } },
-          Source: { rich_text: [{ text: { content: candidate.sourceFiles?.join(', ') || 'Source verification' } }] },
+          Confidence: { select: { name: safeCandidate.confidence } },
+          Source: { rich_text: [{ text: { content: safeSources } }] },
           'Last Verified': { date: { start: new Date().toISOString().split('T')[0] } }
         };
-      } else if (candidate.targetDatabase === 'Decisions') {
+      } else if (safeCandidate.targetDatabase === 'Decisions') {
         pageProperties = {
-          Name: { title: [{ text: { content: candidate.title } }] },
+          Name: { title: [{ text: { content: safeTitle } }] },
           Status: { select: { name: 'Accepted' } },
-          Importance: { select: { name: candidate.decisionDetails?.importance || 'High' } },
+          Importance: { select: { name: safeCandidate.decisionDetails?.importance || 'High' } },
           Date: { date: { start: new Date().toISOString().split('T')[0] } },
-          Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
+          Evidence: { rich_text: [{ text: { content: safeEvidence } }] }
         };
       } else {
         pageProperties = {
-          Name: { title: [{ text: { content: candidate.title } }] }
+          Name: { title: [{ text: { content: safeTitle } }] }
         };
       }
 
@@ -309,16 +314,17 @@ export class NotionBrainService {
             object: 'block',
             type: 'paragraph',
             paragraph: {
-              rich_text: [{ text: { content: sanitizedSummary } }]
+              rich_text: [{ text: { content: safeSummary } }]
             }
           }
         ]
       )) as any;
 
-      console.log(`[NotionBrainService] Persisted durable learning item "${candidate.title}" (ID: ${createdRecord.id}) in ${candidate.targetDatabase}`);
+      const recordId = typeof createdRecord?.id === 'string' ? createdRecord.id : 'unknown';
+      console.log(`[NotionBrainService] Persisted durable learning item "${safeTitle}" (ID: ${recordId}) in ${safeCandidate.targetDatabase}`);
 
       // 5. Append mandatory audit record into Agent Learning Log via BrainProvider
-      const auditLog = BrainGovernance.createAuditLog(candidate, decision, `${candidate.targetDatabase} (${createdRecord.id})`);
+      const auditLog = BrainGovernance.createAuditLog(safeCandidate, decision, `${safeCandidate.targetDatabase} (${recordId})`);
       const auditId = await this.recordAuditLog(auditLog);
 
       // Invalidate relevant cache entries
@@ -326,16 +332,17 @@ export class NotionBrainService {
 
       return {
         success: true,
-        targetDatabase: candidate.targetDatabase,
-        recordId: createdRecord.id,
+        targetDatabase: safeCandidate.targetDatabase,
+        recordId: createdRecord?.id,
         auditLogId: auditId || undefined
       };
     } catch (error) {
-      console.warn('[NotionBrainService] Non-fatal error persisting durable learning:', error);
+      const safeErr = BrainGovernance.sanitizeDiagnostic(error, 'Failed to persist durable learning');
+      console.warn('[NotionBrainService] Non-fatal error persisting durable learning:', safeErr);
       return {
         success: false,
-        targetDatabase: candidate.targetDatabase,
-        error: error instanceof Error ? error.message : String(error)
+        targetDatabase: safeCandidate.targetDatabase,
+        error: safeErr
       };
     }
   }
@@ -349,29 +356,32 @@ export class NotionBrainService {
     }
 
     try {
-      const sanitizedSummary = BrainGovernance.sanitizeForBrain(audit.summary);
-      const sanitizedEvidence = BrainGovernance.sanitizeForBrain(audit.evidence);
+      const safeName = BrainGovernance.sanitizeField(audit.name, 120);
+      const safeTask = BrainGovernance.sanitizeField(audit.task, 240);
+      const safeTargetPage = BrainGovernance.sanitizeField(audit.targetPage, 240);
+      const safeSummary = BrainGovernance.sanitizeField(audit.summary, 2000);
+      const safeEvidence = BrainGovernance.sanitizeField(audit.evidence, 2000);
 
       const logRecord = (await this.brainProvider.createRecord(
         this.dbMap.learningLogDbId,
         {
-          Name: { title: [{ text: { content: audit.name } }] },
+          Name: { title: [{ text: { content: safeName } }] },
           Date: { date: { start: audit.date } },
-          Task: { rich_text: [{ text: { content: audit.task } }] },
+          Task: { rich_text: [{ text: { content: safeTask } }] },
           'Learning Type': { select: { name: audit.learningType } },
           Action: { select: { name: audit.action } },
-          'Target Page': { rich_text: [{ text: { content: audit.targetPage } }] },
-          Summary: { rich_text: [{ text: { content: sanitizedSummary } }] },
-          Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] },
+          'Target Page': { rich_text: [{ text: { content: safeTargetPage } }] },
+          Summary: { rich_text: [{ text: { content: safeSummary } }] },
+          Evidence: { rich_text: [{ text: { content: safeEvidence } }] },
           Confidence: { select: { name: audit.confidence } },
           'Agent Identity': { select: { name: audit.agentIdentity } }
         }
       )) as any;
 
-      console.log(`[NotionBrainService] Recorded Agent Learning Log audit entry (ID: ${logRecord.id}): ${audit.name}`);
-      return logRecord.id;
+      console.log(`[NotionBrainService] Recorded Agent Learning Log audit entry (ID: ${logRecord?.id || 'unknown'}): ${safeName}`);
+      return logRecord?.id || null;
     } catch (e) {
-      console.warn('[NotionBrainService] Non-fatal error recording Agent Learning Log:', e);
+      console.warn('[NotionBrainService] Non-fatal error recording Agent Learning Log:', BrainGovernance.sanitizeDiagnostic(e));
       return null;
     }
   }
@@ -429,7 +439,7 @@ export class NotionBrainService {
       ]);
       return true;
     } catch (err) {
-      console.warn('[NotionBrainService] Non-fatal error appending activity log block:', err);
+      console.warn('[NotionBrainService] Non-fatal error appending activity log block:', BrainGovernance.sanitizeDiagnostic(err));
       return false;
     }
   }

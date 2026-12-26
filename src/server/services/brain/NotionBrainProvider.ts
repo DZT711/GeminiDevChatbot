@@ -57,6 +57,7 @@ export class NotionBrainProvider implements BrainProvider {
     const body: Record<string, unknown> = {
       page_size: options?.pageSize || 10
     };
+    if (options?.startCursor) body.start_cursor = options.startCursor;
     if (options?.filter) body.filter = options.filter;
     if (options?.sorts) body.sorts = options.sorts;
 
@@ -66,7 +67,7 @@ export class NotionBrainProvider implements BrainProvider {
       body: JSON.stringify(body)
     });
     if (!res.ok) {
-      throw new Error(`NotionBrainProvider queryDatabase error (${res.status}): ${await res.text()}`);
+      throw new Error(`NotionBrainProvider queryDatabase error (${res.status})`);
     }
     return await res.json();
   }

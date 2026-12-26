@@ -1,5 +1,6 @@
 export interface BrainQueryOptions {
   pageSize?: number;
+  startCursor?: string;
   filter?: Record<string, unknown>;
   sorts?: unknown[];
 }

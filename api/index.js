@@ -8564,31 +8564,131 @@ var init_BrainGovernance = __esm({
         return "ROUTINE_CODING";
       }
       /**
-       * Sanitizes text to guarantee no sensitive data or token-heavy dumps are persisted.
+       * Sanitizes text BEFORE any truncation so credentials crossing length boundaries
+       * can never leak partial secret material. Designed to be idempotent.
        */
       static sanitizeForBrain(text2) {
         if (!text2) return "";
-        let sanitized = text2;
-        sanitized = sanitized.replace(/ntn_[a-zA-Z0-9_\-]+/g, "[REDACTED_NOTION_TOKEN]");
-        sanitized = sanitized.replace(/secret_[a-zA-Z0-9_\-]+/g, "[REDACTED_SECRET]");
-        sanitized = sanitized.replace(/AIza[a-zA-Z0-9_\-]{10,}/g, "[REDACTED_API_KEY]");
-        sanitized = sanitized.replace(/AQ\.[a-zA-Z0-9._\-]{10,}/g, "[REDACTED_API_KEY]");
-        sanitized = sanitized.replace(/sk-(?:ant-|or-|proj-)?[a-zA-Z0-9_\-]{12,}/g, "[REDACTED_API_KEY]");
-        sanitized = sanitized.replace(/nvapi-[a-zA-Z0-9_\-]{12,}/g, "[REDACTED_API_KEY]");
-        sanitized = sanitized.replace(/enc::[a-zA-Z0-9:]+/g, "[REDACTED_CIPHERTEXT]");
-        sanitized = sanitized.replace(/Bearer\s+[A-Za-z0-9_\-\.]+/gi, "Bearer [REDACTED_TOKEN]");
-        sanitized = sanitized.replace(/password\s*[:=]\s*['"][^'"]+['"]/gi, "password=[REDACTED]");
-        sanitized = sanitized.replace(/api[_-]?key\s*[:=]\s*['"][^'"]+['"]/gi, "api_key=[REDACTED]");
-        if (sanitized.length > 2e3) {
-          sanitized = sanitized.substring(0, 1950) + "... [truncated for token efficiency]";
+        return _BrainGovernance.applyRedactionRules(text2, 2e3);
+      }
+      static applyRedactionRules(text2, maxLength) {
+        if (!text2) return "";
+        let sanitized = String(text2);
+        sanitized = sanitized.replace(/\bntn_[a-zA-Z0-9_\-]+/g, "[REDACTED_NOTION_TOKEN]");
+        sanitized = sanitized.replace(/\bsecret_[a-zA-Z0-9_\-]+/g, "[REDACTED_SECRET]");
+        sanitized = sanitized.replace(/\bAIza[a-zA-Z0-9_\-]{10,}/g, "[REDACTED_API_KEY]");
+        sanitized = sanitized.replace(/\bAQ\.[a-zA-Z0-9._\-]{10,}/g, "[REDACTED_API_KEY]");
+        sanitized = sanitized.replace(/\bsk-(?:ant-|or-|proj-|live-|test-)?[a-zA-Z0-9_\-]{10,}/g, "[REDACTED_API_KEY]");
+        sanitized = sanitized.replace(/\bnvapi-[a-zA-Z0-9_\-]{10,}/g, "[REDACTED_API_KEY]");
+        sanitized = sanitized.replace(/\bgh[pousr]_[a-zA-Z0-9_]{16,}/g, "[REDACTED_TOKEN]");
+        sanitized = sanitized.replace(/\benc::[a-zA-Z0-9:_\-+=/.]+/g, "[REDACTED_CIPHERTEXT]");
+        sanitized = sanitized.replace(/\bBearer\s+(?!\[REDACTED_TOKEN\])[A-Za-z0-9_\-.+/=]+/gi, "Bearer [REDACTED_TOKEN]");
+        sanitized = sanitized.replace(
+          /\bpassword\s*[:=]\s*(?!\[REDACTED\])(?:"[^"]*"|'[^']*'|[^\s,;\n)]+)/gi,
+          "password=[REDACTED]"
+        );
+        sanitized = sanitized.replace(
+          /\bapi[_-]?key\s*[:=]\s*(?!\[REDACTED\])(?:"[^"]*"|'[^']*'|[^\s,;\n)]+)/gi,
+          "api_key=[REDACTED]"
+        );
+        sanitized = sanitized.replace(
+          /\b(access[_-]?token|auth[_-]?token|notion[_-]?pat|client[_-]?secret)\s*[:=]\s*(?!\[REDACTED\])(?:"[^"]*"|'[^']*'|[^\s,;\n)]+)/gi,
+          "$1=[REDACTED]"
+        );
+        if (maxLength > 0 && sanitized.length > maxLength) {
+          if (maxLength >= 2e3) {
+            sanitized = sanitized.substring(0, 1950) + "... [truncated for token efficiency]";
+          } else {
+            sanitized = sanitized.substring(0, maxLength);
+          }
         }
         return sanitized;
       }
       /**
-       * Evaluates whether a candidate learning item meets durability and evidence criteria.
+       * Sanitizes a field completely before truncating to maxLength.
+       */
+      static sanitizeField(text2, maxLength = 2e3) {
+        if (!text2) return "";
+        return _BrainGovernance.applyRedactionRules(text2, maxLength);
+      }
+      /**
+       * Returns true if text still contains meaningful non-placeholder technical content
+       * after redaction markers and credential labels are stripped.
+       */
+      static hasMeaningfulSafeContent(text2) {
+        if (!text2) return false;
+        const stripped = text2.replace(/\[REDACTED(?:_[A-Z0-9_]+)?\]/g, " ").replace(/\b(?:Bearer|password|api_key|access_token|auth_token|notion_pat|client_secret)\s*=?/gi, " ").replace(/\.{3}\s*\[truncated for token efficiency\]/gi, " ").replace(/[^a-zA-Z0-9]+/g, " ").trim();
+        return stripped.length >= 3;
+      }
+      /**
+       * Bounds and sanitizes diagnostic/error messages so raw error objects, credentials,
+       * or verbose stack dumps never leak to logs, audit records, or CLI output.
+       */
+      static sanitizeDiagnostic(err, fallback = "Operation failed") {
+        const raw = err instanceof Error ? err.message : typeof err === "string" ? err : fallback;
+        const clean = _BrainGovernance.sanitizeField((raw || fallback).replace(/\s+/g, " ").trim(), 240);
+        return clean || fallback;
+      }
+      static sanitizeMetadataValue(value, depth = 0) {
+        if (depth > 4) return "[TRUNCATED_DEPTH]";
+        if (value === null || value === void 0) return value;
+        if (typeof value === "string") return _BrainGovernance.sanitizeField(value, 500);
+        if (typeof value === "number" || typeof value === "boolean") return value;
+        if (Array.isArray(value)) {
+          return value.slice(0, 20).map((item) => _BrainGovernance.sanitizeMetadataValue(item, depth + 1));
+        }
+        if (typeof value === "object") {
+          const out = {};
+          for (const [k, v] of Object.entries(value).slice(0, 25)) {
+            if (typeof v === "function" || typeof v === "symbol") continue;
+            const safeKey = _BrainGovernance.sanitizeField(k, 80);
+            out[safeKey] = _BrainGovernance.sanitizeMetadataValue(v, depth + 1);
+          }
+          return out;
+        }
+        return void 0;
+      }
+      /**
+       * Returns a deep-sanitized copy of a Brain candidate so every externally observable
+       * field (title, summary, rule, evidence, moduleName, sourceFiles, metadata, etc.)
+       * is redacted before truncation, governance evaluation, logging, or persistence.
+       */
+      static sanitizeCandidate(candidate) {
+        const safeId = _BrainGovernance.sanitizeField(String(candidate.id || "candidate").replace(/\s+/g, "_"), 120);
+        const safeTitle = _BrainGovernance.sanitizeField(candidate.title, 120);
+        const safeSummary = _BrainGovernance.sanitizeField(candidate.summary, 2e3);
+        const safeEvidence = _BrainGovernance.sanitizeField(candidate.evidence, 2e3);
+        const safeRule = candidate.reusableRule !== void 0 ? _BrainGovernance.sanitizeField(candidate.reusableRule, 2e3) : void 0;
+        const safeModule = candidate.moduleName !== void 0 ? _BrainGovernance.sanitizeField(candidate.moduleName, 120) : void 0;
+        const safeSourceFiles = Array.isArray(candidate.sourceFiles) ? candidate.sourceFiles.map((f) => _BrainGovernance.sanitizeField(f, 240)).filter(Boolean) : void 0;
+        const safeTestEvidence = Array.isArray(candidate.testEvidence) ? candidate.testEvidence.map((e) => _BrainGovernance.sanitizeField(e, 240)).filter(Boolean) : void 0;
+        const safeDecisionDetails = candidate.decisionDetails ? {
+          decision: _BrainGovernance.sanitizeField(candidate.decisionDetails.decision, 1e3),
+          reason: _BrainGovernance.sanitizeField(candidate.decisionDetails.reason, 1e3),
+          consequences: _BrainGovernance.sanitizeField(candidate.decisionDetails.consequences, 1e3),
+          ...candidate.decisionDetails.importance ? { importance: candidate.decisionDetails.importance } : {}
+        } : void 0;
+        const safeMetadata = candidate.metadata ? _BrainGovernance.sanitizeMetadataValue(candidate.metadata) : void 0;
+        return {
+          ...candidate,
+          id: safeId,
+          title: safeTitle,
+          summary: safeSummary,
+          evidence: safeEvidence,
+          ...safeRule !== void 0 ? { reusableRule: safeRule } : {},
+          ...safeModule !== void 0 ? { moduleName: safeModule } : {},
+          ...safeSourceFiles !== void 0 ? { sourceFiles: safeSourceFiles } : {},
+          ...safeTestEvidence !== void 0 ? { testEvidence: safeTestEvidence } : {},
+          ...safeDecisionDetails !== void 0 ? { decisionDetails: safeDecisionDetails } : {},
+          ...safeMetadata !== void 0 ? { metadata: safeMetadata } : {}
+        };
+      }
+      /**
+       * Evaluates whether a sanitized candidate learning item meets durability and evidence criteria.
        */
       static evaluateCandidate(candidate) {
-        if (!candidate.isDurable) {
+        const safe = _BrainGovernance.sanitizeCandidate(candidate);
+        if (!safe.isDurable) {
           return {
             approved: false,
             reason: "Candidate is marked non-durable (trivial edit or temporary artifact).",
@@ -8596,7 +8696,7 @@ var init_BrainGovernance = __esm({
             action: "Audited"
           };
         }
-        if (!candidate.evidence || candidate.evidence.trim().length < 10) {
+        if (!safe.evidence || safe.evidence.trim().length < 10 || !_BrainGovernance.hasMeaningfulSafeContent(safe.evidence)) {
           return {
             approved: false,
             reason: "Candidate rejected: Missing concrete source/test/compiler evidence.",
@@ -8604,7 +8704,7 @@ var init_BrainGovernance = __esm({
             action: "Audited"
           };
         }
-        if (candidate.confidence !== "High" && candidate.confidence !== "Medium") {
+        if (safe.confidence !== "High" && safe.confidence !== "Medium") {
           return {
             approved: false,
             reason: "Candidate rejected: Insufficient confidence level.",
@@ -8612,10 +8712,18 @@ var init_BrainGovernance = __esm({
             action: "Audited"
           };
         }
-        if (!candidate.summary || candidate.summary.trim().length < 5) {
+        if (!safe.title || !_BrainGovernance.hasMeaningfulSafeContent(safe.title)) {
           return {
             approved: false,
-            reason: "Candidate rejected: Summary is empty or insufficient.",
+            reason: "Candidate rejected: Title is empty or contains only sensitive/redacted content.",
+            learningType: "Rejected Proposal",
+            action: "Audited"
+          };
+        }
+        if (!safe.summary || safe.summary.trim().length < 5 || !_BrainGovernance.hasMeaningfulSafeContent(safe.summary)) {
+          return {
+            approved: false,
+            reason: "Candidate rejected: Summary is empty or contains only sensitive/redacted content.",
             learningType: "Rejected Proposal",
             action: "Audited"
           };
@@ -8623,19 +8731,18 @@ var init_BrainGovernance = __esm({
         return {
           approved: true,
           reason: "Candidate meets all governance criteria: durable, verified evidence, and high/medium confidence.",
-          learningType: candidate.learningType,
-          action: candidate.learningType === "Corrected Knowledge" ? "Updated" : "Created"
+          learningType: safe.learningType,
+          action: safe.learningType === "Corrected Knowledge" ? "Updated" : "Created"
         };
       }
       /**
-       * Generates a candidate learning record from completed task execution metadata.
+       * Generates a sanitized candidate learning record from completed task execution metadata.
        */
       static generateCandidateFromExecution(params) {
         const {
           task,
           filesModified,
           reusableRule,
-          detectedMistakes,
           potentialImprovements,
           isRefactoringOrArch,
           evidenceText,
@@ -8644,65 +8751,76 @@ var init_BrainGovernance = __esm({
         if (filesModified.length === 0 && !reusableRule && !isRefactoringOrArch) {
           return null;
         }
+        const safeTaskShort = _BrainGovernance.sanitizeField(task, 50);
+        const safeEvidence = _BrainGovernance.sanitizeField(evidenceText, 2e3);
+        const safeModule = moduleName ? _BrainGovernance.sanitizeField(moduleName, 120) : void 0;
+        const safeFiles = filesModified.map((f) => _BrainGovernance.sanitizeField(f, 240));
         if (reusableRule && reusableRule.trim().length > 10) {
-          return {
+          const safeRule = _BrainGovernance.sanitizeField(reusableRule, 2e3);
+          return _BrainGovernance.sanitizeCandidate({
             id: `candidate_lesson_${Date.now()}`,
-            title: `Lesson: ${task.substring(0, 50)}`,
+            title: `Lesson: ${safeTaskShort}`,
             learningType: "Updated Lesson",
             targetDatabase: "Lessons & Bug Memory",
-            summary: reusableRule,
-            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            summary: safeRule,
+            evidence: safeEvidence,
             confidence: "High",
-            moduleName: moduleName || "Agent Panel",
-            reusableRule: _BrainGovernance.sanitizeForBrain(reusableRule),
-            sourceFiles: filesModified,
+            moduleName: safeModule || "Agent Panel",
+            reusableRule: safeRule,
+            sourceFiles: safeFiles,
             isDurable: true
-          };
+          });
         }
         if (isRefactoringOrArch) {
-          return {
+          const firstImprovement = potentialImprovements?.[0] ? _BrainGovernance.sanitizeField(potentialImprovements[0], 2e3) : void 0;
+          return _BrainGovernance.sanitizeCandidate({
             id: `candidate_arch_${Date.now()}`,
-            title: `Architecture Invariant: ${task.substring(0, 50)}`,
+            title: `Architecture Invariant: ${safeTaskShort}`,
             learningType: "New Knowledge",
             targetDatabase: "Knowledge & Concepts",
-            summary: potentialImprovements?.[0] || `Verified architectural boundary in ${filesModified.join(", ")}`,
-            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            summary: firstImprovement || `Verified architectural boundary in ${safeFiles.join(", ")}`,
+            evidence: safeEvidence,
             confidence: "High",
-            moduleName,
-            sourceFiles: filesModified,
+            moduleName: safeModule,
+            sourceFiles: safeFiles,
             isDurable: true
-          };
+          });
         }
         if (potentialImprovements && potentialImprovements.length > 0) {
-          return {
+          const safeImprovement = _BrainGovernance.sanitizeField(potentialImprovements[0], 2e3);
+          const safeImprovementTitle = _BrainGovernance.sanitizeField(potentialImprovements[0], 50);
+          return _BrainGovernance.sanitizeCandidate({
             id: `candidate_improvement_${Date.now()}`,
-            title: `Best Practice: ${potentialImprovements[0].substring(0, 50)}`,
+            title: `Best Practice: ${safeImprovementTitle}`,
             learningType: "New Knowledge",
             targetDatabase: "Knowledge & Concepts",
-            summary: potentialImprovements[0],
-            evidence: _BrainGovernance.sanitizeForBrain(evidenceText),
+            summary: safeImprovement,
+            evidence: safeEvidence,
             confidence: "Medium",
-            sourceFiles: filesModified,
+            sourceFiles: safeFiles,
             isDurable: true
-          };
+          });
         }
         return null;
       }
       /**
-       * Constructs the audit log entry corresponding to a durable Brain write or audit decision.
+       * Constructs the sanitized audit log entry corresponding to a durable Brain write or audit decision.
        */
       static createAuditLog(candidate, decision, targetPage) {
+        const safeCandidate = _BrainGovernance.sanitizeCandidate(candidate);
+        const safeTargetPage = _BrainGovernance.sanitizeField(targetPage, 240);
+        const shortTitle = _BrainGovernance.sanitizeField(safeCandidate.title, 60);
         const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
         return {
-          name: `[Audit] ${decision.learningType}: ${candidate.title.substring(0, 60)}`,
+          name: _BrainGovernance.sanitizeField(`[Audit] ${decision.learningType}: ${shortTitle}`, 120),
           date: today,
-          task: candidate.title,
+          task: safeCandidate.title,
           learningType: decision.learningType,
           action: decision.action,
-          targetPage,
-          summary: candidate.summary,
-          evidence: candidate.evidence,
-          confidence: candidate.confidence,
+          targetPage: safeTargetPage,
+          summary: safeCandidate.summary,
+          evidence: safeCandidate.evidence,
+          confidence: safeCandidate.confidence,
           agentIdentity: "DevGenie Coding Agent"
         };
       }
@@ -8803,6 +8921,7 @@ var init_NotionBrainProvider = __esm({
         const body = {
           page_size: options?.pageSize || 10
         };
+        if (options?.startCursor) body.start_cursor = options.startCursor;
         if (options?.filter) body.filter = options.filter;
         if (options?.sorts) body.sorts = options.sorts;
         const res = await fetch(`${this.apiBase}/databases/${databaseId}/query`, {
@@ -8811,7 +8930,7 @@ var init_NotionBrainProvider = __esm({
           body: JSON.stringify(body)
         });
         if (!res.ok) {
-          throw new Error(`NotionBrainProvider queryDatabase error (${res.status}): ${await res.text()}`);
+          throw new Error(`NotionBrainProvider queryDatabase error (${res.status})`);
         }
         return await res.json();
       }
@@ -8909,7 +9028,7 @@ var init_NotionBrainService = __esm({
             }
           }
         } catch (e) {
-          console.warn("[NotionBrainService] Could not load database map file:", e);
+          console.warn("[NotionBrainService] Could not load database map file:", BrainGovernance.sanitizeDiagnostic(e));
         }
       }
       isConfigured() {
@@ -8961,7 +9080,7 @@ var init_NotionBrainService = __esm({
                 }
               }
             } catch (e) {
-              console.warn("[NotionBrainService] Non-fatal error reading Architecture DB:", e);
+              console.warn("[NotionBrainService] Non-fatal error reading Architecture DB:", BrainGovernance.sanitizeDiagnostic(e));
             }
           }
           if (this.dbMap?.lessonsDbId && (taskProfile === "DEBUGGING" || taskProfile === "ROUTINE_CODING" || taskProfile === "ARCHITECTURE_CHANGE")) {
@@ -8978,7 +9097,7 @@ var init_NotionBrainService = __esm({
                 }
               }
             } catch (e) {
-              console.warn("[NotionBrainService] Non-fatal error reading Lessons DB:", e);
+              console.warn("[NotionBrainService] Non-fatal error reading Lessons DB:", BrainGovernance.sanitizeDiagnostic(e));
             }
           }
           if (this.dbMap?.decisionsDbId && (taskProfile === "REFACTORING" || taskProfile === "ARCHITECTURE_CHANGE")) {
@@ -8996,7 +9115,7 @@ var init_NotionBrainService = __esm({
                 }
               }
             } catch (e) {
-              console.warn("[NotionBrainService] Non-fatal error reading Decisions DB:", e);
+              console.warn("[NotionBrainService] Non-fatal error reading Decisions DB:", BrainGovernance.sanitizeDiagnostic(e));
             }
           }
           if (this.dbMap?.flowsDbId && (taskProfile === "DEBUGGING" || taskProfile === "REFACTORING")) {
@@ -9013,7 +9132,7 @@ var init_NotionBrainService = __esm({
                 }
               }
             } catch (e) {
-              console.warn("[NotionBrainService] Non-fatal error reading Flows DB:", e);
+              console.warn("[NotionBrainService] Non-fatal error reading Flows DB:", BrainGovernance.sanitizeDiagnostic(e));
             }
           }
           if (relevantModules.length === 0 && relevantLessons.length === 0 && relevantDecisions.length === 0 && relevantFlows.length === 0) {
@@ -9034,7 +9153,7 @@ var init_NotionBrainService = __esm({
           this.cache.set(cacheKey, { data: summary, timestamp: Date.now() });
           return summary;
         } catch (error) {
-          console.warn("[NotionBrainService] Non-fatal error reading Brain context:", error);
+          console.warn("[NotionBrainService] Non-fatal error reading Brain context:", BrainGovernance.sanitizeDiagnostic(error));
           return null;
         }
       }
@@ -9043,60 +9162,64 @@ var init_NotionBrainService = __esm({
        * then appends the mandatory audit record into Agent Learning Log.
        */
       async writeCandidateLearning(candidate) {
+        const safeCandidate = BrainGovernance.sanitizeCandidate(candidate);
         if (!this.isConfigured()) {
           return {
             success: false,
-            targetDatabase: candidate.targetDatabase,
+            targetDatabase: safeCandidate.targetDatabase,
             error: "Notion Brain is not configured."
           };
         }
         try {
-          const decision = BrainGovernance.evaluateCandidate(candidate);
+          const decision = BrainGovernance.evaluateCandidate(safeCandidate);
           if (!decision.approved) {
-            console.log(`[NotionBrainService] Candidate learning rejected: ${decision.reason}`);
-            const auditLog2 = BrainGovernance.createAuditLog(candidate, decision, candidate.targetDatabase);
+            console.log(`[NotionBrainService] Candidate learning rejected: ${BrainGovernance.sanitizeDiagnostic(decision.reason)}`);
+            const auditLog2 = BrainGovernance.createAuditLog(safeCandidate, decision, safeCandidate.targetDatabase);
             const auditId2 = await this.recordAuditLog(auditLog2);
             return {
               success: false,
-              targetDatabase: candidate.targetDatabase,
+              targetDatabase: safeCandidate.targetDatabase,
               auditLogId: auditId2 || void 0,
               error: decision.reason
             };
           }
-          const targetDbId = this.resolveDatabaseId(candidate.targetDatabase);
+          const targetDbId = this.resolveDatabaseId(safeCandidate.targetDatabase);
           if (!targetDbId) {
-            throw new Error(`Target database "${candidate.targetDatabase}" not found in database map.`);
+            throw new Error(`Target database "${safeCandidate.targetDatabase}" not found in database map.`);
           }
-          const sanitizedSummary = BrainGovernance.sanitizeForBrain(candidate.summary);
-          const sanitizedEvidence = BrainGovernance.sanitizeForBrain(candidate.evidence);
+          const safeTitle = safeCandidate.title;
+          const safeSummary = safeCandidate.summary;
+          const safeEvidence = safeCandidate.evidence;
+          const safeRule = safeCandidate.reusableRule || safeSummary;
+          const safeSources = safeCandidate.sourceFiles?.join(", ") || "Source verification";
           let pageProperties = {};
-          if (candidate.targetDatabase === "Lessons & Bug Memory") {
+          if (safeCandidate.targetDatabase === "Lessons & Bug Memory") {
             pageProperties = {
-              Name: { title: [{ text: { content: candidate.title } }] },
+              Name: { title: [{ text: { content: safeTitle } }] },
               Status: { select: { name: "Resolved" } },
               Date: { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } },
-              "Reusable Rule": { rich_text: [{ text: { content: candidate.reusableRule || sanitizedSummary } }] },
-              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
+              "Reusable Rule": { rich_text: [{ text: { content: safeRule } }] },
+              Evidence: { rich_text: [{ text: { content: safeEvidence } }] }
             };
-          } else if (candidate.targetDatabase === "Knowledge & Concepts") {
+          } else if (safeCandidate.targetDatabase === "Knowledge & Concepts") {
             pageProperties = {
-              Name: { title: [{ text: { content: candidate.title } }] },
+              Name: { title: [{ text: { content: safeTitle } }] },
               Type: { select: { name: "Invariant" } },
-              Confidence: { select: { name: candidate.confidence } },
-              Source: { rich_text: [{ text: { content: candidate.sourceFiles?.join(", ") || "Source verification" } }] },
+              Confidence: { select: { name: safeCandidate.confidence } },
+              Source: { rich_text: [{ text: { content: safeSources } }] },
               "Last Verified": { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } }
             };
-          } else if (candidate.targetDatabase === "Decisions") {
+          } else if (safeCandidate.targetDatabase === "Decisions") {
             pageProperties = {
-              Name: { title: [{ text: { content: candidate.title } }] },
+              Name: { title: [{ text: { content: safeTitle } }] },
               Status: { select: { name: "Accepted" } },
-              Importance: { select: { name: candidate.decisionDetails?.importance || "High" } },
+              Importance: { select: { name: safeCandidate.decisionDetails?.importance || "High" } },
               Date: { date: { start: (/* @__PURE__ */ new Date()).toISOString().split("T")[0] } },
-              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] }
+              Evidence: { rich_text: [{ text: { content: safeEvidence } }] }
             };
           } else {
             pageProperties = {
-              Name: { title: [{ text: { content: candidate.title } }] }
+              Name: { title: [{ text: { content: safeTitle } }] }
             };
           }
           const createdRecord = await this.brainProvider.createRecord(
@@ -9107,27 +9230,29 @@ var init_NotionBrainService = __esm({
                 object: "block",
                 type: "paragraph",
                 paragraph: {
-                  rich_text: [{ text: { content: sanitizedSummary } }]
+                  rich_text: [{ text: { content: safeSummary } }]
                 }
               }
             ]
           );
-          console.log(`[NotionBrainService] Persisted durable learning item "${candidate.title}" (ID: ${createdRecord.id}) in ${candidate.targetDatabase}`);
-          const auditLog = BrainGovernance.createAuditLog(candidate, decision, `${candidate.targetDatabase} (${createdRecord.id})`);
+          const recordId = typeof createdRecord?.id === "string" ? createdRecord.id : "unknown";
+          console.log(`[NotionBrainService] Persisted durable learning item "${safeTitle}" (ID: ${recordId}) in ${safeCandidate.targetDatabase}`);
+          const auditLog = BrainGovernance.createAuditLog(safeCandidate, decision, `${safeCandidate.targetDatabase} (${recordId})`);
           const auditId = await this.recordAuditLog(auditLog);
           this.cache.clear();
           return {
             success: true,
-            targetDatabase: candidate.targetDatabase,
-            recordId: createdRecord.id,
+            targetDatabase: safeCandidate.targetDatabase,
+            recordId: createdRecord?.id,
             auditLogId: auditId || void 0
           };
         } catch (error) {
-          console.warn("[NotionBrainService] Non-fatal error persisting durable learning:", error);
+          const safeErr = BrainGovernance.sanitizeDiagnostic(error, "Failed to persist durable learning");
+          console.warn("[NotionBrainService] Non-fatal error persisting durable learning:", safeErr);
           return {
             success: false,
-            targetDatabase: candidate.targetDatabase,
-            error: error instanceof Error ? error.message : String(error)
+            targetDatabase: safeCandidate.targetDatabase,
+            error: safeErr
           };
         }
       }
@@ -9139,27 +9264,30 @@ var init_NotionBrainService = __esm({
           return null;
         }
         try {
-          const sanitizedSummary = BrainGovernance.sanitizeForBrain(audit.summary);
-          const sanitizedEvidence = BrainGovernance.sanitizeForBrain(audit.evidence);
+          const safeName = BrainGovernance.sanitizeField(audit.name, 120);
+          const safeTask = BrainGovernance.sanitizeField(audit.task, 240);
+          const safeTargetPage = BrainGovernance.sanitizeField(audit.targetPage, 240);
+          const safeSummary = BrainGovernance.sanitizeField(audit.summary, 2e3);
+          const safeEvidence = BrainGovernance.sanitizeField(audit.evidence, 2e3);
           const logRecord = await this.brainProvider.createRecord(
             this.dbMap.learningLogDbId,
             {
-              Name: { title: [{ text: { content: audit.name } }] },
+              Name: { title: [{ text: { content: safeName } }] },
               Date: { date: { start: audit.date } },
-              Task: { rich_text: [{ text: { content: audit.task } }] },
+              Task: { rich_text: [{ text: { content: safeTask } }] },
               "Learning Type": { select: { name: audit.learningType } },
               Action: { select: { name: audit.action } },
-              "Target Page": { rich_text: [{ text: { content: audit.targetPage } }] },
-              Summary: { rich_text: [{ text: { content: sanitizedSummary } }] },
-              Evidence: { rich_text: [{ text: { content: sanitizedEvidence } }] },
+              "Target Page": { rich_text: [{ text: { content: safeTargetPage } }] },
+              Summary: { rich_text: [{ text: { content: safeSummary } }] },
+              Evidence: { rich_text: [{ text: { content: safeEvidence } }] },
               Confidence: { select: { name: audit.confidence } },
               "Agent Identity": { select: { name: audit.agentIdentity } }
             }
           );
-          console.log(`[NotionBrainService] Recorded Agent Learning Log audit entry (ID: ${logRecord.id}): ${audit.name}`);
-          return logRecord.id;
+          console.log(`[NotionBrainService] Recorded Agent Learning Log audit entry (ID: ${logRecord?.id || "unknown"}): ${safeName}`);
+          return logRecord?.id || null;
         } catch (e) {
-          console.warn("[NotionBrainService] Non-fatal error recording Agent Learning Log:", e);
+          console.warn("[NotionBrainService] Non-fatal error recording Agent Learning Log:", BrainGovernance.sanitizeDiagnostic(e));
           return null;
         }
       }
@@ -9221,7 +9349,7 @@ var init_NotionBrainService = __esm({
           ]);
           return true;
         } catch (err) {
-          console.warn("[NotionBrainService] Non-fatal error appending activity log block:", err);
+          console.warn("[NotionBrainService] Non-fatal error appending activity log block:", BrainGovernance.sanitizeDiagnostic(err));
           return false;
         }
       }

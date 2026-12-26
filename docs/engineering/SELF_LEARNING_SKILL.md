@@ -43,9 +43,10 @@ Execute this procedure on **every task**:
 6. **Sync Durable Lessons to Notion (Developer Brain CLI)**
    - After updating `docs/brain/pages/Lessons.md`, preview sanitized entries with:
      `npx tsx scripts/sync-lessons-to-notion.ts --from-lessons --dry-run`
-   - Then sync missing lessons (deduplicated by title) into Notion **Lessons & Bug Memory** (with audit trail in **Agent Learning Log**) via:
+   - Then sync missing lessons (sanitized **before** truncation, paginated across all `start_cursor` pages, deduplicated by shared canonical identity via `src/server/services/brain/lessonSyncHelper.ts`) into Notion **Lessons & Bug Memory** (with audit trail in **Agent Learning Log**) via:
      `npx tsx scripts/sync-lessons-to-notion.ts --from-lessons`
    - If `NOTION_PAT` or `db_map.json` is unavailable, record `NOTION_SYNC_SKIPPED` honestly — do **not** bypass governance sanitization or embed Notion secrets in source files.
+   - Regression guard: `npm run test:brain-learning-sync` (`SAN01`–`SAN09`, `N01`–`N20`, `ISO01`–`ISO02`, enforced in `verify:ci` and `.github/workflows/ci.yml`).
 
 ## Entry Template (`docs/brain/pages/Lessons.md`)
 

@@ -1215,3 +1215,18 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
 - **`PRC-01` Cleanup Scope**: Removed three unreferenced AI Studio screenshot artifacts (`public/assets/aistudio/image_{096d4d1c,5d0dfa25,7fcc8b44}.png`), matching stale `dist/` copies, and empty parent directories; preserved `public/favicon.svg`, all runtime code, and all tests; added minimal screenshot/handoff clarification to [`docs/engineering/AI_STUDIO_WORKFLOW.md`](./docs/engineering/AI_STUDIO_WORKFLOW.md).
 - **Status**: **`LOCAL CLEANUP & EVIDENCE SYNC COMPLETE — PENDING INDEPENDENT SOURCE REVIEW, PROTECTED TEST BASELINE ACCEPTANCE, AND EXACT-COMMIT HOSTED CI`**.
 
+---
+
+## 47. Bounded Maintenance: `PRC-01.1` Targeted Corrections & Self-Learning Hardening (2026-12-26)
+
+- **Classification**: **Bounded Maintenance / Independent Review Finding Resolution** (does **not** advance the product roadmap, does **not** start `P01-C-01`–`P12`, and preserves `LFR-R1` / `LFR-R1.2` as **`ACCEPTED / CLOSED`**).
+- **Reviewed Baseline & Preserved CI Failure**: `ca4fb679f3430cea4576774a3b1a91159d30b434` (`20` actual paths — not docs-only). Hosted CI run `30` / ID [`51938789863`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/51938789863) (`OWNER_SUPPLIED_CI`): Job 1 `160584340616` **`FAILURE`** (`69/71` mocked Playwright: `PW06`, `PW08`); Job 2 `160584340378` PG integration **`SUCCESS`**.
+- **Workstreams Resolved Locally**:
+  - `PRC-F01`: Error-card-scoped `message-inline-retry-btn` locators in `e2e/batchACorrectionsR1.spec.ts` (`PW06`, `PW08`).
+  - `PRC-F02`: Centralized redaction-before-truncation across `BrainGovernance.ts`, `NotionBrainService.ts`, and `sync-lessons-to-notion.ts`.
+  - `PRC-F03`: Full Notion cursor pagination (fail-closed) and shared safe canonical identity in `src/server/services/brain/lessonSyncHelper.ts`.
+  - `PRC-F04`: `test:provider-key-validation` and `test:brain-learning-sync` wired into `package.json`, `scripts/run-ci-verification.mjs`, `.github/workflows/ci.yml`, and `scripts/verify-ci-coverage.mjs`.
+  - `PRC-F05`: Recorded 6 reusable lessons in `docs/brain/pages/Lessons.md` and reconciled Local Brain / `docs/TECHNICAL_DEBT.md`.
+- **Status**: **`IMPLEMENTED LOCALLY — PENDING INDEPENDENT REVIEW AND EXACT-COMMIT HOSTED CI`**.
+
+
