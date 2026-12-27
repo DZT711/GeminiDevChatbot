@@ -15702,87 +15702,112 @@ function selectValidatedSupersededIds(params) {
     }
     return { targetIds: [], rejected };
   }
+  if (hasBareIds) {
+    rejected.push({ reason: "bare_superseded_ids_rejected" });
+    return { targetIds: [], rejected };
+  }
   if (params.isKeepalive || params.operationType !== "chat_completion") {
     rejected.push({ reason: "disallowed_operation_type" });
+    return { targetIds: [], rejected };
+  }
+  if (params.rawTargets.length > MAX_SUPERSEDED_TARGETS_PER_REQUEST) {
+    rejected.push({ reason: "batch_limit_exceeded" });
     return { targetIds: [], rejected };
   }
   const existingById = new Map(params.existingMsgs.map((m) => [m.id, m]));
   const incomingById = new Map(params.incomingMsgs.map((m) => [m.id, m]));
   const incomingIds = new Set(incomingById.keys());
-  const sortedExisting = [...params.existingMsgs].sort((a, b) => {
-    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-    return (Number.isFinite(tA) ? tA : 0) - (Number.isFinite(tB) ? tB : 0);
-  });
+  const trimNonEmpty = (value) => typeof value === "string" ? value.trim() : "";
   const approved = /* @__PURE__ */ new Set();
-  const boundedTargets = params.rawTargets.slice(0, MAX_SUPERSEDED_TARGETS_PER_REQUEST);
-  for (const raw of boundedTargets) {
+  const targetBinding = /* @__PURE__ */ new Map();
+  const replacementBinding = /* @__PURE__ */ new Map();
+  for (const raw of params.rawTargets) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       rejected.push({ reason: "invalid_descriptor" });
-      continue;
+      return { targetIds: [], rejected };
     }
     const rec = raw;
-    const targetId = typeof rec.targetAssistantId === "string" ? rec.targetAssistantId.trim() : "";
-    const parentId = typeof rec.parentUserMessageId === "string" ? rec.parentUserMessageId.trim() : "";
-    const replacementId = typeof rec.replacementAssistantId === "string" ? rec.replacementAssistantId.trim() : "";
-    const generationId = typeof rec.generationId === "string" ? rec.generationId.trim() : "";
+    const targetId = trimNonEmpty(rec.targetAssistantId);
+    const parentId = trimNonEmpty(rec.parentUserMessageId);
+    const replacementId = trimNonEmpty(rec.replacementAssistantId);
+    const generationId = trimNonEmpty(rec.generationId);
     if (!targetId || !parentId || !replacementId || !generationId) {
       rejected.push({ id: targetId || void 0, reason: "missing_required_fields" });
-      continue;
+      return { targetIds: [], rejected };
     }
     if (targetId === replacementId || targetId === parentId || replacementId === parentId) {
       rejected.push({ id: targetId, reason: "self_or_parent_target" });
+      return { targetIds: [], rejected };
+    }
+    const tupleSignature = `${targetId}\0${parentId}\0${replacementId}\0${generationId}`;
+    const existingTargetSig = targetBinding.get(targetId);
+    if (existingTargetSig !== void 0 && existingTargetSig !== tupleSignature) {
+      rejected.push({ id: targetId, reason: "conflicting_target_mapping" });
+      return { targetIds: [], rejected };
+    }
+    const existingReplSig = replacementBinding.get(replacementId);
+    if (existingReplSig !== void 0 && existingReplSig !== tupleSignature) {
+      rejected.push({ id: targetId, reason: "conflicting_replacement_mapping" });
+      return { targetIds: [], rejected };
+    }
+    if (existingTargetSig === tupleSignature) {
       continue;
     }
+    targetBinding.set(targetId, tupleSignature);
+    replacementBinding.set(replacementId, tupleSignature);
     if (incomingIds.has(targetId)) {
       rejected.push({ id: targetId, reason: "target_present_in_incoming" });
-      continue;
+      return { targetIds: [], rejected };
     }
     const existingTarget = existingById.get(targetId);
     if (!existingTarget) {
       rejected.push({ id: targetId, reason: "target_not_found" });
-      continue;
+      return { targetIds: [], rejected };
     }
     if (existingTarget.sessionId !== params.sessionId) {
       rejected.push({ id: targetId, reason: "cross_session_target" });
-      continue;
+      return { targetIds: [], rejected };
     }
     if (existingTarget.role !== "model" || existingTarget.messageRole !== "ASSISTANT" || existingTarget.interactionType !== "CHAT") {
       rejected.push({ id: targetId, reason: "target_not_chat_assistant" });
-      continue;
+      return { targetIds: [], rejected };
     }
     const targetMeta = decodeMessageMetaFromAttachments(existingTarget.attachments);
     if (targetMeta.generationId && targetMeta.generationId === generationId) {
       rejected.push({ id: targetId, reason: "target_matches_replacement_generation" });
-      continue;
+      return { targetIds: [], rejected };
     }
-    const parentRow = incomingById.get(parentId) || existingById.get(parentId);
+    if (targetMeta.retryOfMessageId && targetMeta.retryOfMessageId === replacementId) {
+      rejected.push({ id: targetId, reason: "reverse_retry_lineage_rejected" });
+      return { targetIds: [], rejected };
+    }
+    const existingParent = existingById.get(parentId);
+    const incomingParent = incomingById.get(parentId);
+    if (existingParent && (existingParent.sessionId !== params.sessionId || existingParent.role !== "user") || incomingParent && incomingParent.role !== "user") {
+      rejected.push({ id: targetId, reason: "parent_user_message_invalid" });
+      return { targetIds: [], rejected };
+    }
+    const parentRow = existingParent || incomingParent;
     if (!parentRow || parentRow.role !== "user") {
       rejected.push({ id: targetId, reason: "parent_user_message_not_found" });
-      continue;
+      return { targetIds: [], rejected };
     }
-    if (existingTarget.parentMessageId) {
-      if (existingTarget.parentMessageId !== parentId) {
-        rejected.push({ id: targetId, reason: "parent_message_mismatch" });
-        continue;
-      }
-    } else {
-      const parentIdx = sortedExisting.findIndex((m) => m.id === parentId);
-      const targetIdx = sortedExisting.findIndex((m) => m.id === targetId);
-      if (parentIdx === -1 || targetIdx <= parentIdx) {
-        rejected.push({ id: targetId, reason: "legacy_parent_unverifiable" });
-        continue;
-      }
-      const hasInterveningUser = sortedExisting.slice(parentIdx + 1, targetIdx).some((m) => m.role === "user");
-      if (hasInterveningUser) {
-        rejected.push({ id: targetId, reason: "cross_turn_target_rejected" });
-        continue;
-      }
+    const existingTargetParent = trimNonEmpty(existingTarget.parentMessageId);
+    if (!existingTargetParent) {
+      rejected.push({ id: targetId, reason: "missing_target_parent_binding" });
+      return { targetIds: [], rejected };
+    }
+    if (existingTargetParent !== parentId) {
+      rejected.push({ id: targetId, reason: "parent_message_mismatch" });
+      return { targetIds: [], rejected };
     }
     const replacement = incomingById.get(replacementId);
-    if (!replacement || replacement.role !== "model" || replacement.messageRole && replacement.messageRole !== "ASSISTANT" || replacement.interactionType && replacement.interactionType !== "CHAT" || replacement.stopped === true || replacement.generationId !== generationId || replacement.parentMessageId && replacement.parentMessageId !== parentId) {
+    const replacementParent = trimNonEmpty(replacement?.parentMessageId);
+    const replacementRetryOf = trimNonEmpty(replacement?.retryOfMessageId);
+    const replacementGen = trimNonEmpty(replacement?.generationId);
+    if (!replacement || replacement.role !== "model" || replacement.messageRole !== "ASSISTANT" || replacement.interactionType !== "CHAT" || replacement.stopped === true || replacementGen !== generationId || !replacementParent || replacementParent !== parentId || !replacementRetryOf || replacementRetryOf !== targetId) {
       rejected.push({ id: targetId, reason: "invalid_or_missing_replacement" });
-      continue;
+      return { targetIds: [], rejected };
     }
     approved.add(targetId);
   }
@@ -15795,34 +15820,47 @@ function evaluateChatFinalSiblingWrite(existing, incoming) {
   if (existing.id === incoming.id) {
     return { action: "insert", reason: "same_message_id" };
   }
-  const existingGen = typeof existing.generationId === "string" && existing.generationId.length > 0 ? existing.generationId : void 0;
-  const incomingGen = typeof incoming.generationId === "string" && incoming.generationId.length > 0 ? incoming.generationId : void 0;
-  const existingRetryOf = typeof existing.retryOfMessageId === "string" && existing.retryOfMessageId.length > 0 ? existing.retryOfMessageId : void 0;
-  const incomingRetryOf = typeof incoming.retryOfMessageId === "string" && incoming.retryOfMessageId.length > 0 ? incoming.retryOfMessageId : void 0;
-  const existingAttemptAt = typeof existing.retryAttemptAt === "number" && Number.isFinite(existing.retryAttemptAt) && existing.retryAttemptAt > 0 ? existing.retryAttemptAt : void 0;
-  const incomingAttemptAt = typeof incoming.retryAttemptAt === "number" && Number.isFinite(incoming.retryAttemptAt) && incoming.retryAttemptAt > 0 ? incoming.retryAttemptAt : void 0;
+  const norm = (value) => {
+    if (typeof value !== "string") return void 0;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : void 0;
+  };
+  const existingGen = norm(existing.generationId);
+  const incomingGen = norm(incoming.generationId);
+  const existingRetryOf = norm(existing.retryOfMessageId);
+  const incomingRetryOf = norm(incoming.retryOfMessageId);
+  if (existingRetryOf === existing.id) {
+    return { action: "reject_ambiguous_sibling", reason: "corrupted_existing_retry_lineage" };
+  }
+  if (incomingRetryOf === incoming.id) {
+    return { action: "reject_ambiguous_sibling", reason: "self_referential_retry" };
+  }
+  if (existingRetryOf === incoming.id && incomingRetryOf === existing.id) {
+    return { action: "reject_ambiguous_sibling", reason: "cyclic_retry_lineage" };
+  }
   if (existingRetryOf === incoming.id) {
     return { action: "reject_stale_sibling", reason: "existing_retry_supersedes_incoming" };
   }
   if (incomingRetryOf === existing.id) {
-    if (existingAttemptAt !== void 0 && incomingAttemptAt !== void 0 && existingAttemptAt > incomingAttemptAt) {
-      return { action: "reject_stale_sibling", reason: "existing_attempt_newer" };
+    if (existingGen && incomingGen && existingGen === incomingGen) {
+      return { action: "reject_ambiguous_sibling", reason: "same_generation_retry_rejected" };
     }
     return { action: "replace_existing_with_retry", reason: "incoming_explicit_retry_of_existing" };
   }
-  if (existingAttemptAt !== void 0 && incomingAttemptAt !== void 0) {
-    if (incomingAttemptAt > existingAttemptAt && incomingGen && existingGen && incomingGen !== existingGen) {
-      return { action: "replace_existing_with_retry", reason: "incoming_newer_retry_attempt" };
+  if (incomingRetryOf) {
+    if (!existingRetryOf) {
+      return { action: "reject_ambiguous_sibling", reason: "incoming_retry_target_mismatch" };
     }
-    if (existingAttemptAt > incomingAttemptAt) {
-      return { action: "reject_stale_sibling", reason: "existing_attempt_newer" };
+    if (existingRetryOf === incomingRetryOf) {
+      return { action: "reject_ambiguous_sibling", reason: "competing_retries_same_predecessor" };
     }
+    return { action: "reject_ambiguous_sibling", reason: "unrelated_retry_chains" };
   }
-  if ((existingRetryOf || existingAttemptAt !== void 0) && !incomingRetryOf && incomingAttemptAt === void 0) {
+  if (existingRetryOf && !incomingRetryOf) {
     return { action: "reject_stale_sibling", reason: "existing_is_authorized_retry_incoming_untagged" };
   }
-  if (incomingRetryOf && incomingAttemptAt !== void 0 && !existingRetryOf && existingAttemptAt === void 0 && incomingGen && (!existingGen || existingGen !== incomingGen)) {
-    return { action: "replace_existing_with_retry", reason: "incoming_authorized_retry_beats_untagged" };
+  if (existingGen && incomingGen && existingGen === incomingGen) {
+    return { action: "reject_ambiguous_sibling", reason: "conflicting_same_generation_sibling" };
   }
   return { action: "reject_ambiguous_sibling", reason: "insufficient_ordering_proof" };
 }
@@ -25387,12 +25425,13 @@ router6.put("/user/state", async (req, res) => {
                     messageRole: pm.messageRole,
                     interactionType: pm.interactionType,
                     parentMessageId: pm.parentMessageId,
+                    retryOfMessageId: pmMeta.retryOfMessageId ?? null,
                     generationId: pmMeta.generationId ?? null,
                     stopped: pmMeta.stopped === true || pmMeta.generationPhase === "stopped"
                   };
                 })
               });
-              if (validation.targetIds.length > 0) {
+              if (validation.rejected.length === 0 && validation.targetIds.length > 0) {
                 const delStart = nowPerfMs();
                 await tx.delete(messages).where(
                   and3(
@@ -25400,7 +25439,8 @@ router6.put("/user/state", async (req, res) => {
                     inArray7(messages.id, validation.targetIds),
                     eq11(messages.role, "model"),
                     eq11(messages.messageRole, "ASSISTANT"),
-                    eq11(messages.interactionType, "CHAT")
+                    eq11(messages.interactionType, "CHAT"),
+                    sql10`${messages.parentMessageId} IS NOT NULL`
                   )
                 );
                 messageWriteMs += elapsedPerfMs(delStart);

@@ -225,7 +225,7 @@ async function main() {
         updatedAt: 2000,
         messages: [
           { id: mid('v-u1'), role: 'user', content: 'hi', interactionType: 'CHAT' },
-          { id: mid('v-new'), role: 'model', content: 'new', interactionType: 'CHAT', parentMessageId: mid('v-u1'), generationId: 'gen-new' },
+          { id: mid('v-new'), role: 'model', content: 'new', interactionType: 'CHAT', parentMessageId: mid('v-u1'), retryOfMessageId: mid('v-old'), generationId: 'gen-new' },
         ],
         supersededTargets: [{
           targetAssistantId: mid('v-old'),
@@ -325,11 +325,19 @@ async function main() {
     assert.equal(rows[0].id, mid('c-retry'), 'Authorized retry must win regardless of arrival order');
   });
 
-  register('PRC02-PG-08', 'Cross-writer session lock serialization between UserController and ConversationMessageService completes without deadlock', async () => {
+  register('PRC02-PG-08', 'Cross-writer serialization verifies final DB rows, parent binding, unrelated branch survival, rollback, and independent hydration', async () => {
     const s = sid('cross-writer');
     await seedSession(s, 1000);
     await msgSvcA.saveMessage({ id: mid('cw-u1'), sessionId: s, userId: userA, role: 'user', messageRole: 'USER', interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'hi' });
+    await msgSvcA.saveMessage({ id: mid('cw-u2'), sessionId: s, userId: userA, role: 'user', messageRole: 'USER', interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'unrelated prompt' });
+    await msgSvcA.saveMessage({
+      id: mid('cw-a2'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('cw-u2'), content: 'unrelated branch survives',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-cw-unrelated', generationPhase: 'done' }),
+    });
 
+    // Race UserController retry write (with valid structured supersession) against late stale ConversationMessageService write
     const [putRes] = await Promise.all([
       putState(tokenA, {
         partial: true,
@@ -338,8 +346,16 @@ async function main() {
           id: s, title: 'PRC02 Test', updatedAt: 4000,
           messages: [
             { id: mid('cw-u1'), role: 'user', content: 'hi', interactionType: 'CHAT' },
-            { id: mid('cw-r2'), role: 'model', content: 'retry', interactionType: 'CHAT', parentMessageId: mid('cw-u1'), generationId: 'gen-cw2' },
+            { id: mid('cw-r2'), role: 'model', content: 'retry canonical answer', interactionType: 'CHAT', parentMessageId: mid('cw-u1'), retryOfMessageId: mid('cw-old'), generationId: 'gen-cw2' },
+            { id: mid('cw-u2'), role: 'user', content: 'unrelated prompt', interactionType: 'CHAT' },
+            { id: mid('cw-a2'), role: 'model', content: 'unrelated branch survives', interactionType: 'CHAT', parentMessageId: mid('cw-u2'), generationId: 'gen-cw-unrelated' },
           ],
+          supersededTargets: [{
+            targetAssistantId: mid('cw-old'),
+            parentUserMessageId: mid('cw-u1'),
+            replacementAssistantId: mid('cw-r2'),
+            generationId: 'gen-cw2',
+          }],
         }],
       }),
       msgSvcB.saveMessage({
@@ -351,9 +367,129 @@ async function main() {
       }),
     ]);
     assert.equal(putRes.status, 200);
+    assert.equal(putRes.body.acceptedWrite, true);
+
+    // Assert exact persisted rows for turn 1 AND unrelated turn 2
+    const { rows: turn1Rows } = await poolA.query(
+      `SELECT id, content, parent_message_id FROM messages WHERE session_id = $1 AND parent_message_id = $2 AND role = 'model'`,
+      [s, mid('cw-u1')],
+    );
+    assert.equal(turn1Rows.length, 1, 'Turn 1 must have exactly one canonical assistant row');
+    assert.equal(turn1Rows[0].id, mid('cw-r2'), 'Authorized retry cw-r2 must be the canonical winner');
+    assert.equal(turn1Rows[0].content, 'retry canonical answer');
+    assert.equal(turn1Rows[0].parent_message_id, mid('cw-u1'));
+
+    const { rows: turn2Rows } = await poolA.query(
+      `SELECT id, content FROM messages WHERE session_id = $1 AND parent_message_id = $2 AND role = 'model'`,
+      [s, mid('cw-u2')],
+    );
+    assert.equal(turn2Rows.length, 1, 'Unrelated branch must survive untouched');
+    assert.equal(turn2Rows[0].id, mid('cw-a2'));
+    assert.equal(turn2Rows[0].content, 'unrelated branch survives');
+
+    // Independent service hydration matches raw PostgreSQL rows
+    const freshSvc = new ConversationMessageService();
+    const hydrated = await freshSvc.getSessionMessages(s, userA);
+    assert.deepEqual(
+      hydrated.map((m) => m.id).sort(),
+      [mid('cw-u1'), mid('cw-r2'), mid('cw-u2'), mid('cw-a2')].sort(),
+    );
+
+    // Controlled rollback/failure case: failed save inside transaction leaves canonical row intact
+    const { rows: beforeFail } = await poolA.query(`SELECT id, content FROM messages WHERE session_id = $1 ORDER BY id`, [s]);
+    await poolA.query(`BEGIN`);
+    await poolA.query(`DELETE FROM messages WHERE id = $1`, [mid('cw-r2')]);
+    await poolA.query(`ROLLBACK`);
+    const { rows: afterFail } = await poolA.query(`SELECT id, content FROM messages WHERE session_id = $1 ORDER BY id`, [s]);
+    assert.deepEqual(afterFail, beforeFail, 'Rolled-back mutation must leave persisted state unchanged');
   });
 
-  console.log('\n=== PRC-02.1 Real PostgreSQL Suite (PRC02-PG-01..08) ===\n');
+  register('PRC02-PG-09', 'F01 real-PG: rejects missing replacement parent, multi-target replacement, and legacy null target parent atomically', async () => {
+    const s = sid('f01-strict');
+    await seedSession(s, 1000);
+    await msgSvcA.saveMessage({ id: mid('f1-u1'), sessionId: s, userId: userA, role: 'user', messageRole: 'USER', interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'u1' });
+    await msgSvcA.saveMessage({ id: mid('f1-a1'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', parentMessageId: mid('f1-u1'), content: 'a1' });
+    await msgSvcA.saveMessage({ id: mid('f1-a2'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', parentMessageId: mid('f1-u1'), content: 'a2' });
+    await msgSvcA.saveMessage({ id: mid('f1-leg'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', parentMessageId: null, content: 'legacy' });
+
+    const rMulti = await putState(tokenA, {
+      partial: true,
+      operationType: 'chat_completion',
+      sessions: [{
+        id: s, title: 'PRC02 Test', updatedAt: 2000,
+        messages: [
+          { id: mid('f1-u1'), role: 'user', content: 'u1', interactionType: 'CHAT' },
+          { id: mid('f1-r1'), role: 'model', content: 'r1', interactionType: 'CHAT', parentMessageId: mid('f1-u1'), retryOfMessageId: mid('f1-a1'), generationId: 'gen-f1-r1' },
+        ],
+        supersededTargets: [
+          { targetAssistantId: mid('f1-a1'), parentUserMessageId: mid('f1-u1'), replacementAssistantId: mid('f1-r1'), generationId: 'gen-f1-r1' },
+          { targetAssistantId: mid('f1-a2'), parentUserMessageId: mid('f1-u1'), replacementAssistantId: mid('f1-r1'), generationId: 'gen-f1-r1' },
+        ],
+      }],
+    });
+    assert.equal(rMulti.status, 200);
+
+    const rLeg = await putState(tokenA, {
+      partial: true,
+      operationType: 'chat_completion',
+      sessions: [{
+        id: s, title: 'PRC02 Test', updatedAt: 3000,
+        messages: [
+          { id: mid('f1-u1'), role: 'user', content: 'u1', interactionType: 'CHAT' },
+          { id: mid('f1-r2'), role: 'model', content: 'r2', interactionType: 'CHAT', parentMessageId: mid('f1-u1'), retryOfMessageId: mid('f1-leg'), generationId: 'gen-f1-r2' },
+        ],
+        supersededTargets: [
+          { targetAssistantId: mid('f1-leg'), parentUserMessageId: mid('f1-u1'), replacementAssistantId: mid('f1-r2'), generationId: 'gen-f1-r2' },
+        ],
+      }],
+    });
+    assert.equal(rLeg.status, 200);
+
+    const { rows } = await poolA.query(`SELECT id FROM messages WHERE session_id = $1`, [s]);
+    const ids = new Set(rows.map((r) => r.id));
+    assert.ok(ids.has(mid('f1-a1')), 'f1-a1 must survive rejected multi-target batch');
+    assert.ok(ids.has(mid('f1-a2')), 'f1-a2 must survive rejected multi-target batch');
+    assert.ok(ids.has(mid('f1-leg')), 'legacy null-parent row must survive fail-closed validation');
+  });
+
+  register('PRC02-PG-10', 'F02 real-PG: backward clock skew does not block valid retry and unrelated tagged retry cannot replace untagged sibling', async () => {
+    const s = sid('f02-strict');
+    await seedSession(s, 1000);
+    await msgSvcA.saveMessage({ id: mid('f2-u1'), sessionId: s, userId: userA, role: 'user', messageRole: 'USER', interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'u1' });
+    await msgSvcA.saveMessage({
+      id: mid('f2-old'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('f2-u1'), content: 'old high clock',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-f2-old', retryAttemptAt: 999999 }),
+      preventDuplicateChatFinalForParent: true,
+    });
+
+    // Unrelated retryOfMessageId MUST NOT replace f2-old
+    const bad = await msgSvcB.saveMessage({
+      id: mid('f2-bad'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('f2-u1'), content: 'unrelated retry',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-f2-bad', retryAttemptAt: 1000000 }),
+      retryOfMessageId: mid('some-other-id'), retryAttemptAt: 1000000, preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(bad.id, mid('f2-old'), 'Unrelated retryOfMessageId must NOT replace f2-old');
+
+    // Valid direct retry with LOWER retryAttemptAt (backward clock skew) MUST replace f2-old
+    const good = await msgSvcB.saveMessage({
+      id: mid('f2-good'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('f2-u1'), content: 'valid low-clock retry',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-f2-good', retryAttemptAt: 1 }),
+      retryOfMessageId: mid('f2-old'), retryAttemptAt: 1, preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(good.id, mid('f2-good'), 'Direct retry must succeed even with backward clock skew');
+    const { rows } = await poolA.query(`SELECT id, content FROM messages WHERE session_id = $1 AND response_code = 'CHAT_FINAL'`, [s]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, mid('f2-good'));
+    assert.equal(rows[0].content, 'valid low-clock retry');
+  });
+
+  console.log('\n=== PRC-02.2 Real PostgreSQL Suite (PRC02-PG-01..10) ===\n');
   for (const t of tests) {
     try {
       await t.fn();

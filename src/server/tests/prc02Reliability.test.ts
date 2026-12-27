@@ -35,6 +35,7 @@ import {
   evaluateChatFinalSiblingWrite,
   selectValidatedSupersededIds,
 } from '../../shared/persistenceDiagnostics.js';
+import { ChatGenerationCoordinator } from '../../client/services/chatGenerationCoordinator.js';
 import { thinkingStore } from '../../client/utils/transparencyLogger.js';
 import { verifyCiCoverage, verifyRepoCiCoverage } from '../../../scripts/verify-ci-coverage.mjs';
 
@@ -202,7 +203,7 @@ async function run() {
     assert.equal(tracker.size(), 0);
   });
 
-  await check('PRC02-F01-SERVER-VALIDATOR', 'selectValidatedSupersededIds enforces fail-closed validation across all attack/edge cases', () => {
+  await check('PRC02-F01-SERVER-VALIDATOR', 'selectValidatedSupersededIds enforces strict atomic fail-closed validation across all attack/edge cases', () => {
     const baseExisting = [
       { id: 'u-1', sessionId: 's-1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null, attachments: [], createdAt: 1000 },
       {
@@ -222,7 +223,7 @@ async function run() {
     ];
     const baseIncoming = [
       { id: 'u-1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null },
-      { id: 'asst-retry', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', generationId: 'gen-retry', stopped: false },
+      { id: 'asst-retry', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', retryOfMessageId: 'asst-1', generationId: 'gen-retry', stopped: false },
     ];
     const validTarget = {
       targetAssistantId: 'asst-1',
@@ -241,6 +242,7 @@ async function run() {
       incomingMsgs: baseIncoming,
     });
     assert.deepEqual(ok.targetIds, ['asst-1']);
+    assert.deepEqual(ok.rejected, []);
 
     // Bare supersededMessageIds rejected
     const bare = selectValidatedSupersededIds({
@@ -280,18 +282,20 @@ async function run() {
       'Keepalive write must reject supersession deletes',
     );
 
-    // Rejects user message, AGENT message, wrong session, wrong parent, cross-turn legacy, same generationId, target in incoming, stopped replacement
+    // Rejects user message, AGENT message, wrong session, wrong parent, legacy null parent, same generationId, target in incoming, stopped replacement
     const cases: Array<{ label: string; target: any; incoming?: any[] }> = [
       { label: 'user message', target: { ...validTarget, targetAssistantId: 'u-1' } },
       { label: 'AGENT message', target: { ...validTarget, targetAssistantId: 'agent-1' } },
       { label: 'cross-session target', target: { ...validTarget, targetAssistantId: 'asst-other-sess' } },
       { label: 'wrong parent', target: { ...validTarget, parentUserMessageId: 'u-2' } },
-      { label: 'cross-turn legacy row with intervening user msg', target: { ...validTarget, targetAssistantId: 'asst-2-legacy' } },
+      { label: 'legacy null parent row rejected fail-closed', target: { ...validTarget, targetAssistantId: 'asst-2-legacy' } },
       { label: 'target matches replacement generationId', target: { ...validTarget, generationId: 'gen-1' }, incoming: [baseIncoming[0], { ...baseIncoming[1], generationId: 'gen-1' }] },
       { label: 'target present in incoming', target: validTarget, incoming: [...baseIncoming, { id: 'asst-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT' }] },
       { label: 'stopped replacement', target: validTarget, incoming: [baseIncoming[0], { ...baseIncoming[1], stopped: true }] },
       { label: 'missing replacement', target: { ...validTarget, replacementAssistantId: 'does-not-exist' } },
       { label: 'mismatched replacement parent', target: validTarget, incoming: [baseIncoming[0], { ...baseIncoming[1], parentMessageId: 'u-2' }] },
+      { label: 'missing replacement parent', target: validTarget, incoming: [baseIncoming[0], { ...baseIncoming[1], parentMessageId: null }] },
+      { label: 'missing replacement retryOfMessageId', target: validTarget, incoming: [baseIncoming[0], { ...baseIncoming[1], retryOfMessageId: null }] },
     ];
     for (const c of cases) {
       const res = selectValidatedSupersededIds({
@@ -305,23 +309,24 @@ async function run() {
       assert.deepEqual(res.targetIds, [], `Must reject: ${c.label}`);
     }
 
-    // Legacy null parent allowed ONLY when directly adjacent with NO intervening user message
+    // Legacy null parent fails closed (no adjacency/timestamp inference)
     const legacyExisting = [
       { id: 'u-1', sessionId: 's-1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null, attachments: [], createdAt: 1000 },
       { id: 'asst-legacy', sessionId: 's-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: null, attachments: [], createdAt: 2000 },
     ];
-    const legacyOk = selectValidatedSupersededIds({
+    const legacyRes = selectValidatedSupersededIds({
       operationType: 'chat_completion',
       isKeepalive: false,
       sessionId: 's-1',
       rawTargets: [{ targetAssistantId: 'asst-legacy', parentUserMessageId: 'u-1', replacementAssistantId: 'asst-retry', generationId: 'gen-retry' }],
       existingMsgs: legacyExisting,
-      incomingMsgs: baseIncoming,
+      incomingMsgs: [{ ...baseIncoming[0] }, { ...baseIncoming[1], retryOfMessageId: 'asst-legacy' }],
     });
-    assert.deepEqual(legacyOk.targetIds, ['asst-legacy']);
+    assert.deepEqual(legacyRes.targetIds, [], 'Legacy null parentMessageId must fail closed');
+    assert.ok(legacyRes.rejected.some((r) => r.reason === 'missing_target_parent_binding'));
 
-    // Cap enforcement (>20 entries ignored)
-    const manyExisting = Array.from({ length: 25 }, (_, i) => ({
+    // Cap enforcement: 20 valid distinct 1:1 entries pass; 21 entries reject whole batch atomically (no prefix truncation)
+    const twentyExisting = Array.from({ length: 20 }, (_, i) => ({
       id: `asst-bulk-${i}`,
       sessionId: 's-1',
       role: 'model',
@@ -331,64 +336,224 @@ async function run() {
       attachments: [],
       createdAt: 2000 + i,
     }));
-    const manyTargets = manyExisting.map((m) => ({
+    const twentyIncoming = [
+      baseIncoming[0],
+      ...twentyExisting.map((m, i) => ({
+        id: `asst-repl-${i}`,
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        parentMessageId: 'u-1',
+        retryOfMessageId: m.id,
+        generationId: `gen-repl-${i}`,
+        stopped: false,
+      })),
+    ];
+    const twentyTargets = twentyExisting.map((m, i) => ({
       targetAssistantId: m.id,
       parentUserMessageId: 'u-1',
-      replacementAssistantId: 'asst-retry',
-      generationId: 'gen-retry',
+      replacementAssistantId: `asst-repl-${i}`,
+      generationId: `gen-repl-${i}`,
     }));
-    const capped = selectValidatedSupersededIds({
+    const exactTwenty = selectValidatedSupersededIds({
       operationType: 'chat_completion',
       isKeepalive: false,
       sessionId: 's-1',
-      rawTargets: manyTargets,
-      existingMsgs: [{ id: 'u-1', sessionId: 's-1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null, attachments: [], createdAt: 1000 }, ...manyExisting],
-      incomingMsgs: baseIncoming,
+      rawTargets: twentyTargets,
+      existingMsgs: [baseExisting[0], ...twentyExisting],
+      incomingMsgs: twentyIncoming,
     });
-    assert.equal(capped.targetIds.length, 20, 'Must enforce max 20 superseded targets per request');
+    assert.equal(exactTwenty.targetIds.length, 20, 'Exactly 20 valid 1:1 targets must succeed');
+
+    const overCap = selectValidatedSupersededIds({
+      operationType: 'chat_completion',
+      isKeepalive: false,
+      sessionId: 's-1',
+      rawTargets: [...twentyTargets, { targetAssistantId: 'INVALID' }],
+      existingMsgs: [baseExisting[0], ...twentyExisting],
+      incomingMsgs: twentyIncoming,
+    });
+    assert.deepEqual(overCap.targetIds, [], 'Oversized batch (>20) must reject atomically with zero deletes');
+    assert.ok(overCap.rejected.some((r) => r.reason === 'batch_limit_exceeded'));
   });
 
-  await check('PRC02-F01-WIRING', 'UserController enforces selectValidatedSupersededIds and useChatSessions drops session-wide Map', () => {
+  // --- PRC-02.1-F01 Exhaustive Matrix (F01-01..F01-23) ---
+  await check('PRC02.1-F01-MATRIX', 'F01-01..F01-23: strict 1:1 mapping, required replacement parent/lineage, atomic batch rejection', () => {
+    const u1 = { id: 'u-1', sessionId: 's-1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null, attachments: [], createdAt: 1000 };
+    const u2 = { id: 'u-2', sessionId: 's-1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null, attachments: [], createdAt: 3000 };
+    const a1 = { id: 'a-1', sessionId: 's-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-1' }), createdAt: 2000 };
+    const a2 = { id: 'a-2', sessionId: 's-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-2' }), createdAt: 2100 };
+    const aRev = { id: 'a-rev', sessionId: 's-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-rev', retryOfMessageId: 'r-1' }), createdAt: 2200 };
+    const aLegacy = { id: 'a-leg', sessionId: 's-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: null, attachments: [], createdAt: 2300 };
+    const aAgent = { id: 'a-agent', sessionId: 's-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'AGENT', parentMessageId: 'u-1', attachments: [], createdAt: 2400 };
+    const aOtherSess = { id: 'a-other', sessionId: 's-2', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', attachments: [], createdAt: 2500 };
+    const existing = [u1, u2, a1, a2, aRev, aLegacy, aAgent, aOtherSess];
+
+    const r1 = { id: 'r-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', retryOfMessageId: 'a-1', generationId: 'g-r1', stopped: false };
+    const r2 = { id: 'r-2', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', retryOfMessageId: 'a-2', generationId: 'g-r2', stopped: false };
+    const incBase = [u1, r1, r2];
+    const t1 = { targetAssistantId: 'a-1', parentUserMessageId: 'u-1', replacementAssistantId: 'r-1', generationId: 'g-r1' };
+    const t2 = { targetAssistantId: 'a-2', parentUserMessageId: 'u-1', replacementAssistantId: 'r-2', generationId: 'g-r2' };
+
+    const matrix: Array<{ id: string; desc: string; run: () => void }> = [
+      { id: 'F01-01', desc: 'single valid 1:1 descriptor passes', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, ['a-1']); assert.equal(res.rejected.length, 0);
+      }},
+      { id: 'F01-02', desc: 'missing replacement.parentMessageId rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: [u1, { ...r1, parentMessageId: undefined }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-03', desc: 'null replacement.parentMessageId rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: [u1, { ...r1, parentMessageId: null }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-04', desc: 'empty/whitespace replacement.parentMessageId rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: [u1, { ...r1, parentMessageId: '   ' }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-05', desc: 'mismatched replacement.parentMessageId rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: [u1, u2, { ...r1, parentMessageId: 'u-2' }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-06', desc: 'two distinct targets mapped to one replacement rejected atomically', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1, { ...t2, replacementAssistantId: 'r-1', generationId: 'g-r1' }], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, []); assert.ok(res.rejected.some((r) => r.reason === 'conflicting_replacement_mapping'));
+      }},
+      { id: 'F01-07', desc: 'one target mapped to two distinct replacements rejected atomically', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1, { ...t1, replacementAssistantId: 'r-2', generationId: 'g-r2' }], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, []); assert.ok(res.rejected.some((r) => r.reason === 'conflicting_target_mapping'));
+      }},
+      { id: 'F01-08', desc: 'identical duplicate tuple accepted idempotently', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1, { ...t1 }], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, ['a-1']); assert.equal(res.rejected.length, 0);
+      }},
+      { id: 'F01-09', desc: 'valid entry + invalid entry in same batch rejects whole batch', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1, { targetAssistantId: 'a-agent', parentUserMessageId: 'u-1', replacementAssistantId: 'r-2', generationId: 'g-r2' }], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-10', desc: 'valid entry + malformed non-object rejects whole batch', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1, 'bad-entry'], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-11', desc: 'rawTargets > 20 with invalid tail fails closed', run: () => {
+        const pad = Array.from({ length: 20 }, () => ({ ...t1 }));
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [...pad, { targetAssistantId: 'BAD' }], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, []); assert.ok(res.rejected.some((r) => r.reason === 'batch_limit_exceeded'));
+      }},
+      { id: 'F01-12', desc: 'mixed rawTargets + rawBareIds rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], rawBareIds: ['a-2'], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, []); assert.ok(res.rejected.some((r) => r.reason === 'bare_superseded_ids_rejected'));
+      }},
+      { id: 'F01-13', desc: 'reverse retry lineage rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [{ targetAssistantId: 'a-rev', parentUserMessageId: 'u-1', replacementAssistantId: 'r-1', generationId: 'g-r1' }], existingMsgs: existing, incomingMsgs: [u1, { ...r1, retryOfMessageId: 'a-rev' }] });
+        assert.deepEqual(res.targetIds, []); assert.ok(res.rejected.some((r) => r.reason === 'reverse_retry_lineage_rejected'));
+      }},
+      { id: 'F01-14', desc: 'legacy null existingTarget.parentMessageId rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [{ targetAssistantId: 'a-leg', parentUserMessageId: 'u-1', replacementAssistantId: 'r-1', generationId: 'g-r1' }], existingMsgs: existing, incomingMsgs: [u1, { ...r1, retryOfMessageId: 'a-leg' }] });
+        assert.deepEqual(res.targetIds, []); assert.ok(res.rejected.some((r) => r.reason === 'missing_target_parent_binding'));
+      }},
+      { id: 'F01-15', desc: 'replacement with missing messageRole rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: [u1, { ...r1, messageRole: undefined }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-16', desc: 'replacement with missing interactionType rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: [u1, { ...r1, interactionType: undefined }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-17', desc: 'replacement with AGENT interactionType rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: [u1, { ...r1, interactionType: 'AGENT' }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-18', desc: 'replacement retryOfMessageId mismatch rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1], existingMsgs: existing, incomingMsgs: [u1, { ...r1, retryOfMessageId: 'a-2' }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-19', desc: 'target missing from pre-existing DB state rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [{ ...t1, targetAssistantId: 'ghost' }], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-20', desc: 'cross-session target rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [{ ...t1, targetAssistantId: 'a-other' }], existingMsgs: existing, incomingMsgs: [u1, { ...r1, retryOfMessageId: 'a-other' }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-21', desc: 'self/parent equal IDs rejected', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [{ targetAssistantId: 'r-1', parentUserMessageId: 'u-1', replacementAssistantId: 'r-1', generationId: 'g-r1' }], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-22', desc: 'non-user parent row rejected even when present in incoming', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [{ ...t1, parentUserMessageId: 'a-2' }], existingMsgs: existing, incomingMsgs: [u1, { ...r1, parentMessageId: 'a-2' }] });
+        assert.deepEqual(res.targetIds, []);
+      }},
+      { id: 'F01-23', desc: 'two distinct valid 1:1 pairs in one batch pass', run: () => {
+        const res = selectValidatedSupersededIds({ operationType: 'chat_completion', isKeepalive: false, sessionId: 's-1', rawTargets: [t1, t2], existingMsgs: existing, incomingMsgs: incBase });
+        assert.deepEqual(res.targetIds.sort(), ['a-1', 'a-2']); assert.equal(res.rejected.length, 0);
+      }},
+    ];
+    for (const tc of matrix) tc.run();
+  });
+
+  await check('PRC02-F01-WIRING', 'UserController enforces selectValidatedSupersededIds with empty-rejection guard and coordinator preserves retry lineage', () => {
     assert.ok(userCtrlSrc.includes('!isPartialWrite || s.authoritativeMessages === true'), 'Must preserve authoritativeMessages rule');
     assert.ok(userCtrlSrc.includes('selectValidatedSupersededIds({'), 'UserController must validate supersession server-side');
+    assert.ok(userCtrlSrc.includes('validation.rejected.length === 0 && validation.targetIds.length > 0'), 'UserController must require zero rejections before deleting');
+    assert.ok(userCtrlSrc.includes('retryOfMessageId: pmMeta.retryOfMessageId ?? null'), 'UserController must pass retryOfMessageId into validator');
     assert.ok(userCtrlSrc.includes("decodeMessageMetaFromAttachments(pm.attachments)"), 'UserController must use authoritative finality-preserved attachment meta');
     assert.ok(!useChatSrc.includes('supersededAssistantIdsBySessionRef'), 'Unsafe session-wide Map must be removed from useChatSessions');
     assert.ok(useChatSrc.includes('RunScopedSupersessionTracker'), 'useChatSessions must use RunScopedSupersessionTracker');
     assert.ok(useChatSrc.includes('supersededTargets'), 'useChatSessions must transmit structured supersededTargets');
+
+    // Behavioral check on ChatGenerationCoordinator lineage preservation
+    const coord = new ChatGenerationCoordinator();
+    const binding = coord.start({
+      sessionId: 's-coord',
+      userMessageId: 'u-coord',
+      assistantMessageId: 'a-coord-2',
+      baseMessages: [{ id: 'u-coord', role: 'user', content: 'hi' }],
+      retryOfMessageId: 'a-coord-1',
+      retryAttemptAt: 5555,
+    });
+    coord.recordChunk(binding.runId, 'final retry output');
+    const finalized = coord.finalize(binding.runId, 'completed');
+    assert.ok(finalized);
+    const asst = finalized!.messages.find((m) => m.id === 'a-coord-2');
+    assert.equal(asst?.parentMessageId, 'u-coord');
+    assert.equal(asst?.retryOfMessageId, 'a-coord-1');
+    assert.equal(asst?.retryAttemptAt, 5555);
   });
 
   // --- PRC-02-F02: Semantic Retry Ordering, Cache Integrity, Lock Order & Lineage ---
 
-  await check('PRC02-F02-POLICY', 'evaluateChatFinalSiblingWrite enforces semantic retry ordering (neither first- nor last-writer-wins)', () => {
+  await check('PRC02-F02-POLICY', 'evaluateChatFinalSiblingWrite enforces strict causal lineage (wall-clock ignored)', () => {
     // Case A: retry committed first -> late stale old attempt rejected
     assert.equal(
       evaluateChatFinalSiblingWrite(
         { id: 'asst-2', generationId: 'gen-2', retryOfMessageId: 'asst-1', retryAttemptAt: 200 },
-        { id: 'asst-1', generationId: 'gen-1' },
+        { id: 'asst-1', generationId: 'gen-1', retryAttemptAt: 999999 },
       ).action,
       'reject_stale_sibling',
     );
-    // Case B: old committed first -> authorized retry replaces old atomically
+    // Case B: old committed first -> authorized direct retry replaces old even under backward clock skew
     assert.equal(
       evaluateChatFinalSiblingWrite(
-        { id: 'asst-1', generationId: 'gen-1' },
-        { id: 'asst-2', generationId: 'gen-2', retryOfMessageId: 'asst-1', retryAttemptAt: 200 },
+        { id: 'asst-1', generationId: 'gen-1', retryAttemptAt: 999999 },
+        { id: 'asst-2', generationId: 'gen-2', retryOfMessageId: 'asst-1', retryAttemptAt: 100 },
       ).action,
       'replace_existing_with_retry',
     );
-    // Case B2: newer retryAttemptAt beats older retryAttemptAt with distinct generationId
+    // Case B2: retry-of-retry replaces direct predecessor
     assert.equal(
       evaluateChatFinalSiblingWrite(
         { id: 'asst-2', generationId: 'gen-2', retryOfMessageId: 'asst-1', retryAttemptAt: 200 },
-        { id: 'asst-3', generationId: 'gen-3', retryOfMessageId: 'asst-2', retryAttemptAt: 300 },
+        { id: 'asst-3', generationId: 'gen-3', retryOfMessageId: 'asst-2', retryAttemptAt: 50 },
       ).action,
       'replace_existing_with_retry',
     );
-    // Case B3: older retryAttemptAt loses to newer retryAttemptAt
+    // Case B3: late predecessor loses to its direct replacement regardless of timestamp
     assert.equal(
       evaluateChatFinalSiblingWrite(
-        { id: 'asst-3', generationId: 'gen-3', retryOfMessageId: 'asst-2', retryAttemptAt: 300 },
-        { id: 'asst-2', generationId: 'gen-2', retryOfMessageId: 'asst-1', retryAttemptAt: 200 },
+        { id: 'asst-3', generationId: 'gen-3', retryOfMessageId: 'asst-2', retryAttemptAt: 50 },
+        { id: 'asst-2', generationId: 'gen-2', retryOfMessageId: 'asst-1', retryAttemptAt: 999999 },
       ).action,
       'reject_stale_sibling',
     );
@@ -400,6 +565,42 @@ async function run() {
       ).action,
       'reject_ambiguous_sibling',
     );
+  });
+
+  // --- PRC-02.1-F02 Exhaustive Matrix (F02-01..F02-25) ---
+  await check('PRC02.1-F02-MATRIX', 'F02-01..F02-25: causal ordering without client wall-clock authority', () => {
+    const cases: Array<{ id: string; existing: any; incoming: any; action: string; reason?: string }> = [
+      { id: 'F02-01', existing: null, incoming: { id: 'a1', generationId: 'g1' }, action: 'insert' },
+      { id: 'F02-02', existing: undefined, incoming: { id: 'a1', generationId: 'g1' }, action: 'insert' },
+      { id: 'F02-03', existing: { id: 'a1', generationId: 'g1' }, incoming: { id: 'a1', generationId: 'g1' }, action: 'insert' },
+      { id: 'F02-04', existing: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1' }, incoming: { id: 'a1', generationId: 'g1' }, action: 'reject_stale_sibling' },
+      { id: 'F02-05', existing: { id: 'a1', generationId: 'g1' }, incoming: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1' }, action: 'replace_existing_with_retry' },
+      { id: 'F02-06', existing: { id: 'a1', generationId: 'g1', retryAttemptAt: 999999 }, incoming: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1', retryAttemptAt: 1 }, action: 'replace_existing_with_retry' },
+      { id: 'F02-07', existing: { id: 'a1', generationId: 'g1', retryAttemptAt: 500 }, incoming: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1', retryAttemptAt: 500 }, action: 'replace_existing_with_retry' },
+      { id: 'F02-08', existing: { id: 'a1', generationId: 'g1', retryAttemptAt: 1 }, incoming: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1', retryAttemptAt: 999999 }, action: 'replace_existing_with_retry' },
+      { id: 'F02-09', existing: { id: 'Y', generationId: 'gY' }, incoming: { id: 'R', generationId: 'gR', retryOfMessageId: 'X', retryAttemptAt: 999999 }, action: 'reject_ambiguous_sibling', reason: 'incoming_retry_target_mismatch' },
+      { id: 'F02-10', existing: { id: 'R1', generationId: 'g1', retryOfMessageId: 'X', retryAttemptAt: 100 }, incoming: { id: 'R2', generationId: 'g2', retryOfMessageId: 'X', retryAttemptAt: 999999 }, action: 'reject_ambiguous_sibling', reason: 'competing_retries_same_predecessor' },
+      { id: 'F02-11', existing: { id: 'A', generationId: 'gA', retryOfMessageId: 'P', retryAttemptAt: 100 }, incoming: { id: 'B', generationId: 'gB', retryOfMessageId: 'Q', retryAttemptAt: 999999 }, action: 'reject_ambiguous_sibling', reason: 'unrelated_retry_chains' },
+      { id: 'F02-12', existing: { id: 'A', generationId: 'gA', retryAttemptAt: 100 }, incoming: { id: 'B', generationId: 'gB', retryAttemptAt: 999999 }, action: 'reject_ambiguous_sibling', reason: 'insufficient_ordering_proof' },
+      { id: 'F02-13', existing: { id: 'A', generationId: 'gA', retryAttemptAt: 999999 }, incoming: { id: 'B', generationId: 'gB', retryAttemptAt: 100 }, action: 'reject_ambiguous_sibling', reason: 'insufficient_ordering_proof' },
+      { id: 'F02-14', existing: { id: 'A', generationId: 'gA', retryAttemptAt: 999 }, incoming: { id: 'B', generationId: 'gB' }, action: 'reject_ambiguous_sibling', reason: 'insufficient_ordering_proof' },
+      { id: 'F02-15', existing: { id: 'A', generationId: 'gA' }, incoming: { id: 'B', generationId: 'gB', retryAttemptAt: 999 }, action: 'reject_ambiguous_sibling', reason: 'insufficient_ordering_proof' },
+      { id: 'F02-16', existing: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1' }, incoming: { id: 'a0', generationId: 'g0' }, action: 'reject_stale_sibling', reason: 'existing_is_authorized_retry_incoming_untagged' },
+      { id: 'F02-17', existing: { id: 'a1', generationId: 'g-same' }, incoming: { id: 'a2', generationId: 'g-same', retryOfMessageId: 'a1' }, action: 'reject_ambiguous_sibling', reason: 'same_generation_retry_rejected' },
+      { id: 'F02-18', existing: { id: 'a1', generationId: 'g-same' }, incoming: { id: 'a2', generationId: 'g-same' }, action: 'reject_ambiguous_sibling', reason: 'conflicting_same_generation_sibling' },
+      { id: 'F02-19', existing: { id: 'a1', generationId: 'g1' }, incoming: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a2' }, action: 'reject_ambiguous_sibling', reason: 'self_referential_retry' },
+      { id: 'F02-20', existing: { id: 'a1', generationId: 'g1', retryOfMessageId: 'a1' }, incoming: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1' }, action: 'reject_ambiguous_sibling', reason: 'corrupted_existing_retry_lineage' },
+      { id: 'F02-21', existing: { id: 'a1', generationId: 'g1', retryOfMessageId: 'a2' }, incoming: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1' }, action: 'reject_ambiguous_sibling', reason: 'cyclic_retry_lineage' },
+      { id: 'F02-22', existing: { id: 'a1', generationId: 'g1' }, incoming: { id: 'a2', generationId: 'g2', retryOfMessageId: '   ' }, action: 'reject_ambiguous_sibling', reason: 'insufficient_ordering_proof' },
+      { id: 'F02-23', existing: { id: 'a2', generationId: 'g2', retryOfMessageId: 'a1', retryAttemptAt: 10 }, incoming: { id: 'a3', generationId: 'g3', retryOfMessageId: 'a2', retryAttemptAt: 1 }, action: 'replace_existing_with_retry' },
+      { id: 'F02-24', existing: { id: 'a3', generationId: 'g3', retryOfMessageId: 'a2', retryAttemptAt: 1 }, incoming: { id: 'a1', generationId: 'g1', retryAttemptAt: 999999 }, action: 'reject_stale_sibling' },
+      { id: 'F02-25', existing: { id: 'a1', generationId: 'g1', createdAtMs: 999999 }, incoming: { id: 'a2', generationId: 'g2', createdAtMs: 1, retryOfMessageId: 'a1' }, action: 'replace_existing_with_retry' },
+    ];
+    for (const tc of cases) {
+      const res = evaluateChatFinalSiblingWrite(tc.existing, tc.incoming);
+      assert.equal(res.action, tc.action, `${tc.id} action mismatch: got ${res.action} (${res.reason})`);
+      if (tc.reason) assert.equal(res.reason, tc.reason, `${tc.id} reason mismatch`);
+    }
   });
 
   await check('PRC02-F02-SERVICE-CASES', 'ConversationMessageService handles Case A, Case B, Case C, and stopped sibling cleanly', async () => {

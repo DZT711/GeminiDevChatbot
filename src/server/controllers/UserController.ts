@@ -1875,12 +1875,13 @@ router.put('/user/state', async (req, res) => {
                     messageRole: pm.messageRole,
                     interactionType: pm.interactionType,
                     parentMessageId: pm.parentMessageId,
+                    retryOfMessageId: pmMeta.retryOfMessageId ?? null,
                     generationId: pmMeta.generationId ?? null,
                     stopped: pmMeta.stopped === true || pmMeta.generationPhase === 'stopped',
                   };
                 }),
               });
-              if (validation.targetIds.length > 0) {
+              if (validation.rejected.length === 0 && validation.targetIds.length > 0) {
                 const delStart = nowPerfMs();
                 await tx
                   .delete(messages)
@@ -1891,6 +1892,7 @@ router.put('/user/state', async (req, res) => {
                       eq(messages.role, 'model'),
                       eq(messages.messageRole, 'ASSISTANT'),
                       eq(messages.interactionType, 'CHAT'),
+                      sql`${messages.parentMessageId} IS NOT NULL`,
                     ),
                   );
                 messageWriteMs += elapsedPerfMs(delStart);

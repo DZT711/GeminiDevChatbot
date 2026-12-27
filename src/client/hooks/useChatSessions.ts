@@ -1872,7 +1872,8 @@ export function useChatInteractions(options: any) {
         messageRole: 'ASSISTANT',
         messageKind: 'CHAT_RESPONSE',
         responseCode: 'CHAT_FINAL',
-        surface: 'CHAT'
+        surface: 'CHAT',
+        parentMessageId: userMessage.id,
       };
       const binding = coordinatorRef.current.start({
         sessionId,
@@ -2197,7 +2198,14 @@ export function useChatInteractions(options: any) {
         messageRole: 'ASSISTANT',
         messageKind: 'CHAT_RESPONSE',
         responseCode: 'CHAT_FINAL',
-        surface: 'CHAT'
+        surface: 'CHAT',
+        ...(targetUserMsg?.id ? { parentMessageId: targetUserMsg.id } : {}),
+        ...(retryContext && targetUserMsg?.id && retryContext.parentUserMessageId === targetUserMsg.id
+          ? {
+              retryOfMessageId: retryContext.targetAssistantId,
+              retryAttemptAt: retryContext.retryAttemptAt,
+            }
+          : {}),
       };
       const retryBinding = coordinatorRef.current.start({
         sessionId,
@@ -2208,6 +2216,12 @@ export function useChatInteractions(options: any) {
         userId: user?.id,
         provider: snapshot.provider,
         keyId: snapshot.keyId || undefined,
+        ...(retryContext && targetUserMsg?.id && retryContext.parentUserMessageId === targetUserMsg.id
+          ? {
+              retryOfMessageId: retryContext.targetAssistantId,
+              retryAttemptAt: retryContext.retryAttemptAt,
+            }
+          : {}),
       });
       if (retryContext && retryContext.parentUserMessageId === retryBinding.userMessageId) {
         runSupersessionTrackerRef.current.registerForRun({

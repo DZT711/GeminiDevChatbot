@@ -35,6 +35,8 @@ export interface Message {
   errorStatus?: number;
   generationId?: string;
   generationPhase?: GenerationPhase;
+  retryOfMessageId?: string;
+  retryAttemptAt?: number;
 }
 
 export interface ChatSession {

@@ -72,6 +72,14 @@ type:: [[type/lesson]]
     - **Mistake**: `<aside>` and `<main>` lacked `h-full min-h-0 overflow-hidden`, letting tall model lists push `<aside>` to `scrollHeight: 1026` inside a `936px` `overflow-hidden` root so browser focus/scroll could shift outer `scrollTop` and clip the header off-screen.
     - **Prevention Rule**: Place `min-h-0` on full-height flex shells, `h-full min-h-0 overflow-hidden` on both `<aside>` and `<main>`, and scroll only designated inner panes (`flex-1 min-h-0 overflow-y-auto`).
     - **Guard**: `src/client/pages/DevEngine.tsx`, `src/client/components/Sidebar.tsx`, `src/server/tests/prc02Reliability.test.ts` (`PRC02-04A`).
+  - **Eliminate Client Wall-Clock Authority & Require Atomic 1:1 Supersession** (`2026-12-27`, `[Locally Verified — PRC-02.2; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `selectValidatedSupersededIds` skipped missing/null `replacement.parentMessageId`, sliced `>20` batches before validation, and allowed many-to-one replacement mappings; `evaluateChatFinalSiblingWrite` let client `retryAttemptAt` authorize overwrites without direct predecessor lineage or block valid retries under backward clock skew; `ChatGenerationCoordinator.finalize()` dropped `parentMessageId` and `retryOfMessageId`.
+    - **Prevention Rule**: Validate the entire supersession batch atomically before deleting (reject oversized batches, conflicting/many-to-one mappings, missing/legacy parent bindings, and mixed bare IDs), never use client wall-clock time as mutation authority, and preserve `parentMessageId`/`retryOfMessageId` end-to-end across `ChatGenerationCoordinator` and `UserController`.
+    - **Guard**: `src/shared/persistenceDiagnostics.ts`, `src/client/services/chatGenerationCoordinator.ts`, `src/server/controllers/UserController.ts`, `src/server/tests/prc02Reliability.test.ts` (`F01-01`–`23`, `F02-01`–`25`), `src/server/tests/prc02Postgres.test.ts` (`PRC02-PG-08`–`10`).
+  - **Verify Authenticated Playwright Route & Local Chromium Availability** (`2026-12-27`, `[Locally Verified — PRC-02.2; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `e2e/prc02Reliability.spec.ts` navigated to `/` (`<Landing />`) instead of `/app` (`<DevEngine />`), failing all 3 tests in CI run `51968071343`, and prior notes assumed Chromium was unavailable locally even though `/ms-playwright/chromium_headless_shell-1247/...` is installed.
+    - **Prevention Rule**: Always check `src/client/App.tsx` route mounting and existing working specs (`e2e/r75Corrections.spec.ts`), avoid optional `if` layout guards in Playwright assertions, and probe `/ms-playwright` directly before declaring browser suites blocked.
+    - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC02-PW01`–`PW04`; full mocked suite `75/75 PASS`).
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

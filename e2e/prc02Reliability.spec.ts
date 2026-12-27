@@ -1,15 +1,22 @@
 import { expect, test, type Page } from '@playwright/test';
 
 /**
- * DevGenie — PRC-02.1 Browser Regression Suite (Mocked Backend)
+ * DevGenie — PRC-02.2 Browser Regression Suite (Mocked Backend)
  *
- * Uses deterministic barriers & controlled SSE responses (ZERO waitForTimeout sleeps)
- * and production SSE event types (`text`, `event: end`).
+ * Uses the authenticated workspace route `/app` (matching `src/client/App.tsx` and
+ * `e2e/r75Corrections.spec.ts`), deterministic barriers & controlled SSE responses
+ * (ZERO waitForTimeout sleeps), and production SSE event types (`text`, `event: end`).
  *
  * Tests:
- * - PRC02-PW01: Incremental visible streaming barrier (first delta visible while second delta & end are held)
- * - PRC02-PW02: Desktop 1363x936 viewport bounds across provider switch & history drawer open
- * - PRC02-PW03: Stop -> Retry -> reload produces zero duplicate assistant rows for the retried turn
+ * - PRC02-PW01: Incremental visible streaming barrier (first delta visible while second delta & end held),
+ *               zero raw reasoning leakage, exact 1 canonical response
+ * - PRC02-PW02: Desktop 1363x936 & 1366x768 required <header>/main/aside/composer/scroll bounds across
+ *               tall model list, History Archive open/close, NVIDIA -> OpenRouter -> NVIDIA switch,
+ *               model focus, prompt send, and long content scroll (NO optional `if` skips)
+ * - PRC02-PW03: Scenario A (stop before text) & Scenario B (partial response) -> Stop -> Retry ->
+ *               persistence ACK -> reload -> History Archive -> reopen exact conversation via unique
+ *               marker -> exact 1 canonical assistant response, zero duplicates
+ * - PRC02-PW04: Negative controls confirming layout/cardinality validators fail closed on broken states
  */
 
 const SYNTHETIC_TOKEN = 'devgenie-prc02-mock-session-token';
@@ -20,28 +27,118 @@ const SYNTHETIC_USER = {
   role: 'user',
 };
 
+const TALL_NVIDIA_MODELS = [
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  'nvidia/llama-3.1-nemotron-70b-instruct',
+  'nvidia/llama-3.3-nemotron-super-49b-v1',
+  'meta/llama-3.1-405b-instruct',
+  'meta/llama-3.1-70b-instruct',
+  'meta/llama-3.1-8b-instruct',
+  'mistralai/mixtral-8x22b-instruct-v0.1',
+  'mistralai/mistral-large-2-instruct',
+  'qwen/qwen2.5-72b-instruct',
+  'deepseek-ai/deepseek-r1',
+  'google/gemma-2-27b-it',
+  'microsoft/phi-4',
+];
+
 const MOCK_KEYS = [
   {
     id: 'key-nvidia-1',
     name: 'NVIDIA Test Key',
     provider: 'nvidia',
     key: 'nvapi-synthetic-prc02-1234',
-    models: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+    models: TALL_NVIDIA_MODELS,
   },
   {
     id: 'key-or-2',
     name: 'OpenRouter Test Key',
     provider: 'openrouter',
     key: 'sk-or-synthetic-prc02-5678',
-    models: ['recursive/flint-latest:free'],
+    models: ['recursive/flint-latest:free', 'meta-llama/llama-3.3-70b-instruct:free'],
   },
 ];
+
+interface RectMetrics {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+  x?: number;
+  y?: number;
+}
+
+interface LayoutMetrics {
+  scrollWidth: number;
+  innerWidth: number;
+  innerHeight: number;
+  headerRect: RectMetrics | null;
+  mainRect: RectMetrics | null;
+  asideRect: RectMetrics | null;
+  composerRect: RectMetrics | null;
+  scrollContainerPresent: boolean;
+}
+
+function validateLayoutContained(m: LayoutMetrics): string[] {
+  const failures: string[] = [];
+  if (m.scrollWidth > m.innerWidth + 1) {
+    failures.push(`Horizontal overflow: scrollWidth=${m.scrollWidth} > innerWidth=${m.innerWidth}`);
+  }
+  if (!m.headerRect) failures.push('Missing required <header>');
+  else {
+    if ((m.headerRect.top ?? -1) < -1) failures.push(`Header clipped at top: ${m.headerRect.top}`);
+    if ((m.headerRect.height ?? 0) <= 0) failures.push(`Header has zero height`);
+    if ((m.headerRect.bottom ?? 99999) > m.innerHeight + 1) {
+      failures.push(`Header clipped below viewport: ${m.headerRect.bottom} > ${m.innerHeight}`);
+    }
+  }
+  if (!m.mainRect) failures.push('Missing required <main>');
+  else {
+    if ((m.mainRect.top ?? -1) < -1) failures.push(`Main clipped at top: ${m.mainRect.top}`);
+    if ((m.mainRect.bottom ?? 99999) > m.innerHeight + 1) {
+      failures.push(`Main overflows viewport bottom: ${m.mainRect.bottom} > ${m.innerHeight}`);
+    }
+  }
+  if (!m.asideRect) failures.push('Missing required <aside>');
+  else {
+    if ((m.asideRect.top ?? -1) < -1) failures.push(`Aside clipped at top: ${m.asideRect.top}`);
+    if ((m.asideRect.bottom ?? 99999) > m.innerHeight + 1) {
+      failures.push(`Aside overflows viewport bottom: ${m.asideRect.bottom} > ${m.innerHeight}`);
+    }
+  }
+  if (!m.composerRect) failures.push('Missing required composer <textarea>');
+  else {
+    if ((m.composerRect.bottom ?? 99999) > m.innerHeight + 1) {
+      failures.push(`Composer clipped below viewport: ${m.composerRect.bottom} > ${m.innerHeight}`);
+    }
+  }
+  if (!m.scrollContainerPresent) failures.push('Missing required overflow-y-auto scroll container');
+  return failures;
+}
+
+function validateCanonicalAssistantCount(
+  messages: Array<Record<string, any>>,
+  parentUserContent: string,
+): { ok: boolean; count: number; reason?: string } {
+  const userMsg = messages.find((m) => m.role === 'user' && String(m.content || '').includes(parentUserContent));
+  if (!userMsg) return { ok: false, count: 0, reason: 'parent_user_missing' };
+  const rows = messages.filter(
+    (m) =>
+      m.role === 'model' &&
+      !m.stopped &&
+      (m.parentMessageId ? m.parentMessageId === userMsg.id : true),
+  );
+  if (rows.length !== 1) return { ok: false, count: rows.length, reason: `expected_1_got_${rows.length}` };
+  return { ok: true, count: 1 };
+}
 
 async function setupPrc02Backend(page: Page) {
   const state = {
     apiKeys: MOCK_KEYS.map((k) => ({ ...k })),
     activeKeyId: 'key-nvidia-1',
-    globalEnabledModels: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+    globalEnabledModels: [...TALL_NVIDIA_MODELS],
     customSkills: [],
     sessions: [] as Array<Record<string, any>>,
     theme: 'dark',
@@ -49,6 +146,8 @@ async function setupPrc02Backend(page: Page) {
     showSkillSuggestions: true,
   };
   let revision = 1;
+  const putLog: Array<Record<string, any>> = [];
+  const rejectedSupersession: Array<string> = [];
 
   await page.addInitScript(
     ({ token }) => {
@@ -81,8 +180,15 @@ async function setupPrc02Backend(page: Page) {
           return origFetch(input as any, init);
         }
         const encoder = new TextEncoder();
+        let body: Record<string, any> = {};
+        try {
+          body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+        } catch {
+          body = {};
+        }
         const entry: any = {
           index: win.__prc02Streams.length,
+          body,
           aborted: false,
           closed: false,
           send: (_d: string) => {},
@@ -124,7 +230,12 @@ async function setupPrc02Backend(page: Page) {
       contentType: 'application/json',
       body: JSON.stringify({
         keys: state.apiKeys.map((k) => ({
-          id: k.id, name: k.name, provider: k.provider, maskedKey: `${k.key.slice(0, 4)}****${k.key.slice(-4)}`, models: k.models, status: 'verified',
+          id: k.id,
+          name: k.name,
+          provider: k.provider,
+          maskedKey: `${k.key.slice(0, 4)}****${k.key.slice(-4)}`,
+          models: k.models,
+          status: 'verified',
         })),
         activeKeyId: state.activeKeyId,
       }),
@@ -155,15 +266,95 @@ async function setupPrc02Backend(page: Page) {
         }),
       });
     }
+
     const payload = (req.postDataJSON() ?? {}) as Record<string, any>;
+    putLog.push(JSON.parse(JSON.stringify(payload)));
     revision += 1;
+
+    if (typeof payload?.preferences?.activeKeyId === 'string') {
+      state.activeKeyId = payload.preferences.activeKeyId;
+    }
+    if (Array.isArray(payload?.preferences?.enabledModels)) {
+      state.globalEnabledModels = payload.preferences.enabledModels.map(String);
+    }
+    if (typeof payload?.preferences?.currentModel === 'string') {
+      state.currentModel = payload.preferences.currentModel;
+    }
+
+    const appliedSessionIds: string[] = [];
     if (Array.isArray(payload.sessions)) {
       const map = new Map(state.sessions.map((s) => [String(s.id), s]));
       for (const s of payload.sessions) {
-        if (s?.id) map.set(String(s.id), JSON.parse(JSON.stringify(s)));
+        if (!s?.id) continue;
+        const sid = String(s.id);
+        const existingSession = map.get(sid);
+        const incomingMsgs = Array.isArray(s.messages) ? s.messages : [];
+        const opType = String(payload.operationType || 'unknown');
+
+        // Enforce strict supersession contract in the mocked backend (never blindly overwrite)
+        if (Array.isArray(s.supersededTargets) && s.supersededTargets.length > 0) {
+          const okOp = opType === 'chat_completion' && payload.keepalive !== true;
+          const byId = new Map(incomingMsgs.map((m: any) => [String(m.id), m]));
+          for (const desc of s.supersededTargets) {
+            const repl = byId.get(String(desc?.replacementAssistantId || '')) as any;
+            const valid =
+              okOp &&
+              desc?.targetAssistantId &&
+              desc?.parentUserMessageId &&
+              desc?.replacementAssistantId &&
+              desc?.generationId &&
+              repl &&
+              !repl.stopped &&
+              repl.generationId === desc.generationId &&
+              repl.parentMessageId === desc.parentUserMessageId &&
+              repl.retryOfMessageId === desc.targetAssistantId;
+            if (!valid) {
+              rejectedSupersession.push(`${sid}:${String(desc?.targetAssistantId || 'unknown')}`);
+            }
+          }
+        }
+
+        if (s.authoritativeMessages === true || !payload.partial) {
+          map.set(sid, JSON.parse(JSON.stringify(s)));
+        } else {
+          const mergedById = new Map<string, any>();
+          for (const prev of existingSession?.messages ?? []) {
+            mergedById.set(String(prev.id), prev);
+          }
+          for (const inc of incomingMsgs) {
+            mergedById.set(String(inc.id), JSON.parse(JSON.stringify(inc)));
+          }
+          // Apply valid supersession deletions only when validated
+          if (
+            Array.isArray(s.supersededTargets) &&
+            s.supersededTargets.length > 0 &&
+            opType === 'chat_completion' &&
+            payload.keepalive !== true
+          ) {
+            const byId = new Map(incomingMsgs.map((m: any) => [String(m.id), m]));
+            for (const desc of s.supersededTargets) {
+              const repl = byId.get(String(desc?.replacementAssistantId || '')) as any;
+              if (
+                repl &&
+                !repl.stopped &&
+                repl.parentMessageId === desc.parentUserMessageId &&
+                repl.retryOfMessageId === desc.targetAssistantId &&
+                !byId.has(String(desc.targetAssistantId))
+              ) {
+                mergedById.delete(String(desc.targetAssistantId));
+              }
+            }
+          }
+          map.set(sid, {
+            ...JSON.parse(JSON.stringify(s)),
+            messages: Array.from(mergedById.values()),
+          });
+        }
+        appliedSessionIds.push(sid);
       }
       state.sessions = Array.from(map.values());
     }
+
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -173,106 +364,279 @@ async function setupPrc02Backend(page: Page) {
         acceptedWrite: true,
         staleIgnored: false,
         revision,
-        appliedSessionIds: Array.isArray(payload.sessions) ? payload.sessions.map((s: any) => String(s.id)) : [],
+        appliedSessionIds,
         staleSessionIds: [],
       }),
     });
   });
 
-  return { state };
+  return { state, putLog, rejectedSupersession };
 }
 
-test('PRC02-PW01: incremental visible content arrives in DOM while second delta and end remain held', async ({ page }) => {
-  await setupPrc02Backend(page);
-  await page.goto('/');
-
-  const composer = page.locator('textarea').first();
+async function gotoWorkspaceReady(page: Page) {
+  await page.goto('/app');
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  const composer = page.locator('textarea[placeholder*="Type a prompt"]').first();
   await expect(composer).toBeVisible();
-  await composer.fill('Incremental streaming barrier test');
+  return composer;
+}
+
+async function measureLayout(page: Page): Promise<LayoutMetrics> {
+  return await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    headerRect: document.querySelector('header')?.getBoundingClientRect().toJSON() ?? null,
+    mainRect: document.querySelector('main')?.getBoundingClientRect().toJSON() ?? null,
+    asideRect: document.querySelector('aside')?.getBoundingClientRect().toJSON() ?? null,
+    composerRect: document.querySelector('textarea[placeholder*="Type a prompt"]')?.getBoundingClientRect().toJSON() ?? null,
+    scrollContainerPresent: document.querySelectorAll('.overflow-y-auto').length > 0,
+  }));
+}
+
+async function openSessionFromHistory(page: Page, markerText: string) {
+  const historyBtn = page.getByRole('button', { name: /History Archive/i }).first();
+  await expect(historyBtn).toBeVisible();
+  const target = page.locator('aside').getByText(markerText, { exact: false }).first();
+  if (!(await target.isVisible().catch(() => false))) {
+    await historyBtn.click();
+  }
+  await expect(target).toBeVisible({ timeout: 5000 });
+  await target.click();
+}
+
+async function switchProviderKey(page: Page, keyName: string) {
+  const manageBtn = page.getByRole('button', { name: /manage api keys/i });
+  const keyHeading = page.getByRole('heading', { name: /key infrastructure/i });
+  const nodeHeading = page.getByRole('heading', { name: /node configuration/i });
+  if (!(await keyHeading.isVisible().catch(() => false)) && !(await nodeHeading.isVisible().catch(() => false))) {
+    await manageBtn.click();
+  }
+  if (await nodeHeading.isVisible().catch(() => false)) {
+    const backBtn = page.locator('div.flex.items-center.gap-4.border-b button').first();
+    if (await backBtn.isVisible().catch(() => false)) {
+      await backBtn.click();
+    }
+  }
+  await expect(page.getByText(keyName).first()).toBeVisible();
+  await page.getByText(keyName).first().click();
+  const makeActiveBtn = page.getByRole('button', { name: /make active/i });
+  if (await makeActiveBtn.isVisible().catch(() => false)) {
+    await makeActiveBtn.click();
+  }
+  await expect(page.getByText('Active Identity')).toBeVisible();
+  // Return to chat workspace
+  const newChatHeading = page.getByRole('heading', { name: 'DevGenie AI' });
+  await newChatHeading.click();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+}
+
+test('PRC02-PW01: incremental visible content arrives in DOM while second delta and end remain held, zero raw reasoning leak', async ({ page }) => {
+  const { state, putLog } = await setupPrc02Backend(page);
+  const composer = await gotoWorkspaceReady(page);
+  const marker = 'PRC02_PW01_BARRIER_PROMPT';
+  const SENTINEL = 'PRC02_BROWSER_REASONING_DO_NOT_LEAK';
+
+  await composer.fill(marker);
   await composer.press('Enter');
 
   await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+  // First delta arrives while second delta & event: end remain strictly held
   await page.evaluate(() => (window as any).__prc02Emit(0, 'text', 'BARRIER_PART_ONE '));
   await expect(page.getByText('BARRIER_PART_ONE')).toBeVisible();
   await expect(page.getByText('BARRIER_PART_TWO')).toHaveCount(0);
 
+  // Release second delta and terminal end event
   await page.evaluate(() => {
     (window as any).__prc02Emit(0, 'text', 'BARRIER_PART_TWO');
     (window as any).__prc02End(0);
   });
   await expect(page.getByText('BARRIER_PART_TWO')).toBeVisible();
+
+  // Wait for chat_completion persistence ACK
+  await expect.poll(() => putLog.some((p) => p.operationType === 'chat_completion')).toBe(true);
+
+  const check = validateCanonicalAssistantCount(state.sessions[0]?.messages ?? [], marker);
+  expect(check.ok, `Expected 1 canonical assistant response, got ${JSON.stringify(check)}`).toBe(true);
+
+  const bodyText = await page.locator('body').innerText();
+  expect(bodyText).not.toContain(SENTINEL);
+  expect(JSON.stringify(state.sessions)).not.toContain(SENTINEL);
 });
 
-test('PRC02-PW02: desktop 1363x936 header/sidebar/composer remain unclipped without horizontal overflow', async ({ page }) => {
-  await page.setViewportSize({ width: 1363, height: 936 });
+test('PRC02-PW02: 1363x936 & 1366x768 layout containment across tall models, History Archive, provider switches, and scrolling', async ({ page }) => {
   await setupPrc02Backend(page);
-  await page.goto('/');
 
-  const assertLayoutContained = async () => {
-    const metrics = await page.evaluate(() => ({
-      scrollWidth: document.documentElement.scrollWidth,
-      innerWidth: window.innerWidth,
-      innerHeight: window.innerHeight,
-      mainRect: document.querySelector('main')?.getBoundingClientRect().toJSON() ?? null,
-      asideRect: document.querySelector('aside')?.getBoundingClientRect().toJSON() ?? null,
-      composerRect: document.querySelector('textarea')?.getBoundingClientRect().toJSON() ?? null,
-    }));
-    expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.innerWidth + 1);
-    if (metrics.mainRect) {
-      expect(metrics.mainRect.top).toBeGreaterThanOrEqual(0);
-      expect(metrics.mainRect.bottom).toBeLessThanOrEqual(metrics.innerHeight + 1);
-    }
-    if (metrics.asideRect) {
-      expect(metrics.asideRect.top).toBeGreaterThanOrEqual(0);
-      expect(metrics.asideRect.bottom).toBeLessThanOrEqual(metrics.innerHeight + 1);
-    }
-    if (metrics.composerRect) {
-      expect(metrics.composerRect.bottom).toBeLessThanOrEqual(metrics.innerHeight + 1);
-    }
-  };
+  for (const vp of [
+    { width: 1363, height: 936 },
+    { width: 1366, height: 768 },
+  ]) {
+    await page.setViewportSize(vp);
+    const composer = await gotoWorkspaceReady(page);
+    expect(validateLayoutContained(await measureLayout(page)), `Initial layout failed at ${vp.width}x${vp.height}`).toEqual([]);
 
-  await expect(page.locator('textarea').first()).toBeVisible();
-  await assertLayoutContained();
+    // Open & close model selector (tall 12-model list)
+    const modelChip = page.getByTestId('composer-model-chip');
+    await expect(modelChip).toBeVisible();
+    await modelChip.click();
+    expect(validateLayoutContained(await measureLayout(page)), `Model list open failed at ${vp.width}x${vp.height}`).toEqual([]);
+    await modelChip.click();
 
-  // Toggle history view if available and re-check bounds
-  const historyBtn = page.getByRole('button', { name: /history/i }).first();
-  if ((await historyBtn.count()) > 0) {
+    // Open & close History Archive
+    const historyBtn = page.getByRole('button', { name: /History Archive/i }).first();
+    await expect(historyBtn).toBeVisible();
     await historyBtn.click();
-    await assertLayoutContained();
+    expect(validateLayoutContained(await measureLayout(page)), `History open failed at ${vp.width}x${vp.height}`).toEqual([]);
+    await historyBtn.click();
+
+    // Switch provider: NVIDIA -> OpenRouter -> NVIDIA (only on first viewport pass to keep runtime tight, assert bounds on each step)
+    if (vp.width === 1363) {
+      await switchProviderKey(page, 'OpenRouter Test Key');
+      expect(validateLayoutContained(await measureLayout(page)), 'After switch to OpenRouter').toEqual([]);
+      await switchProviderKey(page, 'NVIDIA Test Key');
+      expect(validateLayoutContained(await measureLayout(page)), 'After switch back to NVIDIA').toEqual([]);
+    }
+
+    // Focus composer, send prompt with long content to force scrolling, ensure <header> stays unclipped
+    const activeComposer = page.locator('textarea[placeholder*="Type a prompt"]').first();
+    await activeComposer.click();
+    await activeComposer.fill(`Scroll layout check ${vp.width}x${vp.height}`);
+    await activeComposer.press('Enter');
+
+    const streamCount = await page.evaluate(() => (window as any).__prc02Streams?.length || 0);
+    await page.waitForFunction((expected) => (window as any).__prc02Streams?.length >= expected, streamCount);
+    const idx = streamCount - 1;
+    const longText = Array.from({ length: 28 }, (_, i) => `Paragraph ${i + 1}: viewport containment line.`).join('\n\n');
+    await page.evaluate(
+      ({ i, txt }) => {
+        (window as any).__prc02Emit(i, 'text', txt);
+        (window as any).__prc02End(i);
+      },
+      { i: idx, txt: longText },
+    );
+    await expect(page.getByText('Paragraph 28:').last()).toBeVisible();
+    expect(validateLayoutContained(await measureLayout(page)), `After long response scroll at ${vp.width}x${vp.height}`).toEqual([]);
   }
 });
 
-test('PRC02-PW03: stop -> retry -> reload yields exactly one assistant response for the retried turn', async ({ page }) => {
-  const { state } = await setupPrc02Backend(page);
-  await page.goto('/');
+test('PRC02-PW03: stop-before-text (A) and partial-response (B) -> Retry -> ACK -> reload -> reopen from History Archive yields exact 1 canonical response', async ({ page }) => {
+  const { state, putLog, rejectedSupersession } = await setupPrc02Backend(page);
 
-  const composer = page.locator('textarea').first();
-  await expect(composer).toBeVisible();
-  await composer.fill('Retry dedupe prompt');
+  // --- Scenario A: Stop BEFORE first text ---
+  let composer = await gotoWorkspaceReady(page);
+  const markerA = 'PW03A_STOP_BEFORE_TEXT';
+  await composer.fill(markerA);
   await composer.press('Enter');
 
   await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
-  await page.evaluate(() => (window as any).__prc02Emit(0, 'text', 'Partial stopped text'));
-  await expect(page.getByText('Partial stopped text')).toBeVisible();
+  const stopBtnA = page.getByTestId('stop-generation-btn');
+  await expect(stopBtnA).toBeVisible();
+  await stopBtnA.click();
 
-  const stopBtn = page.getByRole('button', { name: /stop/i }).first();
-  await stopBtn.click();
-
-  const retryBtn = page.getByRole('button', { name: /retry|regenerate/i }).first();
-  await expect(retryBtn).toBeVisible();
-  await retryBtn.click();
+  await expect(page.getByTestId('message-stopped-badge').first()).toBeVisible();
+  const retryBtnA = page.getByTestId('message-retry-btn').first();
+  await expect(retryBtnA).toBeVisible();
+  await retryBtnA.click();
 
   await page.waitForFunction(() => (window as any).__prc02Streams?.length === 2);
   await page.evaluate(() => {
-    (window as any).__prc02Emit(1, 'text', 'FINAL_RETRY_ANSWER');
+    (window as any).__prc02Emit(1, 'text', 'SCENARIO_A_CANONICAL_FINAL');
     (window as any).__prc02End(1);
   });
-  await expect(page.getByText('FINAL_RETRY_ANSWER')).toBeVisible();
+  await expect(page.getByText('SCENARIO_A_CANONICAL_FINAL')).toBeVisible();
+  await expect.poll(() => putLog.filter((p) => p.operationType === 'chat_completion').length).toBeGreaterThanOrEqual(1);
 
-  // Verify backend session snapshot contains at most one non-stopped assistant row for the prompt
-  const assistantRows = (state.sessions[0]?.messages ?? []).filter((m: any) => m.role === 'model' && !m.stopped);
-  expect(assistantRows.length).toBeLessThanOrEqual(1);
+  const sessionA = state.sessions.find((s) =>
+    (s.messages ?? []).some((m: any) => String(m.content || '').includes(markerA)),
+  );
+  expect(sessionA, 'Scenario A session must be persisted').toBeTruthy();
+  expect(validateCanonicalAssistantCount(sessionA!.messages, markerA)).toEqual({ ok: true, count: 1 });
 
   await page.reload();
-  await expect(page.getByText('FINAL_RETRY_ANSWER')).toHaveCount(1);
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSessionFromHistory(page, markerA);
+  await expect(page.getByText('SCENARIO_A_CANONICAL_FINAL')).toHaveCount(1);
+
+  // --- Scenario B: Partial response -> Stop -> Retry ---
+  const newChatHeading = page.getByRole('heading', { name: 'DevGenie AI' });
+  await newChatHeading.click();
+  composer = page.locator('textarea[placeholder*="Type a prompt"]').first();
+  await expect(composer).toBeVisible();
+  const markerB = 'PW03B_PARTIAL_STOP';
+  await composer.fill(markerB);
+  await composer.press('Enter');
+
+  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+  await page.evaluate(() => (window as any).__prc02Emit(0, 'text', 'PARTIAL_BEFORE_STOP_B'));
+  await expect(page.getByText('PARTIAL_BEFORE_STOP_B')).toBeVisible();
+
+  const stopBtnB = page.getByTestId('stop-generation-btn');
+  await expect(stopBtnB).toBeVisible();
+  await stopBtnB.click();
+
+  await expect(page.getByTestId('message-stopped-badge').first()).toBeVisible();
+  const retryBtnB = page.getByTestId('message-retry-btn').first();
+  await expect(retryBtnB).toBeVisible();
+  const completionsBeforeB = putLog.filter((p) => p.operationType === 'chat_completion').length;
+  await retryBtnB.click();
+
+  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 2);
+  await page.evaluate(() => {
+    (window as any).__prc02Emit(1, 'text', 'SCENARIO_B_CANONICAL_FINAL');
+    (window as any).__prc02End(1);
+  });
+  await expect(page.getByText('SCENARIO_B_CANONICAL_FINAL')).toBeVisible();
+  await expect.poll(() => putLog.filter((p) => p.operationType === 'chat_completion').length).toBeGreaterThan(completionsBeforeB);
+
+  const sessionB = state.sessions.find((s) =>
+    (s.messages ?? []).some((m: any) => String(m.content || '').includes(markerB)),
+  );
+  expect(sessionB, 'Scenario B session must be persisted').toBeTruthy();
+  expect(validateCanonicalAssistantCount(sessionB!.messages, markerB)).toEqual({ ok: true, count: 1 });
+  expect(rejectedSupersession, 'No invalid supersession descriptors should be emitted').toEqual([]);
+
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSessionFromHistory(page, markerB);
+  await expect(page.getByText('SCENARIO_B_CANONICAL_FINAL')).toHaveCount(1);
+});
+
+test('PRC02-PW04: negative controls confirm validators fail closed on broken header, 0/2 canonical rows, and overflow', async () => {
+  const validMetrics: LayoutMetrics = {
+    scrollWidth: 1363,
+    innerWidth: 1363,
+    innerHeight: 936,
+    headerRect: { top: 0, bottom: 56, height: 56, left: 260, right: 1363, width: 1103, x: 260, y: 0 },
+    mainRect: { top: 0, bottom: 936, height: 936, left: 260, right: 1363, width: 1103, x: 260, y: 0 },
+    asideRect: { top: 0, bottom: 936, height: 936, left: 0, right: 260, width: 260, x: 0, y: 0 },
+    composerRect: { top: 820, bottom: 910, height: 90, left: 290, right: 1330, width: 1040, x: 290, y: 820 },
+    scrollContainerPresent: true,
+  };
+  expect(validateLayoutContained(validMetrics)).toEqual([]);
+  expect(validateLayoutContained({ ...validMetrics, headerRect: null }).length).toBeGreaterThan(0);
+  expect(validateLayoutContained({ ...validMetrics, headerRect: { ...validMetrics.headerRect!, top: -40 } }).length).toBeGreaterThan(0);
+  expect(validateLayoutContained({ ...validMetrics, scrollWidth: 1500 }).length).toBeGreaterThan(0);
+  expect(validateLayoutContained({ ...validMetrics, scrollContainerPresent: false }).length).toBeGreaterThan(0);
+
+  expect(validateCanonicalAssistantCount([{ id: 'u1', role: 'user', content: 'Q1' }], 'Q1').ok).toBe(false);
+  expect(
+    validateCanonicalAssistantCount(
+      [
+        { id: 'u1', role: 'user', content: 'Q1' },
+        { id: 'a1', role: 'model', parentMessageId: 'u1', content: 'one' },
+        { id: 'a2', role: 'model', parentMessageId: 'u1', content: 'two' },
+      ],
+      'Q1',
+    ).ok,
+  ).toBe(false);
+  expect(
+    validateCanonicalAssistantCount(
+      [
+        { id: 'u1', role: 'user', content: 'Q1' },
+        { id: 'a1', role: 'model', parentMessageId: 'u1', content: 'canonical' },
+        { id: 'a0', role: 'model', parentMessageId: 'u1', stopped: true, content: 'stopped' },
+      ],
+      'Q1',
+    ),
+  ).toEqual({ ok: true, count: 1 });
 });

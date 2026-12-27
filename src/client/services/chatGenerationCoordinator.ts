@@ -19,6 +19,8 @@ export interface GenerationBinding {
   readonly model?: string;
   readonly keyId?: string;
   readonly startedAt: number;
+  readonly retryOfMessageId?: string;
+  readonly retryAttemptAt?: number;
 }
 
 export interface GenerationProgressSnapshot {
@@ -66,6 +68,8 @@ export class ChatGenerationCoordinator {
     provider?: string;
     keyId?: string;
     generationId?: string;
+    retryOfMessageId?: string;
+    retryAttemptAt?: number;
   }): GenerationBinding {
     const runId = ++this.activeRunId;
     const generationId = params.generationId || `gen-${Date.now()}-${runId}-${Math.random().toString(36).slice(2, 6)}`;
@@ -82,6 +86,10 @@ export class ChatGenerationCoordinator {
       model: params.modelName,
       keyId: params.keyId,
       startedAt: Date.now(),
+      ...(params.retryOfMessageId ? { retryOfMessageId: params.retryOfMessageId } : {}),
+      ...(typeof params.retryAttemptAt === 'number' && Number.isFinite(params.retryAttemptAt) && params.retryAttemptAt > 0
+        ? { retryAttemptAt: params.retryAttemptAt }
+        : {}),
     });
     this.bindings.set(runId, binding);
     this.activeRunBySession.set(params.sessionId, runId);
@@ -250,6 +258,9 @@ export class ChatGenerationCoordinator {
         ...(typeof finalThoughtDuration === 'number' ? { thoughtDurationSeconds: finalThoughtDuration } : {}),
         generationId: binding.generationId,
         generationPhase: 'error',
+        parentMessageId: safeError.parentMessageId || binding.userMessageId,
+        ...(binding.retryOfMessageId ? { retryOfMessageId: binding.retryOfMessageId } : {}),
+        ...(binding.retryAttemptAt ? { retryAttemptAt: binding.retryAttemptAt } : {}),
       };
       nextMessages = deduplicateSessionMessages([...base, errorMsg]);
     } else if (outcome === 'interrupted') {
@@ -276,6 +287,9 @@ export class ChatGenerationCoordinator {
         messageKind: 'CHAT_RESPONSE',
         responseCode: 'CHAT_ERROR',
         surface: 'CHAT',
+        parentMessageId: binding.userMessageId,
+        ...(binding.retryOfMessageId ? { retryOfMessageId: binding.retryOfMessageId } : {}),
+        ...(binding.retryAttemptAt ? { retryAttemptAt: binding.retryAttemptAt } : {}),
       };
       if (!hasVisible) {
         assistantMsg.content = STOPPED_BEFORE_TEXT_MESSAGE;
@@ -314,6 +328,9 @@ export class ChatGenerationCoordinator {
         messageKind: 'CHAT_RESPONSE',
         responseCode: 'CHAT_FINAL',
         surface: 'CHAT',
+        parentMessageId: binding.userMessageId,
+        ...(binding.retryOfMessageId ? { retryOfMessageId: binding.retryOfMessageId } : {}),
+        ...(binding.retryAttemptAt ? { retryAttemptAt: binding.retryAttemptAt } : {}),
       };
       nextMessages = deduplicateSessionMessages([...base, assistantMsg]);
     } else {
@@ -336,6 +353,9 @@ export class ChatGenerationCoordinator {
           messageKind: 'CHAT_RESPONSE',
           responseCode: outcome === 'error' ? 'CHAT_ERROR' : 'CHAT_FINAL',
           surface: 'CHAT',
+          parentMessageId: binding.userMessageId,
+          ...(binding.retryOfMessageId ? { retryOfMessageId: binding.retryOfMessageId } : {}),
+          ...(binding.retryAttemptAt ? { retryAttemptAt: binding.retryAttemptAt } : {}),
         };
         nextMessages = deduplicateSessionMessages([...base, assistantMsg]);
       }
