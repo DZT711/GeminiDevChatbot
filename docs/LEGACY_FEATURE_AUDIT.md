@@ -37,7 +37,7 @@
 - ADRs preserved: `ADR-001`–`ADR-005` (`Accepted`), `ADR-P00-001`–`ADR-P00-009` (`Approved 2026-12-16`).
 
 ### 1.4 Historical Engineering Distinction
-**Engineering skills** (`.agents/skills/*`, 9 instruction-only Markdown skills restored via `scripts/bootstrap-skills.mjs`, SHA-256 verified) govern how coding agents work on this repository. **Runtime Skills Lab** (`SkillsView.tsx`, `useSkills.ts`, `DEFAULT_SKILLS`, `customSkills`, `activeSkillIds`) is an end-user product feature. The two systems are completely separate.
+**Engineering skills** (`agents/skills/*`, 9 instruction-only Markdown skills restored via `scripts/bootstrap-skills.mjs`, SHA-256 verified) govern how coding agents work on this repository. **Runtime Skills Lab** (`SkillsView.tsx`, `useSkills.ts`, `DEFAULT_SKILLS`, `customSkills`, `activeSkillIds`) is an end-user product feature. The two systems are completely separate.
 
 ---
 

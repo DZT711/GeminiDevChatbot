@@ -14,7 +14,7 @@
 DevGenie evolves toward a **Universal Personal Cloud AI Agent** — **personal-first, public-ready, cloud-first, chat-first, and model-agnostic** (`ADR-P00-001`–`009`). Core architectural boundaries remain intact:
 
 - `src/agent/` stays vendor-free (`ADR-001`).
-- Developer Brain (`docs/brain/`, `.agents/`, `AGENTS.md`, Notion) stays strictly isolated from user runtime memory (`ADR-P00-002`, Invariant 17).
+- Developer Brain (`docs/brain/`, `agents/`, `AGENTS.md`, Notion) stays strictly isolated from user runtime memory (`ADR-P00-002`, Invariant 17).
 - DevGenie and **Ollama-Ngrok** remain completely independent projects (`OWNER DECIDED 2026-12-24`); generic Ollama provider support belongs strictly under **`P02-A`**.
 - `USE_EXECUTION_TOOLS=false` and `SANDBOX_PROVIDER=e2b` remain unchanged until authorized live POC verification.
 
