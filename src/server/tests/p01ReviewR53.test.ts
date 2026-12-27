@@ -40,7 +40,7 @@ function sha256Hex(content: string): string {
 function seedSimulatedCheckoutFromRealRegistry(root: string) {
   const srcRoot = process.cwd();
   const realRegistry = JSON.parse(
-    fs.readFileSync(path.join(srcRoot, '.agents/skill-registry.json'), 'utf-8'),
+    fs.readFileSync(path.join(srcRoot, 'agents/skill-registry.json'), 'utf-8'),
   );
 
   // Copy tracked source files (matching GitHub tree f4e76c79: NO SKILL.md, NO LICENSE*)
@@ -63,8 +63,8 @@ function seedSimulatedCheckoutFromRealRegistry(root: string) {
     'scripts/bootstrap-skills.mjs',
     'scripts/verify-skill-registry.mjs',
     'scripts/verify-portability.mjs',
-    '.agents/skill-registry.json',
-    '.agents/skill-routing.md',
+    'agents/skill-registry.json',
+    'agents/skill-routing.md',
   ];
 
   // Include referenced scripts/tests from package.json and ci.yml so portability reflects full repo layout
@@ -107,9 +107,9 @@ function seedMinimalBootstrapFixture(root: string, overrides: Record<string, unk
     pinnedCommit: commit,
     license: 'MIT',
     licenseSourcePath: 'LICENSE',
-    licensePath: '.agents/skills/sample-skill/LICENSE',
+    licensePath: 'agents/skills/sample-skill/LICENSE',
     licenseSha256: sha256Hex(licBody),
-    localPath: '.agents/skills/sample-skill/SKILL.md',
+    localPath: 'agents/skills/sample-skill/SKILL.md',
     sha256: sha256Hex(skillBody),
     reviewedAt: '2026-12-20',
     triggers: ['test'],
@@ -122,10 +122,10 @@ function seedMinimalBootstrapFixture(root: string, overrides: Record<string, unk
     approvedSourceRepositories: ['https://github.com/obra/superpowers'],
     skills: [skillEntry],
   };
-  writeRel(root, '.agents/skill-registry.json', JSON.stringify(registry, null, 2));
+  writeRel(root, 'agents/skill-registry.json', JSON.stringify(registry, null, 2));
   writeRel(
     root,
-    '.agents/skill-routing.md',
+    'agents/skill-routing.md',
     '| Task | Primary | Files | Rule |\n|---|---|---|---|\n| **1. Test** | `sample-skill` | `SKILL.md` | Use it. |\n',
   );
   const urlMap = new Map<string, string>([
@@ -314,7 +314,7 @@ const tests: TestCase[] = [
         });
         assert.equal(resBadSkill.ok, false);
         assert.ok(resBadSkill.errors.some((e: string) => /SHA-256 mismatch.*SKILL\.md/.test(e)));
-        assert.equal(fs.existsSync(path.join(tmp, '.agents/skills/sample-skill/SKILL.md')), false);
+        assert.equal(fs.existsSync(path.join(tmp, 'agents/skills/sample-skill/SKILL.md')), false);
 
         // Case B: missing/empty license downloaded
         const tmpLic = makeTmpDir('devgenie-r53-lic-');
@@ -330,7 +330,7 @@ const tests: TestCase[] = [
           });
           assert.equal(resEmptyLic.ok, false);
           assert.ok(resEmptyLic.errors.some((e: string) => /Empty content.*LICENSE/.test(e)));
-          assert.equal(fs.existsSync(path.join(tmpLic, '.agents/skills/sample-skill/LICENSE')), false);
+          assert.equal(fs.existsSync(path.join(tmpLic, 'agents/skills/sample-skill/LICENSE')), false);
         } finally {
           fs.rmSync(tmpLic, { recursive: true, force: true });
         }
@@ -339,8 +339,8 @@ const tests: TestCase[] = [
         const tmpCorrupt = makeTmpDir('devgenie-r53-corrupt-');
         try {
           const fx = seedMinimalBootstrapFixture(tmpCorrupt);
-          writeRel(tmpCorrupt, '.agents/skills/sample-skill/SKILL.md', 'corrupted content');
-          writeRel(tmpCorrupt, '.agents/skills/sample-skill/LICENSE', fx.licBody);
+          writeRel(tmpCorrupt, 'agents/skills/sample-skill/SKILL.md', 'corrupted content');
+          writeRel(tmpCorrupt, 'agents/skills/sample-skill/LICENSE', fx.licBody);
           const noRepairCalls: string[] = [];
           const resNoRepair = await bootstrapSkills({
             rootDir: tmpCorrupt,
@@ -350,7 +350,7 @@ const tests: TestCase[] = [
           assert.equal(noRepairCalls.length, 0);
           assert.ok(resNoRepair.errors.some((e: string) => /--repair/.test(e)));
           assert.equal(
-            fs.readFileSync(path.join(tmpCorrupt, '.agents/skills/sample-skill/SKILL.md'), 'utf-8'),
+            fs.readFileSync(path.join(tmpCorrupt, 'agents/skills/sample-skill/SKILL.md'), 'utf-8'),
             'corrupted content',
           );
 
@@ -366,11 +366,11 @@ const tests: TestCase[] = [
           assert.equal(resRepair.preservedCount, 1);
           assert.equal(repairCalls.length, 1);
           assert.equal(
-            fs.readFileSync(path.join(tmpCorrupt, '.agents/skills/sample-skill/SKILL.md'), 'utf-8'),
+            fs.readFileSync(path.join(tmpCorrupt, 'agents/skills/sample-skill/SKILL.md'), 'utf-8'),
             skillBody,
           );
           const leftovers = fs
-            .readdirSync(path.join(tmpCorrupt, '.agents/skills/sample-skill'))
+            .readdirSync(path.join(tmpCorrupt, 'agents/skills/sample-skill'))
             .filter((f) => f.includes('.tmp-'));
           assert.equal(leftovers.length, 0);
         } finally {
@@ -415,7 +415,7 @@ const tests: TestCase[] = [
       // Path traversal in sourcePath & localPath
       tmp = makeTmpDir('devgenie-r53-trav-');
       try {
-        seedMinimalBootstrapFixture(tmp, { sourcePath: '../secret', localPath: '.agents/skills/sample-skill/../../evil.md' });
+        seedMinimalBootstrapFixture(tmp, { sourcePath: '../secret', localPath: 'agents/skills/sample-skill/../../evil.md' });
         const calls: string[] = [];
         const res = await bootstrapSkills({ rootDir: tmp, fetchImpl: async (u: string) => { calls.push(u); return new Response('x'); } });
         assert.equal(res.ok, false);
@@ -466,7 +466,7 @@ const tests: TestCase[] = [
         const fx = seedMinimalBootstrapFixture(tmp);
         const outside = path.join(tmp, 'outside.md');
         fs.writeFileSync(outside, fx.skillBody, 'utf-8');
-        const linkPath = path.join(tmp, '.agents/skills/sample-skill/SKILL.md');
+        const linkPath = path.join(tmp, 'agents/skills/sample-skill/SKILL.md');
         fs.mkdirSync(path.dirname(linkPath), { recursive: true });
         fs.symlinkSync(outside, linkPath);
         const calls: string[] = [];
@@ -540,7 +540,7 @@ const tests: TestCase[] = [
   {
     name: 'R53.7: Workspace registry, CI workflow ordering, and docs accurately record R53 & run 50620144525',
     run: () => {
-      const reg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), '.agents/skill-registry.json'), 'utf-8'));
+      const reg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'agents/skill-registry.json'), 'utf-8'));
       assert.equal(reg.skills.length, 9);
       assert.ok(Array.isArray(reg.approvedSourceRepositories) && reg.approvedSourceRepositories.length === 4);
       for (const s of reg.skills) {
@@ -557,7 +557,7 @@ const tests: TestCase[] = [
       const idxPort = ciYml.indexOf('run: npm run verify:portability');
       const idxR53 = ciYml.indexOf('run: npm run test:review-r53');
       assert.ok(idxCi > 0 && idxBoot > idxCi && idxVerify > idxBoot && idxPort > idxVerify && idxR53 > idxPort);
-      assert.doesNotMatch(ciYml, /if\s+\[\s+-f\s+\.agents\/skill-registry\.json\s+\]/);
+      assert.doesNotMatch(ciYml, /if\s+\[\s+-f\s+\.?agents\/skill-registry\.json\s+\]/);
 
       for (const doc of [
         'AGENTS.md',
@@ -770,6 +770,7 @@ const tests: TestCase[] = [
         writeRel(dir, 'dist/app.js.map', '{}');
         writeRel(dir, 'public/AGENTS.md', '# internal');
         writeRel(dir, 'public/.agents/skill.md', '# internal');
+        writeRel(dir, 'public/agents/skill.md', '# internal');
         writeRel(dir, 'public/docs/brain/note.md', '# internal');
 
         // F. Negative controls (must NOT be flagged)
@@ -846,6 +847,7 @@ const tests: TestCase[] = [
           ['forbidden-dist-file', 'dist/app.js.map'],
           ['forbidden-public-file', 'public/AGENTS.md'],
           ['forbidden-public-file', 'public/.agents/skill.md'],
+          ['forbidden-public-file', 'public/agents/skill.md'],
           ['forbidden-public-file', 'public/docs/brain/note.md'],
         ];
 

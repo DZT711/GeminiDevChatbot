@@ -95,7 +95,7 @@ function resolveSafeDestination(rootDir, skillId, relPath) {
   if (!isSafeRelativePath(relPath)) {
     return { ok: false, reason: `Unsafe relative path "${String(relPath)}".` };
   }
-  const expectedPrefix = `.agents/skills/${skillId}/`;
+  const expectedPrefix = `agents/skills/${skillId}/`;
   if (!relPath.startsWith(expectedPrefix)) {
     return {
       ok: false,
@@ -552,8 +552,8 @@ function writeFileAtomically(destAbs, buf) {
 
 export async function bootstrapSkills(options = {}) {
   const rootDir = path.resolve(options.rootDir || process.cwd());
-  const registryRel = options.registryPath || '.agents/skill-registry.json';
-  const routingRel = options.routingPath || '.agents/skill-routing.md';
+  const registryRel = options.registryPath || 'agents/skill-registry.json';
+  const routingRel = options.routingPath || 'agents/skill-routing.md';
   const offline = Boolean(options.offline);
   const repair = Boolean(options.repair);
   const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;

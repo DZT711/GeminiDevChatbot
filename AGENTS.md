@@ -2,7 +2,7 @@
 
 > **Canonical Roadmap Authority**: [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) (`P00–P12` roadmap; `P01-A-01` and `P01-A-02` are **OWNER ACCEPTED**; `P01-A-03`–`P12` remain paused until explicit owner authorization).  
 > **Local Brain & Debt**: `docs/TECHNICAL_DEBT.md`, `docs/brain/pages/Project State.md`, `docs/brain/pages/Tasks.md`, `docs/brain/pages/Decisions.md`.  
-> **Skill Routing**: [`.agents/skill-routing.md`](./.agents/skill-routing.md) and [`.agents/skill-registry.json`](./.agents/skill-registry.json).
+> **Skill Routing**: [`agents/skill-routing.md`](./agents/skill-routing.md) and [`agents/skill-registry.json`](./agents/skill-registry.json).
 
 ---
 
@@ -15,7 +15,7 @@
 5. **No False-Green Verification**: Never weaken production security checks, soften assertions, swallow errors, or broaden fallback behavior just to turn a suite green.
 6. **Honest Status Classification**: Report every verification check separately as `PASS`, `FAIL`, `BLOCKED`, or `NOT EXECUTED`. Never merge mocked E2E, unit suites, and live integration checks into one headline count.
 7. **Environment Parity**: Clearly state runtime differences between local AI Studio snapshots and hosted GitHub Actions CI (Node/npm versions, unset `DATABASE_URL`/`E2B_API_KEY`, mocked backends, OS/browser availability).
-8. **Exported File Review & Final Hygiene Check (`LFR-R1`)**: After **all** edits, builds, and Playwright runs (and cleanup of transient dirs), run `npm run verify:portability` as the final export hygiene check. Confirm transient outputs (`test-results/`, `playwright-report/`, `blob-report/`, `playwright/.auth/`, `storageState*.json`, `playwright-state*.json`, `*.trace.zip`, `*.tmp.png`), forbidden `public/`/`dist/` AI Studio artifacts, accidental `Paste_*` files outside `docs/archive/aistudio/`, and dev artifacts (`.agents/`, `AGENTS.md`, `docs/brain/`) are excluded from `dist/` and server bundles, and unmodified sentinel files (e.g., `src/server/tests/agentActivityPersistence.test.ts`) retain their baseline hash. Never silently delete files or read/print `.env*` contents.
+8. **Exported File Review & Final Hygiene Check (`LFR-R1`)**: After **all** edits, builds, and Playwright runs (and cleanup of transient dirs), run `npm run verify:portability` as the final export hygiene check. Confirm transient outputs (`test-results/`, `playwright-report/`, `blob-report/`, `playwright/.auth/`, `storageState*.json`, `playwright-state*.json`, `*.trace.zip`, `*.tmp.png`), forbidden `public/`/`dist/` AI Studio artifacts, accidental `Paste_*` files outside `docs/archive/aistudio/`, and dev artifacts (`agents/`, `AGENTS.md`, `docs/brain/`) are excluded from `dist/` and server bundles, and unmodified sentinel files (e.g., `src/server/tests/agentActivityPersistence.test.ts`) retain their baseline hash. Never silently delete files or read/print `.env*` contents.
 9. **No Stale Evidence**: Historical CI runs and prior test outputs do **not** validate subsequent edits. Always tie evidence to the exact code revision or local workspace state inspected.
 10. **No Self-Acceptance**: Agents cannot approve or close owner-gated milestones (`P01-A-03+`, independent reviews, broad `P03-A` redesigns). Leave pending owner review clearly marked.
 11. **No Git Assumptions in Exported Snapshots**: AI Studio workspaces may lack `.git/` (`HAS_DOT_GIT=false`). Do not run `git init`, `git push`, or fabricate commit SHAs or diffs; report missing Git metadata honestly.
@@ -34,11 +34,11 @@
 Every engineering task MUST begin by executing these 8 steps:
 
 1. **Read project instructions**: `AGENTS.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, and `docs/brain/pages/{Project State,Tasks,Decisions}.md`.
-2. **Check the skill registry**: Inspect `.agents/skill-registry.json` and `.agents/skill-routing.md`.
+2. **Check the skill registry**: Inspect `agents/skill-registry.json` and `agents/skill-routing.md`.
 3. **Restore missing approved assets where necessary**: Run `npm run bootstrap:skills` (downloads only missing approved `SKILL.md` / `LICENSE*` assets from immutable pinned 40-char GitHub commit SHAs with SHA-256 verification before atomic writes; zero downloads when valid files already exist; never requires credentials).
 4. **Verify skill integrity**: Run `npm run verify:skills` (enforces schema, provenance, license source path, license SHA-256, `SKILL.md` SHA-256, frontmatter, and routing).
-5. **Select relevant skills automatically** using the deterministic routing table in `.agents/skill-routing.md`.
-6. **Load only relevant skill instructions** (`.agents/skills/<skill-id>/SKILL.md` and `PROJECT_NOTES.md`, if present) via progressive disclosure.
+5. **Select relevant skills automatically** using the deterministic routing table in `agents/skill-routing.md`.
+6. **Load only relevant skill instructions** (`agents/skills/<skill-id>/SKILL.md` and `PROJECT_NOTES.md`, if present) via progressive disclosure.
 7. **Apply the selected engineering procedures** (never run `npx skills add ... -g -y` or execute unreviewed third-party scripts; use `find-skills` when coverage is insufficient, and review provenance, compatibility, license, and SHA-256 integrity before registering any new external skill).
 8. **Report skills actually applied** honestly in the final verification summary.
 
@@ -48,13 +48,13 @@ Every engineering task MUST begin by executing these 8 steps:
 
 ## 3. Repository & Security Guardrails
 
-- **Developer Brain Isolation (`ADR-P00-002` / Invariant 17)**: Never inject `docs/brain/`, `.agents/`, or `AGENTS.md` into runtime chat prompts or public `dist/` assets.
+- **Developer Brain Isolation (`ADR-P00-002` / Invariant 17)**: Never inject `docs/brain/`, `agents/`, or `AGENTS.md` into runtime chat prompts or public `dist/` assets.
 - **Sandbox & Tool Execution Safety**: Keep `USE_EXECUTION_TOOLS=false` and `SANDBOX_PROVIDER=e2b` in tests/CI unless explicitly authorized with a live key. Never reintroduce host `child_process`, `os.tmpdir()`, host `fs`, or Judge0 fallbacks.
 - **Fail-Closed Authorization & Pricing**:
   - Distinguish unrestricted (`null`/`undefined` on verified owned key) from explicit allowlist (any array including `[]` or all-`OFF:`) and unavailable metadata (missing DB, DB error, non-owned key -> `'unavailable'`). Deny (`OFF:`) always wins over enabled duplicates.
   - Validate pricing strictly via shared `src/shared/pricingPolicy.ts` (`'free' | 'paid' | 'unknown'`). Malformed, negative, `null`, boolean, `NaN`, `Infinity`, empty/whitespace, object, or **underflowed positive** decimal/scientific strings (e.g., `"1e-400"`, `"1e-9999"`) must return `'unknown'`, never `'free'`.
 - **Untouched Baseline Test**: Keep `src/server/tests/agentActivityPersistence.test.ts` unmodified (`sha256: f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
-- **Selective `.gitignore` Allowlisting (`R49`)**: Root `.gitignore` selectively allowlists `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the reviewed `SKILL.md` / `LICENSE*` / `PROJECT_NOTES.md` files for all 9 registered skills, while keeping `.gemini/`, `/.claude/`, `/agent/`, local env/auth files, caches, and unreviewed files excluded. Run `npm run verify:portability` before handoff.
+- **Selective `.gitignore` Allowlisting (`R49`)**: Root `.gitignore` selectively allowlists `AGENTS.md`, `agents/skill-registry.json`, `agents/skill-routing.md`, and the reviewed `SKILL.md` / `LICENSE*` / `PROJECT_NOTES.md` files for all 9 registered skills, while keeping `.gemini/`, `/.claude/`, `/agent/`, local env/auth files, caches, and unreviewed files excluded. Run `npm run verify:portability` before handoff.
 - **Feature-Impact Review Rule (`R7.1-06`)**: Before patching bugs or refactoring shared state/persistence/UI code, explicitly check affected existing features — including message key-alias suffixes, model selector / composer chip / context-window parity, Stop/edit/regenerate metadata, and History Archive recovery — and add regression assertions so fixes never silently regress working legacy behavior.
 - **Never** expose credentials, touch `.gemini/settings.json`, push to Git, deploy, alter Vercel env vars, or run destructive DB migrations.
 
@@ -92,7 +92,7 @@ Because Google AI Studio workspaces operate inside a single persistent conversat
 4. Keep `CURRENT_CONTEXT.md`, `FEATURE_INVENTORY.md`, `docs/LEGACY_FEATURE_AUDIT.md`, `docs/TOOL_CAPABILITY_MATRIX.md`, `docs/FEATURE_RECOVERY_PLAN.md`, and `docs/FEATURE_REGRESSION_MATRIX.md` aligned whenever a significant milestone, baseline commit, CI run, or owner decision changes.
 5. Never silently discard historical records, accepted baselines (`P01-A-01`, `P01-A-02`), `ADR-001`–`005`, `ADR-P00-001`–`009`, or any of the `56` `LEG-*` entries in `docs/LEGACY_ROADMAP_RECONCILIATION.md`.
 6. Never assume Notion Brain (`docs/brain/` external mirror) is readable or writable without explicit credentials and authorization; record `NOTION_READ_BLOCKED` honestly.
-7. Separate engineering skills (`.agents/skills/*`) from runtime product Skills Lab (`SkillsView.tsx` / `activeSkillIds`) in all audits and docs.
+7. Separate engineering skills (`agents/skills/*`) from runtime product Skills Lab (`SkillsView.tsx` / `activeSkillIds`) in all audits and docs.
 8. Disclose any unpushed local workspace deltas (e.g., edits absent from the latest hosted-verified GitHub commit) explicitly in reports and `CURRENT_CONTEXT.md`.
 9. Verify local links, sentinel SHA-256, `npm run verify:skills`, and run **`npm run verify:portability` as the final export hygiene check** after all edits, builds, and test cleanup before handing off documentation or code checkpoints.
 10. Keep `CURRENT_CONTEXT.md` compact (~150–250 lines) so it stays fast and reliable as the first read of every turn.

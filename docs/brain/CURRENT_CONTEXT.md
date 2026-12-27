@@ -1,5 +1,7 @@
 # DevGenie — Current Context Snapshot (`CURRENT_CONTEXT.md`)
 
+> **ENG-01** — Use `agents/` for current engineering assets. Earlier recovery records refer to the old path. AI Studio round-trip verification remains pending.
+
 > **Last Updated**: `2026-12-27` (`PRC-02.4` implemented and verified locally: exact recovery of 6 missing `.agents/*` files + `bootstrap:skills` `9/18` + `verify:skills` + `verify:portability`, `PRC-02.4-02` workflow doc update, and `PRC-02.4-03` server-side `saveMessageWithOutcome` / `message_saved` ACK gating + `ACK01`–`ACK24` + guarded `PRC02-PG-13` on top of `PRC-02.3` commit `81e57c679a49ef43e08092a5f8e690a41d8802ee` / hosted CI run `36` / `52140067165`; `LFR-R1` / `LFR-R1.2` remains **`ACCEPTED / CLOSED`**; `PRC-02` remains **`OPEN`** pending independent review, exact-commit hosted CI, production requalification & owner acceptance)  
 > **Purpose**: Authoritative compact context sheet for Google AI Studio's single locked conversation. Read this first at the start of every task; treat older chat turns as historical background when they conflict with verified files below.
 
@@ -62,7 +64,7 @@
 - Runtime flags unchanged: `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`.
 - Never execute live model/DB/cloud-sandbox calls inside AI Studio (`HAS_DOT_GIT=false`).
 - Never push, deploy, write to external Notion during `PRC-01`, run `git init`, `npm audit fix --force`, or self-accept milestones.
-- Keep `docs/brain/`, `.agents/`, and `AGENTS.md` excluded from runtime prompts and `dist/` (`ADR-P00-002` / Invariant 17).
+- Keep `docs/brain/`, `agents/`, and `AGENTS.md` excluded from runtime prompts and `dist/` (`ADR-P00-002` / Invariant 17).
 - User-uploaded screenshots are task context unless explicitly intended as application assets — never leave them in `public/` or `dist/`.
 
 ## 7. Open Investigations & Pending Gates

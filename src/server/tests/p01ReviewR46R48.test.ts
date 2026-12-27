@@ -59,15 +59,15 @@ function sha256Hex(content: string): string {
 
 function createValidRegistryFixture(root: string) {
   const skillBody = '---\nname: sample-skill\ndescription: test fixture\n---\n# Sample\n';
-  writeFileRel(root, '.agents/skills/sample-skill/SKILL.md', skillBody);
-  writeFileRel(root, '.agents/skills/sample-skill/LICENSE', 'MIT License\n');
+  writeFileRel(root, 'agents/skills/sample-skill/SKILL.md', skillBody);
+  writeFileRel(root, 'agents/skills/sample-skill/LICENSE', 'MIT License\n');
   const routing = [
     '# Routing',
     '| Task Category | Primary Skill IDs | Supporting Files | Routing Rule |',
     '|---|---|---|---|',
     '| **1. Test** | `sample-skill` | `SKILL.md` | Use it. |',
   ].join('\n');
-  writeFileRel(root, '.agents/skill-routing.md', routing);
+  writeFileRel(root, 'agents/skill-routing.md', routing);
   const registry = {
     schemaVersion: '1.0.0',
     project: 'TestProject',
@@ -80,8 +80,8 @@ function createValidRegistryFixture(root: string) {
         sourcePath: 'skills/sample-skill/SKILL.md',
         pinnedCommit: '0'.repeat(40),
         license: 'MIT',
-        licensePath: '.agents/skills/sample-skill/LICENSE',
-        localPath: '.agents/skills/sample-skill/SKILL.md',
+        licensePath: 'agents/skills/sample-skill/LICENSE',
+        localPath: 'agents/skills/sample-skill/SKILL.md',
         sha256: sha256Hex(skillBody),
         reviewedAt: '2026-12-18',
         triggers: ['unit test'],
@@ -89,7 +89,7 @@ function createValidRegistryFixture(root: string) {
       },
     ],
   };
-  writeFileRel(root, '.agents/skill-registry.json', JSON.stringify(registry, null, 2));
+  writeFileRel(root, 'agents/skill-registry.json', JSON.stringify(registry, null, 2));
   return { registry, skillBody, routing };
 }
 
@@ -475,46 +475,46 @@ const tests: TestCase[] = [
         assert.equal(verifySkillRegistry({ rootDir: tmpRoot }).ok, true);
 
         // Invalid JSON
-        writeFileRel(tmpRoot, '.agents/skill-registry.json', '{bad json');
+        writeFileRel(tmpRoot, 'agents/skill-registry.json', '{bad json');
         assert.equal(verifySkillRegistry({ rootDir: tmpRoot }).ok, false);
 
         // Duplicate ID
         const dup = structuredClone(registry);
         dup.skills.push({ ...dup.skills[0] });
-        writeFileRel(tmpRoot, '.agents/skill-registry.json', JSON.stringify(dup));
+        writeFileRel(tmpRoot, 'agents/skill-registry.json', JSON.stringify(dup));
         assert.ok(verifySkillRegistry({ rootDir: tmpRoot }).errors.some((e: string) => /Duplicate skill id/.test(e)));
 
         // Path traversal
         const trav = structuredClone(registry);
         trav.skills[0].localPath = '../escape/SKILL.md';
-        writeFileRel(tmpRoot, '.agents/skill-registry.json', JSON.stringify(trav));
+        writeFileRel(tmpRoot, 'agents/skill-registry.json', JSON.stringify(trav));
         assert.ok(verifySkillRegistry({ rootDir: tmpRoot }).errors.some((e: string) => /unsafe or invalid localPath/.test(e)));
 
         // Bad commit SHA
         const badCommit = structuredClone(registry);
         badCommit.skills[0].pinnedCommit = 'main';
-        writeFileRel(tmpRoot, '.agents/skill-registry.json', JSON.stringify(badCommit));
+        writeFileRel(tmpRoot, 'agents/skill-registry.json', JSON.stringify(badCommit));
         assert.ok(verifySkillRegistry({ rootDir: tmpRoot }).errors.some((e: string) => /40-char lowercase pinnedCommit/.test(e)));
 
         // Checksum mismatch
         const badHash = structuredClone(registry);
         badHash.skills[0].sha256 = 'a'.repeat(64);
-        writeFileRel(tmpRoot, '.agents/skill-registry.json', JSON.stringify(badHash));
+        writeFileRel(tmpRoot, 'agents/skill-registry.json', JSON.stringify(badHash));
         assert.ok(verifySkillRegistry({ rootDir: tmpRoot }).errors.some((e: string) => /sha256 mismatch/.test(e)));
 
         // Missing frontmatter
         const noFm = '# No frontmatter\n';
-        writeFileRel(tmpRoot, '.agents/skills/sample-skill/SKILL.md', noFm);
+        writeFileRel(tmpRoot, 'agents/skills/sample-skill/SKILL.md', noFm);
         const noFmReg = structuredClone(registry);
         noFmReg.skills[0].sha256 = sha256Hex(noFm);
-        writeFileRel(tmpRoot, '.agents/skill-registry.json', JSON.stringify(noFmReg));
+        writeFileRel(tmpRoot, 'agents/skill-registry.json', JSON.stringify(noFmReg));
         assert.ok(verifySkillRegistry({ rootDir: tmpRoot }).errors.some((e: string) => /YAML frontmatter/.test(e)));
 
         // Restore valid skill & break routing ref
         createValidRegistryFixture(tmpRoot);
         writeFileRel(
           tmpRoot,
-          '.agents/skill-routing.md',
+          'agents/skill-routing.md',
           '| Task | Primary | Files | Rule |\n|---|---|---|---|\n| **1. Test** | `ghost-skill` | `SKILL.md` | Nope. |\n',
         );
         assert.ok(verifySkillRegistry({ rootDir: tmpRoot }).errors.some((e: string) => /unknown skill id "ghost-skill"/.test(e)));
@@ -524,7 +524,7 @@ const tests: TestCase[] = [
     },
   },
   {
-    name: 'R48.3: Build security scanner rejects .agents/, AGENTS.md, and docs/brain/ inside dist/',
+    name: 'R48.3: Build security scanner rejects agents/, AGENTS.md, and docs/brain/ inside dist/',
     run: async () => {
       const { runBuildSecurityScan } = await import(verifyBuildSecurityModPath);
       const tmpRoot = createTempWorkspace('devgenie-r48-dist-');
@@ -532,6 +532,7 @@ const tests: TestCase[] = [
         writeFileRel(tmpRoot, 'dist/index.html', '<html></html>');
         writeFileRel(tmpRoot, 'dist/assets/app.js', 'console.log("ok");');
         writeFileRel(tmpRoot, 'dist/.agents/skill-registry.json', '{}');
+        writeFileRel(tmpRoot, 'dist/agents/skill-registry.json', '{}');
         writeFileRel(tmpRoot, 'dist/AGENTS.md', '# instructions');
         writeFileRel(tmpRoot, 'dist/docs/brain/pages/Tasks.md', '# brain');
         writeFileRel(tmpRoot, 'server-build/server.cjs', 'module.exports = {};');
@@ -542,6 +543,7 @@ const tests: TestCase[] = [
         assert.equal(scan.ok, false);
         const flagged = scan.findings.map((f: { path: string }) => f.path.replace(/\\/g, '/'));
         assert.ok(flagged.includes('dist/.agents/skill-registry.json'));
+        assert.ok(flagged.includes('dist/agents/skill-registry.json'));
         assert.ok(flagged.includes('dist/AGENTS.md'));
         assert.ok(flagged.includes('dist/docs/brain/pages/Tasks.md'));
       } finally {

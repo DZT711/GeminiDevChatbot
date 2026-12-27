@@ -49,16 +49,16 @@ function sha256Hex(content: string): string {
 
 function seedMinimalPortableFixture(root: string) {
   const skillBody = '---\nname: sample-skill\ndescription: fixture\n---\n# Sample\n';
-  writeRel(root, '.agents/skills/sample-skill/SKILL.md', skillBody);
-  writeRel(root, '.agents/skills/sample-skill/LICENSE', 'MIT License\n');
+  writeRel(root, 'agents/skills/sample-skill/SKILL.md', skillBody);
+  writeRel(root, 'agents/skills/sample-skill/LICENSE', 'MIT License\n');
   writeRel(
     root,
-    '.agents/skill-routing.md',
+    'agents/skill-routing.md',
     '| Task | Primary | Files | Rule |\n|---|---|---|---|\n| **1. Test** | `sample-skill` | `SKILL.md` | Use it. |\n',
   );
   writeRel(
     root,
-    '.agents/skill-registry.json',
+    'agents/skill-registry.json',
     JSON.stringify(
       {
         schemaVersion: '1.0.0',
@@ -72,8 +72,8 @@ function seedMinimalPortableFixture(root: string) {
             sourcePath: 'skills/sample-skill/SKILL.md',
             pinnedCommit: '0'.repeat(40),
             license: 'MIT',
-            licensePath: '.agents/skills/sample-skill/LICENSE',
-            localPath: '.agents/skills/sample-skill/SKILL.md',
+            licensePath: 'agents/skills/sample-skill/LICENSE',
+            localPath: 'agents/skills/sample-skill/SKILL.md',
             sha256: sha256Hex(skillBody),
             reviewedAt: '2026-12-20',
             triggers: ['test'],
@@ -92,15 +92,15 @@ function seedMinimalPortableFixture(root: string) {
       'node_modules/',
       '.env*',
       '!.env.example',
-      '.agents/*',
-      '!.agents/skill-registry.json',
-      '!.agents/skill-routing.md',
-      '!.agents/skills/',
-      '.agents/skills/*',
-      '!.agents/skills/sample-skill/',
-      '.agents/skills/sample-skill/*',
-      '!.agents/skills/sample-skill/SKILL.md',
-      '!.agents/skills/sample-skill/LICENSE',
+      'agents/*',
+      '!agents/skill-registry.json',
+      '!agents/skill-routing.md',
+      '!agents/skills/',
+      'agents/skills/*',
+      '!agents/skills/sample-skill/',
+      'agents/skills/sample-skill/*',
+      '!agents/skills/sample-skill/SKILL.md',
+      '!agents/skills/sample-skill/LICENSE',
       '/.claude/',
       '.gemini/',
       'test-results/',
@@ -148,7 +148,7 @@ const tests: TestCase[] = [
       assert.match(ciYml, /run:\s*npm run verify:skills/);
       assert.match(ciYml, /run:\s*npm run verify:portability/);
       assert.match(ciYml, /run:\s*npm run test:review-r49-r52/);
-      assert.doesNotMatch(ciYml, /if\s+\[\s+-f\s+\.agents\/skill-registry\.json\s+\]/);
+      assert.doesNotMatch(ciYml, /if\s+\[\s+-f\s+\.?agents\/skill-registry\.json\s+\]/);
     },
   },
   // ================= R50: Pre-Handoff Portability Verifier =================
@@ -170,18 +170,18 @@ const tests: TestCase[] = [
     },
   },
   {
-    name: 'R50.2: Portability verifier fails closed on ignored .agents/, ignored AGENTS.md, missing skill files, leaked .gemini/, and conditional CI skip',
+    name: 'R50.2: Portability verifier fails closed on ignored agents/, ignored AGENTS.md, missing skill files, leaked .gemini/, and conditional CI skip',
     run: async () => {
       const { verifyPortability } = await import(portabilityModPath);
 
-      // Case A: blanket .agents/ ignore
+      // Case A: blanket agents/ ignore
       let tmp = makeTmpDir('devgenie-r50-a-');
       try {
         seedMinimalPortableFixture(tmp);
-        writeRel(tmp, '.gitignore', 'node_modules/\n.env*\n.agents/\n/.claude/\n.gemini/\ntest-results/\nplaywright-report/\nblob-report/\n');
+        writeRel(tmp, '.gitignore', 'node_modules/\n.env*\nagents/\n/.claude/\n.gemini/\ntest-results/\nplaywright-report/\nblob-report/\n');
         const res = verifyPortability({ rootDir: tmp, forceNoGit: true });
         assert.equal(res.ok, false);
-        assert.ok(res.errors.some((e: string) => /excluded by \.gitignore.*\.agents\/skill-registry\.json/.test(e)));
+        assert.ok(res.errors.some((e: string) => /excluded by \.gitignore.*\bagents\/skill-registry\.json/.test(e)));
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
@@ -203,10 +203,10 @@ const tests: TestCase[] = [
       tmp = makeTmpDir('devgenie-r50-c-');
       try {
         seedMinimalPortableFixture(tmp);
-        fs.unlinkSync(path.join(tmp, '.agents/skills/sample-skill/SKILL.md'));
+        fs.unlinkSync(path.join(tmp, 'agents/skills/sample-skill/SKILL.md'));
         const res = verifyPortability({ rootDir: tmp, forceNoGit: true });
         assert.equal(res.ok, false);
-        assert.ok(res.errors.some((e: string) => /Missing mandatory file.*\.agents\/skills\/sample-skill\/SKILL\.md/.test(e)));
+        assert.ok(res.errors.some((e: string) => /Missing mandatory file.*\bagents\/skills\/sample-skill\/SKILL\.md/.test(e)));
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
@@ -228,7 +228,7 @@ const tests: TestCase[] = [
       tmp = makeTmpDir('devgenie-r50-e-');
       try {
         seedMinimalPortableFixture(tmp);
-        writeRel(tmp, '.github/workflows/ci.yml', 'steps:\n  - run: if [ -f .agents/skill-registry.json ]; then npm run verify:skills; fi\n');
+        writeRel(tmp, '.github/workflows/ci.yml', 'steps:\n  - run: if [ -f agents/skill-registry.json ]; then npm run verify:skills; fi\n');
         const res = verifyPortability({ rootDir: tmp, forceNoGit: true });
         assert.equal(res.ok, false);
         assert.ok(res.errors.some((e: string) => /conditionally skips verify:skills/.test(e)));

@@ -74,8 +74,8 @@ function extractRoutingSkillIds(routingMarkdown, knownSkillIds) {
 
 export function verifySkillRegistry(options = {}) {
   const rootDir = path.resolve(options.rootDir || process.cwd());
-  const registryRel = options.registryPath || '.agents/skill-registry.json';
-  const routingRel = options.routingPath || '.agents/skill-routing.md';
+  const registryRel = options.registryPath || 'agents/skill-registry.json';
+  const routingRel = options.routingPath || 'agents/skill-routing.md';
   const requireLicenseIntegrity = Boolean(options.requireLicenseIntegrity);
   const errors = [];
 
@@ -167,8 +167,8 @@ export function verifySkillRegistry(options = {}) {
 
     if (typeof entry.localPath !== 'string' || !isSafeRelativePath(entry.localPath)) {
       errors.push(`Skill "${id}" has unsafe or invalid localPath "${String(entry.localPath)}".`);
-    } else if (!entry.localPath.startsWith('.agents/skills/')) {
-      errors.push(`Skill "${id}" localPath must live under ".agents/skills/".`);
+    } else if (!entry.localPath.startsWith('agents/skills/')) {
+      errors.push(`Skill "${id}" localPath must live under "agents/skills/".`);
     } else {
       const absLocal = resolveInsideRoot(rootDir, entry.localPath);
       if (!absLocal || !fs.existsSync(absLocal) || !fs.statSync(absLocal).isFile()) {

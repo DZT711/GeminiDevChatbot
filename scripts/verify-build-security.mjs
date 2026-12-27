@@ -105,9 +105,9 @@ export const FORBIDDEN_PUBLIC_BOUNDARY_RULES = [
   },
   {
     id: 'DEV_SKILLS_DIRECTORY',
-    reason: 'Internal .agents/ engineering directory must not be exposed in public/ or dist/.',
-    remediation: 'Remove .agents/ copies from public/ and rebuild dist/.',
-    test: (rel) => /(^|[\\/])\.agents([\\/]|$)/i.test(rel),
+    reason: 'Internal agents/ or legacy .agents/ engineering directory must not be exposed in public/ or dist/.',
+    remediation: 'Remove agents/ or legacy .agents/ copies from public/ and rebuild dist/.',
+    test: (rel) => /(^|[\\/])\.?agents([\\/]|$)/i.test(rel),
   },
   {
     id: 'AGENTS_INSTRUCTIONS',

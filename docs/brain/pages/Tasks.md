@@ -341,7 +341,7 @@ type:: [[type/task]]
 - [x] `PRC-02.3-03` (`PRC-02.2-F03` — HIGH test integrity): Replaced unpinned SQL rollback snippet in `PRC02-PG-08` with pinned-client check and added `PRC02-PG-11` (`PG-RB01`–`10`) real `ConversationMessageService.saveMessage` `db.transaction` rollback suite (`BLOCKED` locally: `DATABASE_URL` unset).
 - [x] `PRC-02.3-04` (READ-ONLY): Completed Option A feasibility assessment (`A01`–`A15`, Options A/B/C/D comparison; zero Option A implementation).
 - [ ] **Independent source review, exact-commit hosted CI (incl. real PG `PRC02-PG-01..12` & `LIVE-R72-PW05`), production requalification & owner acceptance** (`PRC-02` remains `OPEN`).
-- [ ] **Pre-existing snapshot deviation**: Restore `.agents/skill-registry.json` & `.agents/skill-routing.md` from Git repository before hosted/local `verify:ci` (`NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`).
+- [ ] **Snapshot preflight (ENG-01)**: Verify `agents/skill-registry.json`, `agents/skill-routing.md` and four project notes against a post-rename commit before `verify:ci` and after AI Studio export (`NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`).
 
 ---
 
