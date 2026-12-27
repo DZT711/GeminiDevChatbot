@@ -343,3 +343,14 @@ type:: [[type/task]]
 - [ ] **Independent source review, exact-commit hosted CI (incl. real PG `PRC02-PG-01..12` & `LIVE-R72-PW05`), production requalification & owner acceptance** (`PRC-02` remains `OPEN`).
 - [ ] **Pre-existing snapshot deviation**: Restore `.agents/skill-registry.json` & `.agents/skill-routing.md` from Git repository before hosted/local `verify:ci` (`NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`).
 
+---
+
+## Bounded Maintenance: `PRC-02.4` Engineering Asset Recovery & Persistence Acknowledgement Integrity — 2026-12-27
+
+- [x] `PRC-02.4-01` (`PRC-02.3-F01` — CRITICAL): Recovered all 6 missing `.agents/*` files byte-for-byte from `88ad65a689cd61c7f33d99a6b5cda3d01145fbab`, verified exact SHA-256 hashes, ran `bootstrap:skills` (`9` skills / `18` assets), `verify:skills`, and `verify:portability` (`LOCAL_FILES_VERIFIED`, `EXPORT_PERSISTENCE_UNCONFIRMED`, `REMOTE_GIT_CONFIRMATION_PENDING`).
+- [x] `PRC-02.4-02` (HIGH): Documented asset-loss investigation, recovery procedure, and preflight checks in `docs/engineering/AI_STUDIO_WORKFLOW.md` only.
+- [x] `PRC-02.4-03` (`PRC-02.3-F02` — HIGH): Reproduced all 3 false-positive `message_saved` ACK paths RED; implemented `saveMessageWithOutcome()` with `.returning({ id: messages.id })` (`ConversationMessageService.ts`) and fail-closed `message_saved` gating on completion + error paths (`AgentIntegrationService.ts`) with zero client/SSE protocol changes; added `ACK01`–`ACK24` (`49/49 PASS`) and guarded real-PG `PRC02-PG-13`.
+- [ ] **Independent source review, exact-commit hosted CI (incl. `PRC02-PG-13` real PG & export persistence verification), production requalification & owner acceptance** (`PRC-02` remains `OPEN`).
+- [ ] **`P01-B`, `P01-C`, `P02`–`P12` remain paused** until explicit owner authorization (`NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`).
+
+

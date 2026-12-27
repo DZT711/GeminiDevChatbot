@@ -124,6 +124,20 @@ export interface GetSessionMessagesOptions {
   limit?: number;
 }
 
+export type MessagePersistenceStatus =
+  | 'persisted_db'
+  | 'rejected_sibling'
+  | 'rejected_finality'
+  | 'memory_only_unavailable'
+  | 'failed_db';
+
+export interface MessagePersistenceResult {
+  message: CanonicalMessage;
+  persistedDurably: boolean;
+  status: MessagePersistenceStatus;
+  errorMessage?: string;
+}
+
 /**
  * Canonical Conversation Message Service
  * Single authoritative persistence and retrieval service for all conversational
@@ -143,8 +157,19 @@ export class ConversationMessageService {
 
   /**
    * Persists a canonical message idempotently with durable in-memory caching and database sync.
+   * Backward-compatible wrapper returning only the canonical message record.
    */
   public async saveMessage(input: CanonicalMessageInput): Promise<CanonicalMessage> {
+    const outcome = await this.saveMessageWithOutcome(input);
+    return outcome.message;
+  }
+
+  /**
+   * Persists a canonical message and reports truthful PostgreSQL durability status.
+   * Callers that emit durable persistence acknowledgements (e.g. SSE `message_saved`)
+   * MUST check `persistedDurably === true && status === 'persisted_db' && message.id === expectedId`.
+   */
+  public async saveMessageWithOutcome(input: CanonicalMessageInput): Promise<MessagePersistenceResult> {
     if (!input.sessionId) {
       throw new Error('sessionId is required to persist a conversation message');
     }
@@ -339,14 +364,30 @@ export class ConversationMessageService {
               errorStatus: typeof incomingMeta.errorStatus === 'number' ? incomingMeta.errorStatus : null,
             });
             if (!terminalCheck.ok) {
-              return existingSibling;
+              return {
+                message: existingSibling,
+                persistedDurably: false,
+                status: 'memory_only_unavailable',
+              };
             }
-            return applyInMemoryCommit(existingSibling.id);
+            return {
+              message: applyInMemoryCommit(existingSibling.id),
+              persistedDurably: false,
+              status: 'memory_only_unavailable',
+            };
           }
-          return existingSibling;
+          return {
+            message: existingSibling,
+            persistedDurably: false,
+            status: 'memory_only_unavailable',
+          };
         }
       }
-      return applyInMemoryCommit();
+      return {
+        message: applyInMemoryCommit(),
+        persistedDurably: false,
+        status: 'memory_only_unavailable',
+      };
     }
 
     // DB-usable path: persist to PostgreSQL FIRST and only mutate in-memory cache strictly
@@ -494,7 +535,7 @@ export class ConversationMessageService {
                 ),
               );
           }
-          await tx.insert(messages).values(rowValues).onConflictDoUpdate({
+          const upsertedRows = await tx.insert(messages).values(rowValues).onConflictDoUpdate({
             target: messages.id,
             set: {
               content: sql`excluded.content`,
@@ -514,13 +555,22 @@ export class ConversationMessageService {
               parentMessageId: sql`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
             },
             setWhere: notStoppedGuardSql,
-          });
+          }).returning({ id: messages.id });
+          const upsertedMatched = Array.isArray(upsertedRows) && upsertedRows.some((r) => r?.id === messageId);
+          if (!upsertedMatched && replacedIds.length > 0) {
+            throw new Error('RETRY_UPSERT_BLOCKED_BY_FINALITY');
+          }
           const [persisted] = await tx
             .select()
             .from(messages)
             .where(and(eq(messages.id, messageId), eq(messages.sessionId, input.sessionId)))
             .limit(1);
-          return { kind: 'committed' as const, replacedIds, persisted: persisted || null };
+          return {
+            kind: 'committed' as const,
+            replacedIds,
+            persisted: persisted || null,
+            upsertedMatched,
+          };
         });
 
         this.dbAvailable = true;
@@ -529,19 +579,40 @@ export class ConversationMessageService {
           const list = (this.inMemoryMessages.get(input.sessionId) || []).filter((m) => m.id !== messageId);
           if (!list.some((m) => m.id === winner.id)) list.push(winner);
           this.inMemoryMessages.set(input.sessionId, list);
-          return winner;
+          return {
+            message: winner,
+            persistedDurably: false,
+            status: 'rejected_sibling',
+          };
+        }
+        if (!txOutcome.upsertedMatched || !txOutcome.persisted || txOutcome.persisted.id !== messageId) {
+          const existingCanonical = txOutcome.persisted ? mapDbRowToCanonical(txOutcome.persisted) : null;
+          if (existingCanonical) {
+            const list = (this.inMemoryMessages.get(input.sessionId) || []).filter((m) => m.id !== messageId);
+            list.push(existingCanonical);
+            this.inMemoryMessages.set(input.sessionId, list);
+          }
+          return {
+            message: existingCanonical || canonicalMsg,
+            persistedDurably: false,
+            status: txOutcome.upsertedMatched ? 'failed_db' : 'rejected_finality',
+          };
         }
         const replacedSet = new Set(txOutcome.replacedIds);
-        const committed = txOutcome.persisted ? mapDbRowToCanonical(txOutcome.persisted) : canonicalMsg;
+        const committed = mapDbRowToCanonical(txOutcome.persisted);
         const filtered = (this.inMemoryMessages.get(input.sessionId) || []).filter(
           (m) => !replacedSet.has(m.id) && m.id !== messageId,
         );
         filtered.push(committed);
         this.inMemoryMessages.set(input.sessionId, filtered);
-        return committed;
+        return {
+          message: committed,
+          persistedDurably: true,
+          status: 'persisted_db',
+        };
       }
 
-      await db.insert(messages).values(rowValues).onConflictDoUpdate({
+      const upsertedRows = await db.insert(messages).values(rowValues).onConflictDoUpdate({
         target: messages.id,
         set: {
           content: sql`excluded.content`,
@@ -561,15 +632,35 @@ export class ConversationMessageService {
           parentMessageId: sql`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
         },
         setWhere: notStoppedGuardSql,
-      });
+      }).returning({ id: messages.id });
       this.dbAvailable = true;
-      return applyInMemoryCommit();
+      if (!Array.isArray(upsertedRows) || !upsertedRows.some((r) => r?.id === messageId)) {
+        const existingInMem = (this.inMemoryMessages.get(input.sessionId) || []).find((m) => m.id === messageId);
+        return {
+          message: existingInMem || canonicalMsg,
+          persistedDurably: false,
+          status: 'rejected_finality',
+        };
+      }
+      return {
+        message: applyInMemoryCommit(),
+        persistedDurably: true,
+        status: 'persisted_db',
+      };
     } catch (insertErr: any) {
+      if (insertErr instanceof Error && insertErr.message === 'RETRY_UPSERT_BLOCKED_BY_FINALITY') {
+        this.dbAvailable = true;
+        return {
+          message: canonicalMsg,
+          persistedDurably: false,
+          status: 'rejected_finality',
+        };
+      }
       // If error is foreign key violation on session_id, re-ensure session and retry once
       if (insertErr?.code === '23503' && String(insertErr?.detail || insertErr?.message).includes('sessions')) {
         try {
           await this.ensureSessionExists(input.sessionId, input.userId);
-          await db.insert(messages).values(rowValues).onConflictDoUpdate({
+          const retryRows = await db.insert(messages).values(rowValues).onConflictDoUpdate({
             target: messages.id,
             set: {
               content: sql`excluded.content`,
@@ -581,20 +672,44 @@ export class ConversationMessageService {
               responseCode: sql`excluded.response_code`
             },
             setWhere: notStoppedGuardSql,
-          });
+          }).returning({ id: messages.id });
           this.dbAvailable = true;
-          return applyInMemoryCommit();
+          if (!Array.isArray(retryRows) || !retryRows.some((r) => r?.id === messageId)) {
+            const existingInMem = (this.inMemoryMessages.get(input.sessionId) || []).find((m) => m.id === messageId);
+            return {
+              message: existingInMem || canonicalMsg,
+              persistedDurably: false,
+              status: 'rejected_finality',
+            };
+          }
+          return {
+            message: applyInMemoryCommit(),
+            persistedDurably: true,
+            status: 'persisted_db',
+          };
         } catch (retryErr: any) {
           this.dbAvailable = false;
           this.lastDbCheck = Date.now();
-          console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErr?.message || retryErr);
-          return canonicalMsg;
+          const retryErrMsg = retryErr?.message || String(retryErr);
+          console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErrMsg);
+          return {
+            message: canonicalMsg,
+            persistedDurably: false,
+            status: 'failed_db',
+            errorMessage: retryErrMsg,
+          };
         }
       }
       this.dbAvailable = false;
       this.lastDbCheck = Date.now();
-      console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErr?.message || insertErr);
-      return canonicalMsg;
+      const insertErrMsg = insertErr?.message || String(insertErr);
+      console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErrMsg);
+      return {
+        message: canonicalMsg,
+        persistedDurably: false,
+        status: 'failed_db',
+        errorMessage: insertErrMsg,
+      };
     }
   }
 

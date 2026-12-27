@@ -16057,8 +16057,18 @@ var init_ConversationMessageService = __esm({
       }
       /**
        * Persists a canonical message idempotently with durable in-memory caching and database sync.
+       * Backward-compatible wrapper returning only the canonical message record.
        */
       async saveMessage(input) {
+        const outcome = await this.saveMessageWithOutcome(input);
+        return outcome.message;
+      }
+      /**
+       * Persists a canonical message and reports truthful PostgreSQL durability status.
+       * Callers that emit durable persistence acknowledgements (e.g. SSE `message_saved`)
+       * MUST check `persistedDurably === true && status === 'persisted_db' && message.id === expectedId`.
+       */
+      async saveMessageWithOutcome(input) {
         if (!input.sessionId) {
           throw new Error("sessionId is required to persist a conversation message");
         }
@@ -16216,14 +16226,30 @@ var init_ConversationMessageService = __esm({
                   errorStatus: typeof incomingMeta.errorStatus === "number" ? incomingMeta.errorStatus : null
                 });
                 if (!terminalCheck.ok) {
-                  return existingSibling;
+                  return {
+                    message: existingSibling,
+                    persistedDurably: false,
+                    status: "memory_only_unavailable"
+                  };
                 }
-                return applyInMemoryCommit(existingSibling.id);
+                return {
+                  message: applyInMemoryCommit(existingSibling.id),
+                  persistedDurably: false,
+                  status: "memory_only_unavailable"
+                };
               }
-              return existingSibling;
+              return {
+                message: existingSibling,
+                persistedDurably: false,
+                status: "memory_only_unavailable"
+              };
             }
           }
-          return applyInMemoryCommit();
+          return {
+            message: applyInMemoryCommit(),
+            persistedDurably: false,
+            status: "memory_only_unavailable"
+          };
         }
         const hasExplicitIncomingAttachments = normalizedAttachments.length > 0;
         const rowValues = {
@@ -16351,7 +16377,7 @@ var init_ConversationMessageService = __esm({
                   )
                 );
               }
-              await tx.insert(messages).values(rowValues).onConflictDoUpdate({
+              const upsertedRows2 = await tx.insert(messages).values(rowValues).onConflictDoUpdate({
                 target: messages.id,
                 set: {
                   content: sql4`excluded.content`,
@@ -16371,9 +16397,18 @@ var init_ConversationMessageService = __esm({
                   parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
                 },
                 setWhere: notStoppedGuardSql
-              });
+              }).returning({ id: messages.id });
+              const upsertedMatched = Array.isArray(upsertedRows2) && upsertedRows2.some((r) => r?.id === messageId);
+              if (!upsertedMatched && replacedIds.length > 0) {
+                throw new Error("RETRY_UPSERT_BLOCKED_BY_FINALITY");
+              }
               const [persisted] = await tx.select().from(messages).where(and2(eq3(messages.id, messageId), eq3(messages.sessionId, input.sessionId))).limit(1);
-              return { kind: "committed", replacedIds, persisted: persisted || null };
+              return {
+                kind: "committed",
+                replacedIds,
+                persisted: persisted || null,
+                upsertedMatched
+              };
             });
             this.dbAvailable = true;
             if (txOutcome.kind === "rejected") {
@@ -16381,18 +16416,39 @@ var init_ConversationMessageService = __esm({
               const list = (this.inMemoryMessages.get(input.sessionId) || []).filter((m) => m.id !== messageId);
               if (!list.some((m) => m.id === winner.id)) list.push(winner);
               this.inMemoryMessages.set(input.sessionId, list);
-              return winner;
+              return {
+                message: winner,
+                persistedDurably: false,
+                status: "rejected_sibling"
+              };
+            }
+            if (!txOutcome.upsertedMatched || !txOutcome.persisted || txOutcome.persisted.id !== messageId) {
+              const existingCanonical = txOutcome.persisted ? mapDbRowToCanonical(txOutcome.persisted) : null;
+              if (existingCanonical) {
+                const list = (this.inMemoryMessages.get(input.sessionId) || []).filter((m) => m.id !== messageId);
+                list.push(existingCanonical);
+                this.inMemoryMessages.set(input.sessionId, list);
+              }
+              return {
+                message: existingCanonical || canonicalMsg,
+                persistedDurably: false,
+                status: txOutcome.upsertedMatched ? "failed_db" : "rejected_finality"
+              };
             }
             const replacedSet = new Set(txOutcome.replacedIds);
-            const committed = txOutcome.persisted ? mapDbRowToCanonical(txOutcome.persisted) : canonicalMsg;
+            const committed = mapDbRowToCanonical(txOutcome.persisted);
             const filtered = (this.inMemoryMessages.get(input.sessionId) || []).filter(
               (m) => !replacedSet.has(m.id) && m.id !== messageId
             );
             filtered.push(committed);
             this.inMemoryMessages.set(input.sessionId, filtered);
-            return committed;
+            return {
+              message: committed,
+              persistedDurably: true,
+              status: "persisted_db"
+            };
           }
-          await db.insert(messages).values(rowValues).onConflictDoUpdate({
+          const upsertedRows = await db.insert(messages).values(rowValues).onConflictDoUpdate({
             target: messages.id,
             set: {
               content: sql4`excluded.content`,
@@ -16412,14 +16468,34 @@ var init_ConversationMessageService = __esm({
               parentMessageId: sql4`COALESCE(excluded.parent_message_id, messages.parent_message_id)`
             },
             setWhere: notStoppedGuardSql
-          });
+          }).returning({ id: messages.id });
           this.dbAvailable = true;
-          return applyInMemoryCommit();
+          if (!Array.isArray(upsertedRows) || !upsertedRows.some((r) => r?.id === messageId)) {
+            const existingInMem = (this.inMemoryMessages.get(input.sessionId) || []).find((m) => m.id === messageId);
+            return {
+              message: existingInMem || canonicalMsg,
+              persistedDurably: false,
+              status: "rejected_finality"
+            };
+          }
+          return {
+            message: applyInMemoryCommit(),
+            persistedDurably: true,
+            status: "persisted_db"
+          };
         } catch (insertErr) {
+          if (insertErr instanceof Error && insertErr.message === "RETRY_UPSERT_BLOCKED_BY_FINALITY") {
+            this.dbAvailable = true;
+            return {
+              message: canonicalMsg,
+              persistedDurably: false,
+              status: "rejected_finality"
+            };
+          }
           if (insertErr?.code === "23503" && String(insertErr?.detail || insertErr?.message).includes("sessions")) {
             try {
               await this.ensureSessionExists(input.sessionId, input.userId);
-              await db.insert(messages).values(rowValues).onConflictDoUpdate({
+              const retryRows = await db.insert(messages).values(rowValues).onConflictDoUpdate({
                 target: messages.id,
                 set: {
                   content: sql4`excluded.content`,
@@ -16431,20 +16507,44 @@ var init_ConversationMessageService = __esm({
                   responseCode: sql4`excluded.response_code`
                 },
                 setWhere: notStoppedGuardSql
-              });
+              }).returning({ id: messages.id });
               this.dbAvailable = true;
-              return applyInMemoryCommit();
+              if (!Array.isArray(retryRows) || !retryRows.some((r) => r?.id === messageId)) {
+                const existingInMem = (this.inMemoryMessages.get(input.sessionId) || []).find((m) => m.id === messageId);
+                return {
+                  message: existingInMem || canonicalMsg,
+                  persistedDurably: false,
+                  status: "rejected_finality"
+                };
+              }
+              return {
+                message: applyInMemoryCommit(),
+                persistedDurably: true,
+                status: "persisted_db"
+              };
             } catch (retryErr) {
               this.dbAvailable = false;
               this.lastDbCheck = Date.now();
-              console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErr?.message || retryErr);
-              return canonicalMsg;
+              const retryErrMsg = retryErr?.message || String(retryErr);
+              console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErrMsg);
+              return {
+                message: canonicalMsg,
+                persistedDurably: false,
+                status: "failed_db",
+                errorMessage: retryErrMsg
+              };
             }
           }
           this.dbAvailable = false;
           this.lastDbCheck = Date.now();
-          console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErr?.message || insertErr);
-          return canonicalMsg;
+          const insertErrMsg = insertErr?.message || String(insertErr);
+          console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErrMsg);
+          return {
+            message: canonicalMsg,
+            persistedDurably: false,
+            status: "failed_db",
+            errorMessage: insertErrMsg
+          };
         }
       }
       /**
@@ -19427,6 +19527,29 @@ init_sandboxConfig();
 init_WorkspaceService();
 init_executionModes();
 init_streamingProtocol();
+async function persistMessageWithOutcome(msgSvc, input) {
+  const hasOwnSaveOverride = Object.prototype.hasOwnProperty.call(msgSvc, "saveMessage");
+  const hasOwnOutcomeOverride = Object.prototype.hasOwnProperty.call(msgSvc, "saveMessageWithOutcome");
+  const canUseOutcome = typeof msgSvc.saveMessageWithOutcome === "function" && (!hasOwnSaveOverride || hasOwnOutcomeOverride);
+  if (canUseOutcome) {
+    const result = await msgSvc.saveMessageWithOutcome(input);
+    return {
+      message: result?.message,
+      persistedDurably: result?.persistedDurably === true,
+      status: result?.status ?? "failed_db",
+      errorMessage: result?.errorMessage
+    };
+  }
+  const message = await msgSvc.saveMessage(input);
+  return {
+    message,
+    persistedDurably: false,
+    status: "unverified_override"
+  };
+}
+function shouldEmitMessageSavedAck(args) {
+  return !args.cancelled && !args.internalAborted && !args.externalAborted && !args.resDestroyed && !args.resWritableEnded && args.outcome.persistedDurably === true && args.outcome.status === "persisted_db" && args.outcome.message?.id === args.expectedMessageId;
+}
 function monotonicNowMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
@@ -20688,7 +20811,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               ...request.retryOfMessageId ? { retryOfMessageId: request.retryOfMessageId } : {},
               ...request.retryAttemptAt ? { retryAttemptAt: request.retryAttemptAt } : {}
             });
-            const savedMessage = await di.conversationMessageService.saveMessage({
+            const savedOutcome = await persistMessageWithOutcome(di.conversationMessageService, {
               id: asstMsgId,
               sessionId: request.sessionId,
               userId: request.userId,
@@ -20709,8 +20832,27 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
               ...request.retryAttemptAt ? { retryAttemptAt: request.retryAttemptAt } : {}
             });
             persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
-            if (!activeExecution.cancelled && !abortController.signal.aborted && !externalSignal?.aborted && !res?.destroyed && !res?.writableEnded && savedMessage.id === asstMsgId) {
-              sendEvent("message_saved", savedMessage);
+            if (shouldEmitMessageSavedAck({
+              outcome: savedOutcome,
+              expectedMessageId: asstMsgId,
+              cancelled: activeExecution.cancelled,
+              internalAborted: abortController.signal.aborted,
+              externalAborted: Boolean(externalSignal?.aborted),
+              resDestroyed: Boolean(res?.destroyed),
+              resWritableEnded: Boolean(res?.writableEnded)
+            })) {
+              sendEvent("message_saved", savedOutcome.message);
+            } else if (!savedOutcome.persistedDurably || savedOutcome.status !== "persisted_db" || savedOutcome.message?.id !== asstMsgId) {
+              console.warn("[AgentIntegrationService] Suppressed message_saved ACK for non-durable assistant persistence:", sanitizeServerLogEntry(
+                savedOutcome.errorMessage ? new Error(savedOutcome.errorMessage) : new Error(`persistence_status:${savedOutcome.status}`),
+                {
+                  correlationId: requestId,
+                  stage: "assistant_message_persist_ack_suppressed",
+                  category: savedOutcome.status,
+                  provider: effectiveProvider,
+                  model: activeModel
+                }
+              ));
             }
           } catch (saveErr) {
             console.warn("[AgentIntegrationService] Assistant message persistence notice:", sanitizeServerLogEntry(saveErr, {
@@ -20843,7 +20985,7 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           const isAgent = request.interactionType === "AGENT" || Boolean(request.workspaceId);
           const targetInteractionType = request.interactionType === "AGENT" || request.interactionType === "CHAT" ? request.interactionType : isAgent ? "AGENT" : "CHAT";
           const targetResponseCode = targetInteractionType === "AGENT" ? "AGENT_ERROR" : "CHAT_ERROR";
-          const savedError = await di.conversationMessageService.saveMessage({
+          const savedErrorOutcome = await persistMessageWithOutcome(di.conversationMessageService, {
             id: asstMsgId,
             sessionId: request.sessionId,
             userId: request.userId,
@@ -20859,7 +21001,28 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             planId: request.codingContext?.planContext?.planId,
             parentMessageId: request.userMessageId || `user-${executionId}`
           });
-          sendEvent("message_saved", savedError);
+          if (shouldEmitMessageSavedAck({
+            outcome: savedErrorOutcome,
+            expectedMessageId: asstMsgId,
+            cancelled: activeExecution.cancelled,
+            internalAborted: abortController.signal.aborted,
+            externalAborted: Boolean(externalSignal?.aborted),
+            resDestroyed: Boolean(res?.destroyed),
+            resWritableEnded: Boolean(res?.writableEnded)
+          })) {
+            sendEvent("message_saved", savedErrorOutcome.message);
+          } else if (!savedErrorOutcome.persistedDurably || savedErrorOutcome.status !== "persisted_db" || savedErrorOutcome.message?.id !== asstMsgId) {
+            console.warn("[AgentIntegrationService] Suppressed message_saved ACK for non-durable error persistence:", sanitizeServerLogEntry(
+              savedErrorOutcome.errorMessage ? new Error(savedErrorOutcome.errorMessage) : new Error(`persistence_status:${savedErrorOutcome.status}`),
+              {
+                correlationId: requestId,
+                stage: "error_message_persist_ack_suppressed",
+                category: savedErrorOutcome.status,
+                provider: requestedProvider || "google",
+                model: activeModel
+              }
+            ));
+          }
         } catch (saveErr) {
           console.warn("[AgentIntegrationService] Error message persistence notice:", sanitizeServerLogEntry(saveErr, {
             correlationId: requestId,

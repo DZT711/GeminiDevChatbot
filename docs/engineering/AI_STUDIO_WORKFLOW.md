@@ -95,3 +95,21 @@ When executing authorized live model smoke checks outside Google AI Studio:
 - At the start of every task in a locked AI Studio conversation, read [`docs/brain/CURRENT_CONTEXT.md`](../brain/CURRENT_CONTEXT.md) first (see `AGENTS.md` Section 5).
 - Before applying targeted fixes, review affected existing features (model key-alias badges, selector/composer/context-window parity, Stop/edit/regenerate metadata, and History Archive hydration) and pair fixes with deterministic regression tests.
 - The owner-authorized **`LFR-01`–`LFR-10` Legacy Feature Audit** and **`LFR-R1` / `LFR-R1.1` / `LFR-R1.2` CI Export Hygiene & Feature Traceability corrections** (`public/assets/aistudio/image_9c563855.png` removed; unified read-only, symlink-safe `scanExportHygiene()` with workspace-scoped `WORKSPACE_SKIP_DIR_NAMES`; `R53.8`–`R53.11` tests; 100-row checklist cross-reference in `FEATURE_INVENTORY.md`) are **`ACCEPTED / CLOSED`** (`a71dfab20efd2dc7e24a7debc6e392f411bfc026`, CI `51833560829` `SUCCESS`, scanner `20/20 PASS`; `LFR-R1.1` accepted as superseded corrective iteration). Strategic proposals live in [`docs/PRODUCT_ROADMAP.md`](../PRODUCT_ROADMAP.md) (`PROPOSED / PENDING OWNER APPROVAL`). **Legacy recovery implementation, Batch B, `P01-A-03`–`P12`, and `P01-B-01` code/schema work remain paused** until explicitly authorized by the owner.
+
+## 9. Engineering Asset Recovery & Snapshot Preflight (`PRC-02.4-02`, `2026-12-27`)
+
+- **Incident Reference**: Hosted CI run `36` / ID [`52140067165`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/52140067165) (`81e57c679a49ef43e08092a5f8e690a41d8802ee`, verify job `161226698802`) failed due to missing `.agents/skill-registry.json`. PostgreSQL job `161226698660` passed (`PRC-02` PG `12/12`, DB PW `28/28`, `LIVE-R72-PW05`, `PRC02-PG-11`, `PRC02-PG-12`).
+- **Observed Facts vs. Hypotheses**:
+  - *Confirmed repository fact*: Known-good commit `88ad65a689cd61c7f33d99a6b5cda3d01145fbab` retains all 6 tracked `.agents/*` files (`.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `PROJECT_NOTES.md` files).
+  - *Confirmed local snapshot fact*: Prior to `PRC-02.4-01` recovery, the 4 empty skill subdirectories existed under `.agents/skills/`, while all 6 tracked files were absent.
+  - *Consistent platform behavior*: AI Studio snapshot exports have previously dropped dot-directory or shell-written assets (historical CI `50620144525`).
+  - *Unverified hypothesis*: Exact internal exporter filter/sync rule responsible for omitting the 6 files in `81e57c67` cannot be inspected from inside the snapshot (`HAS_DOT_GIT=false`, no export manifest API).
+- **Mandatory Recovery & Preflight Procedure**:
+  1. Verify presence and SHA-256 of the 6 tracked `.agents/*` files before starting engineering tasks.
+  2. If any are missing in a snapshot, restore byte-for-byte from a pinned known-good GitHub commit (`raw.githubusercontent.com/DZT711/GeminiDevChatbot/<sha>/<path>`) and verify SHA-256 checksums immediately post-write (never overwrite or edit `skill-registry.json`, `skill-routing.md`, or `PROJECT_NOTES.md` heuristically).
+  3. Run `npm run bootstrap:skills` (`9` skills / `18` assets) → `npm run verify:skills` → `npm run verify:portability`.
+  4. Never declare a snapshot export-ready while any required tracked source file is missing; explicitly record:
+     - `LOCAL_FILES_VERIFIED` — once all 6 files pass local SHA-256 and `verify:skills` + `verify:portability`.
+     - `EXPORT_PERSISTENCE_UNCONFIRMED` — when platform export manifest inspection is unavailable from inside the sandbox.
+     - `REMOTE_GIT_CONFIRMATION_PENDING` — until the owner pushes/syncs and hosted GitHub Actions CI passes on the exact commit SHA.
+

@@ -1,6 +1,6 @@
 title:: Project State
 type:: [[type/project]]
-last-updated:: 2026-12-26
+last-updated:: 2026-12-27
 
 - # Project State: DevGenie
 
@@ -446,4 +446,17 @@ last-updated:: 2026-12-26
   - **`PRC-02.3-04` (READ-ONLY)**: Completed Option A feasibility assessment (zero Option A code, zero schema/migration changes, `R7-05`/`REGEN04`/`LIVE-R72-PW03` preserved byte-for-byte).
 - **Pre-existing Snapshot Deviation**: `.agents/skill-registry.json`, `.agents/skill-routing.md`, and `PROJECT_NOTES.md` were absent externally (`bootstrap:skills`, `verify:skills`, `verify:ci`, and `verify:portability` exit `1` at the missing registry file). `NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`.
 - **Status**: **`IMPLEMENTED LOCALLY — PRC-02 REMAINS OPEN PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION & OWNER ACCEPTANCE`**.
+
+---
+
+## `PRC-02.4` — Engineering Asset Recovery & Persistence Acknowledgement Integrity (`2026-12-27`)
+
+- **Baseline (`INDEPENDENT_REVIEWER_SUPPLIED`)**: `PRC-02.3` `81e57c679a49ef43e08092a5f8e690a41d8802ee` / Hosted CI run `36` (`52140067165`: verify job `161226698802` `FAILURE` on missing `.agents/skill-registry.json`; PG job `161226698660` `SUCCESS` — `PRC-02` PG `12/12`, DB PW `28/28`, `LIVE-R72-PW05`, `PRC02-PG-11`, `PRC02-PG-12`).
+- **Authorized Scope Implemented Locally (`PRC-02` remains `OPEN`)**:
+  - **`PRC-02.4-01` (`PRC-02.3-F01` — CRITICAL CI BLOCKER)**: Exact byte-for-byte recovery of the 6 missing `.agents/*` files (`.agents/skill-registry.json`, `.agents/skill-routing.md`, and 4 `PROJECT_NOTES.md` files) from pinned commit `88ad65a689cd61c7f33d99a6b5cda3d01145fbab`; SHA-256 verified; `npm run bootstrap:skills` (`9` skills / `18` assets), `npm run verify:skills`, and `npm run verify:portability` PASS. Flags: `LOCAL_FILES_VERIFIED`, `EXPORT_PERSISTENCE_UNCONFIRMED`, `REMOTE_GIT_CONFIRMATION_PENDING`.
+  - **`PRC-02.4-02` (HIGH — Read-Only Investigation + Prevention Doc)**: Documented observed facts vs. hypotheses, recovery steps, and preflight checks in `docs/engineering/AI_STUDIO_WORKFLOW.md` (Section 9) only (`AGENTS.md`, scripts, CI YAML, `.gitignore` untouched).
+  - **`PRC-02.4-03` (`PRC-02.3-F02` — HIGH — Reproduced RED & Fixed GREEN)**: Added `MessagePersistenceStatus`, `MessagePersistenceResult`, and `saveMessageWithOutcome()` using `.returning({ id: messages.id })` on all 3 upserts (sibling tx, non-sibling, FK retry) in `ConversationMessageService.ts` (backward-compatible `saveMessage()` wrapper preserved, `R7P05` preserved verbatim, `RETRY_UPSERT_BLOCKED_BY_FINALITY` rolls back delete safely); added fail-closed `persistMessageWithOutcome()` & `shouldEmitMessageSavedAck()` gating `message_saved` on both completion and error paths in `AgentIntegrationService.ts` (`R7P06` preserved verbatim, legacy own-property `saveMessage` overrides treated as `unverified_override`, sanitized suppression warnings). Zero client or SSE protocol changes. Added `ACK01`–`ACK24` (`test:prc02-reliability` `49/49 PASS`) and guarded real-PG `PRC02-PG-13` (`BLOCKED` locally: `DATABASE_URL` unset).
+- **External Notion**: `NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`.
+- **Status**: **`IMPLEMENTED LOCALLY — PRC-02 REMAINS OPEN PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG PRC02-PG-13), PRODUCTION REQUALIFICATION & OWNER ACCEPTANCE`**.
+
 

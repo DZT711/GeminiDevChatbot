@@ -754,9 +754,11 @@ async function run() {
       svc.ensureSessionExists = async () => 'usr-1';
       (db as any).insert = () => ({
         values: () => ({
-          onConflictDoUpdate: async () => {
-            throw new Error('simulated DB failure');
-          },
+          onConflictDoUpdate: () => ({
+            returning: async () => {
+              throw new Error('simulated DB failure');
+            },
+          }),
         }),
       });
       await svc.saveMessage({
@@ -830,6 +832,7 @@ async function run() {
   });
 
   await check('PRC02-F02-AGENT-ABORT-AND-META', 'AgentIntegrationService encodes retry lineage on save and skips assistant save on externalSignal abort', async () => {
+    const hadOwnSave = Object.prototype.hasOwnProperty.call(di.conversationMessageService, 'saveMessage');
     const origSave = di.conversationMessageService.saveMessage;
     const origGetClient = di.llmService.getClient;
     const origSetStatus = di.agentSessionService.setStatus;
@@ -912,7 +915,8 @@ async function run() {
       assert.equal(meta.retryOfMessageId, 'asst-old-1');
       assert.equal(meta.retryAttemptAt, 77777);
     } finally {
-      (di.conversationMessageService as any).saveMessage = origSave;
+      if (hadOwnSave) (di.conversationMessageService as any).saveMessage = origSave;
+      else delete (di.conversationMessageService as any).saveMessage;
       (di.llmService as any).getClient = origGetClient;
       (di.agentSessionService as any).setStatus = origSetStatus;
     }
@@ -1103,7 +1107,7 @@ async function run() {
       assert.ok(!joinedLogs.includes(SENTINEL_RC) && !joinedLogs.includes(SENTINEL_R), 'Logs must never contain reasoning sentinels');
     } finally {
       globalThis.fetch = origFetch;
-      (di.conversationMessageService as any).saveMessage = origSave;
+      delete (di.conversationMessageService as any).saveMessage;
       (di.llmService as any).getClient = origGetClient;
       (di.agentSessionService as any).setStatus = origSetStatus;
       console.log = origLog;
@@ -1476,6 +1480,985 @@ async function run() {
     assert.equal(survivingT25.length, 1);
     assert.equal(survivingT25[0].id, 'orig-t25');
     assert.equal(survivingT25[0].content, 'Durable original T25');
+  });
+
+  // =========================================================================
+  // PRC-02.4-03 (PRC-02.3-F02): Persistence Acknowledgement Integrity (ACK01..ACK24)
+  // =========================================================================
+  const parseSseEvents = (chunks: string[]) => {
+    const out: Array<{ type: string; data: any }> = [];
+    for (const chunk of chunks) {
+      for (const block of chunk.split('\n\n')) {
+        const line = block.trim();
+        if (!line.startsWith('data:')) continue;
+        try {
+          const parsed = JSON.parse(line.slice(5).trim());
+          if (parsed && typeof parsed.type === 'string') out.push(parsed);
+        } catch {}
+      }
+    }
+    return out;
+  };
+
+  const makeMockRes = () => {
+    const chunks: string[] = [];
+    const res = {
+      writableEnded: false,
+      destroyed: false,
+      write: (chunk: string) => {
+        chunks.push(String(chunk));
+        return true;
+      },
+      flush: () => {},
+      end: () => {
+        res.writableEnded = true;
+      },
+    };
+    return { res, chunks };
+  };
+
+  const makeBaseAgentRequest = (overrides: Record<string, any> = {}) => ({
+    sessionId: 'sess-ack',
+    userId: 'user-ack',
+    cleanPrompt: 'ACK_SENSITIVE_PROMPT_SHOULD_NOT_LOG',
+    history: [],
+    model: 'gemini-2.5-flash',
+    provider: 'google',
+    routingStrategy: 'DIRECT_CHAT',
+    apiKey: 'AIzaFakeSecretKeyForAckTesting123456',
+    interactionType: 'CHAT' as const,
+    assistantMessageId: 'asst-ack-1',
+    userMessageId: 'user-ack-1',
+    ...overrides,
+  });
+
+  const withAgentTestEnv = async (
+    opts: {
+      mode: 'success' | 'error';
+      setupMsgSvc?: () => () => void;
+      onBeforeStream?: () => void;
+    },
+    fn: (events: Array<{ type: string; data: any }>, warnings: string[]) => Promise<void> | void,
+    reqOverrides: Record<string, any> = {},
+    externalSignal?: AbortSignal,
+  ) => {
+    const origGetClient = di.llmService.getClient;
+    const origSetStatus = di.agentSessionService.setStatus;
+    const origWarn = console.warn;
+    const warnings: string[] = [];
+    const restoreMsg = opts.setupMsgSvc ? opts.setupMsgSvc() : () => {};
+
+    console.warn = (...args: any[]) => {
+      warnings.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
+    (di.agentSessionService as any).setStatus = async () => {};
+    (di.llmService as any).getClient = () => ({
+      models: {
+        generateContentStream: async function* () {
+          if (opts.onBeforeStream) opts.onBeforeStream();
+          if (opts.mode === 'error') {
+            throw new Error('SYNTHETIC_PROVIDER_STREAM_ERROR');
+          }
+          yield { text: 'ACK_ASSISTANT_BODY_TEXT', candidates: [{ content: { parts: [{ text: 'ACK_ASSISTANT_BODY_TEXT' }] } }] };
+        },
+      },
+    });
+
+    try {
+      const { res, chunks } = makeMockRes();
+      const svc = new AgentIntegrationService();
+      await svc.handleRequest(makeBaseAgentRequest(reqOverrides) as any, res as any, externalSignal);
+      const events = parseSseEvents(chunks);
+      await fn(events, warnings);
+    } finally {
+      restoreMsg();
+      (di.llmService as any).getClient = origGetClient;
+      (di.agentSessionService as any).setStatus = origSetStatus;
+      console.warn = origWarn;
+    }
+  };
+
+  const makeMockDbInsertReturning = (behavior: () => Promise<Array<{ id: string }>>) => {
+    const origInsert = (db as any).insert;
+    (db as any).insert = () => ({
+      values: () => ({
+        onConflictDoUpdate: () => ({
+          returning: behavior,
+        }),
+      }),
+    });
+    return () => {
+      (db as any).insert = origInsert;
+    };
+  };
+
+  await check('ACK01', 'Completion path emits message_saved exactly once on persisted_db with matching id', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const origEnsure = msgSvc.ensureSessionExists;
+    const origDbAvail = msgSvc.dbAvailable;
+    const origLastCheck = msgSvc.lastDbCheck;
+    const origTx = (db as any).transaction;
+
+    await withAgentTestEnv(
+      {
+        mode: 'success',
+        setupMsgSvc: () => {
+          msgSvc.dbAvailable = true;
+          msgSvc.lastDbCheck = 0;
+          msgSvc.ensureSessionExists = async () => 'user-ack';
+          (db as any).transaction = async (cb: any) =>
+            cb({
+              execute: async () => ({ rows: [] }),
+              select: () => ({
+                from: () => ({
+                  where: () => {
+                    const rows = [{
+                      id: 'asst-ack-1', sessionId: 'sess-ack', role: 'model', content: 'ACK_ASSISTANT_BODY_TEXT',
+                      modelUsed: 'gemini-2.5-flash', attachments: [], interactionType: 'CHAT',
+                      messageRole: 'ASSISTANT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+                      surface: 'CHAT', parentMessageId: 'user-ack-1', createdAt: new Date(),
+                    }];
+                    return Object.assign(Promise.resolve([]), {
+                      limit: async () => rows,
+                    });
+                  },
+                }),
+              }),
+              delete: () => ({ where: async () => {} }),
+              insert: () => ({
+                values: () => ({
+                  onConflictDoUpdate: () => ({
+                    returning: async () => [{ id: 'asst-ack-1' }],
+                  }),
+                }),
+              }),
+            });
+          const restoreInsert = makeMockDbInsertReturning(async () => [{ id: 'user-ack-1' }]);
+          return () => {
+            restoreInsert();
+            (db as any).transaction = origTx;
+            msgSvc.ensureSessionExists = origEnsure;
+            msgSvc.dbAvailable = origDbAvail;
+            msgSvc.lastDbCheck = origLastCheck;
+          };
+        },
+      },
+      (events) => {
+        const meta = events.find((e) => e.type === 'metadata');
+        assert.equal(meta?.data?.terminalOutcome, 'completed', 'ACK01 must reach completion path');
+        const saved = events.filter((e) => e.type === 'message_saved');
+        assert.equal(saved.length, 1, 'Expected exactly one message_saved ACK on durable completion commit');
+        assert.equal(saved[0].data.id, 'asst-ack-1');
+      },
+    );
+  });
+
+  await check('ACK02', 'Error path emits message_saved exactly once on persisted_db with matching id', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const origEnsure = msgSvc.ensureSessionExists;
+    const origDbAvail = msgSvc.dbAvailable;
+    const origLastCheck = msgSvc.lastDbCheck;
+
+    await withAgentTestEnv(
+      {
+        mode: 'error',
+        setupMsgSvc: () => {
+          msgSvc.dbAvailable = true;
+          msgSvc.lastDbCheck = 0;
+          msgSvc.ensureSessionExists = async () => 'user-ack';
+          const restoreInsert = makeMockDbInsertReturning(async () => [{ id: 'asst-ack-1' }]);
+          return () => {
+            restoreInsert();
+            msgSvc.ensureSessionExists = origEnsure;
+            msgSvc.dbAvailable = origDbAvail;
+            msgSvc.lastDbCheck = origLastCheck;
+          };
+        },
+      },
+      (events) => {
+        const meta = events.find((e) => e.type === 'metadata');
+        assert.equal(meta?.data?.terminalOutcome, 'failed', 'ACK02 must reach error path');
+        const saved = events.filter((e) => e.type === 'message_saved');
+        assert.equal(saved.length, 1, 'Expected exactly one message_saved ACK on durable error commit');
+        assert.equal(saved[0].data.id, 'asst-ack-1');
+        assert.equal(saved[0].data.messageKind, 'ERROR');
+      },
+    );
+  });
+
+  await check('ACK03', 'Completion path suppresses message_saved on non-sibling DB insert error (failed_db)', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const origEnsure = msgSvc.ensureSessionExists;
+    const origDbAvail = msgSvc.dbAvailable;
+    const origLastCheck = msgSvc.lastDbCheck;
+    const origTx = (db as any).transaction;
+
+    await withAgentTestEnv(
+      {
+        mode: 'success',
+        setupMsgSvc: () => {
+          msgSvc.dbAvailable = true;
+          msgSvc.lastDbCheck = 0;
+          msgSvc.ensureSessionExists = async () => 'user-ack';
+          (db as any).transaction = async () => {
+            throw new Error('DB_CONN_LOST');
+          };
+          const restoreInsert = makeMockDbInsertReturning(async () => {
+            throw new Error('DB_CONN_LOST');
+          });
+          return () => {
+            restoreInsert();
+            (db as any).transaction = origTx;
+            msgSvc.ensureSessionExists = origEnsure;
+            msgSvc.dbAvailable = origDbAvail;
+            msgSvc.lastDbCheck = origLastCheck;
+          };
+        },
+      },
+      (events, warnings) => {
+        const meta = events.find((e) => e.type === 'metadata');
+        assert.equal(meta?.data?.terminalOutcome, 'completed', 'ACK03 must reach completion path');
+        assert.equal(events.filter((e) => e.type === 'message_saved').length, 0, 'Must suppress message_saved on DB error');
+        assert.ok(warnings.some((w) => w.includes('assistant_message_persist_ack_suppressed')), 'Must warn on suppressed ACK');
+      },
+    );
+  });
+
+  await check('ACK04', 'Error path suppresses message_saved on DB insert error (failed_db)', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const origEnsure = msgSvc.ensureSessionExists;
+    const origDbAvail = msgSvc.dbAvailable;
+    const origLastCheck = msgSvc.lastDbCheck;
+
+    await withAgentTestEnv(
+      {
+        mode: 'error',
+        setupMsgSvc: () => {
+          msgSvc.dbAvailable = true;
+          msgSvc.lastDbCheck = 0;
+          msgSvc.ensureSessionExists = async () => 'user-ack';
+          const restoreInsert = makeMockDbInsertReturning(async () => {
+            throw new Error('DB_WRITE_FAILED');
+          });
+          return () => {
+            restoreInsert();
+            msgSvc.ensureSessionExists = origEnsure;
+            msgSvc.dbAvailable = origDbAvail;
+            msgSvc.lastDbCheck = origLastCheck;
+          };
+        },
+      },
+      (events, warnings) => {
+        assert.equal(events.filter((e) => e.type === 'message_saved').length, 0, 'Must suppress message_saved on error path DB failure');
+        assert.ok(warnings.some((w) => w.includes('error_message_persist_ack_suppressed')), 'Must warn on suppressed error ACK');
+      },
+    );
+  });
+
+  await check('ACK05', 'Completion path suppresses message_saved when DB circuit-breaker is offline', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const origDbAvail = msgSvc.dbAvailable;
+    const origLastCheck = msgSvc.lastDbCheck;
+
+    await withAgentTestEnv(
+      {
+        mode: 'success',
+        setupMsgSvc: () => {
+          msgSvc.dbAvailable = false;
+          msgSvc.lastDbCheck = Date.now() + 60_000;
+          return () => {
+            msgSvc.dbAvailable = origDbAvail;
+            msgSvc.lastDbCheck = origLastCheck;
+          };
+        },
+      },
+      (events) => {
+        const meta = events.find((e) => e.type === 'metadata');
+        assert.equal(meta?.data?.terminalOutcome, 'completed', 'ACK05 must reach completion path');
+        assert.equal(events.filter((e) => e.type === 'message_saved').length, 0, 'Offline mode must never emit message_saved');
+      },
+    );
+  });
+
+  await check('ACK06', 'Error path suppresses message_saved when DB circuit-breaker is offline', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const origDbAvail = msgSvc.dbAvailable;
+    const origLastCheck = msgSvc.lastDbCheck;
+
+    await withAgentTestEnv(
+      {
+        mode: 'error',
+        setupMsgSvc: () => {
+          msgSvc.dbAvailable = false;
+          msgSvc.lastDbCheck = Date.now() + 60_000;
+          return () => {
+            msgSvc.dbAvailable = origDbAvail;
+            msgSvc.lastDbCheck = origLastCheck;
+          };
+        },
+      },
+      (events) => {
+        assert.equal(events.filter((e) => e.type === 'message_saved').length, 0, 'Offline error path must never emit message_saved');
+      },
+    );
+  });
+
+  await check('ACK07', 'Sibling-tx rollback returns failed_db, leaves cache clean, and suppresses message_saved', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const origTx = (db as any).transaction;
+    try {
+      svc.ensureSessionExists = async () => 'u-ack7';
+      (db as any).transaction = async () => {
+        throw new Error('TX_ROLLBACK_SIMULATED');
+      };
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'ack7-msg',
+        sessionId: 's-ack7',
+        userId: 'u-ack7',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        parentMessageId: 'u-ack7-p',
+        preventDuplicateChatFinalForParent: true,
+        content: 'rollback content',
+      });
+      assert.equal(outcome.persistedDurably, false);
+      assert.equal(outcome.status, 'failed_db');
+      const cached = ((svc as any).inMemoryMessages.get('s-ack7') || []) as Array<{ id: string }>;
+      assert.equal(cached.some((m) => m.id === 'ack7-msg'), false);
+    } finally {
+      svc.ensureSessionExists = origEnsure;
+      (db as any).transaction = origTx;
+    }
+  });
+
+  await check('ACK08', 'FK 23503 retry success returns persistedDurably: true and status: persisted_db', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    let attempts = 0;
+    const restoreInsert = makeMockDbInsertReturning(async () => {
+      attempts++;
+      if (attempts === 1) {
+        const err: any = new Error('insert violates foreign key constraint on sessions');
+        err.code = '23503';
+        err.detail = 'Key (session_id)=(s-ack8) is not present in table "sessions".';
+        throw err;
+      }
+      return [{ id: 'ack8-msg' }];
+    });
+    try {
+      svc.ensureSessionExists = async () => 'u-ack8';
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'ack8-msg',
+        sessionId: 's-ack8',
+        userId: 'u-ack8',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'ERROR',
+        responseCode: 'CHAT_ERROR',
+        content: 'retry ok',
+      });
+      assert.equal(attempts, 2);
+      assert.equal(outcome.persistedDurably, true);
+      assert.equal(outcome.status, 'persisted_db');
+    } finally {
+      restoreInsert();
+      svc.ensureSessionExists = origEnsure;
+    }
+  });
+
+  await check('ACK09', 'FK 23503 retry failure returns persistedDurably: false and status: failed_db', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    let attempts = 0;
+    const restoreInsert = makeMockDbInsertReturning(async () => {
+      attempts++;
+      const err: any = new Error('foreign key constraint on sessions');
+      err.code = '23503';
+      err.detail = 'Key (session_id)=(s-ack9) is not present in table "sessions".';
+      throw err;
+    });
+    try {
+      svc.ensureSessionExists = async () => 'u-ack9';
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'ack9-msg',
+        sessionId: 's-ack9',
+        userId: 'u-ack9',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'ERROR',
+        responseCode: 'CHAT_ERROR',
+        content: 'retry fail',
+      });
+      assert.equal(attempts, 2);
+      assert.equal(outcome.persistedDurably, false);
+      assert.equal(outcome.status, 'failed_db');
+      assert.equal(((svc as any).inMemoryMessages.get('s-ack9') || []).length, 0);
+    } finally {
+      restoreInsert();
+      svc.ensureSessionExists = origEnsure;
+    }
+  });
+
+  await check('ACK10', 'Stale sibling losing to existing CHAT_FINAL returns rejected_sibling and suppresses message_saved', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const origTx = (db as any).transaction;
+    try {
+      svc.ensureSessionExists = async () => 'u-ack10';
+      (db as any).transaction = async (cb: any) =>
+        cb({
+          execute: async () => ({ rows: [] }),
+          select: () => ({
+            from: () => ({
+              where: async () => [{
+                id: 'winner-ack10', sessionId: 's-ack10', role: 'model', content: 'winner',
+                modelUsed: null, attachments: [], interactionType: 'CHAT', messageRole: 'ASSISTANT',
+                messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', surface: 'CHAT',
+                parentMessageId: 'u-ack10-p', createdAt: new Date(1000),
+              }],
+            }),
+          }),
+          delete: () => ({ where: async () => {} }),
+          insert: () => ({ values: () => ({ onConflictDoUpdate: () => ({ returning: async () => [] }) }) }),
+        });
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'stale-ack10',
+        sessionId: 's-ack10',
+        userId: 'u-ack10',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        parentMessageId: 'u-ack10-p',
+        preventDuplicateChatFinalForParent: true,
+        content: 'stale',
+      });
+      assert.equal(outcome.persistedDurably, false);
+      assert.equal(outcome.status, 'rejected_sibling');
+      assert.equal(outcome.message.id, 'winner-ack10');
+    } finally {
+      svc.ensureSessionExists = origEnsure;
+      (db as any).transaction = origTx;
+    }
+  });
+
+  await check('ACK11', 'Non-sibling setWhere returning [] yields rejected_finality, preserves cache, and keeps dbAvailable true', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const restoreInsert = makeMockDbInsertReturning(async () => []);
+    try {
+      svc.ensureSessionExists = async () => 'u-ack11';
+      (svc as any).inMemoryMessages.set('s-ack11', [{
+        id: 'ack11-msg', sessionId: 's-ack11', role: 'model', content: 'stopped partial',
+        interactionType: 'CHAT', messageRole: 'ASSISTANT', messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL', surface: 'CHAT', attachments: encodeMessageMetaIntoAttachments([], { stopped: true, generationPhase: 'stopped' }),
+        createdAt: new Date(1000),
+      }]);
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'ack11-msg',
+        sessionId: 's-ack11',
+        userId: 'u-ack11',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'ERROR',
+        responseCode: 'CHAT_ERROR',
+        content: 'late overwrite must fail',
+      });
+      assert.equal(outcome.persistedDurably, false);
+      assert.equal(outcome.status, 'rejected_finality');
+      assert.equal((svc as any).dbAvailable, true);
+      assert.equal(outcome.message.content, 'stopped partial');
+      assert.equal((svc as any).inMemoryMessages.get('s-ack11')[0].content, 'stopped partial');
+    } finally {
+      restoreInsert();
+      svc.ensureSessionExists = origEnsure;
+    }
+  });
+
+  await check('ACK12', 'Sibling-tx setWhere returning [] with existing stopped row returns rejected_finality', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const origTx = (db as any).transaction;
+    try {
+      svc.ensureSessionExists = async () => 'u-ack12';
+      (db as any).transaction = async (cb: any) =>
+        cb({
+          execute: async () => ({ rows: [] }),
+          select: () => ({
+            from: () => ({
+              where: () => Object.assign(Promise.resolve([]), {
+                limit: async () => [{
+                  id: 'ack12-msg', sessionId: 's-ack12', role: 'model', content: 'stopped row preserved',
+                  modelUsed: null, attachments: encodeMessageMetaIntoAttachments([], { stopped: true, generationPhase: 'stopped' }),
+                  interactionType: 'CHAT', messageRole: 'ASSISTANT', messageKind: 'CHAT_RESPONSE',
+                  responseCode: 'CHAT_FINAL', surface: 'CHAT', parentMessageId: 'u-ack12-p', createdAt: new Date(1000),
+                }],
+              }),
+            }),
+          }),
+          delete: () => ({ where: async () => {} }),
+          insert: () => ({ values: () => ({ onConflictDoUpdate: () => ({ returning: async () => [] }) }) }),
+        });
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'ack12-msg',
+        sessionId: 's-ack12',
+        userId: 'u-ack12',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        parentMessageId: 'u-ack12-p',
+        preventDuplicateChatFinalForParent: true,
+        content: 'must not overwrite stopped',
+      });
+      assert.equal(outcome.persistedDurably, false);
+      assert.equal(outcome.status, 'rejected_finality');
+      assert.equal(outcome.message.content, 'stopped row preserved');
+      assert.equal((svc as any).dbAvailable, true);
+    } finally {
+      svc.ensureSessionExists = origEnsure;
+      (db as any).transaction = origTx;
+    }
+  });
+
+  await check('ACK13', 'Sibling-tx with replacedIds > 0 and returning [] triggers rollback error and returns rejected_finality with dbAvailable true', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const origTx = (db as any).transaction;
+    try {
+      svc.ensureSessionExists = async () => 'u-ack13';
+      (db as any).transaction = async (cb: any) =>
+        cb({
+          execute: async () => ({ rows: [] }),
+          select: () => ({
+            from: () => ({
+              where: () => Object.assign(
+                Promise.resolve([{
+                  id: 'old-ack13', sessionId: 's-ack13', role: 'model', content: 'old row',
+                  modelUsed: null, attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-old', generationPhase: 'done' }),
+                  interactionType: 'CHAT', messageRole: 'ASSISTANT', messageKind: 'CHAT_RESPONSE',
+                  responseCode: 'CHAT_FINAL', surface: 'CHAT', parentMessageId: 'u-ack13-p', createdAt: new Date(1000),
+                }]),
+                { limit: async () => [] },
+              ),
+            }),
+          }),
+          delete: () => ({ where: async () => {} }),
+          insert: () => ({ values: () => ({ onConflictDoUpdate: () => ({ returning: async () => [] }) }) }),
+        });
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'stopped-same-id',
+        sessionId: 's-ack13',
+        userId: 'u-ack13',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        parentMessageId: 'u-ack13-p',
+        retryOfMessageId: 'old-ack13',
+        attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-new', generationPhase: 'done' }),
+        preventDuplicateChatFinalForParent: true,
+        content: 'blocked replacement',
+      });
+      assert.equal(outcome.persistedDurably, false);
+      assert.equal(outcome.status, 'rejected_finality');
+      assert.equal((svc as any).dbAvailable, true);
+    } finally {
+      svc.ensureSessionExists = origEnsure;
+      (db as any).transaction = origTx;
+    }
+  });
+
+  await check('ACK14', 'Sibling-tx happy commit returns persistedDurably: true and status: persisted_db', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const origTx = (db as any).transaction;
+    try {
+      svc.ensureSessionExists = async () => 'u-ack14';
+      (db as any).transaction = async (cb: any) =>
+        cb({
+          execute: async () => ({ rows: [] }),
+          select: () => ({
+            from: () => ({
+              where: () => Object.assign(Promise.resolve([]), {
+                limit: async () => [{
+                  id: 'ack14-msg', sessionId: 's-ack14', role: 'model', content: 'committed ok',
+                  modelUsed: null, attachments: [], interactionType: 'CHAT', messageRole: 'ASSISTANT',
+                  messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', surface: 'CHAT',
+                  parentMessageId: 'u-ack14-p', createdAt: new Date(1000),
+                }],
+              }),
+            }),
+          }),
+          delete: () => ({ where: async () => {} }),
+          insert: () => ({ values: () => ({ onConflictDoUpdate: () => ({ returning: async () => [{ id: 'ack14-msg' }] }) }) }),
+        });
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'ack14-msg',
+        sessionId: 's-ack14',
+        userId: 'u-ack14',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        parentMessageId: 'u-ack14-p',
+        preventDuplicateChatFinalForParent: true,
+        content: 'committed ok',
+      });
+      assert.equal(outcome.persistedDurably, true);
+      assert.equal(outcome.status, 'persisted_db');
+      assert.equal(outcome.message.id, 'ack14-msg');
+    } finally {
+      svc.ensureSessionExists = origEnsure;
+      (db as any).transaction = origTx;
+    }
+  });
+
+  await check('ACK15', 'Sibling-tx returning matching id but select returning null fails closed as failed_db', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const origTx = (db as any).transaction;
+    try {
+      svc.ensureSessionExists = async () => 'u-ack15';
+      (db as any).transaction = async (cb: any) =>
+        cb({
+          execute: async () => ({ rows: [] }),
+          select: () => ({
+            from: () => ({
+              where: () => Object.assign(Promise.resolve([]), { limit: async () => [] }),
+            }),
+          }),
+          delete: () => ({ where: async () => {} }),
+          insert: () => ({ values: () => ({ onConflictDoUpdate: () => ({ returning: async () => [{ id: 'ack15-msg' }] }) }) }),
+        });
+      const outcome = await svc.saveMessageWithOutcome({
+        id: 'ack15-msg',
+        sessionId: 's-ack15',
+        userId: 'u-ack15',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        parentMessageId: 'u-ack15-p',
+        preventDuplicateChatFinalForParent: true,
+        content: 'missing select',
+      });
+      assert.equal(outcome.persistedDurably, false);
+      assert.equal(outcome.status, 'failed_db');
+    } finally {
+      svc.ensureSessionExists = origEnsure;
+      (db as any).transaction = origTx;
+    }
+  });
+
+  await check('ACK16', 'Completion path suppresses message_saved when externalSignal aborts during saveMessageWithOutcome', async () => {
+    const ac = new AbortController();
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const origOutcome = msgSvc.saveMessageWithOutcome;
+    await withAgentTestEnv(
+      {
+        mode: 'success',
+        setupMsgSvc: () => {
+          msgSvc.saveMessageWithOutcome = async (input: any) => {
+            if (input.id === 'asst-ack-1') ac.abort();
+            return { message: { ...input, createdAt: new Date() }, persistedDurably: true, status: 'persisted_db' };
+          };
+          return () => {
+            if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+            else delete msgSvc.saveMessageWithOutcome;
+          };
+        },
+      },
+      (events) => {
+        assert.equal(events.filter((e) => e.type === 'message_saved').length, 0);
+      },
+      {},
+      ac.signal,
+    );
+  });
+
+  await check('ACK17', 'Completion path suppresses message_saved when res.destroyed flips true during save', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const origOutcome = msgSvc.saveMessageWithOutcome;
+    const origGetClient = di.llmService.getClient;
+    const origSetStatus = di.agentSessionService.setStatus;
+    const { res, chunks } = makeMockRes();
+    try {
+      (di.agentSessionService as any).setStatus = async () => {};
+      (di.llmService as any).getClient = () => ({
+        models: {
+          generateContentStream: async function* () {
+            yield { text: 'ok', candidates: [{ content: { parts: [{ text: 'ok' }] } }] };
+          },
+        },
+      });
+      msgSvc.saveMessageWithOutcome = async (input: any) => {
+        if (input.id === 'asst-ack-1') res.destroyed = true;
+        return { message: { ...input, createdAt: new Date() }, persistedDurably: true, status: 'persisted_db' };
+      };
+      const svc = new AgentIntegrationService();
+      await svc.handleRequest(makeBaseAgentRequest() as any, res as any);
+      assert.equal(parseSseEvents(chunks).filter((e) => e.type === 'message_saved').length, 0);
+    } finally {
+      if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+      else delete msgSvc.saveMessageWithOutcome;
+      (di.llmService as any).getClient = origGetClient;
+      (di.agentSessionService as any).setStatus = origSetStatus;
+    }
+  });
+
+  await check('ACK18', 'Completion path suppresses message_saved when res.writableEnded flips true during save', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const origOutcome = msgSvc.saveMessageWithOutcome;
+    const origGetClient = di.llmService.getClient;
+    const origSetStatus = di.agentSessionService.setStatus;
+    const { res, chunks } = makeMockRes();
+    try {
+      (di.agentSessionService as any).setStatus = async () => {};
+      (di.llmService as any).getClient = () => ({
+        models: {
+          generateContentStream: async function* () {
+            yield { text: 'ok', candidates: [{ content: { parts: [{ text: 'ok' }] } }] };
+          },
+        },
+      });
+      msgSvc.saveMessageWithOutcome = async (input: any) => {
+        if (input.id === 'asst-ack-1') res.writableEnded = true;
+        return { message: { ...input, createdAt: new Date() }, persistedDurably: true, status: 'persisted_db' };
+      };
+      const svc = new AgentIntegrationService();
+      await svc.handleRequest(makeBaseAgentRequest() as any, res as any);
+      assert.equal(parseSseEvents(chunks).filter((e) => e.type === 'message_saved').length, 0);
+    } finally {
+      if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+      else delete msgSvc.saveMessageWithOutcome;
+      (di.llmService as any).getClient = origGetClient;
+      (di.agentSessionService as any).setStatus = origSetStatus;
+    }
+  });
+
+  await check('ACK19', 'Error path suppresses message_saved when externalSignal aborts during error save', async () => {
+    const ac = new AbortController();
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const origOutcome = msgSvc.saveMessageWithOutcome;
+    await withAgentTestEnv(
+      {
+        mode: 'error',
+        setupMsgSvc: () => {
+          msgSvc.saveMessageWithOutcome = async (input: any) => {
+            if (input.id === 'asst-ack-1') ac.abort();
+            return { message: { ...input, createdAt: new Date() }, persistedDurably: true, status: 'persisted_db' };
+          };
+          return () => {
+            if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+            else delete msgSvc.saveMessageWithOutcome;
+          };
+        },
+      },
+      (events) => {
+        assert.equal(events.filter((e) => e.type === 'message_saved').length, 0);
+      },
+      {},
+      ac.signal,
+    );
+  });
+
+  await check('ACK20', 'Error path suppresses message_saved when res.destroyed or res.writableEnded flips true during save', async () => {
+    for (const flag of ['destroyed', 'writableEnded'] as const) {
+      const msgSvc = di.conversationMessageService as any;
+      const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+      const origOutcome = msgSvc.saveMessageWithOutcome;
+      const origGetClient = di.llmService.getClient;
+      const origSetStatus = di.agentSessionService.setStatus;
+      const { res, chunks } = makeMockRes();
+      try {
+        (di.agentSessionService as any).setStatus = async () => {};
+        (di.llmService as any).getClient = () => ({
+          models: {
+            generateContentStream: async function* () {
+              throw new Error('BOOM');
+            },
+          },
+        });
+        msgSvc.saveMessageWithOutcome = async (input: any) => {
+          if (input.id === 'asst-ack-1') res[flag] = true;
+          return { message: { ...input, createdAt: new Date() }, persistedDurably: true, status: 'persisted_db' };
+        };
+        const svc = new AgentIntegrationService();
+        await svc.handleRequest(makeBaseAgentRequest() as any, res as any);
+        assert.equal(parseSseEvents(chunks).filter((e) => e.type === 'message_saved').length, 0, `flag=${flag}`);
+      } finally {
+        if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+        else delete msgSvc.saveMessageWithOutcome;
+        (di.llmService as any).getClient = origGetClient;
+        (di.agentSessionService as any).setStatus = origSetStatus;
+      }
+    }
+  });
+
+  await check('ACK21', 'Legacy own-property saveMessage override without saveMessageWithOutcome fails closed (unverified_override)', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOrig = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessage');
+    const origSave = msgSvc.saveMessage;
+
+    for (const mode of ['success', 'error'] as const) {
+      let called = false;
+      await withAgentTestEnv(
+        {
+          mode,
+          setupMsgSvc: () => {
+            msgSvc.saveMessage = async (input: any) => {
+              if (input.id === 'asst-ack-1') called = true;
+              return { ...input, createdAt: new Date() };
+            };
+            return () => {
+              if (hasOwnOrig) msgSvc.saveMessage = origSave;
+              else delete msgSvc.saveMessage;
+            };
+          },
+        },
+        (events, warnings) => {
+          assert.equal(called, true, `mode=${mode}: saveMessage override must still be invoked for compatibility`);
+          assert.equal(events.filter((e) => e.type === 'message_saved').length, 0, `mode=${mode}: must fail closed`);
+          assert.ok(warnings.some((w) => w.includes('unverified_override')), `mode=${mode}: must log unverified_override`);
+        },
+      );
+    }
+  });
+
+  await check('ACK22', 'Mismatched outcome.message.id suppresses message_saved even when persistedDurably is true', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const origOutcome = msgSvc.saveMessageWithOutcome;
+    for (const mode of ['success', 'error'] as const) {
+      await withAgentTestEnv(
+        {
+          mode,
+          setupMsgSvc: () => {
+            msgSvc.saveMessageWithOutcome = async (input: any) => ({
+              message: { ...input, id: 'different-id', createdAt: new Date() },
+              persistedDurably: true,
+              status: 'persisted_db',
+            });
+            return () => {
+              if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+              else delete msgSvc.saveMessageWithOutcome;
+            };
+          },
+        },
+        (events) => {
+          assert.equal(events.filter((e) => e.type === 'message_saved').length, 0, `mode=${mode}: id mismatch must suppress ACK`);
+        },
+      );
+    }
+  });
+
+  await check('ACK23', 'Backward compatibility: saveMessage returns CanonicalMessage directly on commit and failure', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const restoreOk = makeMockDbInsertReturning(async () => [{ id: 'ack23-ok' }]);
+    try {
+      svc.ensureSessionExists = async () => 'u-ack23';
+      const msgOk = await svc.saveMessage({
+        id: 'ack23-ok',
+        sessionId: 's-ack23',
+        userId: 'u-ack23',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'ERROR',
+        responseCode: 'CHAT_ERROR',
+        content: 'ok',
+      });
+      assert.equal(msgOk.id, 'ack23-ok');
+      assert.equal((msgOk as any).persistedDurably, undefined);
+    } finally {
+      restoreOk();
+      svc.ensureSessionExists = origEnsure;
+    }
+
+    const restoreFail = makeMockDbInsertReturning(async () => {
+      throw new Error('fail');
+    });
+    try {
+      svc.ensureSessionExists = async () => 'u-ack23';
+      const msgFail = await svc.saveMessage({
+        id: 'ack23-fail',
+        sessionId: 's-ack23',
+        userId: 'u-ack23',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'ERROR',
+        responseCode: 'CHAT_ERROR',
+        content: 'fail',
+      });
+      assert.equal(msgFail.id, 'ack23-fail');
+      assert.equal((msgFail as any).persistedDurably, undefined);
+    } finally {
+      restoreFail();
+      svc.ensureSessionExists = origEnsure;
+    }
+  });
+
+  await check('ACK24', 'Suppressed ACK warnings include correlation metadata and never leak prompt, content, or API keys', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const origEnsure = msgSvc.ensureSessionExists;
+    const origDbAvail = msgSvc.dbAvailable;
+    const origLastCheck = msgSvc.lastDbCheck;
+    const origTx = (db as any).transaction;
+
+    await withAgentTestEnv(
+      {
+        mode: 'success',
+        setupMsgSvc: () => {
+          msgSvc.dbAvailable = true;
+          msgSvc.lastDbCheck = 0;
+          msgSvc.ensureSessionExists = async () => 'user-ack';
+          (db as any).transaction = async () => {
+            throw new Error('DB_OFFLINE_ACK24');
+          };
+          const restoreInsert = makeMockDbInsertReturning(async () => {
+            throw new Error('DB_OFFLINE_ACK24');
+          });
+          return () => {
+            restoreInsert();
+            (db as any).transaction = origTx;
+            msgSvc.ensureSessionExists = origEnsure;
+            msgSvc.dbAvailable = origDbAvail;
+            msgSvc.lastDbCheck = origLastCheck;
+          };
+        },
+      },
+      (events, warnings) => {
+        assert.equal(events.filter((e) => e.type === 'message_saved').length, 0);
+        const ackWarn = warnings.find((w) => w.includes('assistant_message_persist_ack_suppressed'));
+        assert.ok(ackWarn, 'Expected sanitized ack suppression warning');
+        assert.ok(
+          ackWarn!.includes('failed_db') || ackWarn!.includes('memory_only_unavailable'),
+          `Warning must carry status category, got: ${ackWarn}`,
+        );
+        assert.equal(ackWarn!.includes('ACK_SENSITIVE_PROMPT_SHOULD_NOT_LOG'), false, 'Prompt leaked into warning');
+        assert.equal(ackWarn!.includes('ACK_ASSISTANT_BODY_TEXT'), false, 'Assistant content leaked into warning');
+        assert.equal(ackWarn!.includes('AIzaFakeSecretKeyForAckTesting123456'), false, 'API key leaked into warning');
+      },
+    );
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

@@ -360,3 +360,14 @@ Single-sample observations (not averages, SLOs, or percentiles). Browser perform
 - **`PRC-02.3-04` (READ-ONLY)**: Option A feasibility assessment complete; zero schema/migration/Option A code changes.
 - **Open Deviations**: Pre-existing missing `.agents/skill-registry.json` & `.agents/skill-routing.md` (`bootstrap:skills`, `verify:skills`, `verify:ci`, `verify:portability` exit `1`); `NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`; `TD-07` lockfile audit baseline unchanged (`32` advisories: `4` critical, `11` high, `12` moderate, `5` low). **`PRC-02` remains `OPEN`**.
 
+---
+
+## `PRC-02.4` Engineering Asset Recovery & Persistence Acknowledgement Integrity (`2026-12-27`)
+
+- **Baseline (`INDEPENDENT_REVIEWER_SUPPLIED`)**: `81e57c679a49ef43e08092a5f8e690a41d8802ee` / Hosted CI run `36` (`52140067165`: verify `161226698802` `FAILURE` on missing `.agents/skill-registry.json`, PG `161226698660` `SUCCESS` — `PRC-02` PG `12/12`, DB PW `28/28`, `LIVE-R72-PW05`, `PRC02-PG-11`, `PRC02-PG-12`).
+- **`PRC-02.4-01` (`PRC-02.3-F01` — CRITICAL)**: Restored all 6 missing `.agents/*` files byte-for-byte from `88ad65a689cd61c7f33d99a6b5cda3d01145fbab`; verified exact SHA-256 hashes; `bootstrap:skills` (`9` skills / `18` assets), `verify:skills`, and `verify:portability` PASS (`LOCAL_FILES_VERIFIED`, `EXPORT_PERSISTENCE_UNCONFIRMED`, `REMOTE_GIT_CONFIRMATION_PENDING`).
+- **`PRC-02.4-02` (HIGH)**: Asset-loss investigation & preflight recovery procedure documented in `docs/engineering/AI_STUDIO_WORKFLOW.md` Section 9.
+- **`PRC-02.4-03` (`PRC-02.3-F02` — HIGH)**: Eliminated false-positive `message_saved` SSE ACKs on DB failure, FK retry failure, offline circuit-breaker, `rejected_sibling`, `rejected_finality` (`.returning({ id: messages.id })` on all 3 upserts), missing row readback, and post-await abort/destroy/end across both completion and error paths (`ConversationMessageService.ts`, `AgentIntegrationService.ts`). Zero client/SSE protocol changes. Added `ACK01`–`ACK24` (`test:prc02-reliability` `49/49 PASS`) and guarded real-PG `PRC02-PG-13` (`BLOCKED` locally: `DATABASE_URL` unset).
+- **Remaining Open Items**: `NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`; `TD-07` (`32` advisories unchanged); `p01a01SecretIsolation.test.ts` baseline discrepancy unchanged; schema-level Case E-cancelled turn fencing (`BLOCKED_PENDING_OWNER_APPROVAL`). **`PRC-02` remains `OPEN`**.
+
+

@@ -38,6 +38,65 @@ import {
   type GenerationTimingReport,
 } from '../../../shared/executionModes.js';
 import { encodeMessageMetaIntoAttachments } from '../../../shared/streamingProtocol.js';
+import type { MessagePersistenceStatus } from '../message/ConversationMessageService.js';
+
+type PersistenceOutcomeLike = {
+    message: any;
+    persistedDurably: boolean;
+    status: MessagePersistenceStatus | 'unverified_override';
+    errorMessage?: string;
+};
+
+async function persistMessageWithOutcome(
+    msgSvc: typeof di.conversationMessageService,
+    input: Parameters<typeof di.conversationMessageService.saveMessage>[0],
+): Promise<PersistenceOutcomeLike> {
+    const hasOwnSaveOverride = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessage');
+    const hasOwnOutcomeOverride = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const canUseOutcome =
+        typeof (msgSvc as any).saveMessageWithOutcome === 'function' &&
+        (!hasOwnSaveOverride || hasOwnOutcomeOverride);
+
+    if (canUseOutcome) {
+        const result = await (msgSvc as any).saveMessageWithOutcome(input);
+        return {
+            message: result?.message,
+            persistedDurably: result?.persistedDurably === true,
+            status: result?.status ?? 'failed_db',
+            errorMessage: result?.errorMessage,
+        };
+    }
+
+    // Legacy caller or test double overrode saveMessage without saveMessageWithOutcome:
+    // invoke saveMessage for compatibility, but fail closed on durable ACK verification.
+    const message = await msgSvc.saveMessage(input);
+    return {
+        message,
+        persistedDurably: false,
+        status: 'unverified_override',
+    };
+}
+
+function shouldEmitMessageSavedAck(args: {
+    outcome: PersistenceOutcomeLike;
+    expectedMessageId: string;
+    cancelled: boolean;
+    internalAborted: boolean;
+    externalAborted: boolean;
+    resDestroyed: boolean;
+    resWritableEnded: boolean;
+}): boolean {
+    return (
+        !args.cancelled &&
+        !args.internalAborted &&
+        !args.externalAborted &&
+        !args.resDestroyed &&
+        !args.resWritableEnded &&
+        args.outcome.persistedDurably === true &&
+        args.outcome.status === 'persisted_db' &&
+        args.outcome.message?.id === args.expectedMessageId
+    );
+}
 
 function monotonicNowMs(): number {
     return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -1529,7 +1588,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             ...(request.retryOfMessageId ? { retryOfMessageId: request.retryOfMessageId } : {}),
                             ...(request.retryAttemptAt ? { retryAttemptAt: request.retryAttemptAt } : {}),
                         });
-                        const savedMessage = await di.conversationMessageService.saveMessage({
+                        const savedOutcome = await persistMessageWithOutcome(di.conversationMessageService, {
                             id: asstMsgId,
                             sessionId: request.sessionId,
                             userId: request.userId,
@@ -1550,15 +1609,27 @@ DO NOT merely answer with speculative or assumed textual output without running 
                             ...(request.retryAttemptAt ? { retryAttemptAt: request.retryAttemptAt } : {}),
                         });
                         persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
-                        if (
-                            !activeExecution.cancelled &&
-                            !abortController.signal.aborted &&
-                            !externalSignal?.aborted &&
-                            !res?.destroyed &&
-                            !res?.writableEnded &&
-                            savedMessage.id === asstMsgId
-                        ) {
-                            sendEvent('message_saved', savedMessage);
+                        if (shouldEmitMessageSavedAck({
+                            outcome: savedOutcome,
+                            expectedMessageId: asstMsgId,
+                            cancelled: activeExecution.cancelled,
+                            internalAborted: abortController.signal.aborted,
+                            externalAborted: Boolean(externalSignal?.aborted),
+                            resDestroyed: Boolean(res?.destroyed),
+                            resWritableEnded: Boolean(res?.writableEnded),
+                        })) {
+                            sendEvent('message_saved', savedOutcome.message);
+                        } else if (!savedOutcome.persistedDurably || savedOutcome.status !== 'persisted_db' || savedOutcome.message?.id !== asstMsgId) {
+                            console.warn('[AgentIntegrationService] Suppressed message_saved ACK for non-durable assistant persistence:', sanitizeServerLogEntry(
+                                savedOutcome.errorMessage ? new Error(savedOutcome.errorMessage) : new Error(`persistence_status:${savedOutcome.status}`),
+                                {
+                                    correlationId: requestId,
+                                    stage: 'assistant_message_persist_ack_suppressed',
+                                    category: savedOutcome.status,
+                                    provider: effectiveProvider,
+                                    model: activeModel,
+                                },
+                            ));
                         }
                     } catch (saveErr) {
                         console.warn('[AgentIntegrationService] Assistant message persistence notice:', sanitizeServerLogEntry(saveErr, {
@@ -1713,7 +1784,7 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         : (isAgent ? 'AGENT' : 'CHAT');
                     const targetResponseCode = targetInteractionType === 'AGENT' ? 'AGENT_ERROR' : 'CHAT_ERROR';
 
-                    const savedError = await di.conversationMessageService.saveMessage({
+                    const savedErrorOutcome = await persistMessageWithOutcome(di.conversationMessageService, {
                         id: asstMsgId,
                         sessionId: request.sessionId,
                         userId: request.userId,
@@ -1729,7 +1800,28 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         planId: request.codingContext?.planContext?.planId,
                         parentMessageId: request.userMessageId || `user-${executionId}`
                     });
-                    sendEvent('message_saved', savedError);
+                    if (shouldEmitMessageSavedAck({
+                        outcome: savedErrorOutcome,
+                        expectedMessageId: asstMsgId,
+                        cancelled: activeExecution.cancelled,
+                        internalAborted: abortController.signal.aborted,
+                        externalAborted: Boolean(externalSignal?.aborted),
+                        resDestroyed: Boolean(res?.destroyed),
+                        resWritableEnded: Boolean(res?.writableEnded),
+                    })) {
+                        sendEvent('message_saved', savedErrorOutcome.message);
+                    } else if (!savedErrorOutcome.persistedDurably || savedErrorOutcome.status !== 'persisted_db' || savedErrorOutcome.message?.id !== asstMsgId) {
+                        console.warn('[AgentIntegrationService] Suppressed message_saved ACK for non-durable error persistence:', sanitizeServerLogEntry(
+                            savedErrorOutcome.errorMessage ? new Error(savedErrorOutcome.errorMessage) : new Error(`persistence_status:${savedErrorOutcome.status}`),
+                            {
+                                correlationId: requestId,
+                                stage: 'error_message_persist_ack_suppressed',
+                                category: savedErrorOutcome.status,
+                                provider: requestedProvider || 'google',
+                                model: activeModel,
+                            },
+                        ));
+                    }
                 } catch (saveErr) {
                     console.warn('[AgentIntegrationService] Error message persistence notice:', sanitizeServerLogEntry(saveErr, {
                         correlationId: requestId,

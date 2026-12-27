@@ -733,7 +733,97 @@ async function main() {
     assert.equal(afterGood[0].content, 'clean done replacement');
   });
 
-  console.log('\n=== PRC-02.3 Real PostgreSQL Suite (PRC02-PG-01..12) ===\n');
+  register('PRC02-PG-13', 'PRC-02.4-03 real-PG: saveMessageWithOutcome reports truthful persistedDurably across commit, rejected_finality, rejected_sibling, and tx failure', async () => {
+    const s = sid('ack-pg');
+    await seedSession(s, 1000);
+    const svc = new ConversationMessageService();
+
+    // 1. Real commit -> persistedDurably: true, status: 'persisted_db'
+    const u1 = await svc.saveMessageWithOutcome({
+      id: mid('ack-u1'), sessionId: s, userId: userA, role: 'user', messageRole: 'USER',
+      interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'ack prompt',
+    });
+    assert.equal(u1.persistedDurably, true);
+    assert.equal(u1.status, 'persisted_db');
+    assert.equal(u1.message.id, mid('ack-u1'));
+
+    const stoppedCommit = await svc.saveMessageWithOutcome({
+      id: mid('ack-stop'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('ack-u1'), content: 'durable stopped partial',
+      attachments: encodeMessageMetaIntoAttachments([], { stopped: true, generationPhase: 'stopped', generationId: 'gen-ack-stop' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(stoppedCommit.persistedDurably, true);
+    assert.equal(stoppedCommit.status, 'persisted_db');
+
+    // 2. Overwrite attempt against stopped row -> rejected_finality, persistedDurably: false
+    const blockedOverwrite = await svc.saveMessageWithOutcome({
+      id: mid('ack-stop'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('ack-u1'), content: 'late overwrite must fail',
+      attachments: encodeMessageMetaIntoAttachments([], { generationPhase: 'done', generationId: 'gen-ack-late' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(blockedOverwrite.persistedDurably, false);
+    assert.equal(blockedOverwrite.status, 'rejected_finality');
+    assert.equal(blockedOverwrite.message.content, 'durable stopped partial');
+
+    // Non-sibling blocked overwrite against stopped row -> rejected_finality, persistedDurably: false
+    const blockedNonSibling = await svc.saveMessageWithOutcome({
+      id: mid('ack-stop'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'ERROR', responseCode: 'CHAT_ERROR',
+      content: 'late error must not overwrite stopped',
+    });
+    assert.equal(blockedNonSibling.persistedDurably, false);
+    assert.equal(blockedNonSibling.status, 'rejected_finality');
+
+    // 3. Stale sibling losing to committed winner -> rejected_sibling, persistedDurably: false
+    const winner = await svc.saveMessageWithOutcome({
+      id: mid('ack-win'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('ack-u1'), content: 'winner ack',
+      attachments: encodeMessageMetaIntoAttachments([], { generationPhase: 'done', generationId: 'gen-ack-win' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(winner.persistedDurably, true);
+    assert.equal(winner.status, 'persisted_db');
+
+    const staleLoser = await svc.saveMessageWithOutcome({
+      id: mid('ack-stale'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('ack-u1'), content: 'stale ack',
+      attachments: encodeMessageMetaIntoAttachments([], { generationPhase: 'done', generationId: 'gen-ack-stale' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(staleLoser.persistedDurably, false);
+    assert.equal(staleLoser.status, 'rejected_sibling');
+    assert.equal(staleLoser.message.id, mid('ack-win'));
+
+    // 4. Injected tx failure / rollback -> failed_db, persistedDurably: false
+    const origTx = (db as any).transaction.bind(db);
+    try {
+      (db as any).transaction = async () => {
+        throw new Error('SYNTHETIC_ACK_PG_TX_FAIL');
+      };
+      const failedOutcome = await svc.saveMessageWithOutcome({
+        id: mid('ack-tx-fail'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+        interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+        parentMessageId: mid('ack-u1'), content: 'must not persist',
+        preventDuplicateChatFinalForParent: true,
+      });
+      assert.equal(failedOutcome.persistedDurably, false);
+      assert.equal(failedOutcome.status, 'failed_db');
+    } finally {
+      (db as any).transaction = origTx;
+    }
+
+    const { rows } = await poolA.query(`SELECT id, content FROM messages WHERE session_id = $1 ORDER BY id`, [s]);
+    assert.deepEqual(rows.map((r) => r.id), [mid('ack-stop'), mid('ack-u1'), mid('ack-win')].sort());
+    assert.equal(rows.find((r) => r.id === mid('ack-stop'))?.content, 'durable stopped partial');
+  });
+
+  console.log('\n=== PRC-02.4 Real PostgreSQL Suite (PRC02-PG-01..13) ===\n');
   for (const t of tests) {
     try {
       await t.fn();
