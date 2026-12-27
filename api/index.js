@@ -15693,6 +15693,42 @@ function evaluateGenerationFinality(existingMeta, incomingMeta, options) {
   }
   return { allowOverwrite: true };
 }
+function isSuccessfulCompletedTerminalReplacement(candidate) {
+  if (!candidate || typeof candidate !== "object") {
+    return { ok: false, reason: "missing_replacement" };
+  }
+  if (candidate.role !== "model") {
+    return { ok: false, reason: "replacement_not_model" };
+  }
+  if (candidate.messageRole !== "ASSISTANT") {
+    return { ok: false, reason: "replacement_not_assistant" };
+  }
+  if (candidate.interactionType !== "CHAT") {
+    return { ok: false, reason: "replacement_not_chat" };
+  }
+  if (candidate.messageKind !== "CHAT_RESPONSE") {
+    return { ok: false, reason: "replacement_invalid_message_kind" };
+  }
+  if (candidate.responseCode !== "CHAT_FINAL") {
+    return { ok: false, reason: "replacement_invalid_response_code" };
+  }
+  if (candidate.stopped === true) {
+    return { ok: false, reason: "replacement_stopped" };
+  }
+  if (candidate.stoppedReason !== void 0 && candidate.stoppedReason !== null && String(candidate.stoppedReason).trim().length > 0) {
+    return { ok: false, reason: "replacement_has_stopped_reason" };
+  }
+  if (candidate.error !== void 0 && candidate.error !== null && String(candidate.error).trim().length > 0) {
+    return { ok: false, reason: "replacement_has_error" };
+  }
+  if (candidate.errorStatus !== void 0 && candidate.errorStatus !== null) {
+    return { ok: false, reason: "replacement_has_error_status" };
+  }
+  if (candidate.generationPhase !== "done") {
+    return { ok: false, reason: "replacement_not_completed" };
+  }
+  return { ok: true };
+}
 function selectValidatedSupersededIds(params) {
   const rejected = [];
   const hasBareIds = Array.isArray(params.rawBareIds) && params.rawBareIds.length > 0;
@@ -15802,10 +15838,15 @@ function selectValidatedSupersededIds(params) {
       return { targetIds: [], rejected };
     }
     const replacement = incomingById.get(replacementId);
+    const replacementTerminal = isSuccessfulCompletedTerminalReplacement(replacement);
+    if (!replacementTerminal.ok) {
+      rejected.push({ id: targetId, reason: replacementTerminal.reason });
+      return { targetIds: [], rejected };
+    }
     const replacementParent = trimNonEmpty(replacement?.parentMessageId);
     const replacementRetryOf = trimNonEmpty(replacement?.retryOfMessageId);
     const replacementGen = trimNonEmpty(replacement?.generationId);
-    if (!replacement || replacement.role !== "model" || replacement.messageRole !== "ASSISTANT" || replacement.interactionType !== "CHAT" || replacement.stopped === true || replacementGen !== generationId || !replacementParent || replacementParent !== parentId || !replacementRetryOf || replacementRetryOf !== targetId) {
+    if (replacementGen !== generationId || !replacementParent || replacementParent !== parentId || !replacementRetryOf || replacementRetryOf !== targetId) {
       rejected.push({ id: targetId, reason: "invalid_or_missing_replacement" });
       return { targetIds: [], rejected };
     }
@@ -15844,6 +15885,9 @@ function evaluateChatFinalSiblingWrite(existing, incoming) {
   if (incomingRetryOf === existing.id) {
     if (existingGen && incomingGen && existingGen === incomingGen) {
       return { action: "reject_ambiguous_sibling", reason: "same_generation_retry_rejected" };
+    }
+    if (incoming.stopped === true || incoming.stoppedReason !== void 0 && incoming.stoppedReason !== null && String(incoming.stoppedReason).trim().length > 0 || incoming.error !== void 0 && incoming.error !== null && String(incoming.error).trim().length > 0 || incoming.errorStatus !== void 0 && incoming.errorStatus !== null || incoming.generationPhase !== void 0 && incoming.generationPhase !== "done" || incoming.messageKind !== void 0 && incoming.messageKind !== "CHAT_RESPONSE" || incoming.responseCode !== void 0 && incoming.responseCode !== "CHAT_FINAL") {
+      return { action: "reject_ambiguous_sibling", reason: "incoming_not_completed" };
     }
     return { action: "replace_existing_with_retry", reason: "incoming_explicit_retry_of_existing" };
   }
@@ -16148,10 +16192,32 @@ var init_ConversationMessageService = __esm({
                   generationId: incomingMeta.generationId,
                   retryOfMessageId: incomingMeta.retryOfMessageId ?? input.retryOfMessageId ?? null,
                   retryAttemptAt: incomingMeta.retryAttemptAt ?? input.retryAttemptAt ?? null,
+                  generationPhase: incomingMeta.generationPhase ?? null,
+                  stopped: incomingMeta.stopped === true || incomingMeta.generationPhase === "stopped",
+                  stoppedReason: incomingMeta.stoppedReason ?? null,
+                  error: incomingMeta.error ?? null,
+                  errorStatus: typeof incomingMeta.errorStatus === "number" ? incomingMeta.errorStatus : null,
+                  messageKind,
+                  responseCode,
                   createdAtMs: createdAt.getTime()
                 }
               );
               if (decision.action === "replace_existing_with_retry") {
+                const terminalCheck = isSuccessfulCompletedTerminalReplacement({
+                  role,
+                  messageRole,
+                  interactionType,
+                  messageKind,
+                  responseCode,
+                  generationPhase: incomingMeta.generationPhase ?? null,
+                  stopped: incomingMeta.stopped === true || incomingMeta.generationPhase === "stopped",
+                  stoppedReason: incomingMeta.stoppedReason ?? null,
+                  error: incomingMeta.error ?? null,
+                  errorStatus: typeof incomingMeta.errorStatus === "number" ? incomingMeta.errorStatus : null
+                });
+                if (!terminalCheck.ok) {
+                  return existingSibling;
+                }
                 return applyInMemoryCommit(existingSibling.id);
               }
               return existingSibling;
@@ -16243,10 +16309,32 @@ var init_ConversationMessageService = __esm({
                     generationId: incomingMeta.generationId,
                     retryOfMessageId: incomingMeta.retryOfMessageId ?? input.retryOfMessageId ?? null,
                     retryAttemptAt: incomingMeta.retryAttemptAt ?? input.retryAttemptAt ?? null,
+                    generationPhase: incomingMeta.generationPhase ?? null,
+                    stopped: incomingMeta.stopped === true || incomingMeta.generationPhase === "stopped",
+                    stoppedReason: incomingMeta.stoppedReason ?? null,
+                    error: incomingMeta.error ?? null,
+                    errorStatus: typeof incomingMeta.errorStatus === "number" ? incomingMeta.errorStatus : null,
+                    messageKind,
+                    responseCode,
                     createdAtMs: createdAt.getTime()
                   }
                 );
                 if (decision.action === "replace_existing_with_retry") {
+                  const terminalCheck = isSuccessfulCompletedTerminalReplacement({
+                    role,
+                    messageRole,
+                    interactionType,
+                    messageKind,
+                    responseCode,
+                    generationPhase: incomingMeta.generationPhase ?? null,
+                    stopped: incomingMeta.stopped === true || incomingMeta.generationPhase === "stopped",
+                    stoppedReason: incomingMeta.stoppedReason ?? null,
+                    error: incomingMeta.error ?? null,
+                    errorStatus: typeof incomingMeta.errorStatus === "number" ? incomingMeta.errorStatus : null
+                  });
+                  if (!terminalCheck.ok) {
+                    return { kind: "rejected", winner: existingRow };
+                  }
                   replacedIds.push(existingRow.id);
                 } else {
                   return { kind: "rejected", winner: existingRow };
@@ -25424,10 +25512,16 @@ router6.put("/user/state", async (req, res) => {
                     role: pm.role,
                     messageRole: pm.messageRole,
                     interactionType: pm.interactionType,
+                    messageKind: pm.messageKind,
+                    responseCode: pm.responseCode,
                     parentMessageId: pm.parentMessageId,
                     retryOfMessageId: pmMeta.retryOfMessageId ?? null,
                     generationId: pmMeta.generationId ?? null,
-                    stopped: pmMeta.stopped === true || pmMeta.generationPhase === "stopped"
+                    generationPhase: pmMeta.generationPhase ?? null,
+                    stopped: pmMeta.stopped === true || pmMeta.generationPhase === "stopped",
+                    stoppedReason: pmMeta.stoppedReason ?? null,
+                    error: pmMeta.error ?? null,
+                    errorStatus: typeof pmMeta.errorStatus === "number" ? pmMeta.errorStatus : null
                   };
                 })
               });

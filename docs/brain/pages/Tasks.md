@@ -331,3 +331,15 @@ type:: [[type/task]]
 - [ ] **Schema-level Case E-cancelled turn fencing**: `BLOCKED_PENDING_OWNER_APPROVAL` (requires DB migration).
 - [ ] **Independent source review, exact-commit hosted CI (incl. `test:prc02-pg` & Chromium `e2e/prc02Reliability.spec.ts`), production requalification & owner acceptance** (`PRC-02` remains `OPEN`).
 - [ ] **`P01-B`, `P01-C`, `P02`, `P03`, and all later milestones remain paused** until explicit owner authorization.
+
+---
+
+## Bounded Maintenance: `PRC-02.3` Terminal State Safety, History Interaction, Transaction Rollback Verification & Option A Assessment — 2026-12-27
+
+- [x] `PRC-02.3-01` (`PRC-02.2-F01` — HIGH): Enforced `isSuccessfulCompletedTerminalReplacement` across `selectValidatedSupersededIds`, `UserController`, `RunScopedSupersessionTracker.consumeForTerminal`, `evaluateChatFinalSiblingWrite`, and `ConversationMessageService`; added `T01`–`T25` (`25/25 PASS`) and `PRC02-PG-12` (`BLOCKED` locally).
+- [x] `PRC-02.3-02` (`PRC-02.2-F02` — HIGH): Added semantic `aria-expanded` / `#sidebar-history-archive` / `history-archive-list` hooks in `Sidebar.tsx`, hardened `openHistorySession` (`LIVE-R72-PW03` byte-for-byte untouched), and added `H01`–`H14` (`7/7` × 3 repeats, full mocked PW `78/78 PASS`).
+- [x] `PRC-02.3-03` (`PRC-02.2-F03` — HIGH test integrity): Replaced unpinned SQL rollback snippet in `PRC02-PG-08` with pinned-client check and added `PRC02-PG-11` (`PG-RB01`–`10`) real `ConversationMessageService.saveMessage` `db.transaction` rollback suite (`BLOCKED` locally: `DATABASE_URL` unset).
+- [x] `PRC-02.3-04` (READ-ONLY): Completed Option A feasibility assessment (`A01`–`A15`, Options A/B/C/D comparison; zero Option A implementation).
+- [ ] **Independent source review, exact-commit hosted CI (incl. real PG `PRC02-PG-01..12` & `LIVE-R72-PW05`), production requalification & owner acceptance** (`PRC-02` remains `OPEN`).
+- [ ] **Pre-existing snapshot deviation**: Restore `.agents/skill-registry.json` & `.agents/skill-routing.md` from Git repository before hosted/local `verify:ci` (`NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`).
+

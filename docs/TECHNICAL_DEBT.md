@@ -348,3 +348,15 @@ Single-sample observations (not averages, SLOs, or percentiles). Browser perform
   - Resolved `PRC-02-F01` (run-scoped `RunScopedSupersessionTracker` + fail-closed `selectValidatedSupersededIds` using finality-preserved attachment metadata), `PRC-02-F02` (semantic `evaluateChatFinalSiblingWrite` + `__dgMeta` retry lineage + DB-first cache writes + DB-authoritative `getSessionMessages` + session-row-first lock order), `PRC-02-F03` (behavioral `prc02Reliability.test.ts` `22/22 PASS` incl. `CI-PRC02-01`–`08`, `prc02Postgres.test.ts`, `e2e/prc02Reliability.spec.ts`, registered in the 4 authorized CI files), and `PRC-02-F04` (reverted unverified raw reasoning propagation; zero sentinel leakage & incremental streaming barrier verified).
   - **Open Schema Boundary (`BLOCKED_PENDING_OWNER_APPROVAL`)**: Case E-cancelled (late Run 1 landing in empty gap after delete before a cancelled/failed Retry Run 2) requires a DB-level durable turn tombstone / monotonic attempt-sequence schema migration.
 - **Verification Caveats**: `test:prc02-reliability` **`22/22 PASS`**, `verify-ci-coverage.mjs` **`PASS`** (46 verify steps), `typecheck`/`lint` **`PASS`**, `verify:ci` **`PASS`**, `compile_applet`/`lint_applet` **`PASS`**. Real PG (`test:prc02-pg`) & Chromium Playwright execution **`BLOCKED`** locally (`DATABASE_URL` & Chromium absent). **`PRC-02` remains `OPEN`**.
+
+---
+
+## `PRC-02.3` Corrections & Option A Assessment (`2026-12-27`)
+
+- **Baseline (`INDEPENDENT_REVIEWER_SUPPLIED`)**: `88ad65a689cd61c7f33d99a6b5cda3d01145fbab` / Hosted CI run `35` (`52105076675`: verify `161114843401` `SUCCESS`, PG `161114843714` `FAILURE` on `LIVE-R72-PW05`).
+- **`PRC-02.3-01` (`PRC-02.2-F01` — HIGH)**: Enforced explicit terminal completion (`generationPhase === 'done'`, `messageKind === 'CHAT_RESPONSE'`, `responseCode === 'CHAT_FINAL'`, `stopped !== true`, no `stoppedReason`/`error`/`errorStatus`) across all supersession paths (`T01`–`T25` `25/25 PASS`; `PRC02-PG-12` `BLOCKED` locally).
+- **`PRC-02.3-02` (`PRC-02.2-F02` — HIGH)**: Semantic History Archive `aria-expanded` / `#sidebar-history-archive` / `history-archive-list` hooks in `Sidebar.tsx` + hardened `openHistorySession` (`LIVE-R72-PW03` untouched; `H01`–`H14` `7/7` × 3 passes, full mocked PW `78/78 PASS`).
+- **`PRC-02.3-03` (`PRC-02.2-F03` — HIGH test integrity)**: Replaced unpinned rollback SQL snippet in `PRC02-PG-08` with pinned client; added `PRC02-PG-11` (`PG-RB01`–`10`) real `ConversationMessageService.saveMessage` `db.transaction` rollback test (`BLOCKED` locally: `DATABASE_URL` unset).
+- **`PRC-02.3-04` (READ-ONLY)**: Option A feasibility assessment complete; zero schema/migration/Option A code changes.
+- **Open Deviations**: Pre-existing missing `.agents/skill-registry.json` & `.agents/skill-routing.md` (`bootstrap:skills`, `verify:skills`, `verify:ci`, `verify:portability` exit `1`); `NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`; `TD-07` lockfile audit baseline unchanged (`32` advisories: `4` critical, `11` high, `12` moderate, `5` low). **`PRC-02` remains `OPEN`**.
+

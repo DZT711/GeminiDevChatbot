@@ -1874,10 +1874,16 @@ router.put('/user/state', async (req, res) => {
                     role: pm.role,
                     messageRole: pm.messageRole,
                     interactionType: pm.interactionType,
+                    messageKind: pm.messageKind,
+                    responseCode: pm.responseCode,
                     parentMessageId: pm.parentMessageId,
                     retryOfMessageId: pmMeta.retryOfMessageId ?? null,
                     generationId: pmMeta.generationId ?? null,
+                    generationPhase: pmMeta.generationPhase ?? null,
                     stopped: pmMeta.stopped === true || pmMeta.generationPhase === 'stopped',
+                    stoppedReason: pmMeta.stoppedReason ?? null,
+                    error: pmMeta.error ?? null,
+                    errorStatus: typeof pmMeta.errorStatus === 'number' ? pmMeta.errorStatus : null,
                   };
                 }),
               });

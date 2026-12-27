@@ -304,7 +304,16 @@ async function setupPrc02Backend(page: Page) {
               desc?.replacementAssistantId &&
               desc?.generationId &&
               repl &&
-              !repl.stopped &&
+              repl.role === 'model' &&
+              repl.messageRole === 'ASSISTANT' &&
+              repl.interactionType === 'CHAT' &&
+              repl.messageKind === 'CHAT_RESPONSE' &&
+              repl.responseCode === 'CHAT_FINAL' &&
+              repl.generationPhase === 'done' &&
+              repl.stopped !== true &&
+              !repl.stoppedReason &&
+              !repl.error &&
+              repl.errorStatus === undefined &&
               repl.generationId === desc.generationId &&
               repl.parentMessageId === desc.parentUserMessageId &&
               repl.retryOfMessageId === desc.targetAssistantId;
@@ -336,7 +345,16 @@ async function setupPrc02Backend(page: Page) {
               const repl = byId.get(String(desc?.replacementAssistantId || '')) as any;
               if (
                 repl &&
-                !repl.stopped &&
+                repl.role === 'model' &&
+                repl.messageRole === 'ASSISTANT' &&
+                repl.interactionType === 'CHAT' &&
+                repl.messageKind === 'CHAT_RESPONSE' &&
+                repl.responseCode === 'CHAT_FINAL' &&
+                repl.generationPhase === 'done' &&
+                repl.stopped !== true &&
+                !repl.stoppedReason &&
+                !repl.error &&
+                repl.errorStatus === undefined &&
                 repl.parentMessageId === desc.parentUserMessageId &&
                 repl.retryOfMessageId === desc.targetAssistantId &&
                 !byId.has(String(desc.targetAssistantId))
@@ -397,10 +415,14 @@ async function measureLayout(page: Page): Promise<LayoutMetrics> {
 async function openSessionFromHistory(page: Page, markerText: string) {
   const historyBtn = page.getByRole('button', { name: /History Archive/i }).first();
   await expect(historyBtn).toBeVisible();
-  const target = page.locator('aside').getByText(markerText, { exact: false }).first();
-  if (!(await target.isVisible().catch(() => false))) {
+  if ((await historyBtn.getAttribute('aria-expanded')) !== 'true') {
     await historyBtn.click();
   }
+  await expect(historyBtn).toHaveAttribute('aria-expanded', 'true');
+  const drawer = page.locator('#sidebar-history-archive');
+  await expect(drawer).toBeVisible();
+  const target = drawer.getByText(markerText, { exact: false }).first();
+  await target.scrollIntoViewIfNeeded();
   await expect(target).toBeVisible({ timeout: 5000 });
   await target.click();
 }
@@ -639,4 +661,202 @@ test('PRC02-PW04: negative controls confirm validators fail closed on broken hea
       'Q1',
     ),
   ).toEqual({ ok: true, count: 1 });
+});
+
+// --- PRC-02.3-02: History Archive Interaction Regression Suite (H01..H14) ---
+
+function buildSeededHistorySessions(count: number, opts?: { includePinned?: boolean; longTitle?: boolean }) {
+  return Array.from({ length: count }, (_, idx) => {
+    const n = idx + 1;
+    const isPinned = Boolean(opts?.includePinned && idx < 2);
+    const title = opts?.longTitle
+      ? `HIST_SESS_${String(n).padStart(2, '0')}_VeryLongSessionTitle_${'X'.repeat(56)}`
+      : `HIST_SESS_${String(n).padStart(2, '0')}`;
+    const uId = `hist-u-${n}`;
+    const aId = `hist-a-${n}`;
+    return {
+      id: `hist-session-${n}`,
+      title,
+      pinned: isPinned,
+      updatedAt: Date.now() - idx * 1000,
+      messages: [
+        {
+          id: uId,
+          role: 'user',
+          content: `Prompt for ${title}`,
+          interactionType: 'CHAT',
+          messageRole: 'USER',
+          messageKind: 'USER_INPUT',
+          responseCode: 'USER_INPUT',
+        },
+        {
+          id: aId,
+          role: 'model',
+          content: `ANSWER_MARKER_${String(n).padStart(2, '0')}`,
+          parentMessageId: uId,
+          interactionType: 'CHAT',
+          messageRole: 'ASSISTANT',
+          messageKind: 'CHAT_RESPONSE',
+          responseCode: 'CHAT_FINAL',
+          generationPhase: 'done',
+          generationId: `hist-gen-${n}`,
+        },
+      ],
+    };
+  });
+}
+
+async function seedUserStateSessions(page: Page, sessions: any[]) {
+  await page.route('**/api/user/state', async (route, req) => {
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          sessions,
+          preferences: { activeKeyId: 'k-nvidia-test', activeModel: 'nvidia/llama-3.1-nemotron-70b-instruct' },
+          revision: 1,
+        }),
+      });
+    }
+    return route.fallback();
+  });
+}
+
+test('PRC02.3-H01-H05: History Archive aria-expanded toggle, immediate switch B->A, rapid toggle, and clean exit state', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await seedUserStateSessions(page, buildSeededHistorySessions(4));
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await gotoWorkspaceReady(page);
+
+  const historyBtn = page.getByRole('button', { name: /History Archive/i }).first();
+  // H01: Default collapsed aria-expanded=false
+  await expect(historyBtn).toHaveAttribute('aria-expanded', 'false');
+  await expect(historyBtn).toHaveAttribute('aria-controls', 'sidebar-history-archive');
+
+  // H02: Toggle open/closed updates aria-expanded and #sidebar-history-archive cleanly
+  await historyBtn.click();
+  await expect(historyBtn).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('#sidebar-history-archive')).toBeVisible();
+  await historyBtn.click();
+  await expect(historyBtn).toHaveAttribute('aria-expanded', 'false');
+
+  // H03: Rapid toggle settles in deterministic expanded state
+  await historyBtn.click();
+  await historyBtn.click();
+  await historyBtn.click();
+  await expect(historyBtn).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('#sidebar-history-archive')).toBeVisible();
+
+  // H04: Select B -> immediately reopen A without waitForTimeout (reproduces LIVE-R72-PW05 transition)
+  await openSessionFromHistory(page, 'HIST_SESS_02');
+  await expect(page.getByText('ANSWER_MARKER_02')).toBeVisible();
+  await expect(historyBtn).toHaveAttribute('aria-expanded', 'false');
+  await openSessionFromHistory(page, 'HIST_SESS_01');
+  await expect(page.getByText('ANSWER_MARKER_01')).toBeVisible();
+
+  // H05: Back-to-back switches across A -> C -> B -> D
+  await openSessionFromHistory(page, 'HIST_SESS_03');
+  await expect(page.getByText('ANSWER_MARKER_03')).toBeVisible();
+  await openSessionFromHistory(page, 'HIST_SESS_02');
+  await expect(page.getByText('ANSWER_MARKER_02')).toBeVisible();
+  await openSessionFromHistory(page, 'HIST_SESS_04');
+  await expect(page.getByText('ANSWER_MARKER_04')).toBeVisible();
+});
+
+test('PRC02.3-H06-H11: History Archive scroll, hit-test, pinned/unpinned, long titles, and footer clearance across 1280x720, 1363x936, and 1366x768', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await seedUserStateSessions(page, buildSeededHistorySessions(16, { includePinned: true, longTitle: true }));
+
+  for (const vp of [
+    { width: 1280, height: 720 },
+    { width: 1363, height: 936 },
+    { width: 1366, height: 768 },
+  ]) {
+    await page.setViewportSize(vp);
+    await gotoWorkspaceReady(page);
+    expect(validateLayoutContained(await measureLayout(page)), `Initial layout at ${vp.width}x${vp.height}`).toEqual([]);
+
+    const historyBtn = page.getByRole('button', { name: /History Archive/i }).first();
+    await historyBtn.click();
+    await expect(historyBtn).toHaveAttribute('aria-expanded', 'true');
+    const drawer = page.locator('#sidebar-history-archive');
+    await expect(drawer).toBeVisible();
+
+    // H06/H07: Both Pinned and Recent sections visible and inner list scrollable
+    const list = page.getByTestId('history-archive-list');
+    await expect(list).toBeVisible();
+    await expect(list.getByRole('heading', { name: 'Pinned', exact: true })).toBeVisible();
+    await expect(list.getByRole('heading', { name: 'Recent', exact: true })).toBeVisible();
+
+    // H08: First pinned item scrolled & hit-test confirms elementFromPoint lands inside target button (not footer/backdrop)
+    const targetFirst = drawer.getByText('HIST_SESS_01', { exact: false }).first();
+    await targetFirst.scrollIntoViewIfNeeded();
+    await expect(targetFirst).toBeVisible();
+    const hitCheckFirst = await targetFirst.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return Boolean(topEl && (topEl === el || el.contains(topEl) || topEl.contains(el)));
+    });
+    expect(hitCheckFirst, `Hit-test failed for HIST_SESS_01 at ${vp.width}x${vp.height}`).toBe(true);
+
+    // H09/H10: Deep unpinned item (long title) scrolled into view and opened cleanly without footer obstruction
+    const targetLast = drawer.getByText('HIST_SESS_16', { exact: false }).first();
+    await targetLast.scrollIntoViewIfNeeded();
+    await expect(targetLast).toBeVisible();
+    await targetLast.click();
+    await expect(page.getByText('ANSWER_MARKER_16')).toBeVisible();
+
+    // H11: Immediately reopen HIST_SESS_02 after opening HIST_SESS_16 + verify layout still contained
+    await openSessionFromHistory(page, 'HIST_SESS_02');
+    await expect(page.getByText('ANSWER_MARKER_02')).toBeVisible();
+    expect(validateLayoutContained(await measureLayout(page)), `Post-switch layout at ${vp.width}x${vp.height}`).toEqual([]);
+  }
+});
+
+test('PRC02.3-H12-H14: Concurrent stream A/B switch + History reopen A & B + reload persistence with zero duplicate clicks', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  let composer = await gotoWorkspaceReady(page);
+
+  const markerA = 'H12_CONCURRENT_A';
+  const markerB = 'H12_CONCURRENT_B';
+
+  // Stream A started
+  await composer.fill(markerA);
+  await composer.press('Enter');
+  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+
+  // Switch to New Chat, start Stream B
+  await page.getByRole('heading', { name: 'DevGenie AI' }).click();
+  composer = page.locator('textarea[placeholder*="Type a prompt"]').first();
+  await composer.fill(markerB);
+  await composer.press('Enter');
+  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 2);
+
+  // Complete B and A cleanly
+  await page.evaluate(() => {
+    (window as any).__prc02Emit(1, 'text', 'H12_REPLY_B');
+    (window as any).__prc02End(1);
+    (window as any).__prc02Emit(0, 'text', 'H12_REPLY_A');
+    (window as any).__prc02End(0);
+  });
+  await expect(page.getByText('H12_REPLY_B')).toBeVisible();
+
+  // H12/H13: Open A, then immediately open B, then immediately reopen A at 1280x720
+  await openSessionFromHistory(page, markerA);
+  await expect(page.getByText('H12_REPLY_A')).toHaveCount(1);
+  await openSessionFromHistory(page, markerB);
+  await expect(page.getByText('H12_REPLY_B')).toHaveCount(1);
+  await openSessionFromHistory(page, markerA);
+  await expect(page.getByText('H12_REPLY_A')).toHaveCount(1);
+
+  // H14: Reload preserves both conversations reachable via History Archive
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSessionFromHistory(page, markerB);
+  await expect(page.getByText('H12_REPLY_B')).toHaveCount(1);
+  await openSessionFromHistory(page, markerA);
+  await expect(page.getByText('H12_REPLY_A')).toHaveCount(1);
 });

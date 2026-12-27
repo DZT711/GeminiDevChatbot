@@ -5,6 +5,7 @@ import { decodeMessageMetaFromAttachments, encodeMessageMetaIntoAttachments, isI
 import {
   evaluateChatFinalSiblingWrite,
   evaluateGenerationFinality,
+  isSuccessfulCompletedTerminalReplacement,
   mergePreservingModelAlias,
 } from '../../../shared/persistenceDiagnostics.js';
 
@@ -314,10 +315,32 @@ export class ConversationMessageService {
               generationId: incomingMeta.generationId,
               retryOfMessageId: incomingMeta.retryOfMessageId ?? input.retryOfMessageId ?? null,
               retryAttemptAt: incomingMeta.retryAttemptAt ?? input.retryAttemptAt ?? null,
+              generationPhase: incomingMeta.generationPhase ?? null,
+              stopped: incomingMeta.stopped === true || incomingMeta.generationPhase === 'stopped',
+              stoppedReason: incomingMeta.stoppedReason ?? null,
+              error: incomingMeta.error ?? null,
+              errorStatus: typeof incomingMeta.errorStatus === 'number' ? incomingMeta.errorStatus : null,
+              messageKind,
+              responseCode,
               createdAtMs: createdAt.getTime(),
             },
           );
           if (decision.action === 'replace_existing_with_retry') {
+            const terminalCheck = isSuccessfulCompletedTerminalReplacement({
+              role,
+              messageRole,
+              interactionType,
+              messageKind,
+              responseCode,
+              generationPhase: incomingMeta.generationPhase ?? null,
+              stopped: incomingMeta.stopped === true || incomingMeta.generationPhase === 'stopped',
+              stoppedReason: incomingMeta.stoppedReason ?? null,
+              error: incomingMeta.error ?? null,
+              errorStatus: typeof incomingMeta.errorStatus === 'number' ? incomingMeta.errorStatus : null,
+            });
+            if (!terminalCheck.ok) {
+              return existingSibling;
+            }
             return applyInMemoryCommit(existingSibling.id);
           }
           return existingSibling;
@@ -427,10 +450,32 @@ export class ConversationMessageService {
                 generationId: incomingMeta.generationId,
                 retryOfMessageId: incomingMeta.retryOfMessageId ?? input.retryOfMessageId ?? null,
                 retryAttemptAt: incomingMeta.retryAttemptAt ?? input.retryAttemptAt ?? null,
+                generationPhase: incomingMeta.generationPhase ?? null,
+                stopped: incomingMeta.stopped === true || incomingMeta.generationPhase === 'stopped',
+                stoppedReason: incomingMeta.stoppedReason ?? null,
+                error: incomingMeta.error ?? null,
+                errorStatus: typeof incomingMeta.errorStatus === 'number' ? incomingMeta.errorStatus : null,
+                messageKind,
+                responseCode,
                 createdAtMs: createdAt.getTime(),
               },
             );
             if (decision.action === 'replace_existing_with_retry') {
+              const terminalCheck = isSuccessfulCompletedTerminalReplacement({
+                role,
+                messageRole,
+                interactionType,
+                messageKind,
+                responseCode,
+                generationPhase: incomingMeta.generationPhase ?? null,
+                stopped: incomingMeta.stopped === true || incomingMeta.generationPhase === 'stopped',
+                stoppedReason: incomingMeta.stoppedReason ?? null,
+                error: incomingMeta.error ?? null,
+                errorStatus: typeof incomingMeta.errorStatus === 'number' ? incomingMeta.errorStatus : null,
+              });
+              if (!terminalCheck.ok) {
+                return { kind: 'rejected' as const, winner: existingRow };
+              }
               replacedIds.push(existingRow.id);
             } else {
               return { kind: 'rejected' as const, winner: existingRow };

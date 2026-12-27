@@ -271,10 +271,14 @@ async function gotoHydratedApp(page: Page, diag?: LiveDbDiagContext) {
 async function openHistorySession(page: Page, titleSnippet: string) {
   const historyBtn = page.getByRole('button', { name: /history archive/i });
   await expect(historyBtn).toBeVisible({ timeout: 15_000 });
-  const target = page.locator('aside').getByText(titleSnippet, { exact: false }).first();
-  if (!(await target.isVisible().catch(() => false))) {
+  if ((await historyBtn.getAttribute('aria-expanded')) !== 'true') {
     await historyBtn.click();
   }
+  await expect(historyBtn).toHaveAttribute('aria-expanded', 'true');
+  const drawer = page.locator('#sidebar-history-archive');
+  await expect(drawer).toBeVisible({ timeout: 10_000 });
+  const target = drawer.getByText(titleSnippet, { exact: false }).first();
+  await target.scrollIntoViewIfNeeded();
   await expect(target).toBeVisible({ timeout: 10_000 });
   await target.click();
 }

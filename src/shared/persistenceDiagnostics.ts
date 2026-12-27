@@ -327,10 +327,16 @@ export class RunScopedSupersessionTracker {
       role?: string;
       messageRole?: string;
       interactionType?: string;
+      messageKind?: string;
+      responseCode?: string;
+      generationPhase?: string | null;
       parentMessageId?: string;
       retryOfMessageId?: string;
       generationId?: string;
-      stopped?: boolean;
+      stopped?: boolean | null;
+      stoppedReason?: string | null;
+      error?: string | null;
+      errorStatus?: number | null;
     }>;
   }): SupersededTargetDescriptor | undefined {
     const entry = this.byRunId.get(params.runId);
@@ -357,13 +363,10 @@ export class RunScopedSupersessionTracker {
       (m) =>
         m?.id &&
         m.id !== entry.targetAssistantId &&
-        m.role === 'model' &&
-        (m.messageRole === undefined || m.messageRole === 'ASSISTANT') &&
-        (m.interactionType === undefined || m.interactionType === 'CHAT') &&
-        m.stopped !== true &&
         m.generationId === entry.generationId &&
         (m.parentMessageId === undefined || m.parentMessageId === entry.parentUserMessageId) &&
-        (m.retryOfMessageId === undefined || m.retryOfMessageId === entry.targetAssistantId),
+        (m.retryOfMessageId === undefined || m.retryOfMessageId === entry.targetAssistantId) &&
+        isSuccessfulCompletedTerminalReplacement(m).ok,
     );
     if (!replacement || !replacement.id) return undefined;
 
@@ -395,6 +398,67 @@ export class RunScopedSupersessionTracker {
   }
 }
 
+export interface TerminalReplacementCandidate {
+  role?: string | null;
+  messageRole?: string | null;
+  interactionType?: string | null;
+  messageKind?: string | null;
+  responseCode?: string | null;
+  generationPhase?: string | null;
+  stopped?: boolean | null;
+  stoppedReason?: string | null;
+  error?: string | null;
+  errorStatus?: number | null;
+}
+
+/**
+ * Strict fail-closed check verifying that an assistant message represents a
+ * successfully completed, non-stopped, non-errored canonical CHAT_FINAL response
+ * before it may authorize destructive supersession of a durable assistant row.
+ *
+ * Missing, null, empty, unknown, or non-'done' `generationPhase`, missing or
+ * mismatched `messageKind`/`responseCode`, `stopped === true`, or any
+ * contradictory `stoppedReason`/`error`/`errorStatus` all return `false`.
+ */
+export function isSuccessfulCompletedTerminalReplacement(
+  candidate: TerminalReplacementCandidate | null | undefined,
+): { ok: boolean; reason?: string } {
+  if (!candidate || typeof candidate !== 'object') {
+    return { ok: false, reason: 'missing_replacement' };
+  }
+  if (candidate.role !== 'model') {
+    return { ok: false, reason: 'replacement_not_model' };
+  }
+  if (candidate.messageRole !== 'ASSISTANT') {
+    return { ok: false, reason: 'replacement_not_assistant' };
+  }
+  if (candidate.interactionType !== 'CHAT') {
+    return { ok: false, reason: 'replacement_not_chat' };
+  }
+  if (candidate.messageKind !== 'CHAT_RESPONSE') {
+    return { ok: false, reason: 'replacement_invalid_message_kind' };
+  }
+  if (candidate.responseCode !== 'CHAT_FINAL') {
+    return { ok: false, reason: 'replacement_invalid_response_code' };
+  }
+  if (candidate.stopped === true) {
+    return { ok: false, reason: 'replacement_stopped' };
+  }
+  if (candidate.stoppedReason !== undefined && candidate.stoppedReason !== null && String(candidate.stoppedReason).trim().length > 0) {
+    return { ok: false, reason: 'replacement_has_stopped_reason' };
+  }
+  if (candidate.error !== undefined && candidate.error !== null && String(candidate.error).trim().length > 0) {
+    return { ok: false, reason: 'replacement_has_error' };
+  }
+  if (candidate.errorStatus !== undefined && candidate.errorStatus !== null) {
+    return { ok: false, reason: 'replacement_has_error_status' };
+  }
+  if (candidate.generationPhase !== 'done') {
+    return { ok: false, reason: 'replacement_not_completed' };
+  }
+  return { ok: true };
+}
+
 export interface SupersessionValidationResult {
   targetIds: string[];
   rejected: Array<{ id?: string; reason: string }>;
@@ -403,7 +467,7 @@ export interface SupersessionValidationResult {
 const MAX_SUPERSEDED_TARGETS_PER_REQUEST = 20;
 
 /**
- * Fail-closed server-side validation for retry supersession deletion requests (PRC-02-F01 / PRC-02.1-F01).
+ * Fail-closed server-side validation for retry supersession deletion requests (PRC-02-F01 / PRC-02.1-F01 / PRC-02.2-F01).
  *
  * Treats all client-supplied IDs and descriptors as untrusted intent. Validates the entire batch
  * atomically (no prefix truncation, no partial subset execution when any entry is invalid or
@@ -422,8 +486,10 @@ const MAX_SUPERSEDED_TARGETS_PER_REQUEST = 20;
  * - Target is NOT the same generation as the incoming replacement and does NOT claim to be a
  *   retry of the replacement.
  * - Replacement message exists in `incomingMsgs` with `role='model'`, `messageRole='ASSISTANT'`,
- *   `interactionType='CHAT'`, `stopped !== true`, matching `generationId`, required non-empty
- *   `parentMessageId === parentUserMessageId`, and matching `retryOfMessageId === targetAssistantId`.
+ *   `interactionType='CHAT'`, `messageKind='CHAT_RESPONSE'`, `responseCode='CHAT_FINAL'`,
+ *   explicit `generationPhase='done'`, `stopped !== true`, no `stoppedReason`/`error`/`errorStatus`,
+ *   matching `generationId`, required non-empty `parentMessageId === parentUserMessageId`, and
+ *   matching `retryOfMessageId === targetAssistantId`.
  */
 export function selectValidatedSupersededIds(params: {
   operationType: PersistenceOperationType;
@@ -446,10 +512,16 @@ export function selectValidatedSupersededIds(params: {
     role?: string | null;
     messageRole?: string | null;
     interactionType?: string | null;
+    messageKind?: string | null;
+    responseCode?: string | null;
     parentMessageId?: string | null;
     retryOfMessageId?: string | null;
     generationId?: string | null;
+    generationPhase?: string | null;
     stopped?: boolean | null;
+    stoppedReason?: string | null;
+    error?: string | null;
+    errorStatus?: number | null;
   }>;
 }): SupersessionValidationResult {
   const rejected: Array<{ id?: string; reason: string }> = [];
@@ -589,15 +661,15 @@ export function selectValidatedSupersededIds(params: {
 
     // Validate matching replacement assistant row in the incoming snapshot.
     const replacement = incomingById.get(replacementId);
+    const replacementTerminal = isSuccessfulCompletedTerminalReplacement(replacement);
+    if (!replacementTerminal.ok) {
+      rejected.push({ id: targetId, reason: replacementTerminal.reason });
+      return { targetIds: [], rejected };
+    }
     const replacementParent = trimNonEmpty(replacement?.parentMessageId);
     const replacementRetryOf = trimNonEmpty(replacement?.retryOfMessageId);
     const replacementGen = trimNonEmpty(replacement?.generationId);
     if (
-      !replacement ||
-      replacement.role !== 'model' ||
-      replacement.messageRole !== 'ASSISTANT' ||
-      replacement.interactionType !== 'CHAT' ||
-      replacement.stopped === true ||
       replacementGen !== generationId ||
       !replacementParent ||
       replacementParent !== parentId ||
@@ -624,6 +696,13 @@ export interface ChatFinalSiblingCandidate {
   id: string;
   generationId?: string | null;
   retryOfMessageId?: string | null;
+  generationPhase?: string | null;
+  stopped?: boolean | null;
+  stoppedReason?: string | null;
+  error?: string | null;
+  errorStatus?: number | null;
+  messageKind?: string | null;
+  responseCode?: string | null;
   /** Diagnostic metadata only; never used as mutation or ordering authority. */
   retryAttemptAt?: number | null;
   /** Diagnostic metadata only; never used as mutation or ordering authority. */
@@ -632,11 +711,13 @@ export interface ChatFinalSiblingCandidate {
 
 /**
  * Strict causal semantic ordering policy for non-stopped CHAT_FINAL siblings sharing
- * (sessionId, parentMessageId) (PRC-02-F02 / PRC-02.1-F02).
+ * (sessionId, parentMessageId) (PRC-02-F02 / PRC-02.1-F02 / PRC-02.2-F01).
  *
  * Client wall-clock timestamps (`retryAttemptAt`, `createdAtMs`) are NEVER used as mutation
  * authority. Only explicit predecessor lineage (`retryOfMessageId`) authorizes replacement
  * or stale rejection; all unrelated, competing, cyclic, or untagged pairs fail closed.
+ * If terminal-state fields are provided on `incoming`, any non-'done', stopped, errored, or
+ * non-CHAT_FINAL state refuses destructive replacement (`reject_ambiguous_sibling`).
  */
 export function evaluateChatFinalSiblingWrite(
   existing: ChatFinalSiblingCandidate | null | undefined,
@@ -683,6 +764,17 @@ export function evaluateChatFinalSiblingWrite(
   if (incomingRetryOf === existing.id) {
     if (existingGen && incomingGen && existingGen === incomingGen) {
       return { action: 'reject_ambiguous_sibling', reason: 'same_generation_retry_rejected' };
+    }
+    if (
+      incoming.stopped === true ||
+      (incoming.stoppedReason !== undefined && incoming.stoppedReason !== null && String(incoming.stoppedReason).trim().length > 0) ||
+      (incoming.error !== undefined && incoming.error !== null && String(incoming.error).trim().length > 0) ||
+      (incoming.errorStatus !== undefined && incoming.errorStatus !== null) ||
+      (incoming.generationPhase !== undefined && incoming.generationPhase !== 'done') ||
+      (incoming.messageKind !== undefined && incoming.messageKind !== 'CHAT_RESPONSE') ||
+      (incoming.responseCode !== undefined && incoming.responseCode !== 'CHAT_FINAL')
+    ) {
+      return { action: 'reject_ambiguous_sibling', reason: 'incoming_not_completed' };
     }
     return { action: 'replace_existing_with_retry', reason: 'incoming_explicit_retry_of_existing' };
   }

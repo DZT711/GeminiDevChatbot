@@ -208,6 +208,8 @@ export function Sidebar(props: any) {
               
               <button
                 onClick={() => setShowHistory(!showHistory)}
+                aria-expanded={Boolean(showHistory)}
+                aria-controls="sidebar-history-archive"
                 className={cn(
                   "w-full flex items-center gap-3 p-2.5 rounded-xl text-xs transition-all font-medium border border-transparent group",
                   showHistory
@@ -316,6 +318,8 @@ export function Sidebar(props: any) {
           <AnimatePresence>
             {showHistory && (
               <motion.div
+                id="sidebar-history-archive"
+                data-state="open"
                 initial={{ opacity: 0, height: 0 }}
                 animate={{ opacity: 1, height: "auto" }}
                 exit={{ opacity: 0, height: 0 }}
@@ -326,7 +330,7 @@ export function Sidebar(props: any) {
                     Recent Pulses
                   </h2>
                 </div>
-                <div className="space-y-1 max-h-[30vh] overflow-y-auto custom-scrollbar pr-2">
+                <div data-testid="history-archive-list" className="space-y-1 max-h-[30vh] overflow-y-auto custom-scrollbar pr-2">
                   {(() => {
                     const pinnedSessions = sessions.filter((s) => s.pinned);
                     const unpinnedSessions = sessions.filter((s) => !s.pinned);

@@ -33,6 +33,7 @@ import {
 import {
   RunScopedSupersessionTracker,
   evaluateChatFinalSiblingWrite,
+  isSuccessfulCompletedTerminalReplacement,
   selectValidatedSupersededIds,
 } from '../../shared/persistenceDiagnostics.js';
 import { ChatGenerationCoordinator } from '../../client/services/chatGenerationCoordinator.js';
@@ -112,7 +113,7 @@ async function run() {
       outcome: 'completed',
       messages: [
         { id: 'u-1', role: 'user' },
-        { id: 'asst-new', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', generationId: 'gen-retry-10' },
+        { id: 'asst-new', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', generationPhase: 'done', generationId: 'gen-retry-10' },
       ],
     });
     assert.deepEqual(desc, {
@@ -223,7 +224,7 @@ async function run() {
     ];
     const baseIncoming = [
       { id: 'u-1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null },
-      { id: 'asst-retry', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', retryOfMessageId: 'asst-1', generationId: 'gen-retry', stopped: false },
+      { id: 'asst-retry', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', generationPhase: 'done', parentMessageId: 'u-1', retryOfMessageId: 'asst-1', generationId: 'gen-retry', stopped: false },
     ];
     const validTarget = {
       targetAssistantId: 'asst-1',
@@ -343,6 +344,9 @@ async function run() {
         role: 'model',
         messageRole: 'ASSISTANT',
         interactionType: 'CHAT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        generationPhase: 'done',
         parentMessageId: 'u-1',
         retryOfMessageId: m.id,
         generationId: `gen-repl-${i}`,
@@ -389,8 +393,8 @@ async function run() {
     const aOtherSess = { id: 'a-other', sessionId: 's-2', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', attachments: [], createdAt: 2500 };
     const existing = [u1, u2, a1, a2, aRev, aLegacy, aAgent, aOtherSess];
 
-    const r1 = { id: 'r-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', retryOfMessageId: 'a-1', generationId: 'g-r1', stopped: false };
-    const r2 = { id: 'r-2', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-1', retryOfMessageId: 'a-2', generationId: 'g-r2', stopped: false };
+    const r1 = { id: 'r-1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', generationPhase: 'done', parentMessageId: 'u-1', retryOfMessageId: 'a-1', generationId: 'g-r1', stopped: false };
+    const r2 = { id: 'r-2', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', generationPhase: 'done', parentMessageId: 'u-1', retryOfMessageId: 'a-2', generationId: 'g-r2', stopped: false };
     const incBase = [u1, r1, r2];
     const t1 = { targetAssistantId: 'a-1', parentUserMessageId: 'u-1', replacementAssistantId: 'r-1', generationId: 'g-r1' };
     const t2 = { targetAssistantId: 'a-2', parentUserMessageId: 'u-1', replacementAssistantId: 'r-2', generationId: 'g-r2' };
@@ -1266,6 +1270,212 @@ async function run() {
     assert.ok(sidebarSrc.includes('border-r flex flex-col shrink-0 h-full min-h-0 overflow-hidden transition-all duration-300 relative'));
     assert.ok(sidebarSrc.includes('p-6 flex-1 min-h-0 overflow-y-auto custom-scrollbar'));
     assert.ok(sidebarSrc.includes('mt-auto shrink-0 p-4 border-t border-border-dim bg-[#0a0a0c] space-y-4'));
+  });
+
+  // --- PRC-02.3-01: Terminal State Safety Matrix (T01..T25) ---
+
+  await check('PRC02.3-T01-T25', 'Terminal-state safety matrix (T01..T25) fails closed across helper, tracker, validator, UserController, and ConversationMessageService', async () => {
+    const u1 = { id: 'u-t1', sessionId: 's-term', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null, attachments: [], createdAt: 1000 };
+    const a1 = { id: 'a-t1', sessionId: 's-term', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-t1', attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-old-t1', generationPhase: 'done' }), createdAt: 2000 };
+    const a2 = { id: 'a-t2', sessionId: 's-term', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u-t1', attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-old-t2', generationPhase: 'done' }), createdAt: 2100 };
+    const existing = [u1, a1, a2];
+    const validRepl = {
+      id: 'r-t1',
+      role: 'model',
+      messageRole: 'ASSISTANT',
+      interactionType: 'CHAT',
+      messageKind: 'CHAT_RESPONSE',
+      responseCode: 'CHAT_FINAL',
+      parentMessageId: 'u-t1',
+      retryOfMessageId: 'a-t1',
+      generationId: 'g-new-t1',
+      generationPhase: 'done' as string | null | undefined,
+      stopped: false as boolean | null | undefined,
+      stoppedReason: null as string | null | undefined,
+      error: null as string | null | undefined,
+      errorStatus: null as number | null | undefined,
+    };
+    const validDesc = { targetAssistantId: 'a-t1', parentUserMessageId: 'u-t1', replacementAssistantId: 'r-t1', generationId: 'g-new-t1' };
+
+    // T01: Positive control — explicit successful completion passes all layers
+    assert.equal(isSuccessfulCompletedTerminalReplacement(validRepl).ok, true, 'T01 helper must accept valid done replacement');
+    const t01Res = selectValidatedSupersededIds({
+      operationType: 'chat_completion',
+      isKeepalive: false,
+      sessionId: 's-term',
+      rawTargets: [validDesc],
+      existingMsgs: existing,
+      incomingMsgs: [u1, validRepl],
+    });
+    assert.deepEqual(t01Res.targetIds, ['a-t1'], 'T01 validator must approve valid done replacement');
+    assert.deepEqual(t01Res.rejected, []);
+
+    const tracker = new RunScopedSupersessionTracker();
+    tracker.registerForRun({ runId: 101, sessionId: 's-term', targetAssistantId: 'a-t1', parentUserMessageId: 'u-t1', generationId: 'g-new-t1' });
+    assert.ok(
+      tracker.consumeForTerminal({
+        runId: 101,
+        sessionId: 's-term',
+        generationId: 'g-new-t1',
+        outcome: 'completed',
+        messages: [u1, validRepl as any],
+      }),
+      'T01 tracker must emit descriptor for valid done replacement',
+    );
+
+    // T02..T23: Every invalid/non-terminal/contradictory state must fail closed
+    const invalidCases: Array<{ id: string; patch: Partial<typeof validRepl>; expectedReason?: string }> = [
+      { id: 'T02', patch: { generationPhase: 'connecting' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T03', patch: { generationPhase: 'waiting' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T04', patch: { generationPhase: 'thinking' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T05', patch: { generationPhase: 'streaming' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T06', patch: { generationPhase: 'tool' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T07', patch: { generationPhase: 'stopping' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T08', patch: { generationPhase: 'transport_complete' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T09', patch: { generationPhase: 'draining' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T10', patch: { generationPhase: 'stopped' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T11', patch: { generationPhase: 'interrupted' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T12', patch: { generationPhase: 'failed' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T13', patch: { generationPhase: 'error' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T14', patch: { generationPhase: undefined }, expectedReason: 'replacement_not_completed' },
+      { id: 'T15', patch: { generationPhase: null }, expectedReason: 'replacement_not_completed' },
+      { id: 'T16', patch: { generationPhase: '' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T17', patch: { generationPhase: 'finished' }, expectedReason: 'replacement_not_completed' },
+      { id: 'T18', patch: { generationPhase: 'done', stopped: true }, expectedReason: 'replacement_stopped' },
+      { id: 'T19', patch: { generationPhase: 'done', stoppedReason: 'user_partial' }, expectedReason: 'replacement_has_stopped_reason' },
+      { id: 'T20', patch: { generationPhase: 'done', error: 'upstream failed' }, expectedReason: 'replacement_has_error' },
+      { id: 'T21', patch: { generationPhase: 'done', errorStatus: 500 }, expectedReason: 'replacement_has_error_status' },
+      { id: 'T22', patch: { generationPhase: 'done', messageKind: 'ERROR' }, expectedReason: 'replacement_invalid_message_kind' },
+      { id: 'T23', patch: { generationPhase: 'done', responseCode: 'CHAT_ERROR' }, expectedReason: 'replacement_invalid_response_code' },
+    ];
+
+    for (const tc of invalidCases) {
+      const candidate = { ...validRepl, ...tc.patch };
+      const helperRes = isSuccessfulCompletedTerminalReplacement(candidate);
+      assert.equal(helperRes.ok, false, `${tc.id} helper must reject`);
+      if (tc.expectedReason && !helperRes.ok) {
+        assert.equal(helperRes.reason, tc.expectedReason, `${tc.id} helper reason mismatch`);
+      }
+
+      const valRes = selectValidatedSupersededIds({
+        operationType: 'chat_completion',
+        isKeepalive: false,
+        sessionId: 's-term',
+        rawTargets: [validDesc],
+        existingMsgs: existing,
+        incomingMsgs: [u1, candidate],
+      });
+      assert.deepEqual(valRes.targetIds, [], `${tc.id} selectValidatedSupersededIds must fail closed`);
+
+      tracker.registerForRun({ runId: 200, sessionId: 's-term', targetAssistantId: 'a-t1', parentUserMessageId: 'u-t1', generationId: 'g-new-t1' });
+      const trRes = tracker.consumeForTerminal({
+        runId: 200,
+        sessionId: 's-term',
+        generationId: 'g-new-t1',
+        outcome: 'completed',
+        messages: [u1, candidate as any],
+      });
+      assert.equal(trRes, undefined, `${tc.id} consumeForTerminal must fail closed`);
+      assert.equal(tracker.size(), 0, `${tc.id} consumeForTerminal must always clear tracked entry`);
+
+      const sibRes = evaluateChatFinalSiblingWrite(
+        { id: 'a-t1', generationId: 'g-old-t1' },
+        {
+          id: 'r-t1',
+          generationId: 'g-new-t1',
+          retryOfMessageId: 'a-t1',
+          generationPhase: candidate.generationPhase,
+          stopped: candidate.stopped,
+          stoppedReason: candidate.stoppedReason,
+          error: candidate.error,
+          errorStatus: candidate.errorStatus,
+          messageKind: candidate.messageKind,
+          responseCode: candidate.responseCode,
+        },
+      );
+      if (candidate.generationPhase !== undefined) {
+        assert.equal(sibRes.action, 'reject_ambiguous_sibling', `${tc.id} evaluateChatFinalSiblingWrite must reject`);
+      }
+    }
+
+    // T24: Mixed batch [valid done target, invalid streaming target] rejects entire batch atomically
+    const r2Streaming = {
+      ...validRepl,
+      id: 'r-t2',
+      retryOfMessageId: 'a-t2',
+      generationId: 'g-new-t2',
+      generationPhase: 'streaming',
+    };
+    const mixedRes = selectValidatedSupersededIds({
+      operationType: 'chat_completion',
+      isKeepalive: false,
+      sessionId: 's-term',
+      rawTargets: [
+        validDesc,
+        { targetAssistantId: 'a-t2', parentUserMessageId: 'u-t1', replacementAssistantId: 'r-t2', generationId: 'g-new-t2' },
+      ],
+      existingMsgs: existing,
+      incomingMsgs: [u1, validRepl, r2Streaming],
+    });
+    assert.deepEqual(mixedRes.targetIds, [], 'T24 mixed batch must delete ZERO rows');
+    assert.ok(mixedRes.rejected.some((r) => r.reason === 'replacement_not_completed'));
+
+    // T25: UserController projects full terminal metadata AND ConversationMessageService refuses non-done replace_existing_with_retry
+    assert.ok(userCtrlSrc.includes('generationPhase: pmMeta.generationPhase ?? null'));
+    assert.ok(userCtrlSrc.includes('stoppedReason: pmMeta.stoppedReason ?? null'));
+    assert.ok(userCtrlSrc.includes('error: pmMeta.error ?? null'));
+    assert.ok(userCtrlSrc.includes('errorStatus: typeof pmMeta.errorStatus === \'number\' ? pmMeta.errorStatus : null'));
+    assert.ok(userCtrlSrc.includes('messageKind: pm.messageKind'));
+    assert.ok(userCtrlSrc.includes('responseCode: pm.responseCode'));
+
+    const svc = new ConversationMessageService();
+    (svc as any).dbAvailable = false;
+    (svc as any).lastDbCheck = Date.now() + 60_000;
+    await svc.saveMessage({
+      id: 'orig-t25',
+      sessionId: 's-t25',
+      userId: 'usr-t25',
+      role: 'model',
+      messageRole: 'ASSISTANT',
+      interactionType: 'CHAT',
+      messageKind: 'CHAT_RESPONSE',
+      responseCode: 'CHAT_FINAL',
+      parentMessageId: 'u-t25',
+      content: 'Durable original T25',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-orig-t25', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    } as any);
+
+    for (const badMeta of [
+      { generationId: 'gen-bad-1', generationPhase: 'streaming' as const },
+      { generationId: 'gen-bad-2', generationPhase: 'error' as const },
+      { generationId: 'gen-bad-3', generationPhase: 'failed' as const },
+      { generationId: 'gen-bad-4', generationPhase: 'interrupted' as const },
+      { generationId: 'gen-bad-5' }, // missing generationPhase
+      { generationId: 'gen-bad-6', generationPhase: 'done' as const, error: 'boom' },
+      { generationId: 'gen-bad-7', generationPhase: 'done' as const, stopped: true },
+    ]) {
+      const attempt = await svc.saveMessage({
+        id: `bad-repl-${badMeta.generationId}`,
+        sessionId: 's-t25',
+        userId: 'usr-t25',
+        role: 'model',
+        messageRole: 'ASSISTANT',
+        interactionType: 'CHAT',
+        messageKind: 'CHAT_RESPONSE',
+        responseCode: 'CHAT_FINAL',
+        parentMessageId: 'u-t25',
+        content: 'Must NOT replace',
+        attachments: encodeMessageMetaIntoAttachments([], badMeta),
+        retryOfMessageId: 'orig-t25',
+        preventDuplicateChatFinalForParent: true,
+      } as any);
+      assert.equal(attempt.id, 'orig-t25', `T25 non-completed retry (${badMeta.generationId}) must preserve original row`);
+    }
+    const survivingT25 = await svc.getSessionMessages('s-t25', 'usr-t25');
+    assert.equal(survivingT25.length, 1);
+    assert.equal(survivingT25[0].id, 'orig-t25');
+    assert.equal(survivingT25[0].content, 'Durable original T25');
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

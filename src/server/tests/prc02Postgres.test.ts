@@ -63,7 +63,7 @@ async function makeJwt(userId: string): Promise<string> {
 async function main() {
   const { mountUserController, _resetUserStateRevisionsForTest } = await import('../controllers/UserController.js');
   const { ConversationMessageService } = await import('../services/message/ConversationMessageService.js');
-  const { pool: appPool } = await import('../db/index.js');
+  const { db, pool: appPool } = await import('../db/index.js');
 
   const poolA = new Pool({ connectionString: validatedDbUrl, max: 4 });
   const poolB = new Pool({ connectionString: validatedDbUrl, max: 4 });
@@ -225,7 +225,7 @@ async function main() {
         updatedAt: 2000,
         messages: [
           { id: mid('v-u1'), role: 'user', content: 'hi', interactionType: 'CHAT' },
-          { id: mid('v-new'), role: 'model', content: 'new', interactionType: 'CHAT', parentMessageId: mid('v-u1'), retryOfMessageId: mid('v-old'), generationId: 'gen-new' },
+          { id: mid('v-new'), role: 'model', content: 'new', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', parentMessageId: mid('v-u1'), retryOfMessageId: mid('v-old'), generationId: 'gen-new', generationPhase: 'done' },
         ],
         supersededTargets: [{
           targetAssistantId: mid('v-old'),
@@ -346,7 +346,7 @@ async function main() {
           id: s, title: 'PRC02 Test', updatedAt: 4000,
           messages: [
             { id: mid('cw-u1'), role: 'user', content: 'hi', interactionType: 'CHAT' },
-            { id: mid('cw-r2'), role: 'model', content: 'retry canonical answer', interactionType: 'CHAT', parentMessageId: mid('cw-u1'), retryOfMessageId: mid('cw-old'), generationId: 'gen-cw2' },
+            { id: mid('cw-r2'), role: 'model', content: 'retry canonical answer', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', parentMessageId: mid('cw-u1'), retryOfMessageId: mid('cw-old'), generationId: 'gen-cw2', generationPhase: 'done' },
             { id: mid('cw-u2'), role: 'user', content: 'unrelated prompt', interactionType: 'CHAT' },
             { id: mid('cw-a2'), role: 'model', content: 'unrelated branch survives', interactionType: 'CHAT', parentMessageId: mid('cw-u2'), generationId: 'gen-cw-unrelated' },
           ],
@@ -395,13 +395,18 @@ async function main() {
       [mid('cw-u1'), mid('cw-r2'), mid('cw-u2'), mid('cw-a2')].sort(),
     );
 
-    // Controlled rollback/failure case: failed save inside transaction leaves canonical row intact
+    // Supplementary pinned-client SQL rollback sanity check (real app tx rollback is tested exhaustively in PRC02-PG-11)
     const { rows: beforeFail } = await poolA.query(`SELECT id, content FROM messages WHERE session_id = $1 ORDER BY id`, [s]);
-    await poolA.query(`BEGIN`);
-    await poolA.query(`DELETE FROM messages WHERE id = $1`, [mid('cw-r2')]);
-    await poolA.query(`ROLLBACK`);
+    const pinnedClient = await poolA.connect();
+    try {
+      await pinnedClient.query(`BEGIN`);
+      await pinnedClient.query(`DELETE FROM messages WHERE id = $1`, [mid('cw-r2')]);
+      await pinnedClient.query(`ROLLBACK`);
+    } finally {
+      pinnedClient.release();
+    }
     const { rows: afterFail } = await poolA.query(`SELECT id, content FROM messages WHERE session_id = $1 ORDER BY id`, [s]);
-    assert.deepEqual(afterFail, beforeFail, 'Rolled-back mutation must leave persisted state unchanged');
+    assert.deepEqual(afterFail, beforeFail, 'Pinned-client rolled-back mutation must leave persisted state unchanged');
   });
 
   register('PRC02-PG-09', 'F01 real-PG: rejects missing replacement parent, multi-target replacement, and legacy null target parent atomically', async () => {
@@ -479,7 +484,7 @@ async function main() {
       id: mid('f2-good'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
       interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
       parentMessageId: mid('f2-u1'), content: 'valid low-clock retry',
-      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-f2-good', retryAttemptAt: 1 }),
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-f2-good', generationPhase: 'done', retryAttemptAt: 1 }),
       retryOfMessageId: mid('f2-old'), retryAttemptAt: 1, preventDuplicateChatFinalForParent: true,
     });
     assert.equal(good.id, mid('f2-good'), 'Direct retry must succeed even with backward clock skew');
@@ -489,7 +494,246 @@ async function main() {
     assert.equal(rows[0].content, 'valid low-clock retry');
   });
 
-  console.log('\n=== PRC-02.2 Real PostgreSQL Suite (PRC02-PG-01..10) ===\n');
+  register('PRC02-PG-11', 'PG-RB01..PG-RB10: real ConversationMessageService.saveMessage db.transaction rollback preserves durable rows and cache cleanly', async () => {
+    const s = sid('app-tx-rollback');
+    await seedSession(s, 1000);
+    const svc = new ConversationMessageService();
+
+    // Seed turn 1 (target) and turn 2 (unrelated branch)
+    await svc.saveMessage({ id: mid('rb-u1'), sessionId: s, userId: userA, role: 'user', messageRole: 'USER', interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'rb prompt 1' });
+    await svc.saveMessage({
+      id: mid('rb-orig'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('rb-u1'), content: 'durable original rb',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-rb-orig', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    await svc.saveMessage({ id: mid('rb-u2'), sessionId: s, userId: userA, role: 'user', messageRole: 'USER', interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'rb prompt 2' });
+    await svc.saveMessage({
+      id: mid('rb-unrelated'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('rb-u2'), content: 'unrelated survives rb',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-rb-unrel', generationPhase: 'done' }),
+    });
+
+    const snapshotDb = async () =>
+      (await poolA.query(
+        `SELECT id, role, content, parent_message_id, attachments FROM messages WHERE session_id = $1 ORDER BY id`,
+        [s],
+      )).rows;
+    const baselineRows = await snapshotDb();
+
+    const origTx = (db as any).transaction.bind(db);
+    let deleteExecutedBeforeFail = false;
+    let injectedFailCount = 0;
+
+    // PG-RB02: Fail BEFORE mutation (inside real db.transaction before tx.delete executes)
+    try {
+      (db as any).transaction = async (cb: any, cfg?: any) =>
+        origTx(async (tx: any) => {
+          const wrappedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === 'delete') {
+                return () => {
+                  injectedFailCount += 1;
+                  throw new Error('SYNTHETIC_FAIL_BEFORE_DELETE');
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return cb(wrappedTx);
+        }, cfg);
+
+      await svc.saveMessage({
+        id: mid('rb-fail-before'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+        interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+        parentMessageId: mid('rb-u1'), content: 'must not commit before',
+        attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-rb-fb', generationPhase: 'done' }),
+        retryOfMessageId: mid('rb-orig'), preventDuplicateChatFinalForParent: true,
+      });
+    } finally {
+      (db as any).transaction = origTx;
+    }
+    assert.equal(injectedFailCount, 1, 'PG-RB02 must trigger before tx.delete');
+    assert.deepEqual(await snapshotDb(), baselineRows, 'PG-RB02 must leave DB unchanged');
+
+    // PG-RB03..PG-RB06: Fail AFTER real PostgreSQL tx.delete executes and BEFORE commit (forces real ROLLBACK on same client)
+    (svc as any).dbAvailable = true;
+    (svc as any).lastDbCheck = 0;
+    let sawZeroRowsInsideTx = false;
+    injectedFailCount = 0;
+    try {
+      (db as any).transaction = async (cb: any, cfg?: any) =>
+        origTx(async (tx: any) => {
+          const wrappedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === 'delete') {
+                const realDelete = Reflect.get(target, prop, receiver).bind(target);
+                return (...args: any[]) => {
+                  const qb = realDelete(...args);
+                  const origWhere = qb.where.bind(qb);
+                  qb.where = async (...wArgs: any[]) => {
+                    const out = await origWhere(...wArgs);
+                    deleteExecutedBeforeFail = true;
+                    // Verify inside the active transaction that the DELETE genuinely executed before we fail the insert
+                    const check = await tx.execute(
+                      (await import('drizzle-orm')).sql`SELECT id FROM messages WHERE id = ${mid('rb-orig')}`,
+                    );
+                    sawZeroRowsInsideTx = (check.rows?.length ?? 0) === 0;
+                    return out;
+                  };
+                  return qb;
+                };
+              }
+              if (prop === 'insert') {
+                return () => {
+                  injectedFailCount += 1;
+                  throw new Error('SYNTHETIC_FAIL_AFTER_DELETE_BEFORE_COMMIT');
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return cb(wrappedTx);
+        }, cfg);
+
+      await svc.saveMessage({
+        id: mid('rb-fail-after'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+        interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+        parentMessageId: mid('rb-u1'), content: 'must not commit after',
+        attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-rb-fa', generationPhase: 'done' }),
+        retryOfMessageId: mid('rb-orig'), preventDuplicateChatFinalForParent: true,
+      });
+    } finally {
+      (db as any).transaction = origTx;
+    }
+
+    assert.equal(deleteExecutedBeforeFail, true, 'PG-RB03 real tx.delete must execute before failure injection');
+    assert.equal(sawZeroRowsInsideTx, true, 'PG-RB03 row must be deleted inside active tx before rollback');
+    assert.equal(injectedFailCount, 1, 'PG-RB03 failure must fire on tx.insert before commit');
+
+    // PG-RB04/05/06: Original row preserved with exact fields, replacement absent, unrelated branch intact
+    assert.deepEqual(await snapshotDb(), baselineRows, 'PG-RB04..06 DB rows must match pre-failure snapshot exactly after rollback');
+
+    // PG-RB07: In-memory cache MUST NOT contain the rolled-back replacement
+    const memRows: any[] = (svc as any).inMemoryMessages.get(s) || [];
+    assert.equal(memRows.some((m) => m.id === mid('rb-fail-after')), false, 'PG-RB07 cache must not contain rolled-back replacement');
+
+    // PG-RB08: Fresh ConversationMessageService hydration matches PostgreSQL exactly
+    const freshSvc = new ConversationMessageService();
+    const hydrated = await freshSvc.getSessionMessages(s, userA);
+    assert.deepEqual(hydrated.map((m) => m.id).sort(), baselineRows.map((r: any) => r.id).sort(), 'PG-RB08 fresh hydration must match DB');
+
+    // PG-RB01/09: Subsequent valid retry transaction succeeds cleanly (positive control + recovery)
+    const recovered = await freshSvc.saveMessage({
+      id: mid('rb-valid-after'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('rb-u1'), content: 'recovered retry committed',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-rb-ok', generationPhase: 'done' }),
+      retryOfMessageId: mid('rb-orig'), preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(recovered.id, mid('rb-valid-after'), 'PG-RB09 subsequent valid tx must succeed');
+    const afterRecovery = await snapshotDb();
+    const idsAfterRecovery = afterRecovery.map((r: any) => r.id).sort();
+    assert.deepEqual(idsAfterRecovery, [mid('rb-u1'), mid('rb-u2'), mid('rb-unrelated'), mid('rb-valid-after')].sort());
+    assert.equal(afterRecovery.find((r: any) => r.id === mid('rb-valid-after'))?.content, 'recovered retry committed');
+    assert.equal(afterRecovery.find((r: any) => r.id === mid('rb-unrelated'))?.content, 'unrelated survives rb');
+
+    // PG-RB10: Pool checkout health check (no leaked idle-in-transaction connections)
+    const checkClient = await poolA.connect();
+    try {
+      const { rows } = await checkClient.query(`SELECT 1 AS ok`);
+      assert.equal(rows[0].ok, 1);
+    } finally {
+      checkClient.release();
+    }
+  });
+
+  register('PRC02-PG-12', 'PRC-02.3-01 real-PG: rejects non-done, stopped, errored, missing-phase, and mixed-batch supersession without deleting durable rows', async () => {
+    const s = sid('terminal-pg');
+    await seedSession(s, 1000);
+    await msgSvcA.saveMessage({ id: mid('tm-u1'), sessionId: s, userId: userA, role: 'user', messageRole: 'USER', interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'tm u1' });
+    await msgSvcA.saveMessage({
+      id: mid('tm-orig'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: mid('tm-u1'), content: 'durable tm orig',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-tm-orig', generationPhase: 'done' }),
+    });
+
+    const badPayloads: Array<{ label: string; msg: Record<string, unknown> }> = [
+      { label: 'streaming', msg: { generationPhase: 'streaming' } },
+      { label: 'error', msg: { generationPhase: 'error' } },
+      { label: 'failed', msg: { generationPhase: 'failed' } },
+      { label: 'interrupted', msg: { generationPhase: 'interrupted' } },
+      { label: 'stopped', msg: { generationPhase: 'stopped', stopped: true } },
+      { label: 'missing_phase', msg: {} },
+      { label: 'done_plus_error', msg: { generationPhase: 'done', error: 'upstream boom' } },
+      { label: 'done_plus_stopped', msg: { generationPhase: 'done', stopped: true } },
+      { label: 'chat_error_code', msg: { generationPhase: 'done', responseCode: 'CHAT_ERROR' } },
+    ];
+
+    for (let i = 0; i < badPayloads.length; i++) {
+      const bp = badPayloads[i];
+      const replId = mid(`tm-bad-${i}`);
+      const genId = `gen-tm-bad-${i}`;
+      const res = await putState(tokenA, {
+        partial: true,
+        operationType: 'chat_completion',
+        sessions: [{
+          id: s, title: 'PRC02 Test', updatedAt: 2000 + i,
+          messages: [
+            { id: mid('tm-u1'), role: 'user', content: 'tm u1', interactionType: 'CHAT' },
+            { id: replId, role: 'model', content: `bad ${bp.label}`, interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', parentMessageId: mid('tm-u1'), retryOfMessageId: mid('tm-orig'), generationId: genId, ...bp.msg },
+          ],
+          supersededTargets: [{
+            targetAssistantId: mid('tm-orig'),
+            parentUserMessageId: mid('tm-u1'),
+            replacementAssistantId: replId,
+            generationId: genId,
+          }],
+        }],
+      });
+      assert.equal(res.status, 200, `${bp.label} PUT must respond 200`);
+    }
+
+    // Confirm durable original row survived ALL invalid supersession attempts
+    const { rows: afterInvalid } = await poolA.query(
+      `SELECT id, content, parent_message_id FROM messages WHERE session_id = $1 AND id = $2`,
+      [s, mid('tm-orig')],
+    );
+    assert.equal(afterInvalid.length, 1, 'tm-orig must survive every non-done/invalid supersession attempt');
+    assert.equal(afterInvalid[0].content, 'durable tm orig');
+    assert.equal(afterInvalid[0].parent_message_id, mid('tm-u1'));
+
+    // Positive control: explicit generationPhase='done' replaces tm-orig cleanly
+    const goodRes = await putState(tokenA, {
+      partial: true,
+      operationType: 'chat_completion',
+      sessions: [{
+        id: s, title: 'PRC02 Test', updatedAt: 5000,
+        messages: [
+          { id: mid('tm-u1'), role: 'user', content: 'tm u1', interactionType: 'CHAT' },
+          { id: mid('tm-good'), role: 'model', content: 'clean done replacement', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', parentMessageId: mid('tm-u1'), retryOfMessageId: mid('tm-orig'), generationId: 'gen-tm-good', generationPhase: 'done' },
+        ],
+        supersededTargets: [{
+          targetAssistantId: mid('tm-orig'),
+          parentUserMessageId: mid('tm-u1'),
+          replacementAssistantId: mid('tm-good'),
+          generationId: 'gen-tm-good',
+        }],
+      }],
+    });
+    assert.equal(goodRes.status, 200);
+    const { rows: afterGood } = await poolA.query(
+      `SELECT id, content FROM messages WHERE session_id = $1 AND id IN ($2, $3)`,
+      [s, mid('tm-orig'), mid('tm-good')],
+    );
+    assert.deepEqual(afterGood.map((r) => r.id), [mid('tm-good')]);
+    assert.equal(afterGood[0].content, 'clean done replacement');
+  });
+
+  console.log('\n=== PRC-02.3 Real PostgreSQL Suite (PRC02-PG-01..12) ===\n');
   for (const t of tests) {
     try {
       await t.fn();
