@@ -6,7 +6,7 @@ verified-date:: 2026-12-14
 - # DevGenie Auto-Use Skill Routing Guide
 
 - ## 1. Installed & Built-In Skill Baseline
-  - **Installed Ecosystem Skill**: `vercel-labs/skills@find-skills` (4.8M installs, `.agents/skills/find-skills/SKILL.md`).
+  - **Installed Ecosystem Skill**: `vercel-labs/skills@find-skills` (4.8M installs, `agents/skills/find-skills/SKILL.md`).
   - **Built-In System Skills** (`/skills/system_skills/*/SKILL.md`): `frontend-design`, `gemini-api`, `gemini-interactions-api`, `securecoder-persona`, `oauth-integration`, `real-time-and-multi-user`, `pwa-integration`, `applet-seo`, `workspace-integration`, `planning-mode`.
   - **Governance Rule**: Always read a skill's `SKILL.md` before coding when a task matches its domain; verify external skills via `find-skills` criteria (1K+ installs, reputable org like `vercel-labs`, `supabase`, `anthropics`, `google-gemini`, `cloudflare`, `microsoft`, and review Socket/Snyk alerts).
 

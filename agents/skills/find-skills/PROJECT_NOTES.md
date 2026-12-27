@@ -4,7 +4,7 @@
 - **Security Adaptation (Mandatory)**:
   - Do **NOT** execute `npx skills add <owner/repo@skill> -g -y` or any global/unreviewed automatic skill installation inside DevGenie workspaces.
   - Before adopting any external skill, inspect its pinned commit SHA, `LICENSE`, required permissions, referenced scripts/assets, and safety risks.
-  - Vendor only reviewed, redistributable files with SHA-256 checksums recorded in `.agents/skill-registry.json`, then run `npm run verify:skills`.
+  - Vendor only reviewed, redistributable files with SHA-256 checksums recorded in `agents/skill-registry.json`, then run `npm run verify:skills`.
 - **Coverage Gaps Flagged for Future Milestones**:
   - `npm` dependency/lockfile troubleshooting (`npm ci`, semver, audit triage): covered by repository CI policy (`report-npm-audit.mjs`), no external skill vendored yet.
   - Strict TypeScript (`typescript-advanced-types`) and React performance/composition (`vercel-react-best-practices`, `vercel-composition-patterns`): referenced in `docs/brain/pages/Skills_Auto_Use_Guide.md` as **unverified candidates** (not vendored).

@@ -35,16 +35,16 @@ const PRIVATE_MUST_STAY_IGNORED = [
   { path: 'test-results/.last-run.json', isDir: false },
   { path: 'playwright-report/index.html', isDir: false },
   { path: 'blob-report/report.zip', isDir: false },
-  { path: '.agents/unreviewed/evil.sh', isDir: false },
-  { path: '.agents/skills/find-skills/unreviewed.py', isDir: false },
-  { path: '.agents/skills/unknown-skill/SKILL.md', isDir: false },
+  { path: 'agents/unreviewed/evil.sh', isDir: false },
+  { path: 'agents/skills/find-skills/unreviewed.py', isDir: false },
+  { path: 'agents/skills/unknown-skill/SKILL.md', isDir: false },
 ];
 
 const REPO_REF_PATTERNS = [
   /\bscripts\/[A-Za-z0-9._/-]+\.(?:mjs|js|cjs|ts)\b/g,
   /\bsrc\/server\/tests\/[A-Za-z0-9._/-]+\.(?:ts|js|mjs)\b/g,
   /\be2e\/[A-Za-z0-9._/-]+\.(?:spec|test)\.(?:ts|js)\b/g,
-  /\.agents\/[A-Za-z0-9._/-]+\.(?:json|md|txt)\b/g,
+  /\bagents\/[A-Za-z0-9._/-]+\.(?:json|md|txt)\b/g,
   /\bAGENTS\.md\b/g,
 ];
 
@@ -459,10 +459,10 @@ export function collectMandatoryExportFiles(rootDir) {
     }
   }
 
-  add('.agents/skill-registry.json', 'required-tracked-source', 'skill-registry');
-  add('.agents/skill-routing.md', 'required-tracked-source', 'skill-registry');
+  add('agents/skill-registry.json', 'required-tracked-source', 'skill-registry');
+  add('agents/skill-routing.md', 'required-tracked-source', 'skill-registry');
 
-  const regPath = path.join(rootDir, '.agents/skill-registry.json');
+  const regPath = path.join(rootDir, 'agents/skill-registry.json');
   if (fs.existsSync(regPath)) {
     try {
       const reg = JSON.parse(fs.readFileSync(regPath, 'utf-8'));
@@ -580,8 +580,8 @@ export function verifyPortability(options = {}) {
     if (!ciText.includes('npm run verify:skills')) {
       errors.push('.github/workflows/ci.yml is missing mandatory npm run verify:skills step.');
     }
-    if (/if\s+\[\s+-f\s+\.agents\/skill-registry\.json\s+\]/.test(ciText)) {
-      errors.push('.github/workflows/ci.yml still conditionally skips verify:skills on missing .agents/skill-registry.json.');
+    if (/if\s+\[\s+-f\s+\.?agents\/skill-registry\.json\s+\]/.test(ciText)) {
+      errors.push('.github/workflows/ci.yml still conditionally skips verify:skills on missing agents/skill-registry.json.');
     }
     const idxBootstrap = ciText.indexOf('npm run bootstrap:skills');
     const idxVerifySkills = ciText.indexOf('npm run verify:skills');
@@ -657,7 +657,7 @@ export function verifyPortability(options = {}) {
     requiredExportFiles: fileReports
       .filter(
         (f) =>
-          f.path.startsWith('.agents/') ||
+          f.path.startsWith('agents/') ||
           f.path === 'AGENTS.md' ||
           f.path === '.gitignore' ||
           f.path === '.github/workflows/ci.yml' ||
