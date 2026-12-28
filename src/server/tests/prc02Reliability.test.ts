@@ -46,6 +46,7 @@ import {
 } from '../../shared/persistenceDiagnostics.js';
 import {
   ChatGenerationCoordinator,
+  buildKeepaliveSessionsPayload,
   createSerializedStateSyncQueue,
 } from '../../client/services/chatGenerationCoordinator.js';
 import { IncrementalSessionSyncTracker } from '../../client/services/incrementalSyncTracker.js';
@@ -3193,6 +3194,370 @@ async function run() {
     const freshSvc = new ConversationMessageService();
     assert.equal(((freshSvc as any).inMemoryMessages as Map<string, unknown>).size, 0);
     assert.ok(userCtrlSrc.includes('const userStateRevisions = new Map<string, number>();'));
+  });
+
+  // --- PRC-02.6 F03: SQLSTATE Allowlist & Diagnostic Confidentiality (DIAG26-01..06) ---
+
+  await check('DIAG26-01', 'extractSafeSqlState accepts only reviewed PostgreSQL SQLSTATE codes from err.code or err.cause.code', () => {
+    const reviewed = ['08001', '08006', '22P02', '23502', '23503', '23505', '40001', '40P01', '42501', '42P01', '55P03', '57014'];
+    for (const code of reviewed) {
+      assert.equal(extractSafeSqlState({ code }), code, `Expected reviewed SQLSTATE ${code} to be accepted`);
+      assert.equal(extractSafeSqlState({ cause: { code } }), code, `Expected nested reviewed SQLSTATE ${code} to be accepted`);
+    }
+  });
+
+  await check('DIAG26-02', 'extractSafeSqlState and buildSafePersistenceDiagnostic reject arbitrary 5-char codes (X9Q7Z) and Node transport codes (EPIPE)', () => {
+    const disallowed = ['X9Q7Z', 'ABCDE', '99999', 'TOK12', 'EPIPE', 'ECONN', 'ENOTF'];
+    for (const code of disallowed) {
+      assert.equal(extractSafeSqlState({ code }), undefined, `Disallowed code ${code} must not pass extractSafeSqlState`);
+      assert.equal(extractSafeSqlState({ cause: { code } }), undefined, `Nested disallowed code ${code} must not pass extractSafeSqlState`);
+      const built = buildSafePersistenceDiagnostic({
+        event: 'db_message_persist_failed',
+        operation: 'save_message',
+        retry: false,
+        failureCategory: classifyPersistenceFailure({ code }),
+        err: { code, message: LOG_CANARY_MSG, detail: LOG_CANARY_DETAIL },
+      });
+      assert.equal(built.sqlState, undefined, `buildSafePersistenceDiagnostic must omit disallowed sqlState ${code}`);
+      assertNoCanary(JSON.stringify(built), `DIAG26-02 code=${code}`);
+    }
+  });
+
+  await check('DIAG26-03', 'extractSafeSqlState rejects malformed, lowercase, padded, primitive, null, and circular causes safely', () => {
+    assert.equal(extractSafeSqlState(null), undefined);
+    assert.equal(extractSafeSqlState(undefined), undefined);
+    assert.equal(extractSafeSqlState('23503'), undefined);
+    assert.equal(extractSafeSqlState({ code: '22p02' }), undefined);
+    assert.equal(extractSafeSqlState({ code: ' 23503' }), undefined);
+    assert.equal(extractSafeSqlState({ code: '23503 ' }), undefined);
+    assert.equal(extractSafeSqlState({ code: '2350' }), undefined);
+    assert.equal(extractSafeSqlState({ code: '23503;' }), undefined);
+    const cyclic: any = { message: LOG_CANARY_MSG };
+    cyclic.cause = cyclic;
+    assert.equal(extractSafeSqlState(cyclic), undefined);
+    assert.equal(classifyPersistenceFailure(cyclic), 'unknown_db_error');
+  });
+
+  await check('DIAG26-04', 'classifyPersistenceFailure preserves Node transport mapping without emitting transport codes as sqlState', () => {
+    const cases: Array<[any, string]> = [
+      [{ code: 'EPIPE' }, 'connection_error'],
+      [{ cause: { code: 'EPIPE' } }, 'connection_error'],
+      [{ cause: { code: 'ECONNREFUSED' } }, 'connection_error'],
+      [{ code: 'ENOTFOUND' }, 'connection_error'],
+      [{ code: 'ECONNRESET' }, 'connection_error'],
+      [{ code: 'ETIMEDOUT' }, 'timeout'],
+      [{ code: 'ESOCKETTIMEDOUT' }, 'timeout'],
+      [{ name: 'TimeoutError' }, 'timeout'],
+      [{ name: 'AbortError' }, 'timeout'],
+    ];
+    for (const [err, expectedCategory] of cases) {
+      assert.equal(classifyPersistenceFailure(err), expectedCategory);
+      const built = buildSafePersistenceDiagnostic({
+        event: 'db_message_persist_failed',
+        operation: 'save_message',
+        failureCategory: classifyPersistenceFailure(err),
+        err,
+      });
+      assert.equal(built.sqlState, undefined, `Transport error must not expose sqlState: ${JSON.stringify(err)}`);
+    }
+  });
+
+  await check('DIAG26-05', 'ConversationMessageService omits X9Q7Z and EPIPE sqlState in live warning sink while preserving 23503 diagnostic', async () => {
+    const svc = new ConversationMessageService();
+    const origInsert = (db as any).insert.bind(db);
+    const origWarn = console.warn;
+    const warnings: any[] = [];
+    console.warn = (...args: any[]) => { warnings.push(args); };
+    try {
+      for (const badCode of ['X9Q7Z', 'EPIPE']) {
+        warnings.length = 0;
+        (svc as any).dbAvailable = true;
+        (db as any).insert = () => ({
+          values: () => ({
+            onConflictDoUpdate: () => ({
+              returning: async () => {
+                const err: any = new Error(`${LOG_CANARY_MSG} ${LOG_CANARY_SQL} ${LOG_CANARY_SID} ${LOG_CANARY_UID}`);
+                err.code = badCode;
+                err.detail = LOG_CANARY_DETAIL;
+                throw err;
+              },
+            }),
+          }),
+        });
+        const out = await svc.saveMessageWithOutcome({
+          id: 'diag26-bad-' + badCode, sessionId: LOG_CANARY_SID, userId: LOG_CANARY_UID,
+          role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+          content: LOG_CANARY_MSG,
+        });
+        assert.equal(out.persistedDurably, false);
+        assert.equal(out.status, 'failed_db');
+        const serialized = JSON.stringify(warnings);
+        assertNoCanary(serialized, `DIAG26-05 ${badCode}`);
+        assert.equal(serialized.includes(badCode), false, `Warning sink must not emit disallowed code ${badCode}`);
+      }
+
+      // Confirm reviewed SQLSTATE 23503 still emits cleanly
+      warnings.length = 0;
+      (svc as any).dbAvailable = true;
+      (db as any).insert = () => ({
+        values: () => ({
+          onConflictDoUpdate: () => ({
+            returning: async () => {
+              const err: any = new Error(LOG_CANARY_MSG);
+              err.code = '23503';
+              throw err;
+            },
+          }),
+        }),
+      });
+      await svc.saveMessageWithOutcome({
+        id: 'diag26-fk', sessionId: LOG_CANARY_SID, userId: LOG_CANARY_UID,
+        role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+        content: LOG_CANARY_MSG,
+      });
+      const fkSerialized = JSON.stringify(warnings);
+      assertNoCanary(fkSerialized, 'DIAG26-05 23503');
+      assert.ok(fkSerialized.includes('"sqlState":"23503"'), 'Reviewed SQLSTATE 23503 must remain emitted');
+    } finally {
+      (db as any).insert = origInsert;
+      console.warn = origWarn;
+    }
+  });
+
+  await check('DIAG26-06', 'AgentIntegrationService omits disallowed X9Q7Z and nested EPIPE sqlState in live persistence warnings and SSE', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const origOutcome = msgSvc.saveMessageWithOutcome;
+    const hasOwnSave = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessage');
+    const origSave = msgSvc.saveMessage;
+    for (const badErr of [
+      Object.assign(new Error(`${LOG_CANARY_MSG} ${LOG_CANARY_SQL}`), { code: 'X9Q7Z', detail: LOG_CANARY_DETAIL }),
+      Object.assign(new Error(`${LOG_CANARY_MSG} ${LOG_CANARY_SQL}`), { cause: { code: 'EPIPE', detail: LOG_CANARY_DETAIL } }),
+    ]) {
+      await withAgentTestEnv(
+        {
+          mode: 'success',
+          setupMsgSvc: () => {
+            msgSvc.saveMessage = async () => { throw badErr; };
+            msgSvc.saveMessageWithOutcome = async (input: any) => {
+              if (input.id === 'asst-ack-1') throw badErr;
+              return { message: { ...input, createdAt: new Date() }, persistedDurably: true, status: 'persisted_db' };
+            };
+            return () => {
+              if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+              else delete msgSvc.saveMessageWithOutcome;
+              if (hasOwnSave) msgSvc.saveMessage = origSave;
+              else delete msgSvc.saveMessage;
+            };
+          },
+        },
+        (events, warnings) => {
+          assert.equal(events.filter((e) => e.type === 'message_saved').length, 0);
+          const joinedWarn = warnings.join('\n');
+          const joinedEvents = JSON.stringify(events);
+          assertNoCanary(joinedWarn, 'DIAG26-06 warnings');
+          assertNoCanary(joinedEvents, 'DIAG26-06 events');
+          assert.equal(joinedWarn.includes('X9Q7Z'), false);
+          assert.equal(joinedWarn.includes('EPIPE'), false);
+          assert.equal(joinedEvents.includes('X9Q7Z'), false);
+          assert.equal(joinedEvents.includes('EPIPE'), false);
+        },
+      );
+    }
+  });
+
+  // --- PRC-02.6 F01: Queued Stale Synchronization (PRC026-Q01..Q10) ---
+
+  await check('PRC026-Q01', 'Queued non-session write behind session-only write returning revision 9 does not blind-bump or clear dirty prefs', async () => {
+    const d1 = createDeferred<void>();
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v1', messages: [], updatedAt: 100 }], 'prefs-v1', 'skills-v1', 'u1');
+    const diffPrefs = tracker.computeDiff([{ id: 's1', title: 'v1', messages: [], updatedAt: 100 }], 'prefs-v2', 'skills-v1');
+    const prefsBatch = tracker.beginDispatch(diffPrefs, 'prefs-v2', 'skills-v1');
+
+    const sent: Array<{ rev: number; partial?: boolean; hasPrefs?: boolean }> = [];
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; partial?: boolean; preferences?: Record<string, any> }) => {
+      sent.push({ rev: payload.clientRevision, partial: payload.partial, hasPrefs: Boolean(payload.preferences) });
+      if (payload.clientRevision === 2) {
+        await d1.promise;
+        return { success: true, acceptedWrite: true, staleIgnored: false, revision: 9, appliedSessionIds: ['s1'] };
+      }
+      if (payload.clientRevision < 9 && payload.preferences) {
+        return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: 9, appliedSessionIds: [], staleSessionIds: [] };
+      }
+      return { success: true, acceptedWrite: true, staleIgnored: false, revision: payload.clientRevision };
+    }, 1);
+
+    let pendingRev = 1;
+    let syncedRev = 1;
+    const pA = queue.enqueue({ clientRevision: ++pendingRev, partial: true }, { targetSessionIds: ['s1'] });
+    const pB = queue.enqueue({ clientRevision: ++pendingRev, partial: true, preferences: { theme: 'dark' } });
+    await Promise.resolve();
+    assert.equal(sent.length, 1);
+    d1.resolve();
+    const rA = await pA;
+    syncedRev = Math.max(syncedRev, queue.getSyncedRevision());
+    pendingRev = Math.max(pendingRev, queue.getSyncedRevision());
+    const rB = await pB;
+    tracker.acknowledge(prefsBatch, { accepted: rB.accepted });
+
+    assert.deepEqual(sent.map((s) => s.rev), [2, 3], 'Queue must never blind-bump stale queued payload to 10');
+    assert.equal(rA.accepted, true);
+    assert.equal(rA.revision, 9);
+    assert.equal(rB.accepted, false);
+    assert.equal(rB.staleIgnored, true);
+    assert.equal(syncedRev, 9);
+    assert.equal(pendingRev, 9);
+    assert.equal(tracker.computeDiff([{ id: 's1', title: 'v1', messages: [], updatedAt: 100 }], 'prefs-v2', 'skills-v1').prefsDirty, true);
+  });
+
+  await check('PRC026-Q02', 'Same-epoch sequential writes with no server revision jump succeed monotonically', async () => {
+    const sent: number[] = [];
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number }) => {
+      sent.push(payload.clientRevision);
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision };
+    }, 1);
+    const p1 = queue.enqueue({ clientRevision: 2 });
+    const p2 = queue.enqueue({ clientRevision: 3 });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.accepted, true);
+    assert.equal(r2.accepted, true);
+    assert.deepEqual(sent, [2, 3]);
+    assert.equal(queue.getSyncedRevision(), 3);
+  });
+
+  await check('PRC026-Q03', 'Queued session-only partial write after revision jump to 9 succeeds without bumping clientRevision', async () => {
+    const d1 = createDeferred<void>();
+    const sent: number[] = [];
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; partial?: boolean; preferences?: unknown }) => {
+      sent.push(payload.clientRevision);
+      if (payload.clientRevision === 2) {
+        await d1.promise;
+        return { success: true, acceptedWrite: true, revision: 9, appliedSessionIds: ['s1'] };
+      }
+      // Mirrors UserController.ts:1203 exemption for session-only partial writes
+      return { success: true, acceptedWrite: true, revision: Math.max(9, payload.clientRevision), appliedSessionIds: ['s2'] };
+    }, 1);
+    const p1 = queue.enqueue({ clientRevision: 2, partial: true }, { targetSessionIds: ['s1'] });
+    const p2 = queue.enqueue({ clientRevision: 3, partial: true }, { targetSessionIds: ['s2'] });
+    await Promise.resolve();
+    d1.resolve();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.accepted, true);
+    assert.equal(r2.accepted, true);
+    assert.deepEqual(sent, [2, 3]);
+    assert.equal(queue.getSyncedRevision(), 9);
+  });
+
+  await check('PRC026-Q04', 'useChatSessions rescues still-dirty sessions via bounded session-only write after mixed-batch staleIgnored without resending prefs', () => {
+    assert.ok(useChatSrc.includes("coalesceKey: 'debounced-session-rescue'"), 'Expected separate debounced-session-rescue coalesceKey');
+    const rescueIdx = useChatSrc.indexOf("coalesceKey: 'debounced-session-rescue'");
+    const rescueSlice = useChatSrc.slice(Math.max(0, rescueIdx - 2000), rescueIdx + 300);
+    assert.ok(rescueSlice.includes('partial: true'), 'Session rescue must be partial: true');
+    assert.equal(rescueSlice.includes('preferences:'), false, 'Session rescue must never re-send preferences');
+    assert.equal(rescueSlice.includes('customSkills:'), false, 'Session rescue must never re-send customSkills');
+    assert.ok(rescueSlice.includes('!isReconcile'), 'Session rescue must be bounded to non-reconcile batches');
+  });
+
+  await check('PRC026-Q05', 'Coalescing identity stays intact when queued entries share coalesceKey across a server revision jump', async () => {
+    const d1 = createDeferred<void>();
+    const sent: number[] = [];
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number }) => {
+      sent.push(payload.clientRevision);
+      if (payload.clientRevision === 2) {
+        await d1.promise;
+        return { success: true, acceptedWrite: true, revision: 9, appliedSessionIds: ['s1'] };
+      }
+      return { success: true, acceptedWrite: true, revision: Math.max(9, payload.clientRevision) };
+    }, 1);
+    const p1 = queue.enqueue({ clientRevision: 2 }, { coalesceKey: 'debounced-auto-sync' });
+    await Promise.resolve();
+    const p2 = queue.enqueue({ clientRevision: 3 }, { coalesceKey: 'debounced-auto-sync' });
+    const p3 = queue.enqueue({ clientRevision: 10 }, { coalesceKey: 'debounced-auto-sync' });
+    d1.resolve();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.accepted, true);
+    assert.equal(r2.noOp, true);
+    assert.equal(r3.accepted, true);
+    assert.deepEqual(sent, [2, 10]);
+  });
+
+  await check('PRC026-Q06', 'Session-only rescue path checks active epoch and refuses to run after account switch', () => {
+    const rescueIdx = useChatSrc.indexOf("coalesceKey: 'debounced-session-rescue'");
+    assert.ok(rescueIdx > -1, 'Expected session rescue block');
+    const rescueSlice = useChatSrc.slice(Math.max(0, rescueIdx - 1200), rescueIdx + 300);
+    assert.ok(rescueSlice.includes('scheduledEpoch === tracker.getCurrentEpoch()'), 'Session rescue must verify active epoch');
+  });
+
+  await check('PRC026-Q07', 'Session-only rescue is strictly bounded to one attempt and does not trigger recursive retries', () => {
+    const rescueOccurrences = useChatSrc.split("coalesceKey: 'debounced-session-rescue'").length - 1;
+    assert.equal(rescueOccurrences, 1, 'Expected exactly one bounded session rescue call site');
+    const rescueIdx = useChatSrc.indexOf("coalesceKey: 'debounced-session-rescue'");
+    const rescueTail = useChatSrc.slice(rescueIdx, rescueIdx + 700);
+    assert.equal(rescueTail.includes('dispatchAutoSync('), false, 'Session rescue must not recursively call dispatchAutoSync');
+  });
+
+  await check('PRC026-Q08', 'ACK counters never regress across lower-revision session-only commits, staleIgnored, or late ACKs', async () => {
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number }) => {
+      if (payload.clientRevision === 2) {
+        return { success: true, acceptedWrite: true, revision: 9, appliedSessionIds: ['s1'] };
+      }
+      if (payload.clientRevision === 3) {
+        return { success: false, acceptedWrite: false, staleIgnored: true, revision: 9 };
+      }
+      return { success: true, acceptedWrite: true, revision: 4, appliedSessionIds: ['s2'] };
+    }, 1);
+    const r1 = await queue.enqueue({ clientRevision: 2 }, { targetSessionIds: ['s1'] });
+    const r2 = await queue.enqueue({ clientRevision: 3 });
+    const r3 = await queue.enqueue({ clientRevision: 4 }, { targetSessionIds: ['s2'] });
+    assert.equal(r1.revision, 9);
+    assert.equal(r2.accepted, false);
+    assert.equal(r3.accepted, true);
+    assert.equal(queue.getSyncedRevision(), 9, 'syncedRevision must never regress from 9 to 4');
+  });
+
+  await check('PRC026-Q09', 'flushWithKeepalive checks pending dirty session IDs even when pendingSyncRevisionRef <= syncedRevisionRef after ACK jump', () => {
+    const fnStart = useChatSrc.indexOf('const flushWithKeepalive = () => {');
+    assert.ok(fnStart > -1);
+    const fnSlice = useChatSrc.slice(fnStart, fnStart + 1100);
+    const dirtyCheckIdx = fnSlice.indexOf('const dirtyIds = syncTrackerRef.current.getPendingLocalMutationIds();');
+    const revReturnIdx = fnSlice.indexOf('if (rev <= syncedRevisionRef.current) return;');
+    assert.ok(dirtyCheckIdx > -1 && revReturnIdx > -1);
+    assert.ok(dirtyCheckIdx < revReturnIdx, 'dirtyIds must be checked BEFORE the rev <= syncedRevisionRef.current early return');
+    assert.ok(fnSlice.includes('if (dirtyIds.length === 0)'), 'Early return must only skip keepalive when zero sessions are dirty');
+
+    const payload = buildKeepaliveSessionsPayload(
+      [{ id: 's2', title: 'dirty edit', messages: [{ id: 'u1', role: 'user', content: 'hi' }], updatedAt: 500 } as any],
+      60 * 1024,
+      9,
+      ['s2'],
+    );
+    assert.ok(payload !== null);
+    const parsed = JSON.parse(payload!.body);
+    assert.equal(parsed.partial, true);
+    assert.equal(parsed.keepalive, true);
+    assert.equal(parsed.preferences, undefined);
+    assert.deepEqual(parsed.sessions.map((s: any) => s.id), ['s2']);
+  });
+
+  await check('PRC026-Q10', 'Fresher server preference at revision 9 is never overwritten by queued older preference snapshot at revision 3', async () => {
+    let serverTheme = 'light';
+    let serverRevision = 9;
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; preferences?: { theme?: string } }) => {
+      if (payload.clientRevision < serverRevision && payload.preferences) {
+        return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: serverRevision, appliedSessionIds: [], staleSessionIds: [] };
+      }
+      if (payload.preferences?.theme) {
+        serverTheme = payload.preferences.theme;
+        serverRevision = Math.max(serverRevision, payload.clientRevision);
+      }
+      return { success: true, acceptedWrite: true, revision: serverRevision };
+    }, 1);
+    const res = await queue.enqueue({ clientRevision: 3, preferences: { theme: 'dark' } });
+    assert.equal(res.accepted, false);
+    assert.equal(res.staleIgnored, true);
+    assert.equal(serverTheme, 'light', 'Server fresher preference must remain intact');
+    assert.equal(serverRevision, 9);
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

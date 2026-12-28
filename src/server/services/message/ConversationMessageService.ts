@@ -175,7 +175,30 @@ export interface SafePersistenceDiagnostic {
   sqlState?: string;
 }
 
-const SQL_STATE_PATTERN = /^[0-9A-Z]{5}$/;
+const REVIEWED_PG_SQLSTATES: ReadonlySet<string> = new Set([
+  // Class 08 — Connection Exception
+  '08000', '08001', '08003', '08004', '08006', '08007', '08P01',
+  // Class 22 — Data Exception
+  '22000', '22001', '22003', '22007', '22008', '22012', '22P02',
+  // Class 23 — Integrity Constraint Violation
+  '23000', '23001', '23502', '23503', '23505', '23514', '23P01',
+  // Class 25 — Invalid Transaction State
+  '25000', '25001', '25006', '25P02',
+  // Class 28 — Invalid Authorization Specification
+  '28000', '28P01',
+  // Class 40 — Transaction Rollback
+  '40001', '40002', '40003', '40P01',
+  // Class 42 — Syntax Error or Access Rule Violation
+  '42501', '42601', '42702', '42703', '42P01', '42P02',
+  // Class 53 — Insufficient Resources
+  '53100', '53200', '53300',
+  // Class 54 — Program Limit Exceeded
+  '54000', '54001', '54011', '54023',
+  // Class 55 — Object Not In Prerequisite State
+  '55P03',
+  // Class 57 — Operator Intervention
+  '57014', '57P01', '57P02', '57P03',
+]);
 
 const ALLOWED_FAILURE_CATEGORIES: ReadonlySet<string> = new Set<PersistenceFailureCategory>([
   'connection_error',
@@ -194,18 +217,19 @@ const ALLOWED_FAILURE_CATEGORIES: ReadonlySet<string> = new Set<PersistenceFailu
 ]);
 
 /**
- * Extracts strictly a 5-character PostgreSQL SQLSTATE code if present on the error or its cause.
+ * Extracts strictly a reviewed PostgreSQL SQLSTATE code from the error or its immediate cause.
+ * Rejects Node.js transport error codes (e.g. EPIPE) and arbitrary 5-character codes (e.g. X9Q7Z).
  * Never returns raw error messages, details, queries, params, or connection strings.
  */
 export function extractSafeSqlState(err: unknown): string | undefined {
   if (!err || typeof err !== 'object') return undefined;
   const rec = err as { code?: unknown; cause?: unknown };
-  if (typeof rec.code === 'string' && SQL_STATE_PATTERN.test(rec.code)) {
+  if (typeof rec.code === 'string' && REVIEWED_PG_SQLSTATES.has(rec.code)) {
     return rec.code;
   }
-  if (rec.cause && typeof rec.cause === 'object') {
+  if (rec.cause && typeof rec.cause === 'object' && rec.cause !== err) {
     const causeCode = (rec.cause as { code?: unknown }).code;
-    if (typeof causeCode === 'string' && SQL_STATE_PATTERN.test(causeCode)) {
+    if (typeof causeCode === 'string' && REVIEWED_PG_SQLSTATES.has(causeCode)) {
       return causeCode;
     }
   }

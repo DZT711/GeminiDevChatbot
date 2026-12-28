@@ -108,6 +108,14 @@ type:: [[type/lesson]]
     - **Mistake**: Running `npm run verify:ci` while a prior Playwright run's `test-results/.last-run.json` existed tripped `p01ReviewR39R45.test.ts` (`R45.1`), and running Playwright before building `dist/` timed out `vite preview`.
     - **Prevention Rule**: Run `rm -rf test-results playwright-report blob-report` before `verify:ci` (which builds `dist/`), then run Playwright, then clean transient directories before final `npm run verify:portability`.
     - **Guard**: `scripts/verify-portability.mjs`, `src/server/tests/p01ReviewR39R45.test.ts`.
+  - **Allowlist Reviewed PostgreSQL SQLSTATE Codes Instead of Pattern-Matching `/^[0-9A-Z]{5}$/`** (`2026-12-28`, `[Locally Verified — PRC-02.6; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `SQL_STATE_PATTERN = /^[0-9A-Z]{5}$/` emitted arbitrary 5-character codes (`X9Q7Z`) and Node.js transport errno codes (`EPIPE`) as `sqlState` in persistence warning logs.
+    - **Prevention Rule**: Validate `err.code` / immediate `err.cause.code` strictly against a finite `REVIEWED_PG_SQLSTATES` set (skipping self-referential causes), while preserving separate transport error classification (`EPIPE` → `connection_error`) without emitting `sqlState`.
+    - **Guard**: `src/server/services/message/ConversationMessageService.ts`, `src/server/tests/prc02Reliability.test.ts` (`DIAG26-01`–`06`).
+  - **Check Dirty Session IDs Before Keepalive Revision Short-Circuit & Avoid Blind Mixed-Batch Retries** (`2026-12-28`, `[Locally Verified — PRC-02.6; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: After an accepted write jumped both `syncedRevisionRef` and `pendingSyncRevisionRef` to a higher server revision, `flushWithKeepalive` short-circuited on `rev <= syncedRevisionRef.current` and dropped pending dirty sessions waiting in the debounce timer; mixed debounced batches rejected at the revision gate also left dirty sessions unsaved.
+    - **Prevention Rule**: Inspect `getPendingLocalMutationIds()` before `rev <= syncedRevisionRef.current` in unload keepalive, and on mixed-batch `staleIgnored` issue at most one bounded epoch-guarded session-only partial write (`debounced-session-rescue`) without blind-bumping `clientRevision` over non-OCC server preferences.
+    - **Guard**: `src/client/hooks/useChatSessions.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC026-Q01`–`Q10`), `e2e/prc02Reliability.spec.ts` (`PRC026-PW01`).
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

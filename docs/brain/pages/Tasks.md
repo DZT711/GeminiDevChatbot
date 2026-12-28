@@ -363,3 +363,14 @@ type:: [[type/task]]
 - [x] Fresh local checks: `test:prc02-reliability` **`87/87 PASS`**, `verify:ci` **`PASS`**, mocked Chromium Playwright **`78 passed (4.0m)`**, PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
 - [ ] **Owner decision on `F03` (`A05`)**: Authorize bounded `sessions.metadata` JSONB fencing vs. physical schema migration and whether to alter `R7-05` for Option A.
 - [ ] **Independent source review, exact-commit hosted CI (incl. real PG & `28` DB PW tests), AI Studio `agents/` export round-trip check, production requalification & owner acceptance** (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).
+
+---
+
+## Bounded Maintenance: `PRC-02.6` Queued Sync, Real PostgreSQL Qualification & Safe Diagnostics — 2026-12-28
+
+- [-] `F01` (`PARTIAL` — Queued Stale Sync): Added bounded epoch-guarded session-only rescue (`debounced-session-rescue`) on mixed-batch `staleIgnored` and checked `dirtyIds` before `rev <= syncedRevisionRef.current` in `flushWithKeepalive` (`useChatSessions.ts`); no blind `clientRevision` bump over potentially fresher server preferences (`PRC026-Q01`–`Q10`, `PRC026-PW01`).
+- [x] `F02` (Tests Only — `A05` remains `KNOWN_GAP / UNRESOLVED`): Added real-PG qualification tests `PRC02-PG-14`–`25` in `src/server/tests/prc02Postgres.test.ts` (zero runtime changes, zero migrations, zero JSONB fencing, zero `R7-05` changes; execution `BLOCKED_ENVIRONMENT`).
+- [x] `F03` (`LOCALLY_VERIFIED` — SQLSTATE Allowlist): Replaced open `SQL_STATE_PATTERN` regex in `ConversationMessageService.ts` with finite `REVIEWED_PG_SQLSTATES` allowlist (`X9Q7Z` & `EPIPE` rejected; transport classification preserved; `DIAG26-01`–`06`).
+- [x] Fresh local checks: `test:prc02-reliability` **`103/103 PASS`**, `verify:ci` **`PASS`** (regenerated `api/index.js`), mocked Chromium PW **`79 passed (4.1m)`**, PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
+- [ ] **Owner decisions**: `A05` durable fencing strategy (`R7-05` Option A vs. bounded metadata vs. migration) and server-side preference OCC for `F01` (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).
+

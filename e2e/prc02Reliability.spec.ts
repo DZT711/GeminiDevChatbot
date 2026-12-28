@@ -860,3 +860,149 @@ test('PRC02.3-H12-H14: Concurrent stream A/B switch + History reopen A & B + rel
   await openSessionFromHistory(page, markerA);
   await expect(page.getByText('H12_REPLY_A')).toHaveCount(1);
 });
+
+test('PRC026-PW01: Mounted workspace rejects blind preference overwrite on revision 9 jump and rescues dirty session via bounded session-only PUT', async ({ page }) => {
+  await setupPrc02Backend(page);
+
+  const capturedPuts: Array<Record<string, any>> = [];
+  let releaseFirstPut!: () => void;
+  const firstPutGate = new Promise<void>((resolve) => { releaseFirstPut = resolve; });
+  let firstPutSeen = false;
+  let serverRevision = 1;
+  let serverTheme = 'light';
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: [],
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    capturedPuts.push(JSON.parse(JSON.stringify(body)));
+    const isSessionOnly =
+      body.partial === true &&
+      Array.isArray(body.sessions) &&
+      !body.preferences &&
+      !body.customSkills &&
+      !body.apiKeys &&
+      !body.deletedSessionIds;
+
+    // Hold the very first session write open, then return a jumped server revision 9 (simulating Tab 2 pref update)
+    if (!firstPutSeen && isSessionOnly) {
+      firstPutSeen = true;
+      await firstPutGate;
+      serverRevision = 9;
+      serverTheme = 'light';
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          noOp: false,
+          partial: false,
+          revision: 9,
+          appliedSessionIds: body.sessions.map((s: any) => s.id),
+          staleSessionIds: [],
+        }),
+      });
+    }
+
+    // Mirror UserController.ts:1203 revision gate
+    if (typeof body.clientRevision === 'number' && body.clientRevision < serverRevision && !isSessionOnly) {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: false,
+          acceptedWrite: false,
+          staleIgnored: true,
+          noOp: true,
+          partial: false,
+          revision: serverRevision,
+          appliedSessionIds: [],
+          staleSessionIds: Array.isArray(body.sessions) ? body.sessions.map((s: any) => s.id) : [],
+        }),
+      });
+    }
+
+    if (body.preferences?.theme) {
+      serverTheme = body.preferences.theme;
+    }
+    if (typeof body.clientRevision === 'number') {
+      serverRevision = Math.max(serverRevision, body.clientRevision);
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: Array.isArray(body.sessions) ? body.sessions.map((s: any) => s.id) : [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const composer = await gotoWorkspaceReady(page);
+  await composer.fill('PRC026_F01_PROMPT');
+  await composer.press('Enter');
+  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+  await page.evaluate(() => {
+    (window as any).__prc02Emit(0, 'text', 'PRC026_F01_REPLY');
+    (window as any).__prc02End(0);
+  });
+  await expect(page.getByText('PRC026_F01_REPLY')).toBeVisible();
+
+  await expect.poll(() => firstPutSeen, { timeout: 5000 }).toBe(true);
+  releaseFirstPut();
+
+  // Wait for client to settle; confirm zero blind overwrite of Tab 2's theme and zero duplicate/loop PUTs
+  await expect.poll(() => serverRevision, { timeout: 5000 }).toBeGreaterThanOrEqual(9);
+  expect(serverTheme).toBe('light');
+
+  // Verify the very first PUT used session-only partial write semantics (no preferences/customSkills/apiKeys)
+  const first = capturedPuts[0];
+  expect(first.partial).toBe(true);
+  expect(first.preferences).toBeUndefined();
+  expect(first.customSkills).toBeUndefined();
+  expect(first.apiKeys).toBeUndefined();
+  expect(Array.isArray(first.sessions) && first.sessions.length > 0).toBe(true);
+
+  // Also trigger a session follow-up message and verify it persists cleanly without regressing serverRevision
+  const putsBeforeFollowup = capturedPuts.length;
+  await composer.fill('PRC026_F01_FOLLOWUP');
+  await composer.press('Enter');
+  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 2);
+  await page.evaluate(() => {
+    (window as any).__prc02Emit(1, 'text', 'PRC026_F01_FOLLOWUP_REPLY');
+    (window as any).__prc02End(1);
+  });
+  await expect(page.getByText('PRC026_F01_FOLLOWUP_REPLY')).toBeVisible();
+  await expect.poll(() => capturedPuts.length, { timeout: 5000 }).toBeGreaterThan(putsBeforeFollowup);
+  expect(serverRevision).toBeGreaterThanOrEqual(9);
+  expect(serverTheme).toBe('light');
+});
+

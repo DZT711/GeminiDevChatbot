@@ -3205,6 +3205,67 @@ useEffect(() => {
       } else if (result.staleIgnored && typeof result.revision === 'number' && Number.isFinite(result.revision)) {
         tracker.acknowledge(batch, { accepted: false });
         pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
+        // PRC-02.6 F01: When a mixed batch (sessions + preferences/skills) is rejected at the
+        // server revision gate, do NOT blind-bump clientRevision to overwrite potentially fresher
+        // server preferences/skills (no preference OCC exists). Issue at most ONE bounded
+        // session-only partial write for demonstrably still-dirty sessions under the existing
+        // server session-only exemption while keeping preferences/skills unacknowledged.
+        if (
+          !isReconcile &&
+          scheduledEpoch === tracker.getCurrentEpoch() &&
+          batch.sessionFingerprints.size > 0 &&
+          (batch.prefsDirty || batch.skillsDirty)
+        ) {
+          const rescueSnap = latestSyncPayloadRef.current;
+          if (rescueSnap.isStateLoaded) {
+            const rescuePrefsHash = tracker.hashSnapshot({
+              theme: rescueSnap.theme,
+              currentModel: rescueSnap.currentModel,
+              activeKeyId: rescueSnap.activeKeyId,
+              showSkillSuggestions: rescueSnap.showSkillSuggestions,
+              enabledModels: rescueSnap.globalEnabledModels,
+            });
+            const rescueSkillsHash = tracker.hashSnapshot(rescueSnap.customSkills || []);
+            const rescueFullDiff = tracker.computeDiff(rescueSnap.sessions || [], rescuePrefsHash, rescueSkillsHash);
+            const stillDirtySessions = rescueFullDiff.dirtySessions.filter((s: any) =>
+              batch.sessionFingerprints.has(s.id),
+            );
+            if (stillDirtySessions.length > 0 && scheduledEpoch === tracker.getCurrentEpoch()) {
+              const sessionOnlyDiff = {
+                ...rescueFullDiff,
+                prefsDirty: false,
+                skillsDirty: false,
+                dirtySessions: stillDirtySessions,
+                hasChanges: true,
+              };
+              const rescueBatch = tracker.beginDispatch(sessionOnlyDiff, rescuePrefsHash, rescueSkillsHash);
+              const rescueRev = ++pendingSyncRevisionRef.current;
+              const rescueResult = await syncQueueRef.current.enqueue(
+                {
+                  clientRevision: rescueRev,
+                  partial: true,
+                  operationType: 'autosave',
+                  sessions: stillDirtySessions,
+                },
+                {
+                  targetSessionIds: stillDirtySessions.map((s: any) => s.id),
+                  coalesceKey: 'debounced-session-rescue',
+                },
+              );
+              if (rescueResult.accepted) {
+                const rescueSyncedRev = syncQueueRef.current.getSyncedRevision();
+                syncedRevisionRef.current = Math.max(syncedRevisionRef.current, rescueSyncedRev);
+                pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, rescueSyncedRev);
+                tracker.acknowledge(rescueBatch, {
+                  accepted: true,
+                  appliedSessionIds: rescueResult.hasAppliedSessionIdsContract ? rescueResult.appliedSessionIds : undefined,
+                });
+              } else {
+                tracker.acknowledge(rescueBatch, { accepted: false });
+              }
+            }
+          }
+        }
       } else {
         tracker.acknowledge(batch, { accepted: false });
         if (result.error) {
@@ -3234,21 +3295,24 @@ useEffect(() => {
       const snap = latestSyncPayloadRef.current;
       if (!snap.isStateLoaded) return;
       const rev = pendingSyncRevisionRef.current;
-      if (rev <= syncedRevisionRef.current) return;
-      if (rev <= lastKeepaliveRevisionRef.current) return;
+      const dirtyIds = syncTrackerRef.current.getPendingLocalMutationIds();
+      if (dirtyIds.length === 0) {
+        if (rev <= syncedRevisionRef.current) return;
+        if (rev <= lastKeepaliveRevisionRef.current) return;
+      }
       const token = storageService.getItem("session");
       if (!token) return;
       // R7-02: Send ONLY dirty sessions in unload keepalive payload (never credentials/skills/preferences
       // or unchanged historical sessions).
-      const dirtyIds = syncTrackerRef.current.getPendingLocalMutationIds();
+      const effectiveRev = dirtyIds.length > 0 ? Math.max(rev, syncedRevisionRef.current) : rev;
       const payload = buildKeepaliveSessionsPayload(
         snap.sessions,
         MAX_KEEPALIVE_PAYLOAD_BYTES,
-        rev,
+        effectiveRev,
         dirtyIds.length > 0 ? dirtyIds : undefined,
       );
       if (!payload) return;
-      lastKeepaliveRevisionRef.current = rev;
+      lastKeepaliveRevisionRef.current = Math.max(lastKeepaliveRevisionRef.current, effectiveRev);
       try {
         void fetch("/api/user/state", {
           method: "PUT",

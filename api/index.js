@@ -16039,12 +16039,12 @@ function toCanonicalEnvelope(msg) {
 function extractSafeSqlState(err) {
   if (!err || typeof err !== "object") return void 0;
   const rec = err;
-  if (typeof rec.code === "string" && SQL_STATE_PATTERN.test(rec.code)) {
+  if (typeof rec.code === "string" && REVIEWED_PG_SQLSTATES.has(rec.code)) {
     return rec.code;
   }
-  if (rec.cause && typeof rec.cause === "object") {
+  if (rec.cause && typeof rec.cause === "object" && rec.cause !== err) {
     const causeCode = rec.cause.code;
-    if (typeof causeCode === "string" && SQL_STATE_PATTERN.test(causeCode)) {
+    if (typeof causeCode === "string" && REVIEWED_PG_SQLSTATES.has(causeCode)) {
       return causeCode;
     }
   }
@@ -16103,14 +16103,75 @@ function buildSafePersistenceDiagnostic(params) {
     ...sqlState ? { sqlState } : {}
   };
 }
-var SQL_STATE_PATTERN, ALLOWED_FAILURE_CATEGORIES, ConversationMessageService, globalConversationMessageService;
+var REVIEWED_PG_SQLSTATES, ALLOWED_FAILURE_CATEGORIES, ConversationMessageService, globalConversationMessageService;
 var init_ConversationMessageService = __esm({
   "src/server/services/message/ConversationMessageService.ts"() {
     init_db();
     init_schema();
     init_streamingProtocol();
     init_persistenceDiagnostics();
-    SQL_STATE_PATTERN = /^[0-9A-Z]{5}$/;
+    REVIEWED_PG_SQLSTATES = /* @__PURE__ */ new Set([
+      // Class 08 — Connection Exception
+      "08000",
+      "08001",
+      "08003",
+      "08004",
+      "08006",
+      "08007",
+      "08P01",
+      // Class 22 — Data Exception
+      "22000",
+      "22001",
+      "22003",
+      "22007",
+      "22008",
+      "22012",
+      "22P02",
+      // Class 23 — Integrity Constraint Violation
+      "23000",
+      "23001",
+      "23502",
+      "23503",
+      "23505",
+      "23514",
+      "23P01",
+      // Class 25 — Invalid Transaction State
+      "25000",
+      "25001",
+      "25006",
+      "25P02",
+      // Class 28 — Invalid Authorization Specification
+      "28000",
+      "28P01",
+      // Class 40 — Transaction Rollback
+      "40001",
+      "40002",
+      "40003",
+      "40P01",
+      // Class 42 — Syntax Error or Access Rule Violation
+      "42501",
+      "42601",
+      "42702",
+      "42703",
+      "42P01",
+      "42P02",
+      // Class 53 — Insufficient Resources
+      "53100",
+      "53200",
+      "53300",
+      // Class 54 — Program Limit Exceeded
+      "54000",
+      "54001",
+      "54011",
+      "54023",
+      // Class 55 — Object Not In Prerequisite State
+      "55P03",
+      // Class 57 — Operator Intervention
+      "57014",
+      "57P01",
+      "57P02",
+      "57P03"
+    ]);
     ALLOWED_FAILURE_CATEGORIES = /* @__PURE__ */ new Set([
       "connection_error",
       "timeout",

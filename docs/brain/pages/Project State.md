@@ -470,3 +470,14 @@ last-updated:: 2026-12-27
   - **`F03` / `A05` (READ-ONLY — Cancelled Retry & Option A Qualification)**: Single primary conclusion **`B REQUIRES_ADDITIONAL_DURABLE_STATE`** (additional durable state: `YES`; physical migration: `NO` if `sessions.metadata` JSONB authorized / `YES` if normalized column/table required; `R7-05` change: `YES` for Option A). Zero migration, zero `R7-05` change, zero hidden JSONB markers. Added characterization tests `A05-01`–`A05-14`.
 - **Fresh Local Verification**: `test:prc02-reliability` **`87/87 PASS`**, `verify:ci` **`PASS`**, mocked Chromium Playwright **`78 passed (4.0m)`**, real PG suites **`BLOCKED_ENVIRONMENT`**, `NOTION_SYNC_SKIPPED`.
 - **Status**: **`IMPLEMENTED LOCALLY — PRC-02 REMAINS OPEN PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION & OWNER ACCEPTANCE`**.
+
+---
+
+## `PRC-02.6` — Queued Sync, Real PostgreSQL Qualification & Safe Diagnostics (`2026-12-28`)
+
+- **Baseline (`REVIEWER_SUPPLIED` — Baseline Only)**: `a6bf7c39e50e6cca29145dc7d2064391d036027d` (`main`) / hosted push CI **`#43`** (`52269022119`: job `161641081316` `SUCCESS` — reliability `87/87`, mocked PW `78/78`; job `161641081774` `SUCCESS` — PRC-02 PG `13/13`, DB PW `28/28`).
+- **`F01` (`PARTIAL` — Queued Stale Sync)**: In `useChatSessions.ts`, added a single bounded, epoch-guarded session-only rescue (`coalesceKey: 'debounced-session-rescue'`) for still-dirty sessions after a mixed batch hits `staleIgnored`, and moved `getPendingLocalMutationIds()` ahead of `if (rev <= syncedRevisionRef.current) return;` in `flushWithKeepalive`. Pure preference/skill writes queued behind a jumped server revision remain un-retried (no blind `clientRevision` bump) because `user_preferences` / `custom_skills` lack OCC. Tests: `PRC026-Q01`–`Q10`, `PRC026-PW01`.
+- **`F02` (Tests Only — `A05` `KNOWN_GAP / UNRESOLVED`)**: Zero runtime edits, zero migrations, zero JSONB fencing, zero `R7-05` changes. Added `PRC02-PG-14`–`25` in `src/server/tests/prc02Postgres.test.ts` (typecheck PASS; real PG execution `BLOCKED_ENVIRONMENT`).
+- **`F03` (`LOCALLY_VERIFIED` — SQLSTATE Allowlist)**: Replaced open `SQL_STATE_PATTERN` regex in `ConversationMessageService.ts` with explicit finite `REVIEWED_PG_SQLSTATES` allowlist; Node transport codes (`EPIPE`) and arbitrary 5-char codes (`X9Q7Z`) are omitted from `sqlState` while transport classification remains intact. Tests: `DIAG26-01`–`06`.
+- **Fresh Local Verification**: `test:prc02-reliability` **`103/103 PASS`**, `typecheck`/`lint` **`PASS`**, `verify:ci` **`PASS`** (regenerated `api/index.js`), mocked Chromium PW **`79/79 PASS`**, PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`), `NOTION_SYNC_SKIPPED`. **`PRC-02` remains `OPEN`**.
+

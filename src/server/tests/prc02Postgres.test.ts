@@ -7,6 +7,7 @@
  * DEVGENIE_ALLOW_EPHEMERAL_TEST_DB=true is explicitly set.
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import express from 'express';
@@ -823,7 +824,514 @@ async function main() {
     assert.equal(rows.find((r) => r.id === mid('ack-stop'))?.content, 'durable stopped partial');
   });
 
-  console.log('\n=== PRC-02.4 Real PostgreSQL Suite (PRC02-PG-01..13) ===\n');
+  // --- PRC-02.6 F02: Real PostgreSQL A05 Qualification Tests (PRC02-PG-14..25) ---
+  // TESTS AND EVIDENCE ONLY — zero runtime changes, zero migrations, zero JSONB fencing, zero R7-05 changes.
+
+  const msgSvcC = new ConversationMessageService();
+  const userB = crypto.randomUUID();
+  const tokenB = await makeJwt(userB);
+  await poolA.query(
+    `INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, 'hash', 'USER')`,
+    [userB, `prc02b_${runTag}@example.test`],
+  );
+
+  const seedUser = async (sessionId: string, userMsgId: string, content = 'prompt') => {
+    await msgSvcA.saveMessageWithOutcome({
+      id: userMsgId, sessionId, userId: userA, role: 'user', messageRole: 'USER',
+      interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content,
+    });
+  };
+
+  register('PRC02-PG-14', 'H1: Legitimate first assistant write persists durably and is visible from independent poolB & service instance', async () => {
+    const s = sid('pg14-h1');
+    const u1 = mid('pg14-u1');
+    const a1 = mid('pg14-a1');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'h1 prompt');
+
+    const outcome = await msgSvcA.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'h1 legitimate reply',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg14-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(outcome.persistedDurably, true);
+    assert.equal(outcome.status, 'persisted_db');
+    assert.equal(outcome.message.id, a1);
+
+    const { rows } = await poolB.query(
+      `SELECT id, content, response_code, parent_message_id FROM messages WHERE session_id = $1 AND id = $2`,
+      [s, a1],
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].content, 'h1 legitimate reply');
+    assert.equal(rows[0].response_code, 'CHAT_FINAL');
+    assert.equal(rows[0].parent_message_id, u1);
+
+    const fromSvcB = await msgSvcB.getSessionMessages(s, userA);
+    assert.ok(fromSvcB.some((m) => m.id === a1 && m.content === 'h1 legitimate reply'));
+  });
+
+  register('PRC02-PG-15', 'Successful R7-05 retry replacement deletes A1 visibly on poolB and leaves strictly A2 as CHAT_FINAL', async () => {
+    const s = sid('pg15-repl');
+    const u1 = mid('pg15-u1');
+    const a1 = mid('pg15-a1');
+    const a2 = mid('pg15-a2');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'replace prompt');
+
+    const first = await msgSvcA.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'old answer A1',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg15-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(first.persistedDurably, true);
+
+    // R7-05 authoritativeMessages prune before Retry 2 starts
+    const pruneResp = await putState(tokenA, {
+      clientRevision: 100,
+      partial: true,
+      operationType: 'regenerate',
+      sessions: [{
+        id: s, title: 'PG15', updatedAt: 2000, authoritativeMessages: true,
+        messages: [{ id: u1, role: 'user', content: 'replace prompt' }],
+      }],
+    });
+    assert.equal(pruneResp.status, 200);
+    assert.equal(pruneResp.body.acceptedWrite, true);
+
+    const afterDelete = await poolB.query(`SELECT id FROM messages WHERE session_id = $1 AND id = $2`, [s, a1]);
+    assert.equal(afterDelete.rows.length, 0, 'R7-05 delete of A1 must be visible from independent poolB');
+
+    const second = await msgSvcB.saveMessageWithOutcome({
+      id: a2, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'retry answer A2',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg15-2', generationPhase: 'done' }),
+      retryOfMessageId: a1, retryAttemptAt: 2100, preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(second.persistedDurably, true);
+    assert.equal(second.message.id, a2);
+
+    const { rows } = await poolB.query(
+      `SELECT id FROM messages WHERE session_id = $1 AND response_code = 'CHAT_FINAL'`,
+      [s],
+    );
+    assert.deepEqual(rows.map((r) => r.id), [a2]);
+  });
+
+  register('PRC02-PG-16', '[CHARACTERIZATION / KNOWN_GAP] Late A1 arriving after R7-05 delete and after A2 commits is blocked; before A2 commits is unprotected', async () => {
+    const sAfter = sid('pg16-after');
+    const uAfter = mid('pg16-ua');
+    const a1After = mid('pg16-a1a');
+    const a2After = mid('pg16-a2a');
+    await seedSession(sAfter, 1000);
+    await seedUser(sAfter, uAfter);
+    await msgSvcA.saveMessageWithOutcome({
+      id: a2After, sessionId: sAfter, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: uAfter, content: 'committed A2',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg16-2', generationPhase: 'done' }),
+      retryOfMessageId: a1After, retryAttemptAt: 2000, preventDuplicateChatFinalForParent: true,
+    });
+
+    const lateBlocked = await msgSvcB.saveMessageWithOutcome({
+      id: a1After, sessionId: sAfter, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: uAfter, content: 'late A1 after A2',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg16-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(lateBlocked.persistedDurably, false);
+    assert.equal(lateBlocked.status, 'rejected_sibling');
+    assert.equal(lateBlocked.message.id, a2After);
+
+    const sDuring = sid('pg16-during');
+    const uDuring = mid('pg16-ud');
+    const a1During = mid('pg16-a1d');
+    await seedSession(sDuring, 1000);
+    await seedUser(sDuring, uDuring);
+    await msgSvcA.saveMessageWithOutcome({
+      id: a1During, sessionId: sDuring, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: uDuring, content: 'initial A1',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg16-d1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    await putState(tokenA, {
+      clientRevision: 101,
+      partial: true,
+      operationType: 'regenerate',
+      sessions: [{ id: sDuring, title: 'PG16D', updatedAt: 2000, authoritativeMessages: true, messages: [{ id: uDuring, role: 'user', content: 'prompt' }] }],
+    });
+    // KNOWN_GAP: No durable fence exists while Retry 2 has not yet committed A2
+    const lateDuring = await msgSvcC.saveMessageWithOutcome({
+      id: a1During, sessionId: sDuring, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: uDuring, content: 'late A1 during Retry 2',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg16-d1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    const { rows } = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND response_code = 'CHAT_FINAL'`, [sDuring]);
+    assert.equal(lateDuring.persistedDurably, true, '[KNOWN_GAP] Characterizes current lack of durable fence during open Retry 2 window');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, a1During);
+  });
+
+  register('PRC02-PG-17', '[CHARACTERIZATION / KNOWN_GAP] H2 cancel before first token: after R7-05 delete of A1 and no A2, late A1 resurrects in PostgreSQL', async () => {
+    const s = sid('pg17-h2-pre');
+    const u1 = mid('pg17-u1');
+    const a1 = mid('pg17-a1');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'h2 pre-token');
+
+    await msgSvcA.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'committed A1 before retry',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg17-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    await putState(tokenA, {
+      clientRevision: 102,
+      partial: true,
+      operationType: 'regenerate',
+      sessions: [{ id: s, title: 'PG17', updatedAt: 2000, authoritativeMessages: true, messages: [{ id: u1, role: 'user', content: 'h2 pre-token' }] }],
+    });
+    const emptyAfterDelete = await poolB.query(
+      `SELECT id FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`,
+      [s],
+    );
+    assert.equal(emptyAfterDelete.rows.length, 0, 'Pre-token cancel leaves zero assistant rows after R7-05 delete');
+
+    // Simulate late Run 1 arriving from another service instance/connection after Run 2 cancelled before first token
+    const lateA1 = await msgSvcB.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'resurrected late A1',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg17-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    const { rows } = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND id = $2`, [s, a1]);
+    // Characterization ONLY: documents unresolved A05 defect under current schema + R7-05 (NOT asserting this is desired!)
+    assert.equal(lateA1.persistedDurably, true, '[KNOWN_GAP/UNRESOLVED A05] No durable fence prevents late A1 resurrection after pre-token cancel');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].content, 'resurrected late A1');
+  });
+
+  register('PRC02-PG-18', 'H2 cancel after partial output: stopped A2 row presence characterizes current sibling fence behavior in PostgreSQL', async () => {
+    const s = sid('pg18-h2-part');
+    const u1 = mid('pg18-u1');
+    const a1 = mid('pg18-a1');
+    const a2 = mid('pg18-a2');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'h2 partial');
+
+    await msgSvcA.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'old A1',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg18-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    await putState(tokenA, {
+      clientRevision: 103,
+      partial: true,
+      operationType: 'regenerate',
+      sessions: [{ id: s, title: 'PG18', updatedAt: 2000, authoritativeMessages: true, messages: [{ id: u1, role: 'user', content: 'h2 partial' }] }],
+    });
+    const partialA2 = await msgSvcA.saveMessageWithOutcome({
+      id: a2, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'partial stopped A2',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg18-2', generationPhase: 'stopped', stopped: true }),
+      retryOfMessageId: a1, retryAttemptAt: 2100, preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(partialA2.persistedDurably, true);
+
+    const lateA1 = await msgSvcB.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'late A1 against stopped A2',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg18-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    const { rows } = await poolB.query(
+      `SELECT id, content FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT' ORDER BY id`,
+      [s],
+    );
+    // Records exact DB reality (stopped rows are excluded from non-stopped sibling query in ConversationMessageService)
+    assert.ok(rows.some((r) => r.id === a2 && r.content === 'partial stopped A2'), 'Stopped A2 must remain persisted');
+    assert.equal(
+      lateA1.persistedDurably,
+      rows.some((r) => r.id === a1),
+      'saveMessageWithOutcome persistedDurably must truthfully match actual PostgreSQL row existence',
+    );
+  });
+
+  register('PRC02-PG-19', 'Provider failure during Retry 2 persists ERROR row without falsely claiming CHAT_FINAL durability', async () => {
+    const s = sid('pg19-err');
+    const u1 = mid('pg19-u1');
+    const a1 = mid('pg19-a1');
+    const a2Err = mid('pg19-a2e');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'provider fail');
+
+    await msgSvcA.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'old A1',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg19-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    await putState(tokenA, {
+      clientRevision: 104,
+      partial: true,
+      operationType: 'regenerate',
+      sessions: [{ id: s, title: 'PG19', updatedAt: 2000, authoritativeMessages: true, messages: [{ id: u1, role: 'user', content: 'provider fail' }] }],
+    });
+    const errOutcome = await msgSvcB.saveMessageWithOutcome({
+      id: a2Err, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'ERROR', responseCode: 'CHAT_ERROR',
+      parentMessageId: u1, content: 'Provider unavailable',
+    });
+    assert.equal(errOutcome.persistedDurably, true);
+    assert.equal(errOutcome.status, 'persisted_db');
+
+    const { rows } = await poolB.query(`SELECT id, message_kind, response_code FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`, [s]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, a2Err);
+    assert.equal(rows[0].response_code, 'CHAT_ERROR');
+  });
+
+  register('PRC02-PG-20', 'PostgreSQL transaction rollback during retry supersession keeps A1 intact and returns failed_db on tx failure', async () => {
+    const s = sid('pg20-rb');
+    const u1 = mid('pg20-u1');
+    const a1 = mid('pg20-a1');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'rollback test');
+
+    await msgSvcA.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'intact A1',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg20-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+
+    const client = await poolA.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`DELETE FROM messages WHERE session_id = $1 AND id = $2`, [s, a1]);
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+
+    const { rows } = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND id = $2`, [s, a1]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].content, 'intact A1');
+
+    const origTx = (db as any).transaction.bind(db);
+    try {
+      (db as any).transaction = async () => { throw new Error('SYNTHETIC_PG20_TX_FAIL'); };
+      const failed = await msgSvcC.saveMessageWithOutcome({
+        id: mid('pg20-a2-fail'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+        interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+        parentMessageId: u1, content: 'must not commit',
+        preventDuplicateChatFinalForParent: true,
+      });
+      assert.equal(failed.persistedDurably, false);
+      assert.equal(failed.status, 'failed_db');
+    } finally {
+      (db as any).transaction = origTx;
+    }
+
+    const afterRows = await poolB.query(`SELECT id FROM messages WHERE session_id = $1 AND response_code = 'CHAT_FINAL'`, [s]);
+    assert.deepEqual(afterRows.rows.map((r) => r.id), [a1]);
+  });
+
+  register('PRC02-PG-21', 'Retry 3 sequence across three distinct service instances (msgSvcA/B/C) leaves strictly A3 durable on poolB', async () => {
+    const s = sid('pg21-r3');
+    const u1 = mid('pg21-u1');
+    const a1 = mid('pg21-a1');
+    const a2 = mid('pg21-a2');
+    const a3 = mid('pg21-a3');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'retry 3 prompt');
+
+    await msgSvcA.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'A1',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    await putState(tokenA, {
+      clientRevision: 105, partial: true, operationType: 'regenerate',
+      sessions: [{ id: s, title: 'PG21', updatedAt: 2000, authoritativeMessages: true, messages: [{ id: u1, role: 'user', content: 'retry 3 prompt' }] }],
+    });
+    await msgSvcB.saveMessageWithOutcome({
+      id: a2, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'A2 stopped',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g2', generationPhase: 'stopped', stopped: true }),
+      retryOfMessageId: a1, retryAttemptAt: 2100, preventDuplicateChatFinalForParent: true,
+    });
+    await putState(tokenA, {
+      clientRevision: 106, partial: true, operationType: 'regenerate',
+      sessions: [{ id: s, title: 'PG21', updatedAt: 3000, authoritativeMessages: true, messages: [{ id: u1, role: 'user', content: 'retry 3 prompt' }] }],
+    });
+    const out3 = await msgSvcC.saveMessageWithOutcome({
+      id: a3, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'A3 final',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g3', generationPhase: 'done' }),
+      retryOfMessageId: a2, retryAttemptAt: 3100, preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(out3.persistedDurably, true);
+
+    const { rows } = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`, [s]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, a3);
+    assert.equal(rows[0].content, 'A3 final');
+  });
+
+  register('PRC02-PG-22', 'Distinguishes committed-and-deleted A1 vs never-committed Run 1: both leave zero rows and zero metadata fence keys', async () => {
+    const s = sid('pg22-dist');
+    const u1 = mid('pg22-u1');
+    const a1CommittedDeleted = mid('pg22-a1-del');
+    const a1NeverCommitted = mid('pg22-a1-never');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'distinguish');
+
+    await msgSvcA.saveMessageWithOutcome({
+      id: a1CommittedDeleted, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'committed then deleted',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-del', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    await putState(tokenA, {
+      clientRevision: 107, partial: true, operationType: 'regenerate',
+      sessions: [{ id: s, title: 'PG22', updatedAt: 2000, authoritativeMessages: true, messages: [{ id: u1, role: 'user', content: 'distinguish' }] }],
+    });
+
+    const msgRows = await poolB.query(
+      `SELECT id FROM messages WHERE session_id = $1 AND id = ANY($2::text[])`,
+      [s, [a1CommittedDeleted, a1NeverCommitted]],
+    );
+    assert.equal(msgRows.rows.length, 0, 'Both committed-and-deleted A1 and never-committed A1 leave zero DB rows');
+
+    const metaRow = await poolB.query(`SELECT metadata FROM sessions WHERE id = $1`, [s]);
+    const meta = (metaRow.rows[0]?.metadata || {}) as Record<string, unknown>;
+    assert.equal(Object.prototype.hasOwnProperty.call(meta, '__dgMeta'), false, 'No JSONB __dgMeta fencing allowed');
+    assert.equal(JSON.stringify(meta).includes('tombstone'), false, 'No tombstone metadata allowed');
+  });
+
+  register('PRC02-PG-23', 'Real fresh-process / cold-start hydration reads committed PostgreSQL rows with empty module globals', async () => {
+    const s = sid('pg23-cold');
+    const u1 = mid('pg23-u1');
+    const a1 = mid('pg23-a1');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'cold start');
+    await msgSvcA.saveMessageWithOutcome({
+      id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'durable across child process',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-cold', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+
+    const child = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import pg from 'pg';
+         const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+         const res = await pool.query('SELECT id, content FROM messages WHERE session_id = $1 AND id = $2', [process.argv[1], process.argv[2]]);
+         await pool.end();
+         console.log(JSON.stringify(res.rows));`,
+        s,
+        a1,
+      ],
+      { env: { ...process.env, DATABASE_URL: validatedDbUrl }, encoding: 'utf8' },
+    );
+    assert.equal(child.status, 0, `Child process hydration failed: ${child.stderr}`);
+    const parsed = JSON.parse(child.stdout.trim());
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].id, a1);
+    assert.equal(parsed[0].content, 'durable across child process');
+  });
+
+  register('PRC02-PG-24', 'Cross-user and cross-session controls prevent userB from reading or deleting userA committed rows', async () => {
+    const sA = sid('pg24-usera');
+    const uA = mid('pg24-ua');
+    const aA = mid('pg24-aa');
+    await seedSession(sA, 1000);
+    await seedUser(sA, uA, 'private userA prompt');
+    await msgSvcA.saveMessageWithOutcome({
+      id: aA, sessionId: sA, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: uA, content: 'private userA answer',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-ua', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+
+    // User B tries to overwrite/prune user A's session via /api/user/state
+    const crossPut = await putState(tokenB, {
+      clientRevision: 1, partial: true, operationType: 'regenerate',
+      sessions: [{ id: sA, title: 'Hijack', updatedAt: 99999, authoritativeMessages: true, messages: [] }],
+    });
+    assert.equal(crossPut.body.appliedSessionIds?.includes(sA) ?? false, false);
+
+    // User B tries to read user A's messages via ConversationMessageService
+    const leaked = await msgSvcB.getSessionMessages(sA, userB);
+    assert.equal(leaked.length, 0, 'userB must not read userA session messages');
+
+    // Confirm row untouched on poolB
+    const { rows } = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND id = $2`, [sA, aA]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].content, 'private userA answer');
+  });
+
+  register('PRC02-PG-25', 'R7-05 deletion visibility & false-ACK truthfulness matrix on real PostgreSQL', async () => {
+    const s = sid('pg25-ack');
+    const u1 = mid('pg25-u1');
+    const aWin = mid('pg25-win');
+    const aLose = mid('pg25-lose');
+    await seedSession(s, 1000);
+    await seedUser(s, u1, 'ack matrix');
+
+    const win = await msgSvcA.saveMessageWithOutcome({
+      id: aWin, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'durable winner',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-win', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(win.persistedDurably === true && win.status === 'persisted_db' && win.message.id === aWin, true);
+
+    const lose = await msgSvcB.saveMessageWithOutcome({
+      id: aLose, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'rejected loser',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g-lose', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(lose.persistedDurably, false);
+    assert.equal(lose.status, 'rejected_sibling');
+    assert.equal(lose.message.id === aLose, false, 'Suppressed ACK condition must reject mismatched message.id');
+
+    const { rows } = await poolB.query(`SELECT id FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`, [s]);
+    assert.deepEqual(rows.map((r) => r.id), [aWin]);
+  });
+
+  console.log('\n=== PRC-02.6 Real PostgreSQL Suite (PRC02-PG-01..25) ===\n');
   for (const t of tests) {
     try {
       await t.fn();
@@ -835,7 +1343,7 @@ async function main() {
     }
   }
 
-  await poolA.query(`DELETE FROM users WHERE id = $1`, [userA]).catch(() => {});
+  await poolA.query(`DELETE FROM users WHERE id = ANY($1::uuid[])`, [[userA, userB]]).catch(() => {});
   await poolA.end();
   await poolB.end();
   await appPool.end();
