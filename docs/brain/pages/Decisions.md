@@ -219,3 +219,16 @@ type:: [[type/adr]]
 - **Standing Developer Memory Authorization (`OWNER DECIDED`)**: On every task, the agent is explicitly authorized to **read, write, deduplicate, consolidate, archive superseded entries, promote recurring lessons to automated guards, and sync** developer memory across local `docs/brain/pages/Lessons.md` and Notion Cloud Brain (**Lessons & Bug Memory** + **Agent Learning Log** via `scripts/sync-lessons-to-notion.ts`) without requesting per-edit confirmation.
 - **Preserved Security & Isolation Boundaries**: `BrainGovernance.sanitizeForBrain()` redaction remains mandatory; API keys, tokens, `.env` values, raw chat transcripts, and PII are never written to `Lessons.md` or Notion; verified history is archived rather than silently deleted; and `ADR-P00-002` / Invariant 17 continues to forbid injecting `docs/brain/`, `.agents/`, `AGENTS.md`, or `SELF_LEARNING_SKILL.md` into user-facing runtime chat prompts or `dist/`.
 - **Honest Unavailable Handling**: When `NOTION_PAT` or `db_map.json` is unavailable in an environment, record `NOTION_SYNC_SKIPPED` honestly rather than bypassing sanitization or embedding credentials.
+
+---
+
+## `PRC-02.5` Read-Only `F03` (`A05` / Option A) Qualification Record (`2026-12-28` — No Conflicting ADR ID Allocated)
+
+- **Primary Conclusion**: **`B REQUIRES_ADDITIONAL_DURABLE_STATE`**.
+- **Preserved Contract**: Accepted **`R7-05`** remains unchanged and **Option A was NOT implemented**. Zero DB migrations, zero DDL, and zero hidden JSONB tombstones/markers were added.
+- **Individual Qualification Answers**:
+  - Additional durable state required to solve `A05` completely? **`YES`** (under `R7-05`, deleting `A1` leaves zero durable row to attach `__dgMeta` to, so late Run 1 resurrects `A1` when Run 2 cancels/fails).
+  - Physical schema migration strictly required? **`NO`** *(if Master authorizes bounded durable fencing inside existing `sessions.metadata` JSONB; **`YES`** if Master requires a dedicated normalized column/table or index)*.
+  - `R7-05` contract change required? **`YES`** *(specifically for Option A / keeping the previous canonical assistant row until Run 2 commits)*.
+- **`F02` (`PROD-05`) Safety Decision**: Fixed `pendingSyncRevisionRef` lag on accepted sync responses in `useChatSessions.ts`, and deliberately refused blind auto-retry on `staleIgnored` preference/skill writes because `userPreferences` and `customSkills` lack `updatedAt`/OCC columns (`UserController.ts:1233–1244`).
+

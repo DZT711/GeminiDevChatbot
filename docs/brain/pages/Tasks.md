@@ -353,4 +353,13 @@ type:: [[type/task]]
 - [ ] **Independent source review, exact-commit hosted CI (incl. `PRC02-PG-13` real PG & export persistence verification), production requalification & owner acceptance** (`PRC-02` remains `OPEN`).
 - [ ] **`P01-B`, `P01-C`, `P02`–`P12` remain paused** until explicit owner authorization (`NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`).
 
+---
 
+## Bounded Maintenance: `PRC-02.5` Final Persistence & Logging Hardening (`Post-ENG-01`) — 2026-12-28
+
+- [x] `F01` (HIGH): Reproduced raw DB error/identifier/content leaks RED across 10 original sinks; replaced 6 sinks in `ConversationMessageService.ts` and 5 sinks in `AgentIntegrationService.ts` (incl. `user_message_persist`) with flat allowlisted diagnostic helpers (`log=[]` GREEN across all 11 sinks); added `LOG01`–`LOG10`.
+- [x] `F02` (`PROD-05` — MEDIUM): Fixed `pendingSyncRevisionRef` lag in `useChatSessions.ts` (`flushUserState` & `dispatchAutoSync` accepted branches) matching hydration; documented process-local `userStateRevisions` `Map` and why no blind auto-retry was added for non-OCC preference/skill writes; added `SYNC01`–`SYNC14`.
+- [x] `F03` (`A05` / Option A — READ-ONLY): Completed architecture qualification (`B REQUIRES_ADDITIONAL_DURABLE_STATE`; zero migration, zero `R7-05` change, zero hidden JSONB markers); added characterization tests `A05-01`–`A05-14`.
+- [x] Fresh local checks: `test:prc02-reliability` **`87/87 PASS`**, `verify:ci` **`PASS`**, mocked Chromium Playwright **`78 passed (4.0m)`**, PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
+- [ ] **Owner decision on `F03` (`A05`)**: Authorize bounded `sessions.metadata` JSONB fencing vs. physical schema migration and whether to alter `R7-05` for Option A.
+- [ ] **Independent source review, exact-commit hosted CI (incl. real PG & `28` DB PW tests), AI Studio `agents/` export round-trip check, production requalification & owner acceptance** (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).

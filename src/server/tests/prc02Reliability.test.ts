@@ -18,7 +18,14 @@ import path from 'node:path';
 import http from 'node:http';
 import express from 'express';
 import { SignJWT } from 'jose';
-import { ConversationMessageService } from '../services/message/ConversationMessageService.js';
+import {
+  ConversationMessageService,
+  buildSafePersistenceDiagnostic,
+  classifyPersistenceFailure,
+  extractSafeSqlState,
+  formatSafePersistenceErrorCode,
+  sanitizePersistenceErrorCode,
+} from '../services/message/ConversationMessageService.js';
 import { createKeyAndAiHelperRouter } from '../controllers/KeyAndAiHelperController.js';
 import { LLMService } from '../services/llmService.js';
 import { AgentIntegrationService } from '../services/agentIntegration/AgentIntegrationService.js';
@@ -33,10 +40,15 @@ import {
 import {
   RunScopedSupersessionTracker,
   evaluateChatFinalSiblingWrite,
+  evaluateSessionWriteOrdering,
   isSuccessfulCompletedTerminalReplacement,
   selectValidatedSupersededIds,
 } from '../../shared/persistenceDiagnostics.js';
-import { ChatGenerationCoordinator } from '../../client/services/chatGenerationCoordinator.js';
+import {
+  ChatGenerationCoordinator,
+  createSerializedStateSyncQueue,
+} from '../../client/services/chatGenerationCoordinator.js';
+import { IncrementalSessionSyncTracker } from '../../client/services/incrementalSyncTracker.js';
 import { thinkingStore } from '../../client/utils/transparencyLogger.js';
 import { verifyCiCoverage, verifyRepoCiCoverage } from '../../../scripts/verify-ci-coverage.mjs';
 
@@ -2459,6 +2471,728 @@ async function run() {
         assert.equal(ackWarn!.includes('AIzaFakeSecretKeyForAckTesting123456'), false, 'API key leaked into warning');
       },
     );
+  });
+
+  // --- PRC-02.5 F01: Safe Persistence Diagnostics (LOG01..LOG10) ---
+
+  const LOG_CANARY_SID = 'sess-canary-log-9988';
+  const LOG_CANARY_UID = 'usr-canary-log-7766';
+  const LOG_CANARY_MSG = 'CANARY_DB_ERR_TEXT_4455';
+  const LOG_CANARY_SQL = 'SELECT secret_col FROM messages WHERE id = CANARY_SQL_3322';
+  const LOG_CANARY_DETAIL = 'Key (session_id)=(CANARY_DETAIL_1122) missing';
+  const LOG_CANARY_CONN = 'postgres://admin:CANARY_PW_6677@db.internal:5432/prod';
+  const LOG_CANARY_CONTENT = 'CANARY_USER_CONVERSATION_8899';
+  const ALL_LOG_CANARIES = [
+    LOG_CANARY_SID,
+    LOG_CANARY_UID,
+    LOG_CANARY_MSG,
+    LOG_CANARY_SQL,
+    LOG_CANARY_DETAIL,
+    LOG_CANARY_CONN,
+    LOG_CANARY_CONTENT,
+  ];
+  const assertNoCanary = (blob: string, label: string) => {
+    for (const c of ALL_LOG_CANARIES) {
+      assert.equal(blob.includes(c), false, `${label}: leaked canary "${c}" in ${blob}`);
+    }
+  };
+
+  async function captureWarn<T>(fn: () => Promise<T>): Promise<{ result: T; warnings: unknown[][]; blob: string }> {
+    const origWarn = console.warn;
+    const origError = console.error;
+    const warnings: unknown[][] = [];
+    console.warn = (...args: unknown[]) => { warnings.push(args); };
+    console.error = (...args: unknown[]) => { warnings.push(args); };
+    try {
+      const result = await fn();
+      return { result, warnings, blob: JSON.stringify(warnings) };
+    } finally {
+      console.warn = origWarn;
+      console.error = origError;
+    }
+  }
+
+  await check('LOG01', 'Initial DB insert failure logs allowlisted diagnostic only and returns safe errorMessage code', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const restoreInsert = makeMockDbInsertReturning(async () => {
+      const err: any = new Error(`${LOG_CANARY_MSG} ${LOG_CANARY_SQL} ${LOG_CANARY_CONN}`);
+      err.code = '08006';
+      err.detail = LOG_CANARY_DETAIL;
+      throw err;
+    });
+    try {
+      svc.ensureSessionExists = async () => LOG_CANARY_UID;
+      const { result, warnings, blob } = await captureWarn(() =>
+        svc.saveMessageWithOutcome({
+          id: 'log01-msg',
+          sessionId: LOG_CANARY_SID,
+          userId: LOG_CANARY_UID,
+          role: 'model',
+          messageRole: 'ASSISTANT',
+          interactionType: 'CHAT',
+          messageKind: 'ERROR',
+          responseCode: 'CHAT_ERROR',
+          content: LOG_CANARY_CONTENT,
+        }),
+      );
+      assert.equal(result.persistedDurably, false);
+      assert.equal(result.status, 'failed_db');
+      assert.equal(result.errorMessage, 'db_persistence_failed:connection_error');
+      assertNoCanary(blob, 'LOG01 logs');
+      assertNoCanary(String(result.errorMessage), 'LOG01 errorMessage');
+      const diag = warnings[0]?.[1] as Record<string, unknown>;
+      assert.equal(diag?.event, 'db_message_persist_failed');
+      assert.equal(diag?.operation, 'save_message');
+      assert.equal(diag?.retry, false);
+      assert.equal(diag?.failureCategory, 'connection_error');
+      assert.equal(diag?.sqlState, '08006');
+    } finally {
+      restoreInsert();
+      svc.ensureSessionExists = origEnsure;
+    }
+  });
+
+  await check('LOG02', 'FK 23503 retry failure keeps single retry, emits allowlisted retry diagnostic, and hides raw detail', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    let attempts = 0;
+    const restoreInsert = makeMockDbInsertReturning(async () => {
+      attempts++;
+      const err: any = new Error(`${LOG_CANARY_MSG} sessions ${LOG_CANARY_SQL}`);
+      err.code = '23503';
+      err.detail = `${LOG_CANARY_DETAIL} in table "sessions"`;
+      throw err;
+    });
+    try {
+      svc.ensureSessionExists = async () => LOG_CANARY_UID;
+      const { result, warnings, blob } = await captureWarn(() =>
+        svc.saveMessageWithOutcome({
+          id: 'log02-msg',
+          sessionId: LOG_CANARY_SID,
+          userId: LOG_CANARY_UID,
+          role: 'model',
+          messageRole: 'ASSISTANT',
+          interactionType: 'CHAT',
+          messageKind: 'ERROR',
+          responseCode: 'CHAT_ERROR',
+          content: LOG_CANARY_CONTENT,
+        }),
+      );
+      assert.equal(attempts, 2);
+      assert.equal(result.persistedDurably, false);
+      assert.equal(result.status, 'failed_db');
+      assert.equal(result.errorMessage, 'db_persistence_retry_failed:foreign_key_violation');
+      assertNoCanary(blob, 'LOG02 logs');
+      const diag = warnings[0]?.[1] as Record<string, unknown>;
+      assert.equal(diag?.retry, true);
+      assert.equal(diag?.failureCategory, 'foreign_key_violation');
+      assert.equal(diag?.sqlState, '23503');
+    } finally {
+      restoreInsert();
+      svc.ensureSessionExists = origEnsure;
+    }
+  });
+
+  await check('LOG03', 'Non-Error thrown values (strings, objects, circular refs) never leak through persistence logs', async () => {
+    const svc = new ConversationMessageService();
+    const origEnsure = svc.ensureSessionExists;
+    const circular: Record<string, unknown> = { detail: LOG_CANARY_DETAIL, message: LOG_CANARY_MSG, code: 'bad-code!' };
+    circular.self = circular;
+    const restoreInsert = makeMockDbInsertReturning(async () => {
+      throw circular;
+    });
+    try {
+      svc.ensureSessionExists = async () => LOG_CANARY_UID;
+      const { result, warnings, blob } = await captureWarn(() =>
+        svc.saveMessageWithOutcome({
+          id: 'log03-msg',
+          sessionId: LOG_CANARY_SID,
+          userId: LOG_CANARY_UID,
+          role: 'model',
+          messageRole: 'ASSISTANT',
+          interactionType: 'CHAT',
+          messageKind: 'ERROR',
+          responseCode: 'CHAT_ERROR',
+          content: LOG_CANARY_CONTENT,
+        }),
+      );
+      assert.equal(result.errorMessage, 'db_persistence_failed:unknown_db_error');
+      assertNoCanary(blob, 'LOG03 logs');
+      const diag = warnings[0]?.[1] as Record<string, unknown>;
+      assert.equal(diag?.sqlState, undefined, 'Invalid non-5-char SQLSTATE must be omitted');
+    } finally {
+      restoreInsert();
+      svc.ensureSessionExists = origEnsure;
+    }
+  });
+
+  await check('LOG04', 'getSessionMessages unauthorized access warning omits both sessionId and userId', async () => {
+    const svc = new ConversationMessageService();
+    const origSelect = (db as any).select;
+    try {
+      (db as any).select = () => ({ from: () => ({ where: () => ({ limit: async () => [{ userId: 'different-owner' }] }) }) });
+      const { result, warnings, blob } = await captureWarn(() => svc.getSessionMessages(LOG_CANARY_SID, LOG_CANARY_UID));
+      assert.deepEqual(result, []);
+      assertNoCanary(blob, 'LOG04 logs');
+      const diag = warnings[0]?.[1] as Record<string, unknown>;
+      assert.equal(diag?.event, 'unauthorized_session_access');
+      assert.equal(diag?.operation, 'get_session_messages');
+      assert.equal(diag?.failureCategory, 'auth_denied');
+    } finally {
+      (db as any).select = origSelect;
+    }
+  });
+
+  await check('LOG05', 'getSessionMessages DB query fallback emits allowlisted diagnostic with zero raw error or IDs', async () => {
+    const svc = new ConversationMessageService();
+    const origSelect = (db as any).select;
+    try {
+      (db as any).select = () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => {
+              const e: any = new Error(`${LOG_CANARY_MSG} ${LOG_CANARY_CONN}`);
+              e.code = '57014';
+              throw e;
+            },
+          }),
+        }),
+      });
+      const { warnings, blob } = await captureWarn(() => svc.getSessionMessages(LOG_CANARY_SID, LOG_CANARY_UID));
+      assertNoCanary(blob, 'LOG05 logs');
+      const diag = warnings[0]?.[1] as Record<string, unknown>;
+      assert.equal(diag?.event, 'db_message_query_fallback');
+      assert.equal(diag?.failureCategory, 'timeout');
+      assert.equal(diag?.sqlState, '57014');
+    } finally {
+      (db as any).select = origSelect;
+    }
+  });
+
+  await check('LOG06', 'ensureSessionExists failure emits allowlisted diagnostic with zero raw sessionId or DB detail', async () => {
+    const svc = new ConversationMessageService();
+    const origSelect = (db as any).select;
+    try {
+      (db as any).select = () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => {
+              const e: any = new Error(LOG_CANARY_MSG);
+              e.code = '42P01';
+              e.detail = LOG_CANARY_DETAIL;
+              throw e;
+            },
+          }),
+        }),
+      });
+      const { result, warnings, blob } = await captureWarn(() => svc.ensureSessionExists(LOG_CANARY_SID, LOG_CANARY_UID));
+      assert.equal(result, '00000000-0000-0000-0000-000000000000');
+      assertNoCanary(blob, 'LOG06 logs');
+      const diag = warnings[0]?.[1] as Record<string, unknown>;
+      assert.equal(diag?.event, 'session_check_failed');
+      assert.equal(diag?.operation, 'ensure_session_exists');
+      assert.equal(diag?.failureCategory, 'query_error');
+      assert.equal(diag?.sqlState, '42P01');
+    } finally {
+      (db as any).select = origSelect;
+    }
+  });
+
+  await check('LOG07', 'deleteSessionMessages failure emits allowlisted diagnostic with zero raw sessionId or error', async () => {
+    const svc = new ConversationMessageService();
+    const origSelect = (db as any).select;
+    const origDelete = (db as any).delete;
+    try {
+      (db as any).select = () => ({ from: () => ({ where: () => ({ limit: async () => [{ userId: LOG_CANARY_UID }] }) }) });
+      (db as any).delete = () => ({
+        where: async () => {
+          const e: any = new Error(`${LOG_CANARY_MSG} ${LOG_CANARY_SQL}`);
+          e.code = '42501';
+          e.detail = LOG_CANARY_DETAIL;
+          throw e;
+        },
+      });
+      const { warnings, blob } = await captureWarn(() => svc.deleteSessionMessages(LOG_CANARY_SID, LOG_CANARY_UID));
+      assertNoCanary(blob, 'LOG07 logs');
+      const diag = warnings[0]?.[1] as Record<string, unknown>;
+      assert.equal(diag?.event, 'db_message_delete_failed');
+      assert.equal(diag?.operation, 'delete_session_messages');
+      assert.equal(diag?.failureCategory, 'auth_denied');
+      assert.equal(diag?.sqlState, '42501');
+    } finally {
+      (db as any).select = origSelect;
+      (db as any).delete = origDelete;
+    }
+  });
+
+  await check('LOG08', 'AgentIntegrationService success and error ACK-suppressed logs never leak raw errorMessage or IDs', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const origOutcome = msgSvc.saveMessageWithOutcome;
+    for (const mode of ['success', 'error'] as const) {
+      await withAgentTestEnv(
+        {
+          mode,
+          setupMsgSvc: () => {
+            msgSvc.saveMessageWithOutcome = async (input: any) => ({
+              message: { ...input, createdAt: new Date() },
+              persistedDurably: false,
+              status: 'failed_db',
+              errorMessage: `${LOG_CANARY_MSG} ${LOG_CANARY_SID} ${LOG_CANARY_UID}`,
+            });
+            return () => {
+              if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+              else delete msgSvc.saveMessageWithOutcome;
+            };
+          },
+        },
+        (events, warnings) => {
+          assert.equal(events.filter((e) => e.type === 'message_saved').length, 0);
+          assertNoCanary(warnings.join('\n'), `LOG08 mode=${mode}`);
+        },
+      );
+    }
+  });
+
+  await check('LOG09', 'AgentIntegrationService user/assistant/error catch blocks emit allowlisted diagnostics without raw saveErr', async () => {
+    const msgSvc = di.conversationMessageService as any;
+    const hasOwnOutcome = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessageWithOutcome');
+    const hasOwnSave = Object.prototype.hasOwnProperty.call(msgSvc, 'saveMessage');
+    const origOutcome = msgSvc.saveMessageWithOutcome;
+    const origSave = msgSvc.saveMessage;
+    for (const mode of ['success', 'error'] as const) {
+      await withAgentTestEnv(
+        {
+          mode,
+          setupMsgSvc: () => {
+            msgSvc.saveMessage = async () => {
+              const err: any = new Error(`${LOG_CANARY_MSG} ${LOG_CANARY_SID} ${LOG_CANARY_UID}`);
+              err.code = '23505';
+              throw err;
+            };
+            msgSvc.saveMessageWithOutcome = async (input: any) => {
+              if (input.id === 'asst-ack-1') {
+                const err: any = new Error(`${LOG_CANARY_MSG} ${LOG_CANARY_SID} ${LOG_CANARY_UID} ${LOG_CANARY_SQL}`);
+                err.code = '08001';
+                throw err;
+              }
+              return { message: { ...input, createdAt: new Date() }, persistedDurably: true, status: 'persisted_db' };
+            };
+            return () => {
+              if (hasOwnOutcome) msgSvc.saveMessageWithOutcome = origOutcome;
+              else delete msgSvc.saveMessageWithOutcome;
+              if (hasOwnSave) msgSvc.saveMessage = origSave;
+              else delete msgSvc.saveMessage;
+            };
+          },
+        },
+        (events, warnings) => {
+          assert.equal(events.filter((e) => e.type === 'message_saved').length, 0);
+          assertNoCanary(warnings.join('\n'), `LOG09 mode=${mode}`);
+          assert.ok(warnings.some((w) => w.includes('db_message_persist_failed')), `LOG09 mode=${mode} missing event`);
+        },
+      );
+    }
+  });
+
+  await check('LOG10', 'Allowlist helpers validate SQLSTATE format, classify nested cause codes, and reject arbitrary errorMessage text', () => {
+    assert.equal(extractSafeSqlState({ code: '23503' }), '23503');
+    assert.equal(extractSafeSqlState({ cause: { code: '57014' } }), '57014');
+    assert.equal(extractSafeSqlState({ code: 'invalid_code' }), undefined);
+    assert.equal(extractSafeSqlState({ code: '2350' }), undefined);
+    assert.equal(extractSafeSqlState({ code: '23503;' }), undefined);
+    assert.equal(classifyPersistenceFailure({ cause: { code: 'ECONNREFUSED' } }), 'connection_error');
+    assert.equal(classifyPersistenceFailure({ name: 'TimeoutError' }), 'timeout');
+    assert.equal(classifyPersistenceFailure(null), 'unknown_db_error');
+    assert.equal(sanitizePersistenceErrorCode('db_persistence_retry_failed:foreign_key_violation'), 'foreign_key_violation');
+    assert.equal(sanitizePersistenceErrorCode(LOG_CANARY_MSG, 'failed_db'), 'failed_db');
+    assert.equal(sanitizePersistenceErrorCode(LOG_CANARY_MSG, 'unknown_status'), 'unknown_db_error');
+    assert.equal(formatSafePersistenceErrorCode('timeout', false), 'db_persistence_failed:timeout');
+    assert.equal(formatSafePersistenceErrorCode('timeout', true), 'db_persistence_retry_failed:timeout');
+    const built = buildSafePersistenceDiagnostic({
+      event: 'db_message_persist_failed',
+      operation: 'save_message',
+      retry: false,
+      failureCategory: 'query_error',
+      err: { code: '22P02', message: LOG_CANARY_MSG, detail: LOG_CANARY_DETAIL },
+    });
+    assert.deepEqual(Object.keys(built).sort(), ['event', 'failureCategory', 'operation', 'retry', 'sqlState']);
+  });
+
+  // --- PRC-02.5 F02: Stale State Sync / PROD-05 (SYNC01..SYNC14) ---
+
+  await check('SYNC01', 'useChatSessions advances pendingSyncRevisionRef alongside syncedRevisionRef on accepted server responses', () => {
+    const flushAcceptedIdx = useChatSrc.indexOf('const serverSyncedRev = syncQueueRef.current.getSyncedRevision();');
+    assert.ok(flushAcceptedIdx > -1, 'Expected synced revision lockstep helper in flushUserState');
+    const secondIdx = useChatSrc.indexOf('const serverSyncedRev = syncQueueRef.current.getSyncedRevision();', flushAcceptedIdx + 1);
+    assert.ok(secondIdx > -1, 'Expected synced revision lockstep helper in dispatchAutoSync');
+    const occurrences = useChatSrc.split('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);').length - 1;
+    assert.equal(occurrences, 2, 'Both flushUserState and dispatchAutoSync must advance pendingSyncRevisionRef on accepted writes');
+  });
+
+  await check('SYNC02', 'Accepted partial session write returning higher server revision aligns queue and prevents stale next revision', async () => {
+    let pendingRev = 1;
+    let syncedRev = 0;
+    const sentRevs: number[] = [];
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; partial?: boolean }) => {
+      sentRevs.push(payload.clientRevision);
+      if (payload.partial) {
+        return { success: true, acceptedWrite: true, staleIgnored: false, revision: 9, appliedSessionIds: ['s1'] };
+      }
+      if (payload.clientRevision < 9) {
+        return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: 9, appliedSessionIds: [], staleSessionIds: [] };
+      }
+      return { success: true, acceptedWrite: true, staleIgnored: false, revision: payload.clientRevision };
+    }, 0);
+
+    const first = await queue.enqueue({ clientRevision: ++pendingRev, partial: true }, { targetSessionIds: ['s1'] });
+    assert.equal(first.accepted, true);
+    assert.equal(first.revision, 9);
+    const serverSyncedRev = queue.getSyncedRevision();
+    syncedRev = Math.max(syncedRev, serverSyncedRev);
+    pendingRev = Math.max(pendingRev, serverSyncedRev);
+    assert.equal(syncedRev, 9);
+    assert.equal(pendingRev, 9);
+
+    const second = await queue.enqueue({ clientRevision: ++pendingRev });
+    assert.equal(second.accepted, true);
+    assert.deepEqual(sentRevs, [2, 10]);
+  });
+
+  await check('SYNC03', 'Stale preference rejection leaves dirty flag intact in tracker without advancing baseline or blind auto-overwrite', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 't', messages: [], updatedAt: 100 }], 'prefs-v1', 'skills-v1', 'u1');
+    const diff = tracker.computeDiff([{ id: 's1', title: 't', messages: [], updatedAt: 100 }], 'prefs-v2', 'skills-v1');
+    assert.equal(diff.prefsDirty, true);
+    const batch = tracker.beginDispatch(diff, 'prefs-v2', 'skills-v1');
+    const ack = tracker.acknowledge(batch, { accepted: false });
+    assert.equal(ack.applied, false);
+    assert.equal(ack.reason, 'failed');
+    const afterDiff = tracker.computeDiff([{ id: 's1', title: 't', messages: [], updatedAt: 100 }], 'prefs-v2', 'skills-v1');
+    assert.equal(afterDiff.prefsDirty, true, 'Dirty preference must remain unacknowledged after staleIgnored');
+    // Characterizes PROD-05 safety boundary: no blind auto-retry for prefs because userPreferences lacks updatedAt OCC.
+    assert.ok(userCtrlSrc.includes('if (parsedClientRevision !== null && parsedClientRevision < currentRevision && !isSessionOnlyPartialWrite)'));
+  });
+
+  await check('SYNC04', 'Server staleIgnored response does not advance syncedRevision in createSerializedStateSyncQueue', async () => {
+    const queue = createSerializedStateSyncQueue(async () => ({
+      success: false,
+      acceptedWrite: false,
+      staleIgnored: true,
+      noOp: true,
+      revision: 9,
+      appliedSessionIds: [],
+      staleSessionIds: ['s1'],
+    }), 1);
+    const res = await queue.enqueue({ clientRevision: 2 }, { targetSessionIds: ['s1'] });
+    assert.equal(res.accepted, false);
+    assert.equal(res.staleIgnored, true);
+    assert.equal(res.revision, 9);
+    assert.equal(queue.getSyncedRevision(), 1, 'syncedRevision must not advance on staleIgnored');
+  });
+
+  await check('SYNC05', 'Session-level staleSessionIds rejection marks result accepted=false even when response.success is true', async () => {
+    const queue = createSerializedStateSyncQueue(async () => ({
+      success: true,
+      acceptedWrite: true,
+      partial: true,
+      revision: 5,
+      appliedSessionIds: ['s-other'],
+      staleSessionIds: ['s-target'],
+    }), 3);
+    const res = await queue.enqueue({ clientRevision: 4 }, { targetSessionIds: ['s-target'] });
+    assert.equal(res.accepted, false);
+    assert.equal(res.staleIgnored, true);
+    assert.equal(res.partial, true);
+    assert.equal(queue.getSyncedRevision(), 3);
+  });
+
+  await check('SYNC06', 'Explicit empty appliedSessionIds: [] acknowledges zero sessions in IncrementalSessionSyncTracker', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v1', messages: [], updatedAt: 100 }], 'p', 'k', 'u1');
+    const diff = tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 200 }], 'p', 'k');
+    const batch = tracker.beginDispatch(diff, 'p', 'k');
+    const ack = tracker.acknowledge(batch, { accepted: true, appliedSessionIds: [] });
+    assert.equal(ack.applied, true);
+    assert.deepEqual(ack.appliedSessionIds, []);
+    assert.equal(tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 200 }], 'p', 'k').dirtySessions.length, 1);
+  });
+
+  await check('SYNC07', 'Out-of-order delayed stale ACK never regresses a newer committed session baseline', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v0', messages: [], updatedAt: 1 }], 'p', 'k', 'u1');
+    const diff1 = tracker.computeDiff([{ id: 's1', title: 'v1', messages: [], updatedAt: 10 }], 'p', 'k');
+    const b1 = tracker.beginDispatch(diff1, 'p', 'k');
+    const diff2 = tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 20 }], 'p', 'k');
+    const b2 = tracker.beginDispatch(diff2, 'p', 'k');
+
+    const ack2 = tracker.acknowledge(b2, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.deepEqual(ack2.appliedSessionIds, ['s1']);
+    const ack1 = tracker.acknowledge(b1, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.deepEqual(ack1.ignoredStaleSessionIds, ['s1']);
+    assert.equal(tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 20 }], 'p', 'k').dirtySessions.length, 0);
+  });
+
+  await check('SYNC08', 'Serialized queue preserves FIFO ordering with deferred promises and prevents overlapping PUTs', async () => {
+    const d1 = createDeferred<void>();
+    const order: string[] = [];
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number }) => {
+      order.push(`start-${payload.clientRevision}`);
+      if (payload.clientRevision === 1) await d1.promise;
+      order.push(`end-${payload.clientRevision}`);
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision };
+    });
+    const p1 = queue.enqueue({ clientRevision: 1 });
+    const p2 = queue.enqueue({ clientRevision: 2 });
+    await Promise.resolve();
+    assert.deepEqual(order, ['start-1']);
+    d1.resolve();
+    await Promise.all([p1, p2]);
+    assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2']);
+  });
+
+  await check('SYNC09', 'Queued debounced batches coalesce by coalesceKey and resolve superseded entry as noOp', async () => {
+    const d1 = createDeferred<void>();
+    const sent: number[] = [];
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number }) => {
+      sent.push(payload.clientRevision);
+      if (payload.clientRevision === 1) await d1.promise;
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision };
+    });
+    const p1 = queue.enqueue({ clientRevision: 1 }, { coalesceKey: 'debounced-auto-sync' });
+    await Promise.resolve();
+    const p2 = queue.enqueue({ clientRevision: 2 }, { coalesceKey: 'debounced-auto-sync' });
+    const p3 = queue.enqueue({ clientRevision: 3 }, { coalesceKey: 'debounced-auto-sync' });
+    d1.resolve();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.accepted, true);
+    assert.equal(r2.accepted, false);
+    assert.equal(r2.noOp, true);
+    assert.equal(r3.accepted, true);
+    assert.deepEqual(sent, [1, 3]);
+  });
+
+  await check('SYNC10', 'Account switch resets queue epoch and discards in-flight ACK without advancing syncedRevision', async () => {
+    const d1 = createDeferred<void>();
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number }) => {
+      await d1.promise;
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision };
+    });
+    const p1 = queue.enqueue({ clientRevision: 5 });
+    await Promise.resolve();
+    queue.resetForAccountSwitch();
+    d1.resolve();
+    const r1 = await p1;
+    assert.equal(r1.accepted, false);
+    assert.equal(r1.noOp, true);
+    assert.equal(queue.getSyncedRevision(), 0);
+  });
+
+  await check('SYNC11', 'Local mutation made while PUT is in flight keeps session dirty after prior batch ACK', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v0', messages: [], updatedAt: 1 }], 'p', 'k', 'u1');
+    const mut1 = tracker.markLocalMutation('s1');
+    const diff1 = tracker.computeDiff([{ id: 's1', title: 'v1', messages: [], updatedAt: 10 }], 'p', 'k');
+    const b1 = tracker.beginDispatch(diff1, 'p', 'k');
+    const mut2 = tracker.markLocalMutation('s1');
+    assert.ok(mut2 > mut1);
+    tracker.acknowledge(b1, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.ok(tracker.getPendingLocalMutationIds().includes('s1'));
+    assert.equal(tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 20 }], 'p', 'k').dirtySessions.length, 1);
+  });
+
+  await check('SYNC12', 'evaluateSessionWriteOrdering skips stale timestamps and foreign owners while allowing equal/newer writes', () => {
+    assert.deepEqual(
+      evaluateSessionWriteOrdering({ incomingUpdatedMs: 100, existingUpdatedMs: 200, existingOwnerId: 'u1', callerUserId: 'u1' }),
+      { action: 'skip_stale', reason: 'stale_timestamp' },
+    );
+    assert.deepEqual(
+      evaluateSessionWriteOrdering({ incomingUpdatedMs: 200, existingUpdatedMs: 200, existingOwnerId: 'u1', callerUserId: 'u1' }),
+      { action: 'apply', reason: 'newer_or_equal' },
+    );
+    assert.deepEqual(
+      evaluateSessionWriteOrdering({ incomingUpdatedMs: 300, existingUpdatedMs: 200, existingOwnerId: 'u1', callerUserId: 'u1' }),
+      { action: 'apply', reason: 'newer_or_equal' },
+    );
+    assert.deepEqual(
+      evaluateSessionWriteOrdering({ incomingUpdatedMs: 999, existingUpdatedMs: 1, existingOwnerId: 'u2', callerUserId: 'u1' }),
+      { action: 'skip_foreign', reason: 'foreign_owner' },
+    );
+  });
+
+  await check('SYNC13', 'Deleted session never gets resurrected by late in-flight ACK', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v0', messages: [], updatedAt: 1 }], 'p', 'k', 'u1');
+    const diff = tracker.computeDiff([{ id: 's1', title: 'v1', messages: [], updatedAt: 10 }], 'p', 'k');
+    const b1 = tracker.beginDispatch(diff, 'p', 'k');
+    tracker.removeSession('s1');
+    const ack = tracker.acknowledge(b1, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.deepEqual(ack.ignoredDeletedSessionIds, ['s1']);
+    assert.deepEqual(ack.appliedSessionIds, []);
+  });
+
+  await check('SYNC14', 'Queued write after server revision mismatch stays isolated from keepalive suppression when refs align', () => {
+    assert.ok(userCtrlSrc.includes('const userStateRevisions = new Map<string, number>();'));
+    assert.ok(useChatSrc.includes('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, stateData.revision);'));
+    assert.ok(useChatSrc.includes('const rev = pendingSyncRevisionRef.current;'));
+    assert.ok(useChatSrc.includes('if (rev <= syncedRevisionRef.current) return;'));
+    // Characterizes UserController.ts process-local Map boundary: cold starts reset server revision to 0.
+    assert.ok(userCtrlSrc.includes('const currentRevision = userStateRevisions.get(userId) || 0;'));
+  });
+
+  // --- PRC-02.5 F03: Cancelled Retry (A05) Characterization Tests (A05-01..A05-14) ---
+  // NOTE: These tests CHARACTERIZE current system behavior under accepted R7-05 (no migration / no R7-05 change).
+  // They do NOT assert that late-write resurrection in A05 is desirable/correct.
+
+  await check('A05-01', '[CHARACTERIZATION] R7-05 contract deletes prior assistant via authoritativeMessages before handleSubmit starts', () => {
+    const regenStart = useChatSrc.indexOf('const handleRegenerateMessage = async');
+    const regenSlice = useChatSrc.slice(regenStart, regenStart + 3200);
+    const persistIdx = regenSlice.indexOf('authoritativeMessages: true');
+    const submitIdx = regenSlice.indexOf('void handleSubmit(undefined, baseMessages, retryContext)');
+    assert.ok(persistIdx > -1 && submitIdx > persistIdx, 'R7-05 must remain unmodified: authoritative delete confirms before handleSubmit');
+  });
+
+  await check('A05-02', '[CHARACTERIZATION] When R7-05 removes A1 and Run 2 cancels before saving, zero assistant rows exist for (S, U1)', async () => {
+    const svc = new ConversationMessageService();
+    (svc as any).dbAvailable = false;
+    (svc as any).lastDbCheck = Date.now() + 60_000;
+    await svc.saveMessage({
+      id: 'u-a05', sessionId: 's-a05', userId: 'usr-1', role: 'user', messageRole: 'USER',
+      interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'prompt',
+    });
+    // Simulate authoritative prune having removed A1 and Run 2 cancelled before writing any assistant row.
+    const remaining = await svc.getSessionMessages('s-a05', 'usr-1');
+    assert.equal(remaining.filter((m) => m.role === 'model').length, 0);
+  });
+
+  await check('A05-03', '[CHARACTERIZATION] KNOWN GAP: Late Run 1 write inserts cleanly when zero sibling row survives after prune + cancelled Run 2', () => {
+    const decision = evaluateChatFinalSiblingWrite(null, {
+      id: 'a1-late',
+      generationId: 'gen-1',
+      generationPhase: 'done',
+      messageKind: 'CHAT_RESPONSE',
+      responseCode: 'CHAT_FINAL',
+    });
+    // Characterizes the existing-contract gap (NOT correctness): with no surviving DB row, stateless check must insert.
+    assert.equal(decision.action, 'insert');
+    assert.equal(decision.reason, 'no_existing_sibling');
+  });
+
+  await check('A05-04', '[CHARACTERIZATION] KNOWN GAP: In-memory ConversationMessageService accepts late A1 when R7-05 cleared A1 and Run 2 cancelled', async () => {
+    const svc = new ConversationMessageService();
+    (svc as any).dbAvailable = false;
+    (svc as any).lastDbCheck = Date.now() + 60_000;
+    await svc.saveMessage({
+      id: 'u-a05-4', sessionId: 's-a05-4', userId: 'usr-1', role: 'user', messageRole: 'USER',
+      interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'prompt',
+    });
+    // Run 1 late write arrives after Run 2 cancellation with zero surviving assistant sibling.
+    const lateOutcome = await svc.saveMessageWithOutcome({
+      id: 'a1-late-4', sessionId: 's-a05-4', userId: 'usr-1', role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: 'u-a05-4', content: 'late stale answer',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(lateOutcome.message.id, 'a1-late-4');
+    assert.equal((await svc.getSessionMessages('s-a05-4', 'usr-1')).filter((m) => m.role === 'model').length, 1);
+  });
+
+  await check('A05-05', '[CHARACTERIZATION] Contrast: If Run 2 DID persist completed CHAT_FINAL A2, late A1 is rejected via causal lineage', () => {
+    const decision = evaluateChatFinalSiblingWrite(
+      { id: 'a2', generationId: 'gen-2', retryOfMessageId: 'a1', generationPhase: 'done' },
+      { id: 'a1', generationId: 'gen-1', generationPhase: 'done' },
+    );
+    assert.equal(decision.action, 'reject_stale_sibling');
+    assert.equal(decision.reason, 'existing_retry_supersedes_incoming');
+  });
+
+  await check('A05-06', '[CHARACTERIZATION] Contrast: If A1 survived (Option A), Run 2 cancelled before writing leaves A1 intact', () => {
+    const tracker = new RunScopedSupersessionTracker();
+    tracker.registerForRun({
+      runId: 2, sessionId: 's-opt-a', targetAssistantId: 'a1', parentUserMessageId: 'u1', generationId: 'gen-2',
+    });
+    const consumed = tracker.consumeForTerminal({
+      runId: 2, sessionId: 's-opt-a', generationId: 'gen-2', outcome: 'stopped',
+      messages: [{ id: 'u1', role: 'user' }, { id: 'a2', role: 'model', generationId: 'gen-2', stopped: true, generationPhase: 'stopped' }],
+    });
+    assert.equal(consumed, undefined, 'Cancelled/stopped Run 2 never emits supersession descriptor');
+    assert.equal(tracker.size(), 0);
+  });
+
+  await check('A05-07', '[CHARACTERIZATION] Stopped sibling row is excluded from non-stopped CHAT_FINAL sibling query in ConversationMessageService', () => {
+    assert.ok(msgSvcSrc.includes("eq(messages.responseCode, 'CHAT_FINAL')"));
+    assert.ok(msgSvcSrc.includes("!isStoppedMessage(m.attachments)"));
+    assert.ok(msgSvcSrc.includes("elem->>'stopped'"));
+  });
+
+  await check('A05-08', '[CHARACTERIZATION] Error sibling row (CHAT_ERROR) is excluded from CHAT_FINAL sibling fence', () => {
+    const chatErrorRowCheck = isSuccessfulCompletedTerminalReplacement({
+      role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT',
+      messageKind: 'ERROR', responseCode: 'CHAT_ERROR', generationPhase: 'error',
+    });
+    assert.equal(chatErrorRowCheck.ok, false);
+  });
+
+  await check('A05-09', '[CHARACTERIZATION] selectValidatedSupersededIds refuses to delete A1 on stopped/cancelled/error Run 2 replacement', () => {
+    const res = selectValidatedSupersededIds({
+      operationType: 'chat_completion',
+      isKeepalive: false,
+      sessionId: 's1',
+      rawTargets: [{ targetAssistantId: 'a1', parentUserMessageId: 'u1', replacementAssistantId: 'a2', generationId: 'gen-2' }],
+      existingMsgs: [
+        { id: 'u1', sessionId: 's1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null },
+        { id: 'a1', sessionId: 's1', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', parentMessageId: 'u1', attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-1' }) },
+      ],
+      incomingMsgs: [
+        { id: 'u1', role: 'user', messageRole: 'USER', interactionType: 'CHAT', parentMessageId: null },
+        { id: 'a2', role: 'model', messageRole: 'ASSISTANT', interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', generationPhase: 'stopped', stopped: true, parentMessageId: 'u1', retryOfMessageId: 'a1', generationId: 'gen-2' },
+      ],
+    });
+    assert.deepEqual(res.targetIds, []);
+  });
+
+  await check('A05-10', '[CHARACTERIZATION] UserController authoritativeMessages prune physically deletes omitted rows with zero tombstone metadata', () => {
+    const pruneStart = userCtrlSrc.indexOf('const shouldPruneSessionMessages = !isPartialWrite || s.authoritativeMessages === true;');
+    assert.ok(pruneStart > -1);
+    const pruneSlice = userCtrlSrc.slice(pruneStart, pruneStart + 600);
+    assert.ok(pruneSlice.includes('await tx.delete(messages).where(and(eq(messages.sessionId, s.id), inArray(messages.id, removedMsgIds)));'));
+    assert.equal(pruneSlice.includes('tombstone'), false);
+  });
+
+  await check('A05-11', '[CHARACTERIZATION] Database schema has no dedicated retry-fence column or tombstone table (only sessions.metadata JSONB exists)', () => {
+    const schemaSrc = fs.readFileSync(path.resolve('src/server/db/schema.ts'), 'utf8');
+    assert.ok(schemaSrc.includes("metadata: jsonb('metadata').default('{}')"));
+    assert.equal(schemaSrc.includes('tombstone'), false);
+    assert.equal(schemaSrc.includes('agent_executions'), false);
+  });
+
+  await check('A05-12', '[CHARACTERIZATION] AgentIntegrationService suppresses message_saved and skips completion persist when Run 2 is cancelled', () => {
+    assert.ok(agentSvcSrc.includes('if (request.sessionId && !activeExecution.cancelled && !abortController.signal.aborted && !externalSignal?.aborted)'));
+  });
+
+  await check('A05-13', '[CHARACTERIZATION] ChatGenerationCoordinator preserves retryOfMessageId only for the bound run and clears after finalize', () => {
+    const coord = new ChatGenerationCoordinator();
+    const b1 = coord.start({
+      sessionId: 's1', userMessageId: 'u1', assistantMessageId: 'a2',
+      baseMessages: [{ id: 'u1', role: 'user', content: 'hi' }],
+      retryOfMessageId: 'a1', retryAttemptAt: 1000,
+    });
+    const fin = coord.finalize(b1.runId, 'stopped', { displayedContent: '' });
+    assert.ok(fin);
+    assert.equal(fin!.messages.find((m) => m.id === 'a2')?.retryOfMessageId, 'a1');
+    const b2 = coord.start({
+      sessionId: 's1', userMessageId: 'u2', assistantMessageId: 'a3',
+      baseMessages: [{ id: 'u1', role: 'user', content: 'hi' }, { id: 'u2', role: 'user', content: 'next' }],
+    });
+    assert.equal(b2.retryOfMessageId, undefined);
+  });
+
+  await check('A05-14', '[CHARACTERIZATION] Cold-start / fresh process instance has empty in-memory caches and zero revision history', () => {
+    const freshSvc = new ConversationMessageService();
+    assert.equal(((freshSvc as any).inMemoryMessages as Map<string, unknown>).size, 0);
+    assert.ok(userCtrlSrc.includes('const userStateRevisions = new Map<string, number>();'));
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

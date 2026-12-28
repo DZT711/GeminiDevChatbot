@@ -96,6 +96,18 @@ type:: [[type/lesson]]
     - **Mistake**: Test doubles assigned `di.conversationMessageService.saveMessage = mock` and restored `origSave` in `finally`, leaving `saveMessage` as an own property shadowing the prototype for all subsequent tests in the same process.
     - **Prevention Rule**: Capture `Object.prototype.hasOwnProperty.call(obj, prop)` before overriding a singleton method and `delete obj[prop]` in `finally` when it was originally inherited.
     - **Guard**: `src/server/tests/prc02Reliability.test.ts` (`PRC02-F02-AGENT-ABORT-AND-META`, `PRC02-F04`, `ACK16`–`ACK22`).
+  - **Use Flat Allowlisted Persistence Diagnostics Instead of Regex-Only Log Scrubbing** (`2026-12-28`, `[Locally Verified — PRC-02.5; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: Regex-only `formatSafeLogError` passed arbitrary non-matching DB exception strings, SQL fragments, and raw `sessionId`/`userId` identifiers through `AgentIntegrationService` persistence warning sites, and `ConversationMessageService` logged/returned raw DB errors and IDs directly.
+    - **Prevention Rule**: Emit flat allowlisted diagnostic fields (`operation`, `category`, validated 5-char `sqlState`, safe `errorCode`, `retry`, `stage`) with zero raw `err.message`, `err.detail`, content, or user/session IDs; reproduce leaks RED with synthetic canaries before patching and verify `log=[]` GREEN on every sink.
+    - **Guard**: `src/server/services/message/ConversationMessageService.ts`, `src/server/services/agentIntegration/AgentIntegrationService.ts`, `src/server/tests/prc02Reliability.test.ts` (`LOG01`–`LOG10`).
+  - **Keep `pendingSyncRevisionRef` in Lockstep with Accepted Server Revisions** (`2026-12-28`, `[Locally Verified — PRC-02.5; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: Advancing `syncedRevisionRef` on accepted `PUT /api/user/state` responses without advancing `pendingSyncRevisionRef` let partial session-only writes jump the server revision ahead of the client counter, triggering guaranteed `staleIgnored` on subsequent non-session writes and suppressing `flushWithKeepalive` (`rev <= syncedRevisionRef`).
+    - **Prevention Rule**: Advance `pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev)` alongside `syncedRevisionRef.current` on every accepted response (matching hydration), and never add blind auto-retry for tables lacking `updatedAt`/OCC columns (`userPreferences`, `customSkills`).
+    - **Guard**: `src/client/hooks/useChatSessions.ts`, `src/server/tests/prc02Reliability.test.ts` (`SYNC01`–`SYNC14`).
+  - **Clean Playwright `test-results/` Before Running `verify:ci` Export Hygiene Checks** (`2026-12-28`, `[Locally Verified — PRC-02.5; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: Running `npm run verify:ci` while a prior Playwright run's `test-results/.last-run.json` existed tripped `p01ReviewR39R45.test.ts` (`R45.1`), and running Playwright before building `dist/` timed out `vite preview`.
+    - **Prevention Rule**: Run `rm -rf test-results playwright-report blob-report` before `verify:ci` (which builds `dist/`), then run Playwright, then clean transient directories before final `npm run verify:portability`.
+    - **Guard**: `scripts/verify-portability.mjs`, `src/server/tests/p01ReviewR39R45.test.ts`.
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

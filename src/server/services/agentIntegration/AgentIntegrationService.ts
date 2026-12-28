@@ -38,7 +38,12 @@ import {
   type GenerationTimingReport,
 } from '../../../shared/executionModes.js';
 import { encodeMessageMetaIntoAttachments } from '../../../shared/streamingProtocol.js';
-import type { MessagePersistenceStatus } from '../message/ConversationMessageService.js';
+import {
+  buildSafePersistenceDiagnostic,
+  classifyPersistenceFailure,
+  sanitizePersistenceErrorCode,
+  type MessagePersistenceStatus,
+} from '../message/ConversationMessageService.js';
 
 type PersistenceOutcomeLike = {
     message: any;
@@ -733,12 +738,18 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         });
                         persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
                     } catch (userMsgErr) {
-                        console.warn('[AgentIntegrationService] User message persistence notice:', sanitizeServerLogEntry(userMsgErr, {
+                        console.warn('[AgentIntegrationService] User message persistence notice:', {
+                            ...buildSafePersistenceDiagnostic({
+                                event: 'db_message_persist_failed',
+                                operation: 'save_message',
+                                failureCategory: classifyPersistenceFailure(userMsgErr),
+                                err: userMsgErr,
+                            }),
                             correlationId: requestId,
                             stage: 'user_message_persist',
                             provider: requestedProvider || 'google',
                             model: activeModel,
-                        }));
+                        });
                     } finally {
                         optionalPreGenerationWorkMs = Math.max(0, Math.round((monotonicNowMs() - preGenStartMs) * 100) / 100);
                     }
@@ -1620,24 +1631,32 @@ DO NOT merely answer with speculative or assumed textual output without running 
                         })) {
                             sendEvent('message_saved', savedOutcome.message);
                         } else if (!savedOutcome.persistedDurably || savedOutcome.status !== 'persisted_db' || savedOutcome.message?.id !== asstMsgId) {
-                            console.warn('[AgentIntegrationService] Suppressed message_saved ACK for non-durable assistant persistence:', sanitizeServerLogEntry(
-                                savedOutcome.errorMessage ? new Error(savedOutcome.errorMessage) : new Error(`persistence_status:${savedOutcome.status}`),
-                                {
-                                    correlationId: requestId,
-                                    stage: 'assistant_message_persist_ack_suppressed',
-                                    category: savedOutcome.status,
-                                    provider: effectiveProvider,
-                                    model: activeModel,
-                                },
-                            ));
+                            console.warn('[AgentIntegrationService] Suppressed message_saved ACK for non-durable assistant persistence:', {
+                                ...buildSafePersistenceDiagnostic({
+                                    event: 'message_saved_ack_suppressed',
+                                    operation: 'save_message',
+                                    failureCategory: sanitizePersistenceErrorCode(savedOutcome.errorMessage, savedOutcome.status),
+                                }),
+                                correlationId: requestId,
+                                stage: 'assistant_message_persist_ack_suppressed',
+                                category: savedOutcome.status,
+                                provider: effectiveProvider,
+                                model: activeModel,
+                            });
                         }
                     } catch (saveErr) {
-                        console.warn('[AgentIntegrationService] Assistant message persistence notice:', sanitizeServerLogEntry(saveErr, {
+                        console.warn('[AgentIntegrationService] Assistant message persistence notice:', {
+                            ...buildSafePersistenceDiagnostic({
+                                event: 'db_message_persist_failed',
+                                operation: 'save_message',
+                                failureCategory: classifyPersistenceFailure(saveErr),
+                                err: saveErr,
+                            }),
                             correlationId: requestId,
                             stage: 'assistant_message_persist',
                             provider: effectiveProvider,
                             model: activeModel,
-                        }));
+                        });
                     }
                 }
             }
@@ -1811,24 +1830,32 @@ DO NOT merely answer with speculative or assumed textual output without running 
                     })) {
                         sendEvent('message_saved', savedErrorOutcome.message);
                     } else if (!savedErrorOutcome.persistedDurably || savedErrorOutcome.status !== 'persisted_db' || savedErrorOutcome.message?.id !== asstMsgId) {
-                        console.warn('[AgentIntegrationService] Suppressed message_saved ACK for non-durable error persistence:', sanitizeServerLogEntry(
-                            savedErrorOutcome.errorMessage ? new Error(savedErrorOutcome.errorMessage) : new Error(`persistence_status:${savedErrorOutcome.status}`),
-                            {
-                                correlationId: requestId,
-                                stage: 'error_message_persist_ack_suppressed',
-                                category: savedErrorOutcome.status,
-                                provider: requestedProvider || 'google',
-                                model: activeModel,
-                            },
-                        ));
+                        console.warn('[AgentIntegrationService] Suppressed message_saved ACK for non-durable error persistence:', {
+                            ...buildSafePersistenceDiagnostic({
+                                event: 'message_saved_ack_suppressed',
+                                operation: 'save_message',
+                                failureCategory: sanitizePersistenceErrorCode(savedErrorOutcome.errorMessage, savedErrorOutcome.status),
+                            }),
+                            correlationId: requestId,
+                            stage: 'error_message_persist_ack_suppressed',
+                            category: savedErrorOutcome.status,
+                            provider: requestedProvider || 'google',
+                            model: activeModel,
+                        });
                     }
                 } catch (saveErr) {
-                    console.warn('[AgentIntegrationService] Error message persistence notice:', sanitizeServerLogEntry(saveErr, {
+                    console.warn('[AgentIntegrationService] Error message persistence notice:', {
+                        ...buildSafePersistenceDiagnostic({
+                            event: 'db_message_persist_failed',
+                            operation: 'save_message',
+                            failureCategory: classifyPersistenceFailure(saveErr),
+                            err: saveErr,
+                        }),
                         correlationId: requestId,
                         stage: 'error_message_persist',
                         provider: requestedProvider || 'google',
                         model: activeModel,
-                    }));
+                    });
                 }
             }
 

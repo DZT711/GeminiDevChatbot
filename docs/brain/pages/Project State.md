@@ -459,4 +459,14 @@ last-updated:: 2026-12-27
 - **External Notion**: `NOTION_READ_BLOCKED` / `NOTION_SYNC_SKIPPED`.
 - **Status**: **`IMPLEMENTED LOCALLY — PRC-02 REMAINS OPEN PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG PRC02-PG-13), PRODUCTION REQUALIFICATION & OWNER ACCEPTANCE`**.
 
+---
 
+## `PRC-02.5` — Final Persistence & Logging Hardening (`2026-12-28`, Post-`ENG-01`)
+
+- **Baseline (`REVIEWER_SUPPLIED` — Baseline Only)**: `9e056c18edb6e9e58d2ecb1a270d431995b8e62d` (`main` after `ENG-01` PR #2) / hosted CI **`#42`** (`52181089596`: **`SUCCESS`**, jobs `161358486508` & `161358486255`; reliability `49/49`, PRC-02 PG `13/13`, mocked PW `78/78`, DB PW `28/28`). Earlier production smoke on `9e9babc6` observed stale warnings at server revisions `1` and `9` with no visible data loss (`REVIEWER_SUPPLIED`).
+- **Authorized Scope Implemented Locally (`PRC-02` remains `OPEN`)**:
+  - **`F01` (HIGH — Persistence Diagnostics)**: Pure exported allowlisted diagnostic helpers added to `ConversationMessageService.ts`; all 6 raw `console.warn`/`errorMessage` sinks in `ConversationMessageService.ts` and 5 persistence warning sites in `AgentIntegrationService.ts` (incl. `user_message_persist`) sanitized (`log=[]` across all 11 sinks after RED reproduction on 10 original sinks). Added `LOG01`–`LOG10`.
+  - **`F02` / `PROD-05` (MEDIUM — Stale State Sync)**: Fixed `pendingSyncRevisionRef` lag in `useChatSessions.ts` (`flushUserState` & `dispatchAutoSync` `if (result.accepted)` branches) to stay in lockstep with `syncedRevisionRef` (matching hydration). Deliberately avoided blind auto-retry on `staleIgnored` preference/skill writes due to missing `updatedAt`/OCC columns (`UserController.ts:1233–1244`). Added `SYNC01`–`SYNC14`.
+  - **`F03` / `A05` (READ-ONLY — Cancelled Retry & Option A Qualification)**: Single primary conclusion **`B REQUIRES_ADDITIONAL_DURABLE_STATE`** (additional durable state: `YES`; physical migration: `NO` if `sessions.metadata` JSONB authorized / `YES` if normalized column/table required; `R7-05` change: `YES` for Option A). Zero migration, zero `R7-05` change, zero hidden JSONB markers. Added characterization tests `A05-01`–`A05-14`.
+- **Fresh Local Verification**: `test:prc02-reliability` **`87/87 PASS`**, `verify:ci` **`PASS`**, mocked Chromium Playwright **`78 passed (4.0m)`**, real PG suites **`BLOCKED_ENVIRONMENT`**, `NOTION_SYNC_SKIPPED`.
+- **Status**: **`IMPLEMENTED LOCALLY — PRC-02 REMAINS OPEN PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION & OWNER ACCEPTANCE`**.

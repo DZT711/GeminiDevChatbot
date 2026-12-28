@@ -16036,13 +16036,96 @@ function toCanonicalEnvelope(msg) {
     createdAt: msg.createdAt instanceof Date ? msg.createdAt.toISOString() : new Date(msg.createdAt).toISOString()
   };
 }
-var ConversationMessageService, globalConversationMessageService;
+function extractSafeSqlState(err) {
+  if (!err || typeof err !== "object") return void 0;
+  const rec = err;
+  if (typeof rec.code === "string" && SQL_STATE_PATTERN.test(rec.code)) {
+    return rec.code;
+  }
+  if (rec.cause && typeof rec.cause === "object") {
+    const causeCode = rec.cause.code;
+    if (typeof causeCode === "string" && SQL_STATE_PATTERN.test(causeCode)) {
+      return causeCode;
+    }
+  }
+  return void 0;
+}
+function classifyPersistenceFailure(err) {
+  const sqlState = extractSafeSqlState(err);
+  if (sqlState) {
+    if (sqlState.startsWith("08")) return "connection_error";
+    if (sqlState === "57014") return "timeout";
+    if (sqlState === "23503") return "foreign_key_violation";
+    if (sqlState === "23505") return "unique_violation";
+    if (sqlState.startsWith("23")) return "constraint_violation";
+    if (sqlState === "42501" || sqlState === "28P01" || sqlState === "28000") return "auth_denied";
+    if (sqlState.startsWith("42") || sqlState.startsWith("22")) return "query_error";
+  }
+  if (err && typeof err === "object") {
+    const rec = err;
+    const code = typeof rec.code === "string" ? rec.code : rec.cause && typeof rec.cause === "object" && typeof rec.cause.code === "string" ? rec.cause.code : "";
+    if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ECONNRESET" || code === "EPIPE") {
+      return "connection_error";
+    }
+    if (code === "ETIMEDOUT" || code === "ESOCKETTIMEDOUT" || rec.name === "TimeoutError" || rec.name === "AbortError") {
+      return "timeout";
+    }
+  }
+  return "unknown_db_error";
+}
+function sanitizePersistenceErrorCode(rawErrorMessage, fallbackStatus) {
+  if (typeof rawErrorMessage === "string") {
+    const trimmed = rawErrorMessage.trim();
+    if (ALLOWED_FAILURE_CATEGORIES.has(trimmed)) {
+      return trimmed;
+    }
+    const prefixMatch = /^db_persistence_(?:retry_)?failed:([a-z_]+)$/.exec(trimmed);
+    if (prefixMatch && ALLOWED_FAILURE_CATEGORIES.has(prefixMatch[1])) {
+      return prefixMatch[1];
+    }
+  }
+  if (typeof fallbackStatus === "string" && ALLOWED_FAILURE_CATEGORIES.has(fallbackStatus)) {
+    return fallbackStatus;
+  }
+  return "unknown_db_error";
+}
+function formatSafePersistenceErrorCode(failureCategory, retry) {
+  const safeCategory = ALLOWED_FAILURE_CATEGORIES.has(failureCategory) ? failureCategory : "unknown_db_error";
+  return retry ? `db_persistence_retry_failed:${safeCategory}` : `db_persistence_failed:${safeCategory}`;
+}
+function buildSafePersistenceDiagnostic(params) {
+  const sqlState = params.err !== void 0 ? extractSafeSqlState(params.err) : void 0;
+  return {
+    event: params.event,
+    operation: params.operation,
+    ...typeof params.retry === "boolean" ? { retry: params.retry } : {},
+    failureCategory: ALLOWED_FAILURE_CATEGORIES.has(params.failureCategory) ? params.failureCategory : "unknown_db_error",
+    ...sqlState ? { sqlState } : {}
+  };
+}
+var SQL_STATE_PATTERN, ALLOWED_FAILURE_CATEGORIES, ConversationMessageService, globalConversationMessageService;
 var init_ConversationMessageService = __esm({
   "src/server/services/message/ConversationMessageService.ts"() {
     init_db();
     init_schema();
     init_streamingProtocol();
     init_persistenceDiagnostics();
+    SQL_STATE_PATTERN = /^[0-9A-Z]{5}$/;
+    ALLOWED_FAILURE_CATEGORIES = /* @__PURE__ */ new Set([
+      "connection_error",
+      "timeout",
+      "foreign_key_violation",
+      "unique_violation",
+      "constraint_violation",
+      "auth_denied",
+      "query_error",
+      "unknown_db_error",
+      "rejected_finality",
+      "rejected_sibling",
+      "memory_only_unavailable",
+      "unverified_override",
+      "failed_db"
+    ]);
     ConversationMessageService = class {
       constructor() {
         this.inMemoryMessages = /* @__PURE__ */ new Map();
@@ -16525,25 +16608,43 @@ var init_ConversationMessageService = __esm({
             } catch (retryErr) {
               this.dbAvailable = false;
               this.lastDbCheck = Date.now();
-              const retryErrMsg = retryErr?.message || String(retryErr);
-              console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErrMsg);
+              const failureCategory2 = classifyPersistenceFailure(retryErr);
+              console.warn(
+                "[ConversationMessageService] Persistence diagnostic:",
+                buildSafePersistenceDiagnostic({
+                  event: "db_message_persist_failed",
+                  operation: "save_message",
+                  retry: true,
+                  failureCategory: failureCategory2,
+                  err: retryErr
+                })
+              );
               return {
                 message: canonicalMsg,
                 persistedDurably: false,
                 status: "failed_db",
-                errorMessage: retryErrMsg
+                errorMessage: formatSafePersistenceErrorCode(failureCategory2, true)
               };
             }
           }
           this.dbAvailable = false;
           this.lastDbCheck = Date.now();
-          const insertErrMsg = insertErr?.message || String(insertErr);
-          console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErrMsg);
+          const failureCategory = classifyPersistenceFailure(insertErr);
+          console.warn(
+            "[ConversationMessageService] Persistence diagnostic:",
+            buildSafePersistenceDiagnostic({
+              event: "db_message_persist_failed",
+              operation: "save_message",
+              retry: false,
+              failureCategory,
+              err: insertErr
+            })
+          );
           return {
             message: canonicalMsg,
             persistedDurably: false,
             status: "failed_db",
-            errorMessage: insertErrMsg
+            errorMessage: formatSafePersistenceErrorCode(failureCategory, false)
           };
         }
       }
@@ -16559,7 +16660,14 @@ var init_ConversationMessageService = __esm({
             if (userId && userId !== "default_user") {
               const sessionRow = await db.select({ userId: sessions.userId }).from(sessions).where(eq3(sessions.id, sessionId)).limit(1);
               if (sessionRow.length > 0 && sessionRow[0].userId !== userId && sessionRow[0].userId !== "00000000-0000-0000-0000-000000000000") {
-                console.warn(`[ConversationMessageService] Unauthorized session access attempt for ${sessionId} by user ${userId}`);
+                console.warn(
+                  "[ConversationMessageService] Persistence diagnostic:",
+                  buildSafePersistenceDiagnostic({
+                    event: "unauthorized_session_access",
+                    operation: "get_session_messages",
+                    failureCategory: "auth_denied"
+                  })
+                );
                 return [];
               }
             }
@@ -16601,7 +16709,15 @@ var init_ConversationMessageService = __esm({
           } catch (dbErr) {
             this.dbAvailable = false;
             this.lastDbCheck = Date.now();
-            console.warn(`[ConversationMessageService] DB message query fallback for ${sessionId}:`, dbErr instanceof Error ? dbErr.message : dbErr);
+            console.warn(
+              "[ConversationMessageService] Persistence diagnostic:",
+              buildSafePersistenceDiagnostic({
+                event: "db_message_query_fallback",
+                operation: "get_session_messages",
+                failureCategory: classifyPersistenceFailure(dbErr),
+                err: dbErr
+              })
+            );
           }
         }
         if (dbReadSucceeded) {
@@ -16691,7 +16807,15 @@ var init_ConversationMessageService = __esm({
           }).onConflictDoNothing();
           return validUserId;
         } catch (sessionCheckErr) {
-          console.warn(`[ConversationMessageService] Session check notice for ${sessionId}:`, sessionCheckErr);
+          console.warn(
+            "[ConversationMessageService] Persistence diagnostic:",
+            buildSafePersistenceDiagnostic({
+              event: "session_check_failed",
+              operation: "ensure_session_exists",
+              failureCategory: classifyPersistenceFailure(sessionCheckErr),
+              err: sessionCheckErr
+            })
+          );
           return "00000000-0000-0000-0000-000000000000";
         }
       }
@@ -16711,7 +16835,15 @@ var init_ConversationMessageService = __esm({
             }
             await db.delete(messages).where(eq3(messages.sessionId, sessionId));
           } catch (err) {
-            console.warn(`[ConversationMessageService] DB delete messages notice for ${sessionId}:`, err);
+            console.warn(
+              "[ConversationMessageService] Persistence diagnostic:",
+              buildSafePersistenceDiagnostic({
+                event: "db_message_delete_failed",
+                operation: "delete_session_messages",
+                failureCategory: classifyPersistenceFailure(err),
+                err
+              })
+            );
           }
         }
       }
@@ -19527,6 +19659,7 @@ init_sandboxConfig();
 init_WorkspaceService();
 init_executionModes();
 init_streamingProtocol();
+init_ConversationMessageService();
 async function persistMessageWithOutcome(msgSvc, input) {
   const hasOwnSaveOverride = Object.prototype.hasOwnProperty.call(msgSvc, "saveMessage");
   const hasOwnOutcomeOverride = Object.prototype.hasOwnProperty.call(msgSvc, "saveMessageWithOutcome");
@@ -20074,12 +20207,18 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             });
             persistenceMs += Math.max(0, Math.round((monotonicNowMs() - pStart) * 100) / 100);
           } catch (userMsgErr) {
-            console.warn("[AgentIntegrationService] User message persistence notice:", sanitizeServerLogEntry(userMsgErr, {
+            console.warn("[AgentIntegrationService] User message persistence notice:", {
+              ...buildSafePersistenceDiagnostic({
+                event: "db_message_persist_failed",
+                operation: "save_message",
+                failureCategory: classifyPersistenceFailure(userMsgErr),
+                err: userMsgErr
+              }),
               correlationId: requestId,
               stage: "user_message_persist",
               provider: requestedProvider || "google",
               model: activeModel
-            }));
+            });
           } finally {
             optionalPreGenerationWorkMs = Math.max(0, Math.round((monotonicNowMs() - preGenStartMs) * 100) / 100);
           }
@@ -20843,24 +20982,32 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
             })) {
               sendEvent("message_saved", savedOutcome.message);
             } else if (!savedOutcome.persistedDurably || savedOutcome.status !== "persisted_db" || savedOutcome.message?.id !== asstMsgId) {
-              console.warn("[AgentIntegrationService] Suppressed message_saved ACK for non-durable assistant persistence:", sanitizeServerLogEntry(
-                savedOutcome.errorMessage ? new Error(savedOutcome.errorMessage) : new Error(`persistence_status:${savedOutcome.status}`),
-                {
-                  correlationId: requestId,
-                  stage: "assistant_message_persist_ack_suppressed",
-                  category: savedOutcome.status,
-                  provider: effectiveProvider,
-                  model: activeModel
-                }
-              ));
+              console.warn("[AgentIntegrationService] Suppressed message_saved ACK for non-durable assistant persistence:", {
+                ...buildSafePersistenceDiagnostic({
+                  event: "message_saved_ack_suppressed",
+                  operation: "save_message",
+                  failureCategory: sanitizePersistenceErrorCode(savedOutcome.errorMessage, savedOutcome.status)
+                }),
+                correlationId: requestId,
+                stage: "assistant_message_persist_ack_suppressed",
+                category: savedOutcome.status,
+                provider: effectiveProvider,
+                model: activeModel
+              });
             }
           } catch (saveErr) {
-            console.warn("[AgentIntegrationService] Assistant message persistence notice:", sanitizeServerLogEntry(saveErr, {
+            console.warn("[AgentIntegrationService] Assistant message persistence notice:", {
+              ...buildSafePersistenceDiagnostic({
+                event: "db_message_persist_failed",
+                operation: "save_message",
+                failureCategory: classifyPersistenceFailure(saveErr),
+                err: saveErr
+              }),
               correlationId: requestId,
               stage: "assistant_message_persist",
               provider: effectiveProvider,
               model: activeModel
-            }));
+            });
           }
         }
       }
@@ -21012,24 +21159,32 @@ ${formatInteractivePlanContextPrompt(request.codingContext.planContext)}`;
           })) {
             sendEvent("message_saved", savedErrorOutcome.message);
           } else if (!savedErrorOutcome.persistedDurably || savedErrorOutcome.status !== "persisted_db" || savedErrorOutcome.message?.id !== asstMsgId) {
-            console.warn("[AgentIntegrationService] Suppressed message_saved ACK for non-durable error persistence:", sanitizeServerLogEntry(
-              savedErrorOutcome.errorMessage ? new Error(savedErrorOutcome.errorMessage) : new Error(`persistence_status:${savedErrorOutcome.status}`),
-              {
-                correlationId: requestId,
-                stage: "error_message_persist_ack_suppressed",
-                category: savedErrorOutcome.status,
-                provider: requestedProvider || "google",
-                model: activeModel
-              }
-            ));
+            console.warn("[AgentIntegrationService] Suppressed message_saved ACK for non-durable error persistence:", {
+              ...buildSafePersistenceDiagnostic({
+                event: "message_saved_ack_suppressed",
+                operation: "save_message",
+                failureCategory: sanitizePersistenceErrorCode(savedErrorOutcome.errorMessage, savedErrorOutcome.status)
+              }),
+              correlationId: requestId,
+              stage: "error_message_persist_ack_suppressed",
+              category: savedErrorOutcome.status,
+              provider: requestedProvider || "google",
+              model: activeModel
+            });
           }
         } catch (saveErr) {
-          console.warn("[AgentIntegrationService] Error message persistence notice:", sanitizeServerLogEntry(saveErr, {
+          console.warn("[AgentIntegrationService] Error message persistence notice:", {
+            ...buildSafePersistenceDiagnostic({
+              event: "db_message_persist_failed",
+              operation: "save_message",
+              failureCategory: classifyPersistenceFailure(saveErr),
+              err: saveErr
+            }),
             correlationId: requestId,
             stage: "error_message_persist",
             provider: requestedProvider || "google",
             model: activeModel
-          }));
+          });
         }
       }
       sendEvent("error", friendlyError);

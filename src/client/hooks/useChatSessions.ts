@@ -2652,7 +2652,9 @@ export function useDevEngineEffects(options: any) {
       ...(override?.timeoutMs ? { timeoutMs: override.timeoutMs } : {}),
     });
     if (result.accepted) {
-      syncedRevisionRef.current = Math.max(syncedRevisionRef.current, syncQueueRef.current.getSyncedRevision());
+      const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
+      syncedRevisionRef.current = Math.max(syncedRevisionRef.current, serverSyncedRev);
+      pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);
       if (result.timingsMs && typeof result.timingsMs === 'object') {
         const tm = result.timingsMs as Record<string, unknown>;
         recordPersistenceDiagnostics({
@@ -3177,7 +3179,9 @@ useEffect(() => {
         coalesceKey: 'debounced-auto-sync',
       });
       if (result.accepted) {
-        syncedRevisionRef.current = Math.max(syncedRevisionRef.current, syncQueueRef.current.getSyncedRevision());
+        const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
+        syncedRevisionRef.current = Math.max(syncedRevisionRef.current, serverSyncedRev);
+        pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);
         // R6-03: Preserve explicit empty `appliedSessionIds: []` vs legacy `undefined`.
         tracker.acknowledge(batch, {
           accepted: true,

@@ -138,6 +138,160 @@ export interface MessagePersistenceResult {
   errorMessage?: string;
 }
 
+export type PersistenceDiagnosticEvent =
+  | 'db_message_persist_failed'
+  | 'unauthorized_session_access'
+  | 'db_message_query_fallback'
+  | 'session_check_failed'
+  | 'db_message_delete_failed'
+  | 'message_saved_ack_suppressed';
+
+export type PersistenceDiagnosticOperation =
+  | 'save_message'
+  | 'get_session_messages'
+  | 'ensure_session_exists'
+  | 'delete_session_messages';
+
+export type PersistenceFailureCategory =
+  | 'connection_error'
+  | 'timeout'
+  | 'foreign_key_violation'
+  | 'unique_violation'
+  | 'constraint_violation'
+  | 'auth_denied'
+  | 'query_error'
+  | 'unknown_db_error'
+  | 'rejected_finality'
+  | 'rejected_sibling'
+  | 'memory_only_unavailable'
+  | 'unverified_override'
+  | 'failed_db';
+
+export interface SafePersistenceDiagnostic {
+  event: PersistenceDiagnosticEvent;
+  operation: PersistenceDiagnosticOperation;
+  retry?: boolean;
+  failureCategory: PersistenceFailureCategory;
+  sqlState?: string;
+}
+
+const SQL_STATE_PATTERN = /^[0-9A-Z]{5}$/;
+
+const ALLOWED_FAILURE_CATEGORIES: ReadonlySet<string> = new Set<PersistenceFailureCategory>([
+  'connection_error',
+  'timeout',
+  'foreign_key_violation',
+  'unique_violation',
+  'constraint_violation',
+  'auth_denied',
+  'query_error',
+  'unknown_db_error',
+  'rejected_finality',
+  'rejected_sibling',
+  'memory_only_unavailable',
+  'unverified_override',
+  'failed_db',
+]);
+
+/**
+ * Extracts strictly a 5-character PostgreSQL SQLSTATE code if present on the error or its cause.
+ * Never returns raw error messages, details, queries, params, or connection strings.
+ */
+export function extractSafeSqlState(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const rec = err as { code?: unknown; cause?: unknown };
+  if (typeof rec.code === 'string' && SQL_STATE_PATTERN.test(rec.code)) {
+    return rec.code;
+  }
+  if (rec.cause && typeof rec.cause === 'object') {
+    const causeCode = (rec.cause as { code?: unknown }).code;
+    if (typeof causeCode === 'string' && SQL_STATE_PATTERN.test(causeCode)) {
+      return causeCode;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Maps an arbitrary database/runtime error to a bounded allowlisted failure category
+ * without ever propagating raw messages, identifiers, SQL, or secrets.
+ */
+export function classifyPersistenceFailure(err: unknown): PersistenceFailureCategory {
+  const sqlState = extractSafeSqlState(err);
+  if (sqlState) {
+    if (sqlState.startsWith('08')) return 'connection_error';
+    if (sqlState === '57014') return 'timeout';
+    if (sqlState === '23503') return 'foreign_key_violation';
+    if (sqlState === '23505') return 'unique_violation';
+    if (sqlState.startsWith('23')) return 'constraint_violation';
+    if (sqlState === '42501' || sqlState === '28P01' || sqlState === '28000') return 'auth_denied';
+    if (sqlState.startsWith('42') || sqlState.startsWith('22')) return 'query_error';
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; name?: unknown; cause?: unknown };
+    const code = typeof rec.code === 'string'
+      ? rec.code
+      : rec.cause && typeof rec.cause === 'object' && typeof (rec.cause as { code?: unknown }).code === 'string'
+        ? (rec.cause as { code: string }).code
+        : '';
+    if (code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'ECONNRESET' || code === 'EPIPE') {
+      return 'connection_error';
+    }
+    if (code === 'ETIMEDOUT' || code === 'ESOCKETTIMEDOUT' || rec.name === 'TimeoutError' || rec.name === 'AbortError') {
+      return 'timeout';
+    }
+  }
+  return 'unknown_db_error';
+}
+
+export function sanitizePersistenceErrorCode(
+  rawErrorMessage: unknown,
+  fallbackStatus?: string,
+): PersistenceFailureCategory {
+  if (typeof rawErrorMessage === 'string') {
+    const trimmed = rawErrorMessage.trim();
+    if (ALLOWED_FAILURE_CATEGORIES.has(trimmed)) {
+      return trimmed as PersistenceFailureCategory;
+    }
+    const prefixMatch = /^db_persistence_(?:retry_)?failed:([a-z_]+)$/.exec(trimmed);
+    if (prefixMatch && ALLOWED_FAILURE_CATEGORIES.has(prefixMatch[1])) {
+      return prefixMatch[1] as PersistenceFailureCategory;
+    }
+  }
+  if (typeof fallbackStatus === 'string' && ALLOWED_FAILURE_CATEGORIES.has(fallbackStatus)) {
+    return fallbackStatus as PersistenceFailureCategory;
+  }
+  return 'unknown_db_error';
+}
+
+export function formatSafePersistenceErrorCode(
+  failureCategory: PersistenceFailureCategory,
+  retry: boolean,
+): string {
+  const safeCategory = ALLOWED_FAILURE_CATEGORIES.has(failureCategory) ? failureCategory : 'unknown_db_error';
+  return retry ? `db_persistence_retry_failed:${safeCategory}` : `db_persistence_failed:${safeCategory}`;
+}
+
+/**
+ * Builds a flat, strictly allowlisted diagnostic object safe for server logs (PRC-02.5 F01).
+ */
+export function buildSafePersistenceDiagnostic(params: {
+  event: PersistenceDiagnosticEvent;
+  operation: PersistenceDiagnosticOperation;
+  retry?: boolean;
+  failureCategory: PersistenceFailureCategory;
+  err?: unknown;
+}): SafePersistenceDiagnostic {
+  const sqlState = params.err !== undefined ? extractSafeSqlState(params.err) : undefined;
+  return {
+    event: params.event,
+    operation: params.operation,
+    ...(typeof params.retry === 'boolean' ? { retry: params.retry } : {}),
+    failureCategory: ALLOWED_FAILURE_CATEGORIES.has(params.failureCategory) ? params.failureCategory : 'unknown_db_error',
+    ...(sqlState ? { sqlState } : {}),
+  };
+}
+
 /**
  * Canonical Conversation Message Service
  * Single authoritative persistence and retrieval service for all conversational
@@ -690,25 +844,43 @@ export class ConversationMessageService {
         } catch (retryErr: any) {
           this.dbAvailable = false;
           this.lastDbCheck = Date.now();
-          const retryErrMsg = retryErr?.message || String(retryErr);
-          console.warn(`[ConversationMessageService] DB message persistence retry notice for ${input.sessionId}:`, retryErrMsg);
+          const failureCategory = classifyPersistenceFailure(retryErr);
+          console.warn(
+            '[ConversationMessageService] Persistence diagnostic:',
+            buildSafePersistenceDiagnostic({
+              event: 'db_message_persist_failed',
+              operation: 'save_message',
+              retry: true,
+              failureCategory,
+              err: retryErr,
+            }),
+          );
           return {
             message: canonicalMsg,
             persistedDurably: false,
             status: 'failed_db',
-            errorMessage: retryErrMsg,
+            errorMessage: formatSafePersistenceErrorCode(failureCategory, true),
           };
         }
       }
       this.dbAvailable = false;
       this.lastDbCheck = Date.now();
-      const insertErrMsg = insertErr?.message || String(insertErr);
-      console.warn(`[ConversationMessageService] DB message persistence notice for ${input.sessionId}:`, insertErrMsg);
+      const failureCategory = classifyPersistenceFailure(insertErr);
+      console.warn(
+        '[ConversationMessageService] Persistence diagnostic:',
+        buildSafePersistenceDiagnostic({
+          event: 'db_message_persist_failed',
+          operation: 'save_message',
+          retry: false,
+          failureCategory,
+          err: insertErr,
+        }),
+      );
       return {
         message: canonicalMsg,
         persistedDurably: false,
         status: 'failed_db',
-        errorMessage: insertErrMsg,
+        errorMessage: formatSafePersistenceErrorCode(failureCategory, false),
       };
     }
   }
@@ -732,7 +904,14 @@ export class ConversationMessageService {
         if (userId && userId !== 'default_user') {
           const sessionRow = await db.select({ userId: sessions.userId }).from(sessions).where(eq(sessions.id, sessionId)).limit(1);
           if (sessionRow.length > 0 && sessionRow[0].userId !== userId && sessionRow[0].userId !== '00000000-0000-0000-0000-000000000000') {
-            console.warn(`[ConversationMessageService] Unauthorized session access attempt for ${sessionId} by user ${userId}`);
+            console.warn(
+              '[ConversationMessageService] Persistence diagnostic:',
+              buildSafePersistenceDiagnostic({
+                event: 'unauthorized_session_access',
+                operation: 'get_session_messages',
+                failureCategory: 'auth_denied',
+              }),
+            );
             return [];
           }
         }
@@ -783,7 +962,15 @@ export class ConversationMessageService {
       } catch (dbErr) {
         this.dbAvailable = false;
         this.lastDbCheck = Date.now();
-        console.warn(`[ConversationMessageService] DB message query fallback for ${sessionId}:`, dbErr instanceof Error ? dbErr.message : dbErr);
+        console.warn(
+          '[ConversationMessageService] Persistence diagnostic:',
+          buildSafePersistenceDiagnostic({
+            event: 'db_message_query_fallback',
+            operation: 'get_session_messages',
+            failureCategory: classifyPersistenceFailure(dbErr),
+            err: dbErr,
+          }),
+        );
       }
     }
 
@@ -903,7 +1090,15 @@ export class ConversationMessageService {
 
       return validUserId;
     } catch (sessionCheckErr) {
-      console.warn(`[ConversationMessageService] Session check notice for ${sessionId}:`, sessionCheckErr);
+      console.warn(
+        '[ConversationMessageService] Persistence diagnostic:',
+        buildSafePersistenceDiagnostic({
+          event: 'session_check_failed',
+          operation: 'ensure_session_exists',
+          failureCategory: classifyPersistenceFailure(sessionCheckErr),
+          err: sessionCheckErr,
+        }),
+      );
       return '00000000-0000-0000-0000-000000000000';
     }
   }
@@ -924,7 +1119,15 @@ export class ConversationMessageService {
         }
         await db.delete(messages).where(eq(messages.sessionId, sessionId));
       } catch (err) {
-        console.warn(`[ConversationMessageService] DB delete messages notice for ${sessionId}:`, err);
+        console.warn(
+          '[ConversationMessageService] Persistence diagnostic:',
+          buildSafePersistenceDiagnostic({
+            event: 'db_message_delete_failed',
+            operation: 'delete_session_messages',
+            failureCategory: classifyPersistenceFailure(err),
+            err,
+          }),
+        );
       }
     }
   }
