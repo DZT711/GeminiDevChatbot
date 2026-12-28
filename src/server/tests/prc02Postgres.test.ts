@@ -801,13 +801,15 @@ async function main() {
     assert.equal(staleLoser.status, 'rejected_sibling');
     assert.equal(staleLoser.message.id, mid('ack-win'));
 
-    // 4. Injected tx failure / rollback -> failed_db, persistedDurably: false
-    const origTx = (db as any).transaction.bind(db);
+    // 4. Injected tx failure / rollback -> failed_db, persistedDurably: false (isolated instance + exact descriptor restore)
+    const ackFailSvc = new ConversationMessageService();
+    const hasOwnTx13 = Object.prototype.hasOwnProperty.call(db, 'transaction');
+    const origTx13 = (db as any).transaction;
     try {
       (db as any).transaction = async () => {
         throw new Error('SYNTHETIC_ACK_PG_TX_FAIL');
       };
-      const failedOutcome = await svc.saveMessageWithOutcome({
+      const failedOutcome = await ackFailSvc.saveMessageWithOutcome({
         id: mid('ack-tx-fail'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
         interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
         parentMessageId: mid('ack-u1'), content: 'must not persist',
@@ -816,8 +818,14 @@ async function main() {
       assert.equal(failedOutcome.persistedDurably, false);
       assert.equal(failedOutcome.status, 'failed_db');
     } finally {
-      (db as any).transaction = origTx;
+      if (hasOwnTx13) {
+        (db as any).transaction = origTx13;
+      } else {
+        delete (db as any).transaction;
+      }
     }
+    assert.equal((db as any).transaction, origTx13);
+    assert.equal(Object.prototype.hasOwnProperty.call(db, 'transaction'), hasOwnTx13);
 
     const { rows } = await poolA.query(`SELECT id, content FROM messages WHERE session_id = $1 ORDER BY id`, [s]);
     assert.deepEqual(rows.map((r) => r.id), [mid('ack-stop'), mid('ack-u1'), mid('ack-win')].sort());
@@ -1107,97 +1115,312 @@ async function main() {
     assert.equal(rows[0].response_code, 'CHAT_ERROR');
   });
 
-  register('PRC02-PG-20', 'PostgreSQL transaction rollback during retry supersession keeps A1 intact and returns failed_db on tx failure', async () => {
+  register('PRC02-PG-20', 'RB01..RB18: real saveMessageWithOutcome db.transaction rollback after SQL delete preserves A1 and isolates PG-21', async () => {
     const s = sid('pg20-rb');
     const u1 = mid('pg20-u1');
     const a1 = mid('pg20-a1');
-    await seedSession(s, 1000);
-    await seedUser(s, u1, 'rollback test');
+    const u2 = mid('pg20-u2');
+    const b1 = mid('pg20-b1-unrelated');
+    const a2Fail = mid('pg20-a2-fail');
+    const a2Ok = mid('pg20-a2-ok');
+    const faultCanary = 'SYNTHETIC_PG20_CANARY_DO_NOT_LEAK_9F2A';
 
-    await msgSvcA.saveMessageWithOutcome({
+    await seedSession(s, 1000);
+    const seedSvc = new ConversationMessageService();
+    const rbSvc = new ConversationMessageService();
+    const freshHydrateSvc = new ConversationMessageService();
+    const recoverySvc = new ConversationMessageService();
+
+    // RB01: Seed target turn (u1 -> a1) and unrelated branch (u2 -> b1) cleanly
+    await seedSvc.saveMessageWithOutcome({
+      id: u1, sessionId: s, userId: userA, role: 'user', messageRole: 'USER',
+      interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'rollback test',
+    });
+    const seedA1 = await seedSvc.saveMessageWithOutcome({
       id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
       interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
       parentMessageId: u1, content: 'intact A1',
       attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg20-1', generationPhase: 'done' }),
       preventDuplicateChatFinalForParent: true,
     });
+    assert.equal(seedA1.persistedDurably, true);
+    assert.equal(seedA1.status, 'persisted_db');
 
-    const client = await poolA.connect();
+    await seedSvc.saveMessageWithOutcome({
+      id: u2, sessionId: s, userId: userA, role: 'user', messageRole: 'USER',
+      interactionType: 'CHAT', messageKind: 'USER_INPUT', responseCode: 'USER_INPUT', content: 'unrelated branch prompt',
+    });
+    const seedB1 = await seedSvc.saveMessageWithOutcome({
+      id: b1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u2, content: 'unrelated B1 survives rollback',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg20-b1', generationPhase: 'done' }),
+      preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(seedB1.persistedDurably, true);
+
+    const snapshotPoolB = async () =>
+      (await poolB.query(
+        `SELECT id, role, content, parent_message_id, response_code, attachments FROM messages WHERE session_id = $1 ORDER BY id`,
+        [s],
+      )).rows;
+
+    const baselineRows = await snapshotPoolB();
+    assert.equal(baselineRows.length, 4, 'RB01 baseline must include u1, a1, u2, b1 on independent poolB');
+    assert.equal(baselineRows.find((r: any) => r.id === a1)?.content, 'intact A1');
+    assert.equal(baselineRows.find((r: any) => r.id === b1)?.content, 'unrelated B1 survives rollback');
+
+    // Warm rbSvc cache with A1 to prove rollback does not corrupt or evict committed state
+    const warmed = await rbSvc.getSessionMessages(s, userA);
+    assert.ok(warmed.some((m) => m.id === a1), 'RB10 precondition: rbSvc cache warmed with A1');
+
+    // RB02..RB05: Reuse PG-11 Proxy-based real db.transaction instrumentation against saveMessageWithOutcome.
+    // The real SQL tx.delete executes inside the active transaction; we verify A1 is gone inside the tx,
+    // then throw a synthetic fault strictly AFTER mutation and BEFORE commit so PostgreSQL executes ROLLBACK.
+    const hasOwnTx = Object.prototype.hasOwnProperty.call(db, 'transaction');
+    const origTxRef = (db as any).transaction;
+    const origTxBound = origTxRef.bind(db);
+    const { sql: drizzleSql } = await import('drizzle-orm');
+
+    let enteredRealTx = false;
+    let deleteExecuted = false;
+    let sawA1DeletedInsideTx = false;
+    let injectedPostDeleteFault = false;
+    let deleteExecError: unknown = null;
+
+    const origWarn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...args: any[]) => {
+      warnings.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
+
+    let failed: Awaited<ReturnType<typeof rbSvc.saveMessageWithOutcome>>;
     try {
-      await client.query('BEGIN');
-      await client.query(`DELETE FROM messages WHERE session_id = $1 AND id = $2`, [s, a1]);
-      await client.query('ROLLBACK');
-    } finally {
-      client.release();
-    }
+      (db as any).transaction = async (cb: any, cfg?: any) =>
+        origTxBound(async (tx: any) => {
+          enteredRealTx = true;
+          const wrappedTx = new Proxy(tx, {
+            get(target, prop, receiver) {
+              if (prop === 'delete') {
+                const realDelete = Reflect.get(target, prop, receiver).bind(target);
+                return (...args: any[]) => {
+                  const qb = realDelete(...args);
+                  const origWhere = qb.where.bind(qb);
+                  qb.where = async (...wArgs: any[]) => {
+                    try {
+                      const out = await origWhere(...wArgs);
+                      deleteExecuted = true;
+                      const check = await tx.execute(
+                        drizzleSql`SELECT id FROM messages WHERE id = ${a1}`,
+                      );
+                      sawA1DeletedInsideTx = (check.rows?.length ?? 0) === 0;
+                      return out;
+                    } catch (err) {
+                      deleteExecError = err;
+                      throw err;
+                    }
+                  };
+                  return qb;
+                };
+              }
+              if (prop === 'insert') {
+                return () => {
+                  assert.equal(deleteExecuted, true, 'RB05 synthetic fault must fire strictly AFTER real tx.delete');
+                  injectedPostDeleteFault = true;
+                  throw new Error(faultCanary);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+          return cb(wrappedTx);
+        }, cfg);
 
-    const { rows } = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND id = $2`, [s, a1]);
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].content, 'intact A1');
-
-    const origTx = (db as any).transaction.bind(db);
-    try {
-      (db as any).transaction = async () => { throw new Error('SYNTHETIC_PG20_TX_FAIL'); };
-      const failed = await msgSvcC.saveMessageWithOutcome({
-        id: mid('pg20-a2-fail'), sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      failed = await rbSvc.saveMessageWithOutcome({
+        id: a2Fail, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
         interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
-        parentMessageId: u1, content: 'must not commit',
-        preventDuplicateChatFinalForParent: true,
+        parentMessageId: u1, content: 'must not commit after rollback',
+        attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg20-fail', generationPhase: 'done' }),
+        retryOfMessageId: a1, retryAttemptAt: 2100, preventDuplicateChatFinalForParent: true,
       });
-      assert.equal(failed.persistedDurably, false);
-      assert.equal(failed.status, 'failed_db');
     } finally {
-      (db as any).transaction = origTx;
+      console.warn = origWarn;
+      if (hasOwnTx) {
+        (db as any).transaction = origTxRef;
+      } else {
+        delete (db as any).transaction;
+      }
     }
 
-    const afterRows = await poolB.query(`SELECT id FROM messages WHERE session_id = $1 AND response_code = 'CHAT_FINAL'`, [s]);
-    assert.deepEqual(afterRows.rows.map((r) => r.id), [a1]);
+    // RB02..RB08: Verify real transaction entry, intermediate delete, post-delete fault, truthful outcome, exact restore
+    assert.equal(deleteExecError, null, `RB03 tx.delete must succeed before fault injection: ${String(deleteExecError)}`);
+    assert.equal(enteredRealTx, true, 'RB02 must enter real db.transaction');
+    assert.equal(deleteExecuted, true, 'RB03 real tx.delete must execute inside active PostgreSQL transaction');
+    assert.equal(sawA1DeletedInsideTx, true, 'RB04 A1 must be visibly deleted inside the active transaction before rollback');
+    assert.equal(injectedPostDeleteFault, true, 'RB05 fault must inject after delete and before commit');
+    assert.equal(failed.persistedDurably, false, 'RB06 failed rollback outcome must report persistedDurably=false');
+    assert.equal(failed.status, 'failed_db', 'RB07 failed rollback outcome must report status=failed_db');
+    assert.equal((db as any).transaction, origTxRef, 'RB08 db.transaction must restore exact original reference');
+    assert.equal(Object.prototype.hasOwnProperty.call(db, 'transaction'), hasOwnTx, 'RB08 db.transaction ownership flag must match');
+
+    // RB09: Independent poolB confirms committed rows match baseline exactly (A1 intact, a2Fail absent, B1 intact)
+    const afterRollbackRows = await snapshotPoolB();
+    assert.deepEqual(afterRollbackRows, baselineRows, 'RB09 poolB committed rows must match baseline byte-for-byte after rollback');
+
+    // RB10: rbSvc cache must NOT contain rolled-back replacement and must retain A1
+    const rbMemRows: any[] = (rbSvc as any).inMemoryMessages.get(s) || [];
+    assert.equal(rbMemRows.some((m) => m.id === a2Fail), false, 'RB10 cache must never hold rolled-back replacement');
+    assert.equal(rbMemRows.some((m) => m.id === a1), true, 'RB10 cache must preserve committed A1');
+
+    // RB11: Fresh ConversationMessageService hydration matches poolB exactly
+    const hydrated = await freshHydrateSvc.getSessionMessages(s, userA);
+    assert.deepEqual(
+      hydrated.map((m) => m.id).sort(),
+      baselineRows.map((r: any) => r.id).sort(),
+      'RB11 fresh service hydration must match committed DB rows',
+    );
+    assert.equal(hydrated.some((m) => m.id === a2Fail), false);
+    assert.equal(hydrated.find((m) => m.id === a1)?.content, 'intact A1');
+
+    // RB12..RB14: Zero canary leakage in returned errorMessage or console warnings; ACK predicate strictly false
+    assert.equal(String(failed.errorMessage || '').includes(faultCanary), false, 'RB12 errorMessage must not leak raw fault canary');
+    assert.match(String(failed.errorMessage || ''), /^db_persistence_failed:[a-z_]+$/, 'RB12 errorMessage must be allowlisted code');
+    const isDurableAckEligible = (outcome: { persistedDurably: boolean; status: string; message: { id: string } }, expectedId: string) =>
+      outcome.persistedDurably === true && outcome.status === 'persisted_db' && outcome.message.id === expectedId;
+    assert.equal(
+      isDurableAckEligible(failed, a2Fail),
+      false,
+      'RB13 durable ACK predicate must be strictly false after rollback',
+    );
+    assert.equal(warnings.join('\n').includes(faultCanary), false, 'RB14 console warnings must not leak raw fault canary');
+
+    // RB15: Pool checkout health check on independent poolB
+    const checkClient = await poolB.connect();
+    try {
+      const { rows: okRows } = await checkClient.query(`SELECT 1 AS ok`);
+      assert.equal(okRows[0].ok, 1, 'RB15 poolB must stay healthy with no leaked tx state');
+    } finally {
+      checkClient.release();
+    }
+
+    // RB16..RB17: rbSvc naturally entered production cooldown (not bypassed); fresh recoverySvc commits valid retry cleanly
+    assert.equal((rbSvc as any).dbAvailable, false, 'RB17 poisoned rbSvc should naturally remain in cooldown');
+    assert.equal((recoverySvc as any).dbAvailable, true, 'RB17 fresh recoverySvc must be isolated from rbSvc cooldown');
+
+    const recovered = await recoverySvc.saveMessageWithOutcome({
+      id: a2Ok, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: u1, content: 'recovered A2 committed',
+      attachments: encodeMessageMetaIntoAttachments([], { generationId: 'gen-pg20-ok', generationPhase: 'done' }),
+      retryOfMessageId: a1, retryAttemptAt: 2200, preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(recovered.persistedDurably, true, 'RB16 positive control replacement must commit durably');
+    assert.equal(recovered.status, 'persisted_db');
+    assert.equal(recovered.message.id, a2Ok);
+
+    const afterRecoveryRows = await snapshotPoolB();
+    assert.deepEqual(
+      afterRecoveryRows.map((r: any) => r.id).sort(),
+      [u1, u2, b1, a2Ok].sort(),
+      'RB16 poolB must contain strictly u1, u2, b1, and recovered a2Ok (no a1, no a2Fail)',
+    );
+    assert.equal(afterRecoveryRows.find((r: any) => r.id === a2Ok)?.content, 'recovered A2 committed');
+    assert.equal(afterRecoveryRows.find((r: any) => r.id === b1)?.content, 'unrelated B1 survives rollback');
   });
 
-  register('PRC02-PG-21', 'Retry 3 sequence across three distinct service instances (msgSvcA/B/C) leaves strictly A3 durable on poolB', async () => {
+  register('PRC02-PG-21', 'Retry 3 sequence across three fresh isolated service instances (svc1/svc2/svc3) leaves strictly A3 durable on poolB', async () => {
     const s = sid('pg21-r3');
     const u1 = mid('pg21-u1');
     const a1 = mid('pg21-a1');
     const a2 = mid('pg21-a2');
     const a3 = mid('pg21-a3');
+
+    // Fresh isolated instances — never reuse shared msgSvcC that may carry prior cooldown state
+    const svc1 = new ConversationMessageService();
+    const svc2 = new ConversationMessageService();
+    const svc3 = new ConversationMessageService();
+    const hydrateSvc = new ConversationMessageService();
+
     await seedSession(s, 1000);
     await seedUser(s, u1, 'retry 3 prompt');
 
-    await msgSvcA.saveMessageWithOutcome({
+    // 1. A1 commits cleanly on svc1 and is visible on independent poolB
+    const out1 = await svc1.saveMessageWithOutcome({
       id: a1, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
       interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
       parentMessageId: u1, content: 'A1',
       attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g1', generationPhase: 'done' }),
       preventDuplicateChatFinalForParent: true,
     });
-    await putState(tokenA, {
+    assert.equal(out1.persistedDurably, true, 'PG21[1] A1 must persist durably');
+    assert.equal(out1.status, 'persisted_db', 'PG21[1] A1 status must be persisted_db');
+    assert.equal(out1.message.id, a1, 'PG21[1] A1 id mismatch');
+    const afterA1 = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`, [s]);
+    assert.deepEqual(afterA1.rows.map((r) => ({ id: r.id, content: r.content })), [{ id: a1, content: 'A1' }]);
+
+    // 2. First R7-05 authoritative prune removes A1 visibly on poolB
+    const prune1 = await putState(tokenA, {
       clientRevision: 105, partial: true, operationType: 'regenerate',
       sessions: [{ id: s, title: 'PG21', updatedAt: 2000, authoritativeMessages: true, messages: [{ id: u1, role: 'user', content: 'retry 3 prompt' }] }],
     });
-    await msgSvcB.saveMessageWithOutcome({
+    assert.equal(prune1.status, 200, 'PG21[2] first R7-05 prune HTTP status must be 200');
+    assert.equal(prune1.body.acceptedWrite, true, 'PG21[2] first R7-05 prune must be accepted');
+    const afterPrune1 = await poolB.query(`SELECT id FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`, [s]);
+    assert.equal(afterPrune1.rows.length, 0, 'PG21[2] A1 must be absent on poolB after first prune');
+
+    // 3. A2 (stopped) commits cleanly on svc2 and is visible on independent poolB
+    const out2 = await svc2.saveMessageWithOutcome({
       id: a2, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
       interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
       parentMessageId: u1, content: 'A2 stopped',
       attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g2', generationPhase: 'stopped', stopped: true }),
       retryOfMessageId: a1, retryAttemptAt: 2100, preventDuplicateChatFinalForParent: true,
     });
-    await putState(tokenA, {
+    assert.equal(out2.persistedDurably, true, 'PG21[3] A2 must persist durably');
+    assert.equal(out2.status, 'persisted_db', 'PG21[3] A2 status must be persisted_db');
+    assert.equal(out2.message.id, a2, 'PG21[3] A2 id mismatch');
+    const afterA2 = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`, [s]);
+    assert.deepEqual(afterA2.rows.map((r) => ({ id: r.id, content: r.content })), [{ id: a2, content: 'A2 stopped' }]);
+
+    // 4. Second R7-05 authoritative prune removes A2 visibly on poolB
+    const prune2 = await putState(tokenA, {
       clientRevision: 106, partial: true, operationType: 'regenerate',
       sessions: [{ id: s, title: 'PG21', updatedAt: 3000, authoritativeMessages: true, messages: [{ id: u1, role: 'user', content: 'retry 3 prompt' }] }],
     });
-    const out3 = await msgSvcC.saveMessageWithOutcome({
+    assert.equal(prune2.status, 200, 'PG21[4] second R7-05 prune HTTP status must be 200');
+    assert.equal(prune2.body.acceptedWrite, true, 'PG21[4] second R7-05 prune must be accepted');
+    const afterPrune2 = await poolB.query(`SELECT id FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`, [s]);
+    assert.equal(afterPrune2.rows.length, 0, 'PG21[4] A2 must be absent on poolB after second prune');
+
+    // 5..8. A3 commits durably on fresh svc3 with exact status, id, and content
+    const out3 = await svc3.saveMessageWithOutcome({
       id: a3, sessionId: s, userId: userA, role: 'model', messageRole: 'ASSISTANT',
       interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
       parentMessageId: u1, content: 'A3 final',
       attachments: encodeMessageMetaIntoAttachments([], { generationId: 'g3', generationPhase: 'done' }),
       retryOfMessageId: a2, retryAttemptAt: 3100, preventDuplicateChatFinalForParent: true,
     });
-    assert.equal(out3.persistedDurably, true);
+    assert.equal(out3.persistedDurably, true, 'PG21[5] A3 must persist durably');
+    assert.equal(out3.status, 'persisted_db', 'PG21[6] A3 status must be persisted_db');
+    assert.equal(out3.message.id, a3, 'PG21[7] A3 id mismatch');
+    assert.equal(out3.message.content, 'A3 final', 'PG21[8] A3 content mismatch');
 
-    const { rows } = await poolB.query(`SELECT id, content FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`, [s]);
-    assert.equal(rows.length, 1);
+    // 9. poolB confirms exact 1 surviving assistant row, parent binding, ownership, and zero A1/A2
+    const { rows } = await poolB.query(
+      `SELECT id, content, parent_message_id, response_code, message_role FROM messages WHERE session_id = $1 AND message_role = 'ASSISTANT'`,
+      [s],
+    );
+    assert.equal(rows.length, 1, 'PG21[9] strictly one assistant row must survive');
     assert.equal(rows[0].id, a3);
     assert.equal(rows[0].content, 'A3 final');
+    assert.equal(rows[0].parent_message_id, u1);
+    assert.equal(rows[0].response_code, 'CHAT_FINAL');
+    assert.equal(rows.some((r) => r.id === a1 || r.id === a2), false);
+
+    // 10. Fresh service hydration reads [u1, a3] cleanly with zero duplicates and zero A1/A2
+    const hydrated = await hydrateSvc.getSessionMessages(s, userA);
+    assert.deepEqual(hydrated.map((m) => m.id).sort(), [u1, a3].sort(), 'PG21[10] fresh hydration must contain strictly u1 and a3');
+    assert.equal(hydrated.find((m) => m.id === a3)?.content, 'A3 final');
   });
 
   register('PRC02-PG-22', 'Distinguishes committed-and-deleted A1 vs never-committed Run 1: both leave zero rows and zero metadata fence keys', async () => {

@@ -3560,6 +3560,370 @@ async function run() {
     assert.equal(serverRevision, 9);
   });
 
+  // --- PRC-02.7: Behavioral Isolation & Sync Queue/Tracker/Keepalive Regression Tests (PRC027-*) ---
+
+  await check('PRC027-ISO-01', 'Cooldown contamination stays scoped to failed ConversationMessageService instance and exact db.transaction restore holds', async () => {
+    const poisoned = new ConversationMessageService();
+    const fresh = new ConversationMessageService();
+    poisoned.ensureSessionExists = async () => '00000000-0000-0000-0000-000000000000';
+    fresh.ensureSessionExists = async () => '00000000-0000-0000-0000-000000000000';
+
+    const hasOwnTx = Object.prototype.hasOwnProperty.call(db, 'transaction');
+    const origTxRef = (db as any).transaction;
+    let txCalls = 0;
+
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      (db as any).transaction = async () => {
+        txCalls += 1;
+        throw new Error('SYNTHETIC_PRC027_COOLDOWN_FAULT');
+      };
+      const first = await poisoned.saveMessageWithOutcome({
+        id: 'iso-fail-1', sessionId: 's-iso-1', userId: 'u-iso', role: 'model', messageRole: 'ASSISTANT',
+        interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+        parentMessageId: 'u-iso-1', content: 'fails tx', preventDuplicateChatFinalForParent: true,
+      });
+      assert.equal(first.status, 'failed_db');
+      assert.equal(first.persistedDurably, false);
+      assert.equal(txCalls, 1);
+    } finally {
+      console.warn = origWarn;
+      if (hasOwnTx) {
+        (db as any).transaction = origTxRef;
+      } else {
+        delete (db as any).transaction;
+      }
+    }
+
+    assert.equal((db as any).transaction, origTxRef, 'Exact original db.transaction reference must be restored');
+    assert.equal(Object.prototype.hasOwnProperty.call(db, 'transaction'), hasOwnTx);
+    assert.equal((poisoned as any).dbAvailable, false, 'Poisoned instance must naturally enter cooldown');
+    assert.equal((poisoned as any).isDbUsable(), false);
+
+    // Next call on poisoned instance short-circuits into memory_only_unavailable without hitting DB
+    const second = await poisoned.saveMessageWithOutcome({
+      id: 'iso-after-2', sessionId: 's-iso-1', userId: 'u-iso', role: 'model', messageRole: 'ASSISTANT',
+      interactionType: 'CHAT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL',
+      parentMessageId: 'u-iso-1', content: 'blocked by cooldown', preventDuplicateChatFinalForParent: true,
+    });
+    assert.equal(second.status, 'memory_only_unavailable');
+    assert.equal(second.persistedDurably, false);
+
+    // Fresh instance remains completely unaffected
+    assert.equal((fresh as any).dbAvailable, true);
+    assert.equal((fresh as any).lastDbCheck, 0);
+    assert.equal((fresh as any).isDbUsable(), true);
+  });
+
+  await check('PRC027-B01', 'Overlapping vs sequential writes strictly serialize (maxInFlight=1), preserve server rev 9 pref, and never blind-bump queued revision', async () => {
+    // 1. Sequential positive control: no jump -> [2, 3] both accepted
+    const seqSent: number[] = [];
+    const seqQueue = createSerializedStateSyncQueue(async (payload: { clientRevision: number }) => {
+      seqSent.push(payload.clientRevision);
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision };
+    }, 1);
+    const [sr1, sr2] = await Promise.all([seqQueue.enqueue({ clientRevision: 2 }), seqQueue.enqueue({ clientRevision: 3 })]);
+    assert.equal(sr1.accepted, true);
+    assert.equal(sr2.accepted, true);
+    assert.deepEqual(seqSent, [2, 3]);
+
+    // 2. Overlapping with revision jump to 9: strict serialization & zero blind bump
+    const gate = createDeferred<void>();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let serverTheme = 'light';
+    let serverRevision = 1;
+    const timeline: Array<{ rev: number; hasPrefs: boolean; accepted: boolean }> = [];
+
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'base', messages: [], updatedAt: 100 }], 'prefs-light', 'skills-0', 'u1');
+
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; partial?: boolean; preferences?: { theme?: string } }) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        if (payload.clientRevision === 2) {
+          await gate.promise;
+          serverRevision = 9;
+          serverTheme = 'light';
+          timeline.push({ rev: 2, hasPrefs: false, accepted: true });
+          return { success: true, acceptedWrite: true, staleIgnored: false, revision: 9, appliedSessionIds: ['s1'] };
+        }
+        if (payload.clientRevision < serverRevision && payload.preferences) {
+          timeline.push({ rev: payload.clientRevision, hasPrefs: true, accepted: false });
+          return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: serverRevision, appliedSessionIds: [], staleSessionIds: [] };
+        }
+        if (payload.preferences?.theme) serverTheme = payload.preferences.theme;
+        serverRevision = Math.max(serverRevision, payload.clientRevision);
+        timeline.push({ rev: payload.clientRevision, hasPrefs: Boolean(payload.preferences), accepted: true });
+        return { success: true, acceptedWrite: true, revision: serverRevision };
+      } finally {
+        inFlight -= 1;
+      }
+    }, 1);
+
+    const diffPrefs = tracker.computeDiff([{ id: 's1', title: 'base', messages: [], updatedAt: 100 }], 'prefs-dark', 'skills-0');
+    const prefsBatch = tracker.beginDispatch(diffPrefs, 'prefs-dark', 'skills-0');
+
+    const p1 = queue.enqueue({ clientRevision: 2, partial: true }, { targetSessionIds: ['s1'] });
+    const p2 = queue.enqueue({ clientRevision: 3, partial: true, preferences: { theme: 'dark' } });
+    await Promise.resolve();
+    assert.equal(inFlight, 1, 'Second PUT must wait behind first PUT');
+    gate.resolve();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    tracker.acknowledge(prefsBatch, { accepted: r2.accepted });
+
+    assert.equal(maxInFlight, 1, 'Queue must never run concurrent PUTs');
+    assert.deepEqual(timeline.map((t) => t.rev), [2, 3], 'Queued rev 3 must not be blind-bumped to 10');
+    assert.equal(r1.accepted, true);
+    assert.equal(r2.accepted, false);
+    assert.equal(r2.staleIgnored, true);
+    assert.equal(serverTheme, 'light', 'Newer server preference at rev 9 must survive');
+    assert.equal(tracker.computeDiff([{ id: 's1', title: 'base', messages: [], updatedAt: 100 }], 'prefs-dark', 'skills-0').prefsDirty, true);
+  });
+
+  await check('PRC027-B02', 'Mixed-batch staleIgnored triggers one session-only rescue payload with zero prefs/skills/apiKeys and preserves dirty prefs/skills', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline(
+      [
+        { id: 's-clean', title: 'clean', messages: [], updatedAt: 100 },
+        { id: 's-dirty', title: 'old', messages: [], updatedAt: 100 },
+      ],
+      'prefs-light',
+      'skills-0',
+      'u1',
+    );
+    const liveSessions = [
+      { id: 's-clean', title: 'clean', messages: [], updatedAt: 100 },
+      { id: 's-dirty', title: 'new edit', messages: [{ id: 'u1', role: 'user', content: 'hello' }], updatedAt: 200 },
+    ];
+    const diff = tracker.computeDiff(liveSessions, 'prefs-dark', 'skills-1');
+    assert.equal(diff.prefsDirty, true);
+    assert.equal(diff.skillsDirty, true);
+    assert.deepEqual(diff.dirtySessions.map((s: any) => s.id), ['s-dirty']);
+
+    const dispatched: Array<Record<string, any>> = [];
+    let serverTheme = 'light';
+    let serverSkills = ['server-skill'];
+    let serverRev = 9;
+
+    const queue = createSerializedStateSyncQueue(async (payload: Record<string, any> & { clientRevision: number }) => {
+      dispatched.push(JSON.parse(JSON.stringify(payload)));
+      const isSessionOnly = payload.partial === true && Array.isArray(payload.sessions) && !payload.preferences && !payload.customSkills && !payload.apiKeys;
+      if (payload.clientRevision < serverRev && !isSessionOnly) {
+        return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: serverRev, appliedSessionIds: [], staleSessionIds: ['s-dirty'] };
+      }
+      if (payload.preferences?.theme) serverTheme = payload.preferences.theme;
+      if (payload.customSkills) serverSkills = payload.customSkills;
+      serverRev = Math.max(serverRev, payload.clientRevision);
+      return {
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        partial: Boolean(payload.partial),
+        revision: serverRev,
+        appliedSessionIds: isSessionOnly ? payload.sessions.map((s: any) => s.id) : [],
+        staleSessionIds: [],
+      };
+    }, 1);
+
+    const mixedBatch = tracker.beginDispatch(diff, 'prefs-dark', 'skills-1');
+    const mixedRes = await queue.enqueue(
+      {
+        clientRevision: 2,
+        partial: true,
+        operationType: 'autosave',
+        preferences: { theme: 'dark' },
+        customSkills: [{ id: 'client-skill' }],
+        sessions: diff.dirtySessions,
+      },
+      { targetSessionIds: ['s-dirty'], coalesceKey: 'debounced-auto-sync' },
+    );
+    assert.equal(mixedRes.staleIgnored, true);
+    tracker.acknowledge(mixedBatch, { accepted: false });
+
+    // Execute bounded session-only rescue for demonstrably still-dirty sessions
+    const rescueFull = tracker.computeDiff(liveSessions, 'prefs-dark', 'skills-1');
+    const stillDirty = rescueFull.dirtySessions.filter((s: any) => mixedBatch.sessionFingerprints.has(s.id));
+    assert.deepEqual(stillDirty.map((s: any) => s.id), ['s-dirty']);
+
+    const rescueBatch = tracker.beginDispatch(
+      { ...rescueFull, prefsDirty: false, skillsDirty: false, dirtySessions: stillDirty, hasChanges: true },
+      'prefs-dark',
+      'skills-1',
+    );
+    const rescueRes = await queue.enqueue(
+      { clientRevision: 10, partial: true, operationType: 'autosave', sessions: stillDirty },
+      { targetSessionIds: stillDirty.map((s: any) => s.id), coalesceKey: 'debounced-session-rescue' },
+    );
+    assert.equal(rescueRes.accepted, true);
+    tracker.acknowledge(rescueBatch, {
+      accepted: true,
+      appliedSessionIds: rescueRes.hasAppliedSessionIdsContract ? rescueRes.appliedSessionIds : undefined,
+    });
+
+    assert.equal(dispatched.length, 2, 'Expected strictly 1 mixed attempt + 1 session-only rescue');
+    const rescuePayload = dispatched[1];
+    assert.equal(rescuePayload.partial, true);
+    assert.equal(rescuePayload.preferences, undefined);
+    assert.equal(rescuePayload.customSkills, undefined);
+    assert.equal(rescuePayload.apiKeys, undefined);
+    assert.deepEqual(rescuePayload.sessions.map((s: any) => s.id), ['s-dirty'], 'Unrelated clean session must not be rescued');
+
+    // Server fresher prefs & skills survived untouched; local session is now clean while prefs & skills stay dirty
+    assert.equal(serverTheme, 'light');
+    assert.deepEqual(serverSkills, ['server-skill']);
+    const postDiff = tracker.computeDiff(liveSessions, 'prefs-dark', 'skills-1');
+    assert.equal(postDiff.dirtySessions.length, 0);
+    assert.equal(postDiff.prefsDirty, true);
+    assert.equal(postDiff.skillsDirty, true);
+  });
+
+  await check('PRC027-B03', 'Rejected session-only rescue stays bounded to 1 attempt while queue remains live for subsequent writes', async () => {
+    let calls = 0;
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v0', messages: [], updatedAt: 1 }], 'p0', 'k0', 'u1');
+    const sessionsV1 = [{ id: 's1', title: 'v1', messages: [], updatedAt: 2 }];
+
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; rescueFail?: boolean }) => {
+      calls += 1;
+      if (payload.rescueFail) {
+        return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: 11, appliedSessionIds: [], staleSessionIds: ['s1'] };
+      }
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: ['s1'] };
+    }, 1);
+
+    const diff1 = tracker.computeDiff(sessionsV1, 'p1', 'k1');
+    const b1 = tracker.beginDispatch(diff1, 'p1', 'k1');
+    const rescueRes = await queue.enqueue(
+      { clientRevision: 10, rescueFail: true },
+      { targetSessionIds: ['s1'], coalesceKey: 'debounced-session-rescue' },
+    );
+    tracker.acknowledge(b1, { accepted: rescueRes.accepted });
+    assert.equal(rescueRes.accepted, false);
+    assert.equal(calls, 1, 'Rejected rescue must not loop or auto-retry');
+
+    const afterFail = tracker.computeDiff(sessionsV1, 'p1', 'k1');
+    assert.equal(afterFail.dirtySessions.length, 1, 'Rejected session must remain dirty');
+    assert.equal(afterFail.prefsDirty, true, 'Rejected prefs must remain dirty');
+    assert.equal(afterFail.skillsDirty, true, 'Rejected skills must remain dirty');
+
+    // Liveness positive control: queue accepts subsequent legitimate write
+    const liveRes = await queue.enqueue({ clientRevision: 12 }, { targetSessionIds: ['s1'] });
+    assert.equal(liveRes.accepted, true);
+    assert.equal(calls, 2);
+  });
+
+  await check('PRC027-B04', 'Account switch discards in-flight ACK/epoch, deleted session stays evicted, and concurrent mutation keeps session dirty', async () => {
+    const gate = createDeferred<void>();
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's-old', title: 'v0', messages: [], updatedAt: 1 }], 'p0', 'k0', 'user-a');
+    const diffA = tracker.computeDiff([{ id: 's-old', title: 'v1', messages: [], updatedAt: 10 }], 'p0', 'k0');
+    const epochA = tracker.getCurrentEpoch();
+    const batchA = tracker.beginDispatch(diffA, 'p0', 'k0');
+
+    const queue = createSerializedStateSyncQueue(async () => {
+      await gate.promise;
+      return { success: true, acceptedWrite: true, revision: 9, appliedSessionIds: ['s-old'] };
+    }, 1);
+    const pInFlight = queue.enqueue({ clientRevision: 2 }, { targetSessionIds: ['s-old'] });
+    await Promise.resolve();
+
+    // Switch account to user-b while user-a write is in flight
+    queue.resetForAccountSwitch();
+    tracker.reset('user-b');
+    tracker.seedBaseline([{ id: 's-new', title: 'b0', messages: [], updatedAt: 20 }], 'pb', 'kb', 'user-b');
+    const epochB = tracker.getCurrentEpoch();
+    assert.notEqual(epochA, epochB, 'Account switch must advance epoch');
+
+    gate.resolve();
+    const oldResult = await pInFlight;
+    assert.equal(oldResult.accepted, false);
+    assert.equal(oldResult.noOp, true);
+    assert.equal(queue.getSyncedRevision(), 0, 'Old account ACK must never advance new account revision');
+
+    const lateAck = tracker.acknowledge(batchA, { accepted: true, appliedSessionIds: ['s-old'] });
+    assert.equal(lateAck.applied, false);
+    assert.deepEqual(lateAck.appliedSessionIds, []);
+
+    // Deleted session + concurrent edit isolation
+    tracker.markLocalMutation('s-new');
+    const d1 = tracker.computeDiff([{ id: 's-new', title: 'b1', messages: [], updatedAt: 21 }], 'pb', 'kb');
+    const b1 = tracker.beginDispatch(d1, 'pb', 'kb');
+    tracker.markLocalMutation('s-new'); // Edited again while PUT in flight
+    tracker.acknowledge(b1, { accepted: true, appliedSessionIds: ['s-new'] });
+    assert.ok(tracker.getPendingLocalMutationIds().includes('s-new'), 'In-flight mutation must keep session dirty');
+
+    const dDel = tracker.computeDiff([{ id: 's-new', title: 'b2', messages: [], updatedAt: 22 }], 'pb', 'kb');
+    const bDel = tracker.beginDispatch(dDel, 'pb', 'kb');
+    tracker.removeSession('s-new');
+    const delAck = tracker.acknowledge(bDel, { accepted: true, appliedSessionIds: ['s-new'] });
+    assert.deepEqual(delAck.ignoredDeletedSessionIds, ['s-new']);
+    assert.deepEqual(delAck.appliedSessionIds, []);
+  });
+
+  await check('PRC027-B05', 'Keepalive payload builder isolates dirty sessions across pre-debounce, ACK-jump, and clean negative control cases', () => {
+    const sessions = [
+      { id: 's-clean', title: 'historical clean', messages: [{ id: 'u0', role: 'user', content: 'old' }], updatedAt: 10 },
+      { id: 's-dirty', title: 'unsaved turn', messages: [{ id: 'u1', role: 'user', content: 'fresh' }], updatedAt: 99 },
+    ] as any[];
+
+    // Case 1: Pre-debounce dirty session included; clean session excluded
+    const case1 = buildKeepaliveSessionsPayload(sessions, 60 * 1024, 2, ['s-dirty']);
+    assert.ok(case1 !== null);
+    const p1 = JSON.parse(case1!.body);
+    assert.equal(p1.partial, true);
+    assert.equal(p1.keepalive, true);
+    assert.equal(p1.preferences, undefined);
+    assert.equal(p1.customSkills, undefined);
+    assert.equal(p1.apiKeys, undefined);
+    assert.deepEqual(p1.sessions.map((s: any) => s.id), ['s-dirty']);
+
+    // Case 2: After ACK jumped refs to 9 with dirty session pending
+    const case2 = buildKeepaliveSessionsPayload(sessions, 60 * 1024, 9, ['s-dirty']);
+    assert.ok(case2 !== null);
+    const p2 = JSON.parse(case2!.body);
+    assert.equal(p2.clientRevision, 9);
+    assert.deepEqual(p2.sessions.map((s: any) => s.id), ['s-dirty']);
+
+    // Unmatched dirty ID negative control: returns null (no bogus session sent)
+    const unmatchedNeg = buildKeepaliveSessionsPayload(sessions, 60 * 1024, 9, ['s-missing']);
+    assert.equal(unmatchedNeg, null, 'Unmatched dirtyIds must produce null keepalive payload');
+
+    // Documented contract for empty dirtyIds: builder treats [] as unfiltered fallback;
+    // useChatSessions guards dirtyIds.length === 0 before calling it (verified live in PRC027-PW05).
+    const unfilteredFallback = buildKeepaliveSessionsPayload(sessions, 60 * 1024, 9, []);
+    assert.ok(unfilteredFallback !== null);
+    assert.equal(unfilteredFallback!.sessionCount, 2);
+  });
+
+  await check('PRC027-B06', 'Partial acceptance acknowledges only applied sessions while keeping stale, unaccepted, and foreign sessions isolated', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline(
+      [
+        { id: 's-ok', title: 'v0', messages: [], updatedAt: 1 },
+        { id: 's-stale', title: 'v0', messages: [], updatedAt: 1 },
+      ],
+      'p0',
+      'k0',
+      'u1',
+    );
+    const updated = [
+      { id: 's-ok', title: 'v1', messages: [], updatedAt: 10 },
+      { id: 's-stale', title: 'v1', messages: [], updatedAt: 10 },
+    ];
+    const diff = tracker.computeDiff(updated, 'p0', 'k0');
+    const batch = tracker.beginDispatch(diff, 'p0', 'k0');
+    const ack = tracker.acknowledge(batch, {
+      accepted: true,
+      appliedSessionIds: ['s-ok', 's-foreign-ignored'],
+    });
+    assert.deepEqual(ack.appliedSessionIds, ['s-ok']);
+    const after = tracker.computeDiff(updated, 'p0', 'k0');
+    assert.deepEqual(after.dirtySessions.map((s: any) => s.id), ['s-stale']);
+  });
+
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);
   if (failed > 0) process.exit(1);
 }
