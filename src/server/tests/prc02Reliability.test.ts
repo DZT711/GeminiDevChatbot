@@ -49,6 +49,9 @@ import {
   MAX_KEEPALIVE_PAYLOAD_BYTES,
   buildKeepaliveSessionsPayload,
   createSerializedStateSyncQueue,
+  createKeepaliveDeduplicationTracker,
+  classifyKeepaliveResponse,
+  fingerprintKeepaliveToken,
   resolveKeepaliveFlushPlan,
   shouldDispatchPreferenceSyncImmediately,
 } from '../../client/services/chatGenerationCoordinator.js';
@@ -4314,6 +4317,270 @@ async function run() {
     const dirty = [{ id: 's-d', title: 'D', updatedAt: 100, messages: [{ id: 'u1', role: 'user', content: 'x' }] } as any];
     assert.equal(resolveKeepaliveFlushPlan({ isStateLoaded: false, hasToken: true, dirtyIds: ['s-d'], sessions: dirty, pendingRevision: 5, syncedRevision: 4 }), null);
     assert.equal(resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: false, dirtyIds: ['s-d'], sessions: dirty, pendingRevision: 5, syncedRevision: 4 }), null);
+  });
+
+  // --- PRC-02.9: Preference Durability Boundaries (P01..P08) ---
+
+  await check('PRC029-P01', '[BASELINE_CHARACTERIZATION] Independent preference-only diff selects immediate preference sync path without sessions or skills', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const basePrefs = { theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] };
+    const nextPrefs = { ...basePrefs, theme: 'light' };
+    tracker.seedBaseline(makeHist(), tracker.hashSnapshot(basePrefs), 'sk0', 'u1');
+    const diff = tracker.computeDiff(makeHist(), tracker.hashSnapshot(nextPrefs), 'sk0');
+    assert.equal(diff.prefsDirty, true);
+    assert.equal(diff.skillsDirty, false);
+    assert.equal(diff.dirtySessions.length, 0);
+    assert.equal(shouldDispatchPreferenceSyncImmediately(diff), true);
+  });
+
+  await check('PRC029-P02', '[BASELINE_CHARACTERIZATION] Coupled activeKeyId -> currentModel change stays within preference-only immediate path without touching dirty sessions', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const p0 = tracker.hashSnapshot({ theme: 'midnight', currentModel: 'gemini-a', activeKeyId: 'key-a', showSkillSuggestions: true, enabledModels: ['gemini-a'] });
+    const p1 = tracker.hashSnapshot({ theme: 'midnight', currentModel: 'nvidia-b', activeKeyId: 'key-b', showSkillSuggestions: true, enabledModels: ['nvidia-b'] });
+    tracker.seedBaseline(makeHist(), p0, 'sk0', 'u1');
+    const diff = tracker.computeDiff(makeHist(), p1, 'sk0');
+    assert.equal(shouldDispatchPreferenceSyncImmediately(diff), true);
+    assert.equal(diff.dirtySessions.length, 0);
+  });
+
+  await check('PRC029-P03', '[BASELINE_CHARACTERIZATION] Pre-ACK preference stays unacknowledged and dirty until valid server ACK', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline(makeHist(), 'p-midnight', 'sk0', 'u1');
+    const diff = tracker.computeDiff(makeHist(), 'p-light', 'sk0');
+    const batch = tracker.beginDispatch(diff, 'p-light', 'sk0');
+    assert.equal(tracker.needsPrefsReconcile('p-light'), true);
+    tracker.acknowledge(batch, { accepted: false });
+    assert.equal(tracker.needsPrefsReconcile('p-light'), true);
+    assert.equal(tracker.computeDiff(makeHist(), 'p-light', 'sk0').prefsDirty, true);
+  });
+
+  await check('PRC029-P04', '[BASELINE_CHARACTERIZATION] Server-side commit without client ACK resolves cleanly on subsequent hydration baseline', () => {
+    const reloadedTracker = new IncrementalSessionSyncTracker();
+    reloadedTracker.seedBaseline(makeHist(), 'p-light', 'sk0', 'u1');
+    const diff = reloadedTracker.computeDiff(makeHist(), 'p-light', 'sk0');
+    assert.equal(diff.hasChanges, false);
+    assert.equal(diff.prefsDirty, false);
+  });
+
+  await check('PRC029-P05', '[BASELINE_CHARACTERIZATION] Session-only ACK cannot clear unrelated pending preference mutation', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const s0 = [{ id: 's1', title: 'v0', messages: [], updatedAt: 1 }];
+    const s1 = [{ id: 's1', title: 'v1', messages: [], updatedAt: 2 }];
+    tracker.seedBaseline(s0, 'p0', 'sk0', 'u1');
+    const sessDiff = { ...tracker.computeDiff(s1, 'p0', 'sk0'), prefsDirty: false };
+    const sessBatch = tracker.beginDispatch(sessDiff, 'p0', 'sk0');
+    tracker.recordDesiredPreferences('p1-light');
+    tracker.acknowledge(sessBatch, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.equal(tracker.needsPrefsReconcile('p1-light'), true);
+    assert.equal(tracker.computeDiff(s1, 'p1-light', 'sk0').prefsDirty, true);
+  });
+
+  await check('PRC029-P06', '[BASELINE_CHARACTERIZATION] Older preference ACK arriving after newer intent cannot erase newer desired preference', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p0', 'sk0', 'u1');
+    const older = tracker.beginDispatch(tracker.computeDiff([], 'p-old', 'sk0'), 'p-old', 'sk0');
+    const newer = tracker.beginDispatch(tracker.computeDiff([], 'p-new', 'sk0'), 'p-new', 'sk0');
+    tracker.acknowledge(newer, { accepted: true, appliedSessionIds: [] });
+    const lateRes = tracker.acknowledge(older, { accepted: true, appliedSessionIds: [] });
+    assert.equal(lateRes.ignoredPrefsStale, true);
+    assert.equal(tracker.getPrefsSyncState('p-new').lastSyncedPrefsHash, 'p-new');
+    assert.equal(tracker.needsPrefsReconcile('p-new'), false);
+  });
+
+  await check('PRC029-P07', '[BASELINE_CHARACTERIZATION] Rapid toggle A -> B -> A while B in flight triggers bounded reconcile back to A', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p-A', 'sk0', 'u1');
+    const batchB = tracker.beginDispatch(tracker.computeDiff([], 'p-B', 'sk0'), 'p-B', 'sk0');
+    tracker.recordDesiredPreferences('p-A');
+    tracker.acknowledge(batchB, { accepted: true, appliedSessionIds: [] });
+    assert.equal(tracker.needsPrefsReconcile('p-A'), true);
+  });
+
+  await check('PRC029-P08', '[BASELINE_CHARACTERIZATION] Account switch invalidates queued preference batch and prevents cross-account write or ACK', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p-user-a', 'sk0', 'user-a');
+    const batchA = tracker.beginDispatch(tracker.computeDiff([], 'p-user-a-2', 'sk0'), 'p-user-a-2', 'sk0');
+    const queue = createSerializedStateSyncQueue<any>(async () => ({
+      success: true,
+      acceptedWrite: true,
+      revision: 12,
+      appliedSessionIds: [],
+    }), 1);
+    const pendingA = queue.enqueue({ clientRevision: 2, partial: true, preferences: { theme: 'light' } }, { coalesceKey: 'immediate-preference-sync' });
+    queue.resetForAccountSwitch();
+    tracker.reset('user-b');
+    const resA = await pendingA;
+    assert.equal(resA.accepted, false);
+    assert.equal(resA.noOp, true);
+    const lateAck = tracker.acknowledge(batchA, { accepted: true, appliedSessionIds: [] });
+    assert.equal(lateAck.applied, false);
+    assert.equal(lateAck.reason, 'wrong_account');
+  });
+
+  // --- PRC-02.9: Failure-Aware Keepalive Deduplication & Response Classification (K01..K14) ---
+
+  await check('PRC029-K01', 'Synchronous throw path: markFailed releases identical snapshot for next lifecycle event', () => {
+    const tracker = createKeepaliveDeduplicationTracker();
+    const h1 = tracker.beginAttempt(1, '{"sessions":[{"id":"s1"}]}', 'tok-a');
+    assert.ok(h1);
+    assert.equal(tracker.getSuppressedBody(1, 'tok-a'), '{"sessions":[{"id":"s1"}]}');
+    // Simulate sync throw caught in flushWithKeepalive
+    assert.equal(tracker.markFailed(h1!), true);
+    assert.equal(tracker.getSuppressedBody(1, 'tok-a'), null);
+    const h2 = tracker.beginAttempt(1, '{"sessions":[{"id":"s1"}]}', 'tok-a');
+    assert.ok(h2);
+    assert.notEqual(h2!.attemptId, h1!.attemptId);
+  });
+
+  await check('PRC029-K02', 'Async rejection / network error path releases identical snapshot without poisoning', () => {
+    const tracker = createKeepaliveDeduplicationTracker();
+    const body = '{"partial":true,"keepalive":true,"sessions":[{"id":"s-net"}]}';
+    const h1 = tracker.beginAttempt(2, body, 'tok-net');
+    assert.ok(h1);
+    assert.equal(tracker.beginAttempt(2, body, 'tok-net'), null, 'In-flight duplicate must be suppressed');
+    assert.equal(tracker.markFailed(h1!), true);
+    assert.equal(tracker.getState()?.status, 'failed');
+    assert.ok(tracker.beginAttempt(2, body, 'tok-net'), 'Next lifecycle must retry after async rejection');
+  });
+
+  await check('PRC029-K03', 'HTTP 500 and HTTP 503 responses classify as failed and remain retryable', () => {
+    assert.equal(classifyKeepaliveResponse(500, false, { error: 'boom' } as any, ['s1']), 'failed');
+    assert.equal(classifyKeepaliveResponse(503, false, { error: 'unavailable' } as any, ['s1']), 'failed');
+    const tracker = createKeepaliveDeduplicationTracker();
+    const h = tracker.beginAttempt(1, '{"id":"s1"}', 'tok');
+    assert.ok(h);
+    tracker.markFailed(h!);
+    assert.equal(tracker.getSuppressedBody(1, 'tok'), null);
+  });
+
+  await check('PRC029-K04', 'HTTP 401 and 403 classify as auth_rejected and suppress uncontrolled retries for same token fingerprint', () => {
+    assert.equal(classifyKeepaliveResponse(401, false, undefined, ['s1']), 'auth_rejected');
+    assert.equal(classifyKeepaliveResponse(403, false, undefined, ['s1']), 'auth_rejected');
+    const tracker = createKeepaliveDeduplicationTracker();
+    const h1 = tracker.beginAttempt(1, '{"id":"s1"}', 'tok-expired');
+    assert.ok(h1);
+    assert.equal(tracker.markAuthRejected(h1!), true);
+    // Same token + same body -> suppressed (no uncontrolled retry loop)
+    assert.equal(tracker.getSuppressedBody(1, 'tok-expired'), '{"id":"s1"}');
+    assert.equal(tracker.beginAttempt(1, '{"id":"s1"}', 'tok-expired'), null);
+    // Fresh token -> eligible again
+    assert.equal(tracker.getSuppressedBody(1, 'tok-refreshed'), null);
+    assert.ok(tracker.beginAttempt(1, '{"id":"s1"}', 'tok-refreshed'));
+  });
+
+  await check('PRC029-K05', 'HTTP 429 classifies as failed without automatic background loops and allows next lifecycle retry', () => {
+    assert.equal(classifyKeepaliveResponse(429, false, undefined, ['s1']), 'failed');
+  });
+
+  await check('PRC029-K06', 'Abort error marks attempt failed so subsequent lifecycle event can retry cleanly', () => {
+    const tracker = createKeepaliveDeduplicationTracker();
+    const h1 = tracker.beginAttempt(1, '{"id":"s-abort"}', 'tok');
+    assert.ok(h1);
+    assert.equal(tracker.markFailed(h1!), true);
+    assert.equal(tracker.getSuppressedBody(1, 'tok'), null);
+  });
+
+  await check('PRC029-K07', 'Non-accepted HTTP 200 contracts (acceptedWrite:false, staleIgnored, success:false, conflict, corrupt null JSON) classify as failed', () => {
+    assert.equal(classifyKeepaliveResponse(200, true, { acceptedWrite: false, success: true }, ['s1']), 'failed');
+    assert.equal(classifyKeepaliveResponse(200, true, { staleIgnored: true, success: true }, ['s1']), 'failed');
+    assert.equal(classifyKeepaliveResponse(200, true, { success: false }, ['s1']), 'failed');
+    assert.equal(classifyKeepaliveResponse(200, true, { conflict: true }, ['s1']), 'failed');
+    assert.equal(classifyKeepaliveResponse(200, true, null, ['s1']), 'failed');
+    assert.equal(classifyKeepaliveResponse(200, true, { acceptedWrite: true, appliedSessionIds: [] }, ['s1']), 'failed');
+    assert.equal(classifyKeepaliveResponse(200, true, { acceptedWrite: true, staleSessionIds: ['s1'] }, ['s1']), 'failed');
+  });
+
+  await check('PRC029-K08', 'Accepted HTTP 200/204 responses stay deduplicated for identical unchanged body', () => {
+    assert.equal(classifyKeepaliveResponse(200, true, { success: true, acceptedWrite: true, appliedSessionIds: ['s1'] }, ['s1']), 'accepted');
+    assert.equal(classifyKeepaliveResponse(204, true, undefined, ['s1']), 'accepted');
+    const tracker = createKeepaliveDeduplicationTracker();
+    const h = tracker.beginAttempt(1, '{"id":"s-ok"}', 'tok');
+    assert.ok(h);
+    assert.equal(tracker.markAccepted(h!), true);
+    assert.equal(tracker.getSuppressedBody(1, 'tok'), '{"id":"s-ok"}');
+    assert.equal(tracker.beginAttempt(1, '{"id":"s-ok"}', 'tok'), null);
+  });
+
+  await check('PRC029-K09', 'In-flight identical request stays deduplicated while different body supersedes cleanly', () => {
+    const tracker = createKeepaliveDeduplicationTracker();
+    const h1 = tracker.beginAttempt(1, '{"v":1}', 'tok');
+    assert.ok(h1);
+    assert.equal(tracker.beginAttempt(1, '{"v":1}', 'tok'), null);
+    const h2 = tracker.beginAttempt(1, '{"v":2}', 'tok');
+    assert.ok(h2);
+    assert.notEqual(h2!.attemptId, h1!.attemptId);
+  });
+
+  await check('PRC029-K10', 'New dirty payload sharing the same revision remains eligible even after previous accepted flush', () => {
+    const tracker = createKeepaliveDeduplicationTracker();
+    const sV1 = [{ id: 's-same-rev', title: 'v1', updatedAt: 100, messages: [{ id: 'u1', role: 'user', content: 'first' }] } as any];
+    const sV2 = [{ id: 's-same-rev', title: 'v2', updatedAt: 101, messages: [{ id: 'u1', role: 'user', content: 'first' }, { id: 'a1', role: 'model', content: 'second' }] } as any];
+    const p1 = resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-same-rev'], sessions: sV1, pendingRevision: 9, syncedRevision: 9, lastKeepaliveBody: tracker.getSuppressedBody(1, 'tok') });
+    assert.ok(p1);
+    const h1 = tracker.beginAttempt(1, p1!.payload.body, 'tok');
+    assert.ok(h1);
+    tracker.markAccepted(h1!);
+    const p2 = resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-same-rev'], sessions: sV2, pendingRevision: 9, syncedRevision: 9, lastKeepaliveBody: tracker.getSuppressedBody(1, 'tok') });
+    assert.ok(p2, 'New dirty content sharing same revision must remain eligible');
+    assert.ok(p2!.payload.body.includes('second'));
+  });
+
+  await check('PRC029-K11', 'Late failure or late success from attempt A cannot overwrite newer attempt B', () => {
+    const tracker = createKeepaliveDeduplicationTracker();
+    const hA = tracker.beginAttempt(1, '{"v":"A"}', 'tok');
+    assert.ok(hA);
+    const hB = tracker.beginAttempt(1, '{"v":"B"}', 'tok');
+    assert.ok(hB);
+    assert.equal(tracker.markFailed(hA!), false);
+    assert.equal(tracker.markAccepted(hA!), false);
+    assert.equal(tracker.markAuthRejected(hA!), false);
+    assert.equal(tracker.getState()?.attemptId, hB!.attemptId);
+    assert.equal(tracker.getState()?.status, 'in_flight');
+    assert.equal(tracker.markAccepted(hB!), true);
+    assert.equal(tracker.getState()?.status, 'accepted');
+    assert.equal(tracker.markFailed(hA!), false);
+    assert.equal(tracker.getState()?.status, 'accepted');
+  });
+
+  await check('PRC029-K12', 'Account epoch reset clears state and prevents pre-reset callbacks from affecting new epoch', () => {
+    const tracker = createKeepaliveDeduplicationTracker();
+    const hOld = tracker.beginAttempt(1, '{"v":"old"}', 'tok-a');
+    assert.ok(hOld);
+    tracker.reset();
+    assert.equal(tracker.getState(), null);
+    assert.equal(tracker.markAccepted(hOld!), false);
+    const hNew = tracker.beginAttempt(2, '{"v":"new"}', 'tok-b');
+    assert.ok(hNew);
+    assert.equal(tracker.markFailed(hOld!), false);
+    assert.equal(tracker.getState()?.epoch, 2);
+    assert.equal(tracker.getState()?.attemptId, hNew!.attemptId);
+    assert.notEqual(hNew!.attemptId, hOld!.attemptId);
+  });
+
+  await check('PRC029-K13', 'Token fingerprinting never stores raw bearer credentials in tracker state', () => {
+    const rawSecretToken = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.CANARY_RAW_TOKEN_VALUE';
+    const fp = fingerprintKeepaliveToken(rawSecretToken);
+    assert.notEqual(fp, rawSecretToken);
+    assert.equal(fp.includes('CANARY_RAW_TOKEN_VALUE'), false);
+    const tracker = createKeepaliveDeduplicationTracker();
+    tracker.beginAttempt(1, '{"id":"s1"}', rawSecretToken);
+    assert.equal(JSON.stringify(tracker.getState()).includes('CANARY_RAW_TOKEN_VALUE'), false);
+  });
+
+  await check('PRC029-K14', 'R7-02 isolation remains intact: zero dirty IDs, clean history, prefs/skills/keys, and oversized UTF-8 payloads fail closed', () => {
+    const tracker = createKeepaliveDeduplicationTracker();
+    const hist = makeHist();
+    assert.equal(resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: [], sessions: hist, pendingRevision: 10, syncedRevision: 9, lastKeepaliveBody: tracker.getSuppressedBody(1, 'tok') }), null);
+    const oversized = [...hist, { id: 's-big', title: 'Big', updatedAt: 99, messages: [{ id: 'm1', role: 'user', content: 'đ'.repeat(Math.ceil(MAX_KEEPALIVE_PAYLOAD_BYTES / 2) + 100) }] } as any];
+    assert.equal(resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-big'], sessions: oversized, maxBytes: MAX_KEEPALIVE_PAYLOAD_BYTES, pendingRevision: 10, syncedRevision: 9, lastKeepaliveBody: tracker.getSuppressedBody(1, 'tok') }), null);
+    const valid = resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-clean-check'], sessions: [...hist, { id: 's-clean-check', title: 'OK', updatedAt: 99, messages: [{ id: 'm1', role: 'user', content: 'ok' }] } as any], pendingRevision: 10, syncedRevision: 9 });
+    assert.ok(valid);
+    const parsed = JSON.parse(valid!.payload.body);
+    assert.equal(parsed.preferences, undefined);
+    assert.equal(parsed.customSkills, undefined);
+    assert.equal(parsed.apiKeys, undefined);
+    assert.equal(valid!.payload.body.includes('hist-1'), false);
+    assert.equal(valid!.payload.body.includes('hist-2'), false);
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

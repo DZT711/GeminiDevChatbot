@@ -26,6 +26,8 @@ import {
   MAX_KEEPALIVE_PAYLOAD_BYTES,
   buildKeepaliveSessionsPayload,
   resolveKeepaliveFlushPlan,
+  classifyKeepaliveResponse,
+  createKeepaliveDeduplicationTracker,
   shouldDispatchPreferenceSyncImmediately,
   buildSafeRecoveryRecord,
   createSerializedStateSyncQueue,
@@ -2572,7 +2574,7 @@ export function useDevEngineEffects(options: any) {
   ]);
 
   const lastKeepaliveRevisionRef = React.useRef(-1);
-  const lastKeepaliveSnapshotRef = React.useRef<{ epoch: number; body: string } | null>(null);
+  const keepaliveDedupRef = React.useRef(createKeepaliveDeduplicationTracker());
   const syncTrackerRef = React.useRef(getSharedSessionSyncTracker());
   const syncQueueRef = React.useRef(
     createSerializedStateSyncQueue<Record<string, any> & { clientRevision: number }>(
@@ -3106,7 +3108,7 @@ useEffect(() => {
       pendingSyncRevisionRef.current = 0;
       syncedRevisionRef.current = 0;
       lastKeepaliveRevisionRef.current = -1;
-      lastKeepaliveSnapshotRef.current = null;
+      keepaliveDedupRef.current.reset();
     }
     if (!isStateLoaded) return;
     const token = storageService.getItem("session");
@@ -3325,7 +3327,6 @@ useEffect(() => {
       const token = storageService.getItem("session");
       if (!token) return;
       const currentEpoch = syncTrackerRef.current.getCurrentEpoch();
-      const lastSnap = lastKeepaliveSnapshotRef.current;
       const plan = resolveKeepaliveFlushPlan({
         isStateLoaded: snap.isStateLoaded,
         hasToken: Boolean(token),
@@ -3334,13 +3335,36 @@ useEffect(() => {
         maxBytes: MAX_KEEPALIVE_PAYLOAD_BYTES,
         pendingRevision: pendingSyncRevisionRef.current,
         syncedRevision: syncedRevisionRef.current,
-        lastKeepaliveBody: lastSnap && lastSnap.epoch === currentEpoch ? lastSnap.body : null,
+        lastKeepaliveBody: keepaliveDedupRef.current.getSuppressedBody(currentEpoch, token),
       });
       if (!plan) return;
-      lastKeepaliveRevisionRef.current = Math.max(lastKeepaliveRevisionRef.current, plan.effectiveRev);
-      lastKeepaliveSnapshotRef.current = { epoch: currentEpoch, body: plan.payload.body };
+      const attemptHandle = keepaliveDedupRef.current.beginAttempt(currentEpoch, plan.payload.body, token);
+      if (!attemptHandle) return;
+      let expectedSessionIds: string[] = [];
       try {
-        void fetch("/api/user/state", {
+        const parsed = JSON.parse(plan.payload.body);
+        if (Array.isArray(parsed?.sessions)) {
+          expectedSessionIds = parsed.sessions
+            .map((s: any) => (typeof s?.id === "string" ? s.id : ""))
+            .filter(Boolean);
+        }
+      } catch {
+        expectedSessionIds = [];
+      }
+      const recordOutcome = (outcome: "accepted" | "failed" | "auth_rejected") => {
+        if (syncTrackerRef.current.getCurrentEpoch() !== currentEpoch) return;
+        if (outcome === "accepted") {
+          if (keepaliveDedupRef.current.markAccepted(attemptHandle)) {
+            lastKeepaliveRevisionRef.current = Math.max(lastKeepaliveRevisionRef.current, plan.effectiveRev);
+          }
+        } else if (outcome === "auth_rejected") {
+          keepaliveDedupRef.current.markAuthRejected(attemptHandle);
+        } else {
+          keepaliveDedupRef.current.markFailed(attemptHandle);
+        }
+      };
+      try {
+        const reqPromise = fetch("/api/user/state", {
           method: "PUT",
           headers: {
             "Content-Type": "application/json",
@@ -3349,8 +3373,36 @@ useEffect(() => {
           body: plan.payload.body,
           keepalive: true,
         });
+        void reqPromise
+          .then(async (res) => {
+            if (syncTrackerRef.current.getCurrentEpoch() !== currentEpoch) return;
+            if (res.status === 401 || res.status === 403) {
+              recordOutcome("auth_rejected");
+              return;
+            }
+            if (!res.ok) {
+              recordOutcome("failed");
+              return;
+            }
+            if (res.status === 204) {
+              recordOutcome("accepted");
+              return;
+            }
+            let body: StateSyncResponse | null = null;
+            try {
+              body = (await res.json()) as StateSyncResponse;
+            } catch {
+              body = null;
+            }
+            if (syncTrackerRef.current.getCurrentEpoch() !== currentEpoch) return;
+            recordOutcome(classifyKeepaliveResponse(res.status, res.ok, body, expectedSessionIds));
+          })
+          .catch(() => {
+            recordOutcome("failed");
+          });
       } catch {
-        // Supplementary best-effort unload flush
+        // Synchronous fetch throw must never poison deduplication for future lifecycle events.
+        recordOutcome("failed");
       }
     };
     window.addEventListener("pagehide", flushWithKeepalive);
@@ -3358,8 +3410,9 @@ useEffect(() => {
     return () => {
       window.removeEventListener("pagehide", flushWithKeepalive);
       window.removeEventListener("beforeunload", flushWithKeepalive);
-      // Cancel any queued/in-flight normal sync tasks when /app unmounts (e.g. Logout)
-      // so a previous account's queued write can never drain under a new account's token.
+      // Cancel any queued/in-flight normal sync tasks and invalidate keepalive state when /app unmounts
+      // so a previous account's queued write or late callback can never affect a new account.
+      keepaliveDedupRef.current.reset();
       syncQueueRef.current.resetForAccountSwitch();
     };
   }, []);

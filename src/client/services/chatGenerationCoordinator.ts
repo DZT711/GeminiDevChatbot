@@ -608,6 +608,147 @@ export function resolveKeepaliveFlushPlan(input: KeepaliveFlushPlanInput): Keepa
   return { payload, effectiveRev };
 }
 
+export type KeepaliveAttemptStatus = 'none' | 'in_flight' | 'accepted' | 'failed' | 'auth_rejected';
+export type KeepaliveResponseClassification = 'accepted' | 'failed' | 'auth_rejected';
+
+export interface KeepaliveAttemptHandle {
+  attemptId: number;
+  epoch: number;
+  body: string;
+}
+
+export interface KeepaliveAttemptRecord {
+  attemptId: number;
+  epoch: number;
+  body: string;
+  tokenFingerprint: string;
+  status: Exclude<KeepaliveAttemptStatus, 'none'>;
+}
+
+/**
+ * Produces a short non-reversible dual-32-bit FNV-1a fingerprint of a bearer token
+ * so keepalive auth-rejection deduplication never retains raw credentials in memory.
+ */
+export function fingerprintKeepaliveToken(token: string): string {
+  const input = String(token || '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Classifies an HTTP keepalive PUT response strictly against the `/api/user/state`
+ * write contract so HTTP 5xx/429, malformed bodies, staleIgnored, acceptedWrite:false,
+ * or missing/stale target session IDs never poison deduplication as accepted.
+ */
+export function classifyKeepaliveResponse(
+  status: number,
+  ok: boolean,
+  body?: StateSyncResponse | null,
+  expectedSessionIds?: readonly string[],
+): KeepaliveResponseClassification {
+  if (status === 401 || status === 403) return 'auth_rejected';
+  if (!ok) return 'failed';
+  if (status === 204) return 'accepted';
+  if (body === null) return 'failed';
+  if (
+    body?.staleIgnored === true ||
+    body?.acceptedWrite === false ||
+    body?.success === false ||
+    body?.conflict === true
+  ) {
+    return 'failed';
+  }
+  if (Array.isArray(expectedSessionIds) && expectedSessionIds.length > 0) {
+    const hasAppliedContract = Array.isArray(body?.appliedSessionIds);
+    const hasStaleContract = Array.isArray(body?.staleSessionIds);
+    if (hasAppliedContract || hasStaleContract) {
+      const staleSet = new Set(hasStaleContract ? body!.staleSessionIds! : []);
+      const appliedSet = new Set(hasAppliedContract ? body!.appliedSessionIds! : []);
+      for (const id of expectedSessionIds) {
+        if (staleSet.has(id) || !appliedSet.has(id)) {
+          return 'failed';
+        }
+      }
+    }
+  }
+  return 'accepted';
+}
+
+/**
+ * PRC-02.9-F02: Failure-aware, epoch-guarded keepalive deduplication tracker.
+ * - Deduplicates identical snapshots while `in_flight` or `accepted`.
+ * - Releases identical snapshots for retry on the next genuine lifecycle event after `failed`
+ *   (sync throw, async rejection, abort, HTTP 5xx/429, or non-accepted HTTP 200).
+ * - Suppresses uncontrolled retry loops on `401`/`403` for the same token fingerprint + body
+ *   until token, body, or account epoch changes.
+ * - Uses monotonically increasing `attemptId` + `epoch` guards so late callbacks from older
+ *   attempts or previous accounts can never overwrite newer state.
+ */
+export function createKeepaliveDeduplicationTracker() {
+  let nextAttemptId = 0;
+  let current: KeepaliveAttemptRecord | null = null;
+
+  const isSuppressed = (record: KeepaliveAttemptRecord, epoch: number, body: string, tokenFingerprint?: string): boolean => {
+    if (record.epoch !== epoch || record.body !== body) return false;
+    if (record.status === 'in_flight' || record.status === 'accepted') return true;
+    if (record.status === 'auth_rejected') {
+      return tokenFingerprint !== undefined && record.tokenFingerprint === tokenFingerprint;
+    }
+    return false;
+  };
+
+  const applyTerminal = (
+    handle: KeepaliveAttemptHandle,
+    status: Exclude<KeepaliveAttemptStatus, 'none' | 'in_flight'>,
+  ): boolean => {
+    if (!current || current.attemptId !== handle.attemptId || current.epoch !== handle.epoch) {
+      return false;
+    }
+    current.status = status;
+    return true;
+  };
+
+  return {
+    getSuppressedBody(epoch: number, token?: string): string | null {
+      if (!current || current.epoch !== epoch) return null;
+      const fp = token !== undefined ? fingerprintKeepaliveToken(token) : undefined;
+      return isSuppressed(current, epoch, current.body, fp) ? current.body : null;
+    },
+    beginAttempt(epoch: number, body: string, token: string): KeepaliveAttemptHandle | null {
+      const tokenFingerprint = fingerprintKeepaliveToken(token);
+      if (current && isSuppressed(current, epoch, body, tokenFingerprint)) {
+        return null;
+      }
+      const attemptId = ++nextAttemptId;
+      current = { attemptId, epoch, body, tokenFingerprint, status: 'in_flight' };
+      return { attemptId, epoch, body };
+    },
+    markAccepted(handle: KeepaliveAttemptHandle): boolean {
+      return applyTerminal(handle, 'accepted');
+    },
+    markFailed(handle: KeepaliveAttemptHandle): boolean {
+      return applyTerminal(handle, 'failed');
+    },
+    markAuthRejected(handle: KeepaliveAttemptHandle): boolean {
+      return applyTerminal(handle, 'auth_rejected');
+    },
+    reset(): void {
+      current = null;
+    },
+    getState(): KeepaliveAttemptRecord | null {
+      return current ? { ...current } : null;
+    },
+  };
+}
+
 export interface StateSyncResponse {
   success?: boolean;
   acceptedWrite?: boolean;

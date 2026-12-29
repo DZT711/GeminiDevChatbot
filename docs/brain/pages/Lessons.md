@@ -132,6 +132,14 @@ type:: [[type/lesson]]
     - **Mistake**: Timing Playwright `page.evaluate(() => performance.now())` before `lightBtn.click()` inflated click-to-fetch latency by ~300–450ms of IPC overhead; fallback-clicking `div.fixed.inset-0` after clicking `Close` timed out waiting for an exiting overlay; and instant mock `PUT`s could beat `pagehide` under repeat CPU load.
     - **Prevention Rule**: Capture `performance.now()` inside a capture-phase DOM click listener for dispatch-latency assertions, assert modal hidden directly after `Close`, and gate normal PUTs explicitly when testing pre-debounce unload keepalives.
     - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC028-PW01`, `PW03`, `PW04`, `PRC027-PW05`).
+  - **Never Poison Keepalive Deduplication Before Settlement or Leave Keepalive `fetch()` Unhandled** (`2026-12-29`, `[Locally Verified — PRC-02.9; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `flushWithKeepalive` set `lastKeepaliveSnapshotRef` before calling `void fetch(...)` with no `.then`/`.catch`, permanently suppressing retry of identical dirty snapshots after sync throws, HTTP `500`/`503`/`429`, or non-accepted HTTP `200`, and emitting `unhandledrejection: ["Failed to fetch"]` on async network rejection.
+    - **Prevention Rule**: Track keepalive attempts via `createKeepaliveDeduplicationTracker()` (`in_flight`, `accepted`, `failed`, `auth_rejected`) with monotonic `attemptId`+`epoch` guards and dual-FNV-1a token fingerprinting (never store raw bearer tokens); release on failure, suppress `401`/`403` loops for the same token fingerprint+body, and always attach `.then`/`.catch`.
+    - **Guard**: `src/client/services/chatGenerationCoordinator.ts`, `src/client/hooks/useChatSessions.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC029-K01`–`K14`), `e2e/prc02Reliability.spec.ts` (`PRC029-PW04`–`PW08`).
+  - **Stabilize Both `chat_completion` and Debounced `autosave` When Testing Identical Keepalive Bodies** (`2026-12-29`, `[Locally Verified — PRC-02.9; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: Holding only the initial `chat_completion` PUT allowed the `300ms` `autosave` timer to bump `pendingSyncRevisionRef` mid-test, changing `clientRevision` in the serialized keepalive payload between retry/suppression assertions (`--repeat-each=3` flake).
+    - **Prevention Rule**: In keepalive retry/suppression browser specs, return non-accepted for initial `chat_completion` so the `300ms` `autosave` starts and holds behind the test gate before the first `pagehide`, keeping `clientRevision` stable while the session stays dirty; always verify newly added timing-sensitive E2E specs with `--repeat-each=3`.
+    - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC029-PW04`–`PW06`).
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

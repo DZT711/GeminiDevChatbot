@@ -1278,3 +1278,16 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
 - **Fresh Local Verification**: `typecheck`/`lint` **`PASS`**, `test:prc02-reliability` **`136/136 PASS`**, isolated `verify:ci` **`PASS`** (`api/index.js` untouched), 7 core PW specs **`67/67`**, `r75Corrections` **`4/4`**, `prc02Reliability` `19/20` + `PW04` `3/3`, final post-`coalesceKey`-edit targeted PW **`12/12`**, PG discovery `28 tests in 3 files` (**`BLOCKED_ENVIRONMENT`**), `NOTION_SYNC_SKIPPED`.
 - **Status**: **`IMPLEMENTED LOCALLY — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
 
+---
+
+## 51. Bounded Maintenance: `PRC-02.9` Preference Durability, Keepalive Failure Recovery & Post-`ENG-02B` Hygiene (2026-12-29)
+
+- **Classification**: **Bounded Maintenance / Targeted Client-Side Reliability Correction** (does **not** advance product milestones, does **not** alter `R7-05`, schema, JSONB fencing, or server contracts; **`PRC-02`, `PROD-05`, and `A05` remain `OPEN`**).
+- **Baseline (`OWNER_SUPPLIED_INDEPENDENT_REVIEWER_EVIDENCE` — Baseline Only)**: `ENG-02B` **`OWNER ACCEPTED` by Master** (`main`: `e68c970e85f9dc77d1f5ff826b5970108fa2c9c9`, PR #3 merged; reviewed PR head `102460b1e6c00d2f17cb911498b463d77c115ef2`; PR CI `#49` `SUCCESS`, post-merge CI `#50` / run `52492804052` `SUCCESS`). Reverse GitHub round-trip and genuine workspace recreation remain **`PENDING`**.
+- **Authorized Workstreams**:
+  - `PRC-02.9-R0` (**`PASS`**): Removed exactly 8 obsolete local files under `agents/`; post-cleanup `AGENTS_TOTAL_FILES=18`, `AGENTS_NON_CACHE_COUNT=0`, `6/6` canonical `docs/engineering/skills/*` hashes unchanged, `bootstrap:skills` (`0/0/18`), `verify:skills` **`PASS`**.
+  - `F01` (**`PARTIALLY_MITIGATED — CONTRACT_BOUNDARY_REMAINS`**): Kept `50ms` preference coalesce (`R75-PW04` intact); pre-ACK navigation loss window (`PRC029-PW01`) cannot be closed without prohibited storage, transport, or server changes (`PRC029-P01`–`P08`).
+  - `F02` (**`LOCALLY_VERIFIED`**): Implemented `createKeepaliveDeduplicationTracker()`, `classifyKeepaliveResponse()`, and dual-FNV-1a `fingerprintKeepaliveToken()` (`chatGenerationCoordinator.ts`), wired into `useChatSessions.ts` `flushWithKeepalive`, account reset, and unmount cleanup (`PRC029-K01`–`K14`, `PRC029-PW04`–`PW08`).
+  - `F03` (**`LOCALLY_VERIFIED`**): Added genuine mounted-browser reload-during-pending-PUT tests `PRC029-PW01`–`PW03` (no `route.abort()` or synthetic `pagehide`) + RED-before-GREEN proof on `PW04`–`PW06`.
+- **Fresh Local Verification**: `test:prc02-reliability` **`158/158 PASS`**, `typecheck`/`lint`/`vite build` **`PASS`**, isolated `/tmp/prc029-ci-verify` `verify:ci` **`49/49 PASS`** (`api/index.js` untouched), `PRC029-PW*` `--repeat-each=3` **`24/24 PASS`**, full mocked PW **`97/99 PASS`** (`PRC027-PW05` `5.8s` rerun PASS; pre-existing `PRC02-PW03:569` race documented), PG discovery `28 tests in 3 files` (**`BLOCKED_ENVIRONMENT`**), `NOTION_SYNC_SKIPPED`.
+- **Status**: **`IMPLEMENTED LOCALLY — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.

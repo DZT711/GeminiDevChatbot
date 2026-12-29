@@ -147,6 +147,17 @@ async function setupPrc02Backend(page: Page) {
   };
   let revision = 1;
   const putLog: Array<Record<string, any>> = [];
+  const ackLog: Array<{
+    revision: number;
+    operationType: string;
+    keepalive: boolean;
+    partial: boolean;
+    appliedSessionIds: string[];
+    rejectedSupersessionCount: number;
+    status: number;
+    sessions: Array<Record<string, any>>;
+    payload: Record<string, any>;
+  }> = [];
   const rejectedSupersession: Array<string> = [];
 
   await page.addInitScript(
@@ -373,6 +384,18 @@ async function setupPrc02Backend(page: Page) {
       state.sessions = Array.from(map.values());
     }
 
+    ackLog.push({
+      revision,
+      operationType: String(payload.operationType || 'unknown'),
+      keepalive: payload.keepalive === true,
+      partial: Boolean(payload.partial),
+      appliedSessionIds: [...appliedSessionIds],
+      rejectedSupersessionCount: rejectedSupersession.length,
+      status: 200,
+      sessions: JSON.parse(JSON.stringify(state.sessions)),
+      payload: JSON.parse(JSON.stringify(payload)),
+    });
+
     return route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -388,7 +411,7 @@ async function setupPrc02Backend(page: Page) {
     });
   });
 
-  return { state, putLog, rejectedSupersession };
+  return { state, putLog, ackLog, rejectedSupersession };
 }
 
 async function gotoWorkspaceReady(page: Page) {
@@ -542,7 +565,101 @@ test('PRC02-PW02: 1363x936 & 1366x768 layout containment across tall models, His
 });
 
 test('PRC02-PW03: stop-before-text (A) and partial-response (B) -> Retry -> ACK -> reload -> reopen from History Archive yields exact 1 canonical response', async ({ page }) => {
-  const { state, putLog, rejectedSupersession } = await setupPrc02Backend(page);
+  const { state, putLog, ackLog, rejectedSupersession } = await setupPrc02Backend(page);
+
+  const findStoppedAssistantId = (marker: string): string | null => {
+    for (let i = putLog.length - 1; i >= 0; i--) {
+      const p = putLog[i];
+      if (p?.operationType !== 'chat_stop' || !Array.isArray(p.sessions)) continue;
+      for (const s of p.sessions) {
+        const msgs: any[] = Array.isArray(s?.messages) ? s.messages : [];
+        const userMsg = msgs.find((m) => m.role === 'user' && String(m.content || '').includes(marker));
+        if (!userMsg) continue;
+        const stoppedMsg = msgs.find((m) => m.role === 'model' && m.stopped === true && m.parentMessageId === userMsg.id);
+        if (stoppedMsg?.id) return String(stoppedMsg.id);
+      }
+    }
+    return null;
+  };
+
+  const findCanonicalRetryMessage = (
+    sessions: unknown,
+    marker: string,
+    expectedFinalText: string,
+  ): { session: Record<string, any>; message: Record<string, any> } | null => {
+    if (!Array.isArray(sessions)) return null;
+    for (const s of sessions) {
+      const msgs: any[] = Array.isArray(s?.messages) ? s.messages : [];
+      const userMsg = msgs.find((m) => m.role === 'user' && String(m.content || '').includes(marker));
+      if (!userMsg) continue;
+      const canonical = msgs.filter(
+        (m) =>
+          m.role === 'model' &&
+          m.stopped !== true &&
+          !m.stoppedReason &&
+          !m.error &&
+          m.errorStatus === undefined &&
+          m.messageRole === 'ASSISTANT' &&
+          m.interactionType === 'CHAT' &&
+          m.messageKind === 'CHAT_RESPONSE' &&
+          m.responseCode === 'CHAT_FINAL' &&
+          m.generationPhase === 'done' &&
+          m.parentMessageId === userMsg.id &&
+          String(m.content || '').includes(expectedFinalText),
+      );
+      if (canonical.length === 1) {
+        return { session: s, message: canonical[0] };
+      }
+    }
+    return null;
+  };
+
+  const waitForCanonicalRetryAck = (marker: string, expectedFinalText: string) =>
+    page.waitForResponse(async (res) => {
+      const req = res.request();
+      if (
+        req.method() !== 'PUT' ||
+        !req.url().includes('/api/user/state') ||
+        req.url().includes('/api/user/state/stream')
+      ) {
+        return false;
+      }
+      if (res.status() !== 200) return false;
+      let payload: Record<string, any> | null = null;
+      try {
+        payload = req.postDataJSON() ?? null;
+      } catch {
+        return false;
+      }
+      if (!payload || payload.operationType !== 'chat_completion' || payload.keepalive === true) {
+        return false;
+      }
+      const match = findCanonicalRetryMessage(payload.sessions, marker, expectedFinalText);
+      if (!match) return false;
+      let body: Record<string, any> | null = null;
+      try {
+        body = await res.json();
+      } catch {
+        return false;
+      }
+      const sid = String(match.session.id || '');
+      return (
+        body?.success === true &&
+        body?.acceptedWrite === true &&
+        typeof body?.revision === 'number' &&
+        Array.isArray(body?.appliedSessionIds) &&
+        body.appliedSessionIds.includes(sid) &&
+        ackLog.some(
+          (ack) =>
+            ack.revision === body!.revision &&
+            ack.operationType === 'chat_completion' &&
+            ack.keepalive === false &&
+            ack.status === 200 &&
+            ack.appliedSessionIds.includes(sid) &&
+            findCanonicalRetryMessage(ack.sessions, marker, expectedFinalText) !== null,
+        )
+      );
+    });
 
   // --- Scenario A: Stop BEFORE first text ---
   let composer = await gotoWorkspaceReady(page);
@@ -561,18 +678,25 @@ test('PRC02-PW03: stop-before-text (A) and partial-response (B) -> Retry -> ACK 
   await retryBtnA.click();
 
   await page.waitForFunction(() => (window as any).__prc02Streams?.length === 2);
+  const retryAckAPromise = waitForCanonicalRetryAck(markerA, 'SCENARIO_A_CANONICAL_FINAL');
   await page.evaluate(() => {
     (window as any).__prc02Emit(1, 'text', 'SCENARIO_A_CANONICAL_FINAL');
     (window as any).__prc02End(1);
   });
   await expect(page.getByText('SCENARIO_A_CANONICAL_FINAL')).toBeVisible();
-  await expect.poll(() => putLog.filter((p) => p.operationType === 'chat_completion').length).toBeGreaterThanOrEqual(1);
+  await retryAckAPromise;
 
   const sessionA = state.sessions.find((s) =>
     (s.messages ?? []).some((m: any) => String(m.content || '').includes(markerA)),
   );
   expect(sessionA, 'Scenario A session must be persisted').toBeTruthy();
   expect(validateCanonicalAssistantCount(sessionA!.messages, markerA)).toEqual({ ok: true, count: 1 });
+  const canonicalA = findCanonicalRetryMessage(state.sessions, markerA, 'SCENARIO_A_CANONICAL_FINAL');
+  expect(canonicalA, 'Scenario A canonical Retry message must be applied in backend state').toBeTruthy();
+  const stoppedAssistantIdA = findStoppedAssistantId(markerA);
+  expect(stoppedAssistantIdA, 'Scenario A stopped assistant message ID must be captured').toBeTruthy();
+  expect(canonicalA!.message.retryOfMessageId, 'Scenario A canonical reply must supersede the stopped message').toBe(stoppedAssistantIdA);
+  expect(rejectedSupersession, 'No invalid supersession descriptors should be emitted in Scenario A').toEqual([]);
 
   await page.reload();
   await expect(page.locator('#model-selector-container')).toBeVisible();
@@ -599,28 +723,34 @@ test('PRC02-PW03: stop-before-text (A) and partial-response (B) -> Retry -> ACK 
   await expect(page.getByTestId('message-stopped-badge').first()).toBeVisible();
   const retryBtnB = page.getByTestId('message-retry-btn').first();
   await expect(retryBtnB).toBeVisible();
-  const completionsBeforeB = putLog.filter((p) => p.operationType === 'chat_completion').length;
   await retryBtnB.click();
 
   await page.waitForFunction(() => (window as any).__prc02Streams?.length === 2);
+  const retryAckBPromise = waitForCanonicalRetryAck(markerB, 'SCENARIO_B_CANONICAL_FINAL');
   await page.evaluate(() => {
     (window as any).__prc02Emit(1, 'text', 'SCENARIO_B_CANONICAL_FINAL');
     (window as any).__prc02End(1);
   });
   await expect(page.getByText('SCENARIO_B_CANONICAL_FINAL')).toBeVisible();
-  await expect.poll(() => putLog.filter((p) => p.operationType === 'chat_completion').length).toBeGreaterThan(completionsBeforeB);
+  await retryAckBPromise;
 
   const sessionB = state.sessions.find((s) =>
     (s.messages ?? []).some((m: any) => String(m.content || '').includes(markerB)),
   );
   expect(sessionB, 'Scenario B session must be persisted').toBeTruthy();
   expect(validateCanonicalAssistantCount(sessionB!.messages, markerB)).toEqual({ ok: true, count: 1 });
+  const canonicalB = findCanonicalRetryMessage(state.sessions, markerB, 'SCENARIO_B_CANONICAL_FINAL');
+  expect(canonicalB, 'Scenario B canonical Retry message must be applied in backend state').toBeTruthy();
+  const stoppedAssistantIdB = findStoppedAssistantId(markerB);
+  expect(stoppedAssistantIdB, 'Scenario B stopped assistant message ID must be captured').toBeTruthy();
+  expect(canonicalB!.message.retryOfMessageId, 'Scenario B canonical reply must supersede the stopped partial message').toBe(stoppedAssistantIdB);
   expect(rejectedSupersession, 'No invalid supersession descriptors should be emitted').toEqual([]);
 
   await page.reload();
   await expect(page.locator('#model-selector-container')).toBeVisible();
   await openSessionFromHistory(page, markerB);
   await expect(page.getByText('SCENARIO_B_CANONICAL_FINAL')).toHaveCount(1);
+  await expect(page.getByText('PARTIAL_BEFORE_STOP_B')).toHaveCount(0);
 });
 
 test('PRC02-PW04: negative controls confirm validators fail closed on broken header, 0/2 canonical rows, and overflow', async () => {
@@ -1647,10 +1777,24 @@ test('PRC027-PW05: [B05] Real pagehide keepalive handles pre-debounce (Case 1), 
     ],
   ]);
   let serverRevision = 1;
+  let serverKeepaliveCount = 0;
   let forceJumpOnNextNonKeepalive = false;
+
   let holdCase1NormalPut = true;
+  let dropHeldCase1NormalPut = false;
+  let case1NormalPutApplied = false;
+  let case1KeepaliveApplied = false;
+  let case1KeepaliveBody: Record<string, any> | null = null;
   let releaseCase1NormalPut!: () => void;
   const case1NormalPutGate = new Promise<void>((res) => { releaseCase1NormalPut = res; });
+
+  let holdCase2FollowupNormalPut = false;
+  let dropHeldCase2FollowupNormalPut = false;
+  let case2FollowupNormalPutApplied = false;
+  let case2KeepaliveApplied = false;
+  let case2KeepaliveBody: Record<string, any> | null = null;
+  let releaseCase2FollowupNormalPut!: () => void;
+  const case2FollowupNormalPutGate = new Promise<void>((res) => { releaseCase2FollowupNormalPut = res; });
 
   await page.route('**/api/user/state', async (route) => {
     const req = route.request();
@@ -1675,9 +1819,26 @@ test('PRC027-PW05: [B05] Real pagehide keepalive handles pre-debounce (Case 1), 
     }
 
     const body = (req.postDataJSON() ?? {}) as Record<string, any>;
-    if (holdCase1NormalPut && body.keepalive !== true) {
+    const isKeepalive = body.keepalive === true;
+    const isHeldCase1 = holdCase1NormalPut && !isKeepalive;
+    const isHeldCase2Followup = holdCase2FollowupNormalPut && !isKeepalive;
+
+    if (isHeldCase1) {
       await case1NormalPutGate;
+      if (dropHeldCase1NormalPut) {
+        try { await route.abort(); } catch { /* page already navigated */ }
+        return;
+      }
+      case1NormalPutApplied = true;
+    } else if (isHeldCase2Followup) {
+      await case2FollowupNormalPutGate;
+      if (dropHeldCase2FollowupNormalPut) {
+        try { await route.abort(); } catch { /* page already navigated */ }
+        return;
+      }
+      case2FollowupNormalPutApplied = true;
     }
+
     const appliedIds: string[] = [];
     if (Array.isArray(body.sessions)) {
       for (const s of body.sessions) {
@@ -1685,76 +1846,168 @@ test('PRC027-PW05: [B05] Real pagehide keepalive handles pre-debounce (Case 1), 
         appliedIds.push(String(s.id));
       }
     }
-    if (forceJumpOnNextNonKeepalive && body.keepalive !== true) {
+    if (isKeepalive) {
+      serverKeepaliveCount += 1;
+      const serialized = JSON.stringify(body.sessions || []);
+      if (serialized.includes('PRC027_KH_CASE1')) {
+        case1KeepaliveApplied = true;
+        case1KeepaliveBody = JSON.parse(JSON.stringify(body));
+      }
+      if (serialized.includes('PRC027_KH_CASE2_FOLLOWUP')) {
+        case2KeepaliveApplied = true;
+        case2KeepaliveBody = JSON.parse(JSON.stringify(body));
+      }
+    }
+    if (forceJumpOnNextNonKeepalive && !isKeepalive) {
       forceJumpOnNextNonKeepalive = false;
       serverRevision = 9;
     } else if (typeof body.clientRevision === 'number') {
       serverRevision = Math.max(serverRevision, body.clientRevision);
     }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: Boolean(body.partial),
-        revision: serverRevision, appliedSessionIds: appliedIds, staleSessionIds: [],
-      }),
+    try {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: Boolean(body.partial),
+          revision: serverRevision, appliedSessionIds: appliedIds, staleSessionIds: [],
+        }),
+      });
+    } catch {
+      // Ignore fulfill errors if a held request was cancelled by page.reload()
+    }
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    let composer = await gotoWorkspaceReady(page);
+
+    // Clean-session negative control: zero keepalive PUTs when nothing is dirty
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    const afterCleanPuts = await getObservedStatePuts(page);
+    expect(afterCleanPuts.filter((f) => f.keepalive)).toHaveLength(0);
+    expect(serverKeepaliveCount).toBe(0);
+
+    // Case 1: Dirty session with normal PUT strictly held -> pagehide sends keepalive: true PUT with only dirty session
+    await composer.fill('PRC027_KH_CASE1');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+    await expect(page.getByText('PRC027_KH_CASE1').first()).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+
+    await expect.poll(() => case1KeepaliveApplied, { timeout: 5000 }).toBe(true);
+    expect(case1KeepaliveBody).toBeTruthy();
+    expect(case1KeepaliveBody!.partial).toBe(true);
+    expect(case1KeepaliveBody!.keepalive).toBe(true);
+    expect(case1KeepaliveBody!.preferences).toBeUndefined();
+    expect(case1KeepaliveBody!.customSkills).toBeUndefined();
+    expect(case1KeepaliveBody!.apiKeys).toBeUndefined();
+    expect(JSON.stringify(case1KeepaliveBody!.sessions)).toContain('PRC027_KH_CASE1');
+    expect(JSON.stringify(case1KeepaliveBody!.sessions)).not.toContain('hist-clean-01');
+    expect(case1NormalPutApplied, 'Case 1 normal PUT must still be held before reload').toBe(false);
+    expect(JSON.stringify(Array.from(serverSessions.values()))).toContain('PRC027_KH_CASE1');
+
+    // Reload and confirm server hydrated Case 1 STRICTLY from the keepalive PUT (normal PUT remains held/unapplied)
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toBeVisible();
+    await openSessionFromHistory(page, 'PRC027_KH_CASE1');
+    await expect(page.getByText('PRC027_KH_CASE1').first()).toBeVisible();
+    expect(case1NormalPutApplied, 'Case 1 reload hydration must not depend on the held normal PUT').toBe(false);
+
+    // Safely drop the stale pre-reload Case 1 normal PUT gate before Case 2 begins
+    holdCase1NormalPut = false;
+    dropHeldCase1NormalPut = true;
+    releaseCase1NormalPut();
+
+    // Case 2: Browser receives & processes ACK jumping revision to 9, stream completes cleanly,
+    // then a genuine new dirty session mutation (follow-up prompt) triggers keepalive: true with rev >= 10
+    forceJumpOnNextNonKeepalive = true;
+    await page.getByRole('heading', { name: 'DevGenie AI' }).click();
+    composer = page.locator('textarea[placeholder*="Type a prompt"]').first();
+    const revJumpAckPromise = page.waitForResponse(async (res) => {
+      const req = res.request();
+      if (req.method() !== 'PUT' || !req.url().includes('/api/user/state') || req.url().includes('/api/user/state/stream')) {
+        return false;
+      }
+      if (res.status() !== 200) return false;
+      const reqBody = req.postDataJSON() as Record<string, any> | null;
+      if (!reqBody || reqBody.keepalive === true) return false;
+      const resBody = await res.json().catch(() => null);
+      return resBody?.acceptedWrite === true && resBody?.revision === 9;
     });
-  });
+    await composer.fill('PRC027_KH_CASE2');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+    await revJumpAckPromise;
 
-  await page.setViewportSize({ width: 1280, height: 720 });
-  let composer = await gotoWorkspaceReady(page);
+    // Complete stream 0 and wait for browser-acknowledged chat_completion PUT carrying clientRevision >= 10
+    // (proves the client actually processed the rev 9 ACK before testing the post-jump dirty mutation).
+    const postJumpReplyAckPromise = page.waitForResponse(async (res) => {
+      const req = res.request();
+      if (req.method() !== 'PUT' || !req.url().includes('/api/user/state') || req.url().includes('/api/user/state/stream')) {
+        return false;
+      }
+      if (res.status() !== 200) return false;
+      const reqBody = req.postDataJSON() as Record<string, any> | null;
+      if (
+        !reqBody ||
+        reqBody.keepalive === true ||
+        reqBody.operationType !== 'chat_completion' ||
+        typeof reqBody.clientRevision !== 'number' ||
+        reqBody.clientRevision < 10 ||
+        !JSON.stringify(reqBody.sessions || []).includes('PRC027_KH_CASE2_REPLY')
+      ) {
+        return false;
+      }
+      const resBody = await res.json().catch(() => null);
+      return resBody?.acceptedWrite === true;
+    });
+    await page.evaluate(() => {
+      (window as any).__prc02Emit(0, 'text', 'PRC027_KH_CASE2_REPLY');
+      (window as any).__prc02End(0);
+    });
+    await expect(page.getByText('PRC027_KH_CASE2_REPLY')).toBeVisible();
+    await postJumpReplyAckPromise;
 
-  // Clean-session negative control: zero keepalive PUTs when nothing is dirty
-  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
-  const afterCleanPuts = await getObservedStatePuts(page);
-  expect(afterCleanPuts.filter((f) => f.keepalive)).toHaveLength(0);
+    // Negative control: once rev-jumped session is cleanly ACKed, pagehide emits zero extra keepalives
+    const keepaliveCountBeforeFollowup = serverKeepaliveCount;
+    const observedKeepalivesBeforeFollowup = (await getObservedStatePuts(page)).filter((f) => f.keepalive).length;
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    expect((await getObservedStatePuts(page)).filter((f) => f.keepalive).length).toBe(observedKeepalivesBeforeFollowup);
+    expect(serverKeepaliveCount).toBe(keepaliveCountBeforeFollowup);
 
-  // Case 1: Dirty session BEFORE 300ms debounce fires -> pagehide sends keepalive: true PUT with only dirty session
-  await composer.fill('PRC027_KH_CASE1');
-  await composer.press('Enter');
-  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
-  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    // Hold the follow-up's normal PUT so only keepalive can deliver the new dirty mutation
+    holdCase2FollowupNormalPut = true;
+    await composer.fill('PRC027_KH_CASE2_FOLLOWUP');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length === 2);
+    await expect(page.getByText('PRC027_KH_CASE2_FOLLOWUP').first()).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
 
-  await expect.poll(async () => (await getObservedStatePuts(page)).filter((f) => f.keepalive).length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
-  const case1Keepalive = (await getObservedStatePuts(page)).find((f) => f.keepalive);
-  expect(case1Keepalive).toBeTruthy();
-  expect(case1Keepalive!.body?.partial).toBe(true);
-  expect(case1Keepalive!.body?.keepalive).toBe(true);
-  expect(case1Keepalive!.body?.preferences).toBeUndefined();
-  expect(case1Keepalive!.body?.customSkills).toBeUndefined();
-  expect(case1Keepalive!.body?.apiKeys).toBeUndefined();
-  expect(JSON.stringify(case1Keepalive!.body?.sessions)).toContain('PRC027_KH_CASE1');
-  expect(JSON.stringify(case1Keepalive!.body?.sessions)).not.toContain('hist-clean-01');
-  holdCase1NormalPut = false;
-  releaseCase1NormalPut();
+    await expect.poll(() => case2KeepaliveApplied, { timeout: 5000 }).toBe(true);
+    expect(case2KeepaliveBody).toBeTruthy();
+    expect(case2KeepaliveBody!.partial).toBe(true);
+    expect(case2KeepaliveBody!.keepalive).toBe(true);
+    expect(case2KeepaliveBody!.clientRevision).toBeGreaterThanOrEqual(10);
+    expect(case2KeepaliveBody!.preferences).toBeUndefined();
+    expect(case2KeepaliveBody!.customSkills).toBeUndefined();
+    expect(case2KeepaliveBody!.apiKeys).toBeUndefined();
+    expect(JSON.stringify(case2KeepaliveBody!.sessions)).toContain('PRC027_KH_CASE2_FOLLOWUP');
+    expect(JSON.stringify(case2KeepaliveBody!.sessions)).not.toContain('hist-clean-01');
+    expect(case2FollowupNormalPutApplied, 'Case 2 follow-up normal PUT must still be held before reload').toBe(false);
 
-  // Reload and confirm server hydrated Case 1 strictly from the keepalive PUT mutation
-  await page.reload();
-  await expect(page.locator('#model-selector-container')).toBeVisible();
-  await openSessionFromHistory(page, 'PRC027_KH_CASE1');
-  await expect(page.getByText('PRC027_KH_CASE1').first()).toBeVisible();
-
-  // Case 2: ACK jumps revision to 9, then fresh dirty edit occurs before debounce -> pagehide still sends keepalive: true
-  forceJumpOnNextNonKeepalive = true;
-  await page.getByRole('heading', { name: 'DevGenie AI' }).click();
-  composer = page.locator('textarea[placeholder*="Type a prompt"]').first();
-  await composer.fill('PRC027_KH_CASE2');
-  await composer.press('Enter');
-  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
-  await expect.poll(() => serverRevision, { timeout: 5000 }).toBe(9);
-
-  // New local chunk marks session dirty again right before pagehide
-  await page.evaluate(() => {
-    (window as any).__prc02Emit(0, 'text', 'PRC027_KH_CASE2_CHUNK');
-    window.dispatchEvent(new Event('pagehide'));
-  });
-  await expect.poll(
-    async () =>
-      (await getObservedStatePuts(page)).filter(
-        (f) => f.keepalive && JSON.stringify(f.body?.sessions || []).includes('PRC027_KH_CASE2'),
-      ).length,
-    { timeout: 5000 },
-  ).toBeGreaterThanOrEqual(1);
+    // Reload and confirm Case 2 follow-up hydrates strictly from the post-jump keepalive PUT
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toBeVisible();
+    await openSessionFromHistory(page, 'PRC027_KH_CASE2');
+    await expect(page.getByText('PRC027_KH_CASE2_FOLLOWUP').first()).toBeVisible();
+    expect(case2FollowupNormalPutApplied, 'Case 2 reload hydration must not depend on the held normal PUT').toBe(false);
+  } finally {
+    dropHeldCase1NormalPut = true;
+    dropHeldCase2FollowupNormalPut = true;
+    releaseCase1NormalPut();
+    releaseCase2FollowupNormalPut();
+  }
 });
 
 test('PRC027-PW06: [B06] Partial acceptance and foreign/stale session ACK keeps unaccepted state isolated without duplicating rows', async ({ page }) => {
@@ -2479,5 +2732,966 @@ test('PRC028-PW06: [F01/F02] Separates synthetic pagehide, unacknowledged abort-
   await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
 });
 
+// =====================================================================
+// PRC-02.9 — Real Reload-During-Pending-PUT (F03) & Keepalive Failure Recovery (F02)
+// =====================================================================
 
+async function attachPrc029Observer(page: Page) {
+  await page.addInitScript(() => {
+    const win = window as any;
+    win.__prc029Fetches = [];
+    win.__prc029UnhandledRejections = [];
+    win.__prc029PageErrors = [];
+    let seq = 0;
 
+    window.addEventListener('unhandledrejection', (evt) => {
+      win.__prc029UnhandledRejections.push(String(evt.reason?.message || evt.reason || 'unknown'));
+    });
+    window.addEventListener('error', (evt) => {
+      win.__prc029PageErrors.push(String(evt.message || 'unknown'));
+    });
+
+    const prevFetch = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.includes('/api/user/state') && !urlStr.includes('/api/user/state/stream')) {
+        let parsed: Record<string, any> | null = null;
+        try {
+          parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        } catch {
+          parsed = null;
+        }
+        const entry: Record<string, any> = {
+          seq: ++seq,
+          atMs: performance.now(),
+          url: urlStr,
+          method: String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase(),
+          keepalive: Boolean(init?.keepalive),
+          body: parsed,
+          settled: false,
+          ok: null,
+          status: null,
+          rejected: false,
+        };
+        win.__prc029Fetches.push(entry);
+        try {
+          const resp = await prevFetch(input as any, init);
+          entry.settled = true;
+          entry.ok = resp.ok;
+          entry.status = resp.status;
+          return resp;
+        } catch (err) {
+          entry.settled = true;
+          entry.rejected = true;
+          entry.error = String((err as any)?.message || err);
+          throw err;
+        }
+      }
+      return prevFetch(input as any, init);
+    };
+  });
+}
+
+test('PRC029-PW01: [F03 Case A] Real reload while preference PUT is received but NOT committed loses uncommitted preference', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 4;
+  let putReceived = false;
+  let releasePut!: () => void;
+  const putGate = new Promise<void>((res) => { releasePut = res; });
+  const serverEvents: Array<{ kind: string; theme?: string; rev?: number }> = [];
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      serverEvents.push({ kind: 'get', theme: serverTheme, rev: serverRevision });
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences?.theme && !putReceived) {
+      putReceived = true;
+      serverEvents.push({ kind: 'put_received_uncommitted', theme: body.preferences.theme, rev: Number(body.clientRevision || 0) });
+      // Hold request open BEFORE committing server state — NO route.abort(), NO synthetic pagehide
+      await putGate;
+      try {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: false,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: true,
+            revision: serverRevision,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          }),
+        });
+      } catch {
+        // Request already detached by genuine page.reload()
+      }
+      return;
+    }
+    try {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          noOp: false,
+          partial: Boolean(body.partial),
+          revision: serverRevision,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        }),
+      });
+    } catch {
+      // Detached during reload
+    }
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+
+    await expect.poll(() => putReceived, { timeout: 5000 }).toBe(true);
+    expect(serverTheme).toBe('midnight');
+
+    // Real browser reload while PUT is still held uncommitted
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toBeVisible();
+    await openSettingsThemeTab(page);
+    await expect(page.getByRole('button', { name: /midnight/i })).toHaveClass(/border-cyan-500/);
+    expect(serverTheme).toBe('midnight');
+    expect(serverEvents.some((e) => e.kind === 'put_received_uncommitted' && e.theme === 'light')).toBe(true);
+  } finally {
+    releasePut();
+  }
+});
+
+test('PRC029-PW02: [F03 Case B] Real reload after server commits preference PUT but BEFORE client receives ACK hydrates committed theme', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 4;
+  let serverCommitted = false;
+  let ackSentBeforeReload = false;
+  let reloadStarted = false;
+  let releaseResponse!: () => void;
+  const responseGate = new Promise<void>((res) => { releaseResponse = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences?.theme && !serverCommitted) {
+      // Commit server state BEFORE holding HTTP 200 response
+      serverTheme = String(body.preferences.theme);
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+      serverCommitted = true;
+      await responseGate;
+      if (!reloadStarted) {
+        ackSentBeforeReload = true;
+      }
+      try {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            acceptedWrite: true,
+            staleIgnored: false,
+            noOp: false,
+            partial: Boolean(body.partial),
+            revision: serverRevision,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          }),
+        });
+      } catch {
+        // Request detached by genuine page.reload()
+      }
+      return;
+    }
+
+    try {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          noOp: false,
+          partial: Boolean(body.partial),
+          revision: serverRevision,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        }),
+      });
+    } catch {
+      // Detached during reload
+    }
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+
+    await expect.poll(() => serverCommitted, { timeout: 5000 }).toBe(true);
+    expect(serverTheme).toBe('light');
+    expect(ackSentBeforeReload).toBe(false);
+
+    // Real browser reload while response is still held
+    reloadStarted = true;
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toBeVisible();
+    await openSettingsThemeTab(page);
+    await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+    expect(ackSentBeforeReload).toBe(false);
+  } finally {
+    releaseResponse();
+  }
+});
+
+test('PRC029-PW03: [F03 Case C] Real reload after server commit and browser ACK persists cleanly with zero duplicate hydration PUTs', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 4;
+  let putCount = 0;
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    putCount += 1;
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences?.theme) {
+      serverTheme = String(body.preferences.theme);
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+
+  const ackPromise = page.waitForResponse((r) => r.url().includes('/api/user/state') && r.request().method() === 'PUT' && r.status() === 200);
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await ackPromise;
+  expect(serverTheme).toBe('light');
+  expect(putCount).toBe(1);
+
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await page.waitForTimeout(450);
+  expect(putCount, 'Rehydration after acknowledged commit must emit zero duplicate PUTs').toBe(1);
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+});
+
+test('PRC029-PW04: [F02] Failed HTTP 503 keepalive does not poison deduplication; next lifecycle flushes same dirty snapshot and accepted snapshot stays deduplicated', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+
+  let keepaliveCount = 0;
+  let normalPutStarted = false;
+  let releaseNormalPut!: () => void;
+  const normalPutGate = new Promise<void>((res) => { releaseNormalPut = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: 'midnight',
+            showSkillSuggestions: true,
+          },
+          revision: 5,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (body.keepalive === true) {
+      keepaliveCount += 1;
+      if (keepaliveCount === 1) {
+        return route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'transient_unavailable' }),
+        });
+      }
+      const appliedIds = Array.isArray(body.sessions) ? body.sessions.map((s: any) => String(s.id)) : [];
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          noOp: false,
+          partial: true,
+          revision: 6,
+          appliedSessionIds: appliedIds,
+          staleSessionIds: [],
+        }),
+      });
+    }
+    if (body.operationType !== 'autosave') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: false,
+          acceptedWrite: false,
+          staleIgnored: true,
+          noOp: true,
+          partial: true,
+          revision: 5,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        }),
+      });
+    }
+    normalPutStarted = true;
+    await normalPutGate;
+    try {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          revision: 6,
+          appliedSessionIds: Array.isArray(body.sessions) ? body.sessions.map((s: any) => String(s.id)) : [],
+          staleSessionIds: [],
+        }),
+      });
+    } catch {
+      // ignore if detached
+    }
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const composer = await gotoWorkspaceReady(page);
+    await composer.fill('PRC029_F02_HTTP503_RETRY');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+    await expect(page.getByText('PRC029_F02_HTTP503_RETRY')).toBeVisible();
+    await expect.poll(() => normalPutStarted, { timeout: 5000 }).toBe(true);
+
+    // Attempt 1 -> HTTP 503
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(async () => page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return kps.length === 1 && kps[0].settled === true && kps[0].status === 503;
+    }), { timeout: 5000 }).toBe(true);
+
+    // Attempt 2 -> exact same unchanged dirty snapshot MUST be eligible after HTTP 503 failure
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(async () => page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return kps.length === 2 && kps[1].settled === true && kps[1].status === 200;
+    }), { timeout: 5000 }).toBe(true);
+
+    const sameBody = await page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return JSON.stringify(kps[0]?.body) === JSON.stringify(kps[1]?.body);
+    });
+    expect(sameBody, 'Retry after HTTP 503 must re-send exact same unchanged dirty snapshot').toBe(true);
+
+    // Attempt 3 -> accepted identical snapshot MUST remain deduplicated
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await page.waitForTimeout(100);
+    expect(keepaliveCount).toBe(2);
+
+    const errs = await page.evaluate(() => ({
+      unhandled: (window as any).__prc029UnhandledRejections || [],
+      pageErrors: (window as any).__prc029PageErrors || [],
+    }));
+    expect(errs.unhandled).toHaveLength(0);
+    expect(errs.pageErrors).toHaveLength(0);
+  } finally {
+    releaseNormalPut();
+  }
+});
+
+test('PRC029-PW05: [F02] Async keepalive rejection causes zero unhandledrejection, deduplicates while in-flight, and retries on next lifecycle', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+
+  let keepaliveCount = 0;
+  let normalPutStarted = false;
+  let releaseFirstKeepalive!: () => void;
+  const firstKeepaliveGate = new Promise<void>((res) => { releaseFirstKeepalive = res; });
+  let releaseNormalPut!: () => void;
+  const normalPutGate = new Promise<void>((res) => { releaseNormalPut = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: 'midnight',
+            showSkillSuggestions: true,
+          },
+          revision: 5,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (body.keepalive === true) {
+      keepaliveCount += 1;
+      if (keepaliveCount === 1) {
+        await firstKeepaliveGate;
+        return route.abort('failed');
+      }
+      const appliedIds = Array.isArray(body.sessions) ? body.sessions.map((s: any) => String(s.id)) : [];
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          partial: true,
+          revision: 6,
+          appliedSessionIds: appliedIds,
+          staleSessionIds: [],
+        }),
+      });
+    }
+    if (body.operationType !== 'autosave') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: false,
+          acceptedWrite: false,
+          staleIgnored: true,
+          noOp: true,
+          partial: true,
+          revision: 5,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        }),
+      });
+    }
+    normalPutStarted = true;
+    await normalPutGate;
+    try {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, acceptedWrite: true, revision: 6, appliedSessionIds: [], staleSessionIds: [] }),
+      });
+    } catch {
+      // ignore
+    }
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const composer = await gotoWorkspaceReady(page);
+    await composer.fill('PRC029_F02_INFLIGHT_REJECT');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+    await expect(page.getByText('PRC029_F02_INFLIGHT_REJECT')).toBeVisible();
+    // Wait until debounced normal PUT starts so pendingSyncRevisionRef is stable between attempts
+    await expect.poll(() => normalPutStarted, { timeout: 5000 }).toBe(true);
+
+    // First pagehide enters in-flight; immediate duplicate beforeunload must be deduplicated
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('pagehide'));
+      window.dispatchEvent(new Event('beforeunload'));
+    });
+    await expect.poll(() => keepaliveCount, { timeout: 5000 }).toBe(1);
+    await page.waitForTimeout(80);
+    expect(keepaliveCount, 'Duplicate lifecycle while keepalive is in flight must stay deduplicated').toBe(1);
+
+    // Abort first keepalive (async network rejection)
+    releaseFirstKeepalive();
+    await expect.poll(async () => page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return kps.length === 1 && kps[0].settled === true && kps[0].rejected === true;
+    }), { timeout: 5000 }).toBe(true);
+
+    // Next lifecycle retries EXACT identical body cleanly with zero unhandledrejection
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(async () => page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return kps.length === 2 && kps[1].settled === true && kps[1].status === 200;
+    }), { timeout: 5000 }).toBe(true);
+
+    const sameBody = await page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return JSON.stringify(kps[0]?.body) === JSON.stringify(kps[1]?.body);
+    });
+    expect(sameBody, 'Retry after async rejection must re-send exact same unchanged dirty snapshot').toBe(true);
+
+    const errs = await page.evaluate(() => ({
+      unhandled: (window as any).__prc029UnhandledRejections || [],
+      pageErrors: (window as any).__prc029PageErrors || [],
+    }));
+    expect(errs.unhandled).toHaveLength(0);
+    expect(errs.pageErrors).toHaveLength(0);
+  } finally {
+    releaseFirstKeepalive();
+    releaseNormalPut();
+  }
+});
+
+test('PRC029-PW06: [F02] Non-accepted HTTP 200 allows retry, new dirty mutation at same revision flushes, and HTTP 401 suppresses uncontrolled retries', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+
+  let keepaliveCount = 0;
+  let normalPutStarted = false;
+  let releaseNormalPut!: () => void;
+  const normalPutGate = new Promise<void>((res) => { releaseNormalPut = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: 'midnight',
+            showSkillSuggestions: true,
+          },
+          revision: 5,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (body.keepalive === true) {
+      keepaliveCount += 1;
+      if (keepaliveCount === 1) {
+        // HTTP 200 with non-accepted write contract
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: true,
+            revision: 5,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          }),
+        });
+      }
+      if (keepaliveCount === 2) {
+        // HTTP 401 auth rejection — must NOT loop uncontrollably with same token/body
+        return route.fulfill({
+          status: 401,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'unauthorized' }),
+        });
+      }
+      const appliedIds = Array.isArray(body.sessions) ? body.sessions.map((s: any) => String(s.id)) : [];
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          partial: true,
+          revision: 5,
+          appliedSessionIds: appliedIds,
+          staleSessionIds: [],
+        }),
+      });
+    }
+    if (body.operationType !== 'autosave') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: false,
+          acceptedWrite: false,
+          staleIgnored: true,
+          noOp: true,
+          partial: true,
+          revision: 5,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        }),
+      });
+    }
+    normalPutStarted = true;
+    await normalPutGate;
+    try {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, acceptedWrite: true, revision: 5, appliedSessionIds: [], staleSessionIds: [] }),
+      });
+    } catch {
+      // ignore
+    }
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const composer = await gotoWorkspaceReady(page);
+    await composer.fill('PRC029_F02_NON_ACCEPTED_200');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+    await expect(page.getByText('PRC029_F02_NON_ACCEPTED_200')).toBeVisible();
+    await expect.poll(() => normalPutStarted, { timeout: 5000 }).toBe(true);
+
+    // 1st -> HTTP 200 with acceptedWrite:false (NOT accepted, must remain retryable)
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(async () => page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return kps.length === 1 && kps[0].settled === true && kps[0].status === 200;
+    }), { timeout: 5000 }).toBe(true);
+
+    // 2nd -> retries same body -> gets HTTP 401
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(async () => page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return kps.length === 2 && kps[1].settled === true && kps[1].status === 401;
+    }), { timeout: 5000 }).toBe(true);
+
+    const sameBody = await page.evaluate(() => {
+      const kps = ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive);
+      return JSON.stringify(kps[0]?.body) === JSON.stringify(kps[1]?.body);
+    });
+    expect(sameBody, 'Retry after non-accepted HTTP 200 must re-send exact same unchanged dirty snapshot').toBe(true);
+
+    // Allow microtask/then handler for 401 outcome to settle before checking suppression
+    await page.waitForTimeout(50);
+
+    // 3rd -> same token + same body after 401 MUST stay suppressed (no uncontrolled retries)
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await page.waitForTimeout(100);
+    expect(keepaliveCount).toBe(2);
+
+    // Emit and finalize new content at the same revision -> new dirty body IS eligible and dispatches as #3
+    await page.evaluate(() => {
+      (window as any).__prc02Emit(0, 'text', 'PRC029_NEW_DIRTY_SAME_REV');
+      (window as any).__prc02End(0);
+    });
+    await expect(page.getByText('PRC029_NEW_DIRTY_SAME_REV')).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(() => keepaliveCount, { timeout: 5000 }).toBe(3);
+  } finally {
+    releaseNormalPut();
+  }
+});
+
+test('PRC029-PW07: [F02 / R7-02] Preference-only navigation with 2 clean historical sessions emits ZERO keepalive leaks', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+
+  let serverRevision = 9;
+  let prefPutInFlight = false;
+  let releasePrefPut!: () => void;
+  const prefPutGate = new Promise<void>((res) => { releasePrefPut = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [{ id: 'sk-keep', name: 'KeepSkill', trigger: '/k', description: 'd', content: 'PRIVATE_SKILL_BODY' }],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: 'midnight',
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences) {
+      prefPutInFlight = true;
+      await prefPutGate;
+      serverRevision = 10;
+    }
+    try {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          noOp: false,
+          partial: Boolean(body.partial),
+          revision: serverRevision,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        }),
+      });
+    } catch {
+      // ignore
+    }
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+    await expect.poll(() => prefPutInFlight, { timeout: 5000 }).toBe(true);
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('pagehide'));
+      window.dispatchEvent(new Event('beforeunload'));
+    });
+    await page.waitForTimeout(100);
+
+    const kps = await page.evaluate(() => ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive));
+    expect(kps).toHaveLength(0);
+    const allPuts = await page.evaluate(() => ((window as any).__prc029Fetches || []).filter((f: any) => f.method === 'PUT'));
+    expect(JSON.stringify(allPuts)).not.toContain('hist-clean-alpha');
+    expect(JSON.stringify(allPuts)).not.toContain('hist-clean-beta');
+    expect(JSON.stringify(allPuts)).not.toContain('PRIVATE_SKILL_BODY');
+  } finally {
+    releasePrefPut();
+  }
+});
+
+test('PRC029-PW08: [F01/F02] Account transition with pending keepalive and preference PUT never corrupts new account state', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+  await page.addInitScript(() => {
+    if (window.sessionStorage.getItem('prc029_account_b') === '1') {
+      window.localStorage.setItem('devengine_session', 'devgenie-prc029-user-b-token');
+      window.localStorage.setItem('session', 'devgenie-prc029-user-b-token');
+    }
+  });
+
+  let activeUser = { id: 'usr-prc029-a', email: 'a@devgenie.invalid', name: 'Account A', role: 'user' };
+  let oldKeepaliveHeld = false;
+  let releaseOldKeepalive!: () => void;
+  const oldKeepaliveGate = new Promise<void>((res) => { releaseOldKeepalive = res; });
+  const userBPuts: Array<Record<string, any>> = [];
+  const userBSessions = [
+    {
+      id: 'sess-prc029-b',
+      title: 'PRC029_USER_B_SESSION',
+      updatedAt: 500,
+      messages: [
+        { id: 'ub-1', role: 'user', content: 'User B prompt', interactionType: 'CHAT' },
+        { id: 'ab-1', role: 'model', content: 'PRC029_USER_B_CLEAN', parentMessageId: 'ub-1', interactionType: 'CHAT', messageRole: 'ASSISTANT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', generationPhase: 'done' },
+      ],
+    },
+  ];
+
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: activeUser }) }),
+  );
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    const isAccountB = String(req.headers()['authorization'] || '').includes('devgenie-prc029-user-b-token');
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: isAccountB ? userBSessions : [],
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: 'midnight',
+            showSkillSuggestions: true,
+          },
+          revision: isAccountB ? 7 : 1,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!isAccountB) {
+      if (body.keepalive === true && !oldKeepaliveHeld) {
+        oldKeepaliveHeld = true;
+        await oldKeepaliveGate;
+      }
+      try {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'stale_account_error' }),
+        });
+      } catch {
+        // detached
+      }
+      return;
+    }
+    userBPuts.push(JSON.parse(JSON.stringify(body)));
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        revision: 8,
+        appliedSessionIds: Array.isArray(body.sessions) ? body.sessions.map((s: any) => String(s.id)) : [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const composer = await gotoWorkspaceReady(page);
+    await composer.fill('PRC029_USER_A_LEAK_CANARY');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+    await expect(page.getByText('PRC029_USER_A_LEAK_CANARY')).toBeVisible();
+
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    await expect.poll(() => oldKeepaliveHeld, { timeout: 5000 }).toBe(true);
+
+    // Real Logout UI transition
+    await page.getByRole('button', { name: /Logout/i }).first().click();
+    await expect(page).not.toHaveURL(/\/app$/, { timeout: 5000 });
+
+    activeUser = { id: 'usr-prc029-b', email: 'b@devgenie.invalid', name: 'Account B', role: 'user' };
+    releaseOldKeepalive();
+
+    await page.evaluate(() => {
+      window.sessionStorage.setItem('prc029_account_b', '1');
+      window.localStorage.setItem('devengine_session', 'devgenie-prc029-user-b-token');
+      window.localStorage.setItem('session', 'devgenie-prc029-user-b-token');
+    });
+    await gotoWorkspaceReady(page);
+    await openSessionFromHistory(page, 'PRC029_USER_B_SESSION');
+    await expect(page.getByText('PRC029_USER_B_CLEAN')).toBeVisible();
+    expect(await page.locator('body').innerText()).not.toContain('PRC029_USER_A_LEAK_CANARY');
+    expect(JSON.stringify(userBPuts)).not.toContain('PRC029_USER_A_LEAK_CANARY');
+
+    const errs = await page.evaluate(() => ({
+      unhandled: (window as any).__prc029UnhandledRejections || [],
+      pageErrors: (window as any).__prc029PageErrors || [],
+    }));
+    expect(errs.unhandled).toHaveLength(0);
+    expect(errs.pageErrors).toHaveLength(0);
+  } finally {
+    releaseOldKeepalive();
+  }
+});
