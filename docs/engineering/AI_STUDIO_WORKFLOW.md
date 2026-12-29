@@ -61,7 +61,7 @@ Root `.gitignore` excludes the generated `/agents/` cache and keeps `.gemini/`, 
 - `50457053497` (`6f8d752c3ef23456503bfa77e4b2a3bd4ab0d6ac`): **`FAILED`** at `npm ci` (`@playwright/test@1.66.1` lockfile mismatch).
 - `50460252496` (`5dc9d15f74542ff0b8e456e5b75c9405526e36d0`): **`SUCCESS`** (`R39`–`R45` lockfile reconciled; hosted Playwright `11/11` passed in `18.6s`).
 - `50461842616` (`7d462d105a7530e3eb97aeb76e5e198a9dfbaef2`, job `155702986451`): **`FAILED`** in `test:review-r46-r48` (`Missing skill registry file: .agents/skill-registry.json` at `p01ReviewR46R48.test.ts:463` due to `.gitignore` excluding `.agents/`).
-- `50620144525` (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 `LICENSE*` files while keeping `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `docs/engineering/skills/notes/<id>/PROJECT_NOTES.md` files (resolved in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
+- `50620144525` (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 `LICENSE*` files while keeping `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `.agents/skills/<id>/PROJECT_NOTES.md` files (resolved in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
 - `51770274248` (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`, **HISTORICAL ONLY**): verification job `160045718433` **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real-PG Playwright). Resolved by **`LFR-R1` / `LFR-R1.2`** (`a71dfab20efd2dc7e24a7debc6e392f411bfc026`, CI **`51833560829`** `SUCCESS`).
 
 ## 6. Reusable AI Studio Bootstrap Prompt
@@ -100,7 +100,7 @@ When executing authorized live model smoke checks outside Google AI Studio:
 
 - **Incident Reference**: Hosted CI run `36` / ID [`52140067165`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/52140067165) (`81e57c679a49ef43e08092a5f8e690a41d8802ee`, verify job `161226698802`) failed due to missing `.agents/skill-registry.json`. PostgreSQL job `161226698660` passed (`PRC-02` PG `12/12`, DB PW `28/28`, `LIVE-R72-PW05`, `PRC02-PG-11`, `PRC02-PG-12`).
 - **Observed Facts vs. Hypotheses**:
-  - *Confirmed repository fact*: Known-good commit `88ad65a689cd61c7f33d99a6b5cda3d01145fbab` retains all 6 tracked `.agents/*` files (`.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `docs/engineering/skills/notes/<id>/PROJECT_NOTES.md` files).
+  - *Confirmed repository fact*: Known-good commit `88ad65a689cd61c7f33d99a6b5cda3d01145fbab` retains all 6 tracked `.agents/*` files (`.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `.agents/skills/<id>/PROJECT_NOTES.md` files).
   - *Confirmed local snapshot fact*: Prior to `PRC-02.4-01` recovery, the 4 empty skill subdirectories existed under `.agents/skills/`, while all 6 tracked files were absent.
   - *Consistent platform behavior*: AI Studio snapshot exports have previously dropped dot-directory or shell-written assets (historical CI `50620144525`).
   - *Unverified hypothesis*: Exact internal exporter filter/sync rule responsible for omitting the 6 files in `81e57c67` cannot be inspected from inside the snapshot (`HAS_DOT_GIT=false`, no export manifest API).
