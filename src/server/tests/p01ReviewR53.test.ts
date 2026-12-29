@@ -40,7 +40,7 @@ function sha256Hex(content: string): string {
 function seedSimulatedCheckoutFromRealRegistry(root: string) {
   const srcRoot = process.cwd();
   const realRegistry = JSON.parse(
-    fs.readFileSync(path.join(srcRoot, 'agents/skill-registry.json'), 'utf-8'),
+    fs.readFileSync(path.join(srcRoot, 'docs/engineering/skills/skill-registry.json'), 'utf-8'),
   );
 
   // Copy tracked source files (matching GitHub tree f4e76c79: NO SKILL.md, NO LICENSE*)
@@ -63,8 +63,8 @@ function seedSimulatedCheckoutFromRealRegistry(root: string) {
     'scripts/bootstrap-skills.mjs',
     'scripts/verify-skill-registry.mjs',
     'scripts/verify-portability.mjs',
-    'agents/skill-registry.json',
-    'agents/skill-routing.md',
+    'docs/engineering/skills/skill-registry.json',
+    'docs/engineering/skills/skill-routing.md',
   ];
 
   // Include referenced scripts/tests from package.json and ci.yml so portability reflects full repo layout
@@ -122,10 +122,10 @@ function seedMinimalBootstrapFixture(root: string, overrides: Record<string, unk
     approvedSourceRepositories: ['https://github.com/obra/superpowers'],
     skills: [skillEntry],
   };
-  writeRel(root, 'agents/skill-registry.json', JSON.stringify(registry, null, 2));
+  writeRel(root, 'docs/engineering/skills/skill-registry.json', JSON.stringify(registry, null, 2));
   writeRel(
     root,
-    'agents/skill-routing.md',
+    'docs/engineering/skills/skill-routing.md',
     '| Task | Primary | Files | Rule |\n|---|---|---|---|\n| **1. Test** | `sample-skill` | `SKILL.md` | Use it. |\n',
   );
   const urlMap = new Map<string, string>([
@@ -153,6 +153,34 @@ function makeMockFetch(urlMap: Map<string, string>, calls: string[], customHandl
 }
 
 const tests: TestCase[] = [
+  {
+    name: 'ENG-02B: losing the cache is recoverable, losing any tracked skill source blocks preflight',
+    run: async () => {
+      const { verifyPortability } = await import(portabilityModPath);
+      const tmp = makeTmpDir('devgenie-eng02b-');
+      try {
+        seedSimulatedCheckoutFromRealRegistry(tmp);
+        const inspect = () => verifyPortability({ rootDir: tmp, forceNoGit: true,
+          allowMissingReproducibleAssets: true, requireLicenseIntegrity: false });
+        const before = inspect();
+        assert.equal(before.missingReproducibleAssets.length, 18);
+        assert.equal(before.errors.some((e: string) => e.includes('docs/engineering/skills/')), false);
+        const sources = before.requiredExportFiles.filter((p: string) => p.startsWith('docs/engineering/skills/'));
+        assert.equal(sources.length, 6);
+        for (const rel of sources) {
+          const file = path.join(tmp, rel);
+          const original = fs.readFileSync(file);
+          fs.unlinkSync(file);
+          const result = inspect();
+          assert.equal(result.ok, false);
+          assert.ok(result.errors.some((e: string) => e.includes('Missing mandatory file') && e.endsWith(rel)), rel);
+          fs.writeFileSync(file, original);
+        }
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  },
   {
     name: 'R53.1: Simulated GitHub checkout (missing all 9 SKILL.md + 9 LICENSE*) fails verify:skills & passes portability --pre-bootstrap',
     run: async () => {
@@ -540,7 +568,7 @@ const tests: TestCase[] = [
   {
     name: 'R53.7: Workspace registry, CI workflow ordering, and docs accurately record R53 & run 50620144525',
     run: () => {
-      const reg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'agents/skill-registry.json'), 'utf-8'));
+      const reg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'docs/engineering/skills/skill-registry.json'), 'utf-8'));
       assert.equal(reg.skills.length, 9);
       assert.ok(Array.isArray(reg.approvedSourceRepositories) && reg.approvedSourceRepositories.length === 4);
       for (const s of reg.skills) {
@@ -557,7 +585,7 @@ const tests: TestCase[] = [
       const idxPort = ciYml.indexOf('run: npm run verify:portability');
       const idxR53 = ciYml.indexOf('run: npm run test:review-r53');
       assert.ok(idxCi > 0 && idxBoot > idxCi && idxVerify > idxBoot && idxPort > idxVerify && idxR53 > idxPort);
-      assert.doesNotMatch(ciYml, /if\s+\[\s+-f\s+\.?agents\/skill-registry\.json\s+\]/);
+      assert.doesNotMatch(ciYml, /if\s+\[\s+-f\s+(?:\.?agents|docs\/engineering\/skills)\/skill-registry\.json\s+\]/);
 
       for (const doc of [
         'AGENTS.md',

@@ -1,6 +1,6 @@
 # DevGenie — Current Context Snapshot (`CURRENT_CONTEXT.md`)
 
-> **ENG-01** — Use `agents/` for current engineering assets. Earlier recovery records refer to the old path. AI Studio round-trip verification remains pending.
+> **ENG-02B** — Registry, routing and four project notes live under `docs/engineering/skills/`. Bootstrap regenerates 18 ignored downloads under `agents/skills/`. GitHub `291625f1` lacked all six sources despite the PRC-02.8 local recovery. AI Studio round-trip verification remains pending.
 
 > **Last Updated**: `2026-12-29` (`PRC-02.8` + `PRC-02.8-R0` local work complete on top of `REVIEWER_SUPPLIED` baseline `dd885262232f3cfece8ea7d0c3d171eaf1c6bdea` / hosted CI `#45` `SUCCESS` [baseline-only]; `LFR-R1` / `LFR-R1.2` remains **`ACCEPTED / CLOSED`**; `PRC-02.8-R0` restored all 6 tracked `agents/*` files byte-for-byte twice after session/snapshot deletion; `PRC-02.8-F01` **`LOCALLY_VERIFIED`**, `PRC-02.8-F02` **`LOCALLY_VERIFIED`**, `PRC-02.8-F03` **`LOCALLY_VERIFIED`**; `PRC-02`, `PROD-05`, and `A05` remain **`OPEN`**)  
 > **Purpose**: Authoritative compact context sheet for Google AI Studio's single locked conversation. Read this first at the start of every task; treat older chat turns as historical background when they conflict with verified files below.
@@ -67,7 +67,7 @@
 - Runtime flags unchanged: `USE_EXECUTION_TOOLS=false`, `SANDBOX_PROVIDER=e2b`.
 - Never execute live model/DB/cloud-sandbox calls inside AI Studio (`HAS_DOT_GIT=false`).
 - Never push, deploy, write to external Notion during `PRC-01`, run `git init`, `npm audit fix --force`, or self-accept milestones.
-- Keep `docs/brain/`, `agents/`, and `AGENTS.md` excluded from runtime prompts and `dist/` (`ADR-P00-002` / Invariant 17).
+- Keep `docs/brain/`, `docs/engineering/skills/`, `agents/`, and `AGENTS.md` excluded from runtime prompts and `dist/` (`ADR-P00-002` / Invariant 17).
 - User-uploaded screenshots are task context unless explicitly intended as application assets — never leave them in `public/` or `dist/`.
 
 ## 7. Open Investigations & Pending Gates

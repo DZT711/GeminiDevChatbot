@@ -268,9 +268,14 @@ function validateRegistryForBootstrap(rootDir, registryRel, routingRel, approved
     }
 
     if (entry.notesPath !== undefined) {
-      const notesRes = resolveSafeDestination(rootDir, id, entry.notesPath);
-      if (!notesRes.ok) {
-        errors.push(`Skill "${id}" notesPath rejected: ${notesRes.reason}`);
+      const expected = `docs/engineering/skills/notes/${id}/PROJECT_NOTES.md`;
+      if (entry.notesPath !== expected || !isSafeRelativePath(entry.notesPath)) {
+        errors.push(`Skill "${id}" notesPath rejected: expected ${expected}`);
+        continue;
+      }
+      const notesRes = hasSafePathChainNoSymlinks(rootDir, path.resolve(rootDir, expected));
+      if (!notesRes.ok || !notesRes.exists) {
+        errors.push(`Skill "${id}" notesPath rejected: ${notesRes.reason || 'missing tracked project notes'}`);
       }
     }
 
@@ -552,8 +557,8 @@ function writeFileAtomically(destAbs, buf) {
 
 export async function bootstrapSkills(options = {}) {
   const rootDir = path.resolve(options.rootDir || process.cwd());
-  const registryRel = options.registryPath || 'agents/skill-registry.json';
-  const routingRel = options.routingPath || 'agents/skill-routing.md';
+  const registryRel = options.registryPath || 'docs/engineering/skills/skill-registry.json';
+  const routingRel = options.routingPath || 'docs/engineering/skills/skill-routing.md';
   const offline = Boolean(options.offline);
   const repair = Boolean(options.repair);
   const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;

@@ -18,16 +18,16 @@ Treat these as normal operating conditions:
 | Mode | Where It Applies | How It Works |
 |---|---|---|
 | **Native skill loading** | Runtimes with built-in skill discovery (**not** assumed or claimed in AI Studio snapshots) | Tool host auto-mounts `SKILL.md` directories |
-| **Instruction-based loading + deterministic bootstrap (DevGenie baseline)** | Google AI Studio exported snapshots & hosted CI | Run `npm run bootstrap:skills` (restores missing pinned assets) → `npm run verify:skills` → read `agents/skill-routing.md` → load only matched `agents/skills/<id>/SKILL.md` + `PROJECT_NOTES.md` |
+| **Instruction-based loading + deterministic bootstrap (DevGenie baseline)** | Google AI Studio exported snapshots & hosted CI | Run `npm run bootstrap:skills` (restores missing pinned assets) → `npm run verify:skills` → read `docs/engineering/skills/skill-routing.md` → load only matched `agents/skills/<id>/SKILL.md` + `PROJECT_NOTES.md` |
 
-All 9 reviewed skills under `agents/skills/` are instruction-only Markdown files from 4 approved GitHub repositories (`vercel-labs/skills`, `obra/superpowers`, `anthropics/skills`, `github/awesome-copilot`) at immutable 40-char commit SHAs with verified MIT or Apache-2.0 licenses and SHA-256 checksums for **both** `SKILL.md` and `LICENSE*` recorded in `agents/skill-registry.json`. Zero unreviewed third-party executable scripts are vendored.
+All 9 reviewed skills under `agents/skills/` are instruction-only Markdown files from 4 approved GitHub repositories (`vercel-labs/skills`, `obra/superpowers`, `anthropics/skills`, `github/awesome-copilot`) at immutable 40-char commit SHAs with verified MIT or Apache-2.0 licenses and SHA-256 checksums for **both** `SKILL.md` and `LICENSE*` recorded in `docs/engineering/skills/skill-registry.json`. Zero unreviewed third-party executable scripts are vendored.
 
 Every future engineering task begins by:
 1. Reading `AGENTS.md` and canonical roadmap/state docs.
-2. Checking `agents/skill-registry.json` and `agents/skill-routing.md`.
+2. Checking `docs/engineering/skills/skill-registry.json` and `docs/engineering/skills/skill-routing.md`.
 3. Restoring missing approved assets via `npm run bootstrap:skills` (zero downloads if valid assets already exist; offline failures report actionable diagnostics).
 4. Verifying skill integrity via `npm run verify:skills`.
-5. Selecting relevant skills automatically using `agents/skill-routing.md`.
+5. Selecting relevant skills automatically using `docs/engineering/skills/skill-routing.md`.
 6. Loading only relevant `SKILL.md` + `PROJECT_NOTES.md` instructions.
 7. Applying the selected engineering procedures (use `find-skills` when coverage is insufficient; require provenance, compatibility, license, and SHA-256 integrity review before registering new skills).
 8. Reporting skills actually applied in the final handoff report.
@@ -35,10 +35,10 @@ Every future engineering task begins by:
 ## 3. Tracked Source Files vs Reproducible Reviewed Assets (`R49` / `R53`)
 
 AI Studio snapshot exports may omit files created via shell commands (confirmed in hosted CI run `50620144525`). Therefore DevGenie separates:
-- **Required tracked source files** (must always exist in checkout/export): `AGENTS.md`, `.gitignore`, `package.json`, `package-lock.json`, `.github/workflows/ci.yml`, `agents/skill-registry.json`, `agents/skill-routing.md`, the 4 `PROJECT_NOTES.md` files, `scripts/bootstrap-skills.mjs`, `scripts/verify-skill-registry.mjs`, `scripts/verify-portability.mjs`, and core source/test/config files.
+- **Required tracked source files** (must always exist in checkout/export): `AGENTS.md`, `.gitignore`, `package.json`, `package-lock.json`, `.github/workflows/ci.yml`, `docs/engineering/skills/skill-registry.json`, `docs/engineering/skills/skill-routing.md`, the 4 `docs/engineering/skills/notes/<id>/PROJECT_NOTES.md` files, `scripts/bootstrap-skills.mjs`, `scripts/verify-skill-registry.mjs`, `scripts/verify-portability.mjs`, and core source/test/config files.
 - **Reproducible reviewed assets** (may be absent pre-bootstrap; must exist and pass SHA-256 verification after `npm run bootstrap:skills`): the 9 pinned `SKILL.md` files and 9 pinned `LICENSE*` files.
 
-Root `.gitignore` continues to narrowly allowlist `AGENTS.md` and reviewed `agents/` files while keeping `.gemini/`, `/.claude/`, `/agent/`, `GEMINI.md`, `skills-lock.json`, `.env*`, caches, temp files, and any unreviewed files/scripts excluded. Never commit `.gemini/settings.json` or expose `NOTION_PAT`.
+Root `.gitignore` excludes the generated `/agents/` cache and keeps `.gemini/`, `/.claude/`, `/agent/`, `GEMINI.md`, `skills-lock.json`, `.env*`, caches, temp files, and private tool settings excluded. Never commit `.gemini/settings.json` or expose `NOTION_PAT`.
 
 ## 4. Verification Before Handoff
 
@@ -61,7 +61,7 @@ Root `.gitignore` continues to narrowly allowlist `AGENTS.md` and reviewed `agen
 - `50457053497` (`6f8d752c3ef23456503bfa77e4b2a3bd4ab0d6ac`): **`FAILED`** at `npm ci` (`@playwright/test@1.66.1` lockfile mismatch).
 - `50460252496` (`5dc9d15f74542ff0b8e456e5b75c9405526e36d0`): **`SUCCESS`** (`R39`–`R45` lockfile reconciled; hosted Playwright `11/11` passed in `18.6s`).
 - `50461842616` (`7d462d105a7530e3eb97aeb76e5e198a9dfbaef2`, job `155702986451`): **`FAILED`** in `test:review-r46-r48` (`Missing skill registry file: .agents/skill-registry.json` at `p01ReviewR46R48.test.ts:463` due to `.gitignore` excluding `.agents/`).
-- `50620144525` (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 `LICENSE*` files while keeping `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `PROJECT_NOTES.md` files (resolved in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
+- `50620144525` (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 `LICENSE*` files while keeping `AGENTS.md`, `.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `.agents/skills/<id>/PROJECT_NOTES.md` files (resolved in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
 - `51770274248` (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`, **HISTORICAL ONLY**): verification job `160045718433` **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real-PG Playwright). Resolved by **`LFR-R1` / `LFR-R1.2`** (`a71dfab20efd2dc7e24a7debc6e392f411bfc026`, CI **`51833560829`** `SUCCESS`).
 
 ## 6. Reusable AI Studio Bootstrap Prompt
@@ -69,7 +69,7 @@ Root `.gitignore` continues to narrowly allowlist `AGENTS.md` and reviewed `agen
 Paste this short prompt at the start of future DevGenie tasks in AI Studio:
 
 ```text
-Before editing, read AGENTS.md, agents/skill-registry.json, agents/skill-routing.md,
+Before editing, read AGENTS.md, docs/engineering/skills/skill-registry.json, docs/engineering/skills/skill-routing.md,
 IMPLEMENTATION_PLAN.md, docs/TECHNICAL_DEBT.md, and docs/brain/pages/{Project State,Tasks,Decisions}.md.
 Run npm run bootstrap:skills (only missing approved files downloaded; SHA-256 verified)
 and npm run verify:skills. Select and load only matched agents/skills/<id>/SKILL.md
@@ -100,12 +100,12 @@ When executing authorized live model smoke checks outside Google AI Studio:
 
 - **Incident Reference**: Hosted CI run `36` / ID [`52140067165`](https://github.com/DZT711/GeminiDevChatbot/actions/runs/52140067165) (`81e57c679a49ef43e08092a5f8e690a41d8802ee`, verify job `161226698802`) failed due to missing `.agents/skill-registry.json`. PostgreSQL job `161226698660` passed (`PRC-02` PG `12/12`, DB PW `28/28`, `LIVE-R72-PW05`, `PRC02-PG-11`, `PRC02-PG-12`).
 - **Observed Facts vs. Hypotheses**:
-  - *Confirmed repository fact*: Known-good commit `88ad65a689cd61c7f33d99a6b5cda3d01145fbab` retains all 6 tracked `.agents/*` files (`.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `PROJECT_NOTES.md` files).
+  - *Confirmed repository fact*: Known-good commit `88ad65a689cd61c7f33d99a6b5cda3d01145fbab` retains all 6 tracked `.agents/*` files (`.agents/skill-registry.json`, `.agents/skill-routing.md`, and the 4 `.agents/skills/<id>/PROJECT_NOTES.md` files).
   - *Confirmed local snapshot fact*: Prior to `PRC-02.4-01` recovery, the 4 empty skill subdirectories existed under `.agents/skills/`, while all 6 tracked files were absent.
   - *Consistent platform behavior*: AI Studio snapshot exports have previously dropped dot-directory or shell-written assets (historical CI `50620144525`).
   - *Unverified hypothesis*: Exact internal exporter filter/sync rule responsible for omitting the 6 files in `81e57c67` cannot be inspected from inside the snapshot (`HAS_DOT_GIT=false`, no export manifest API).
 - **Mandatory Recovery & Preflight Procedure**:
-  1. Verify presence and SHA-256 of the 6 tracked `agents/*` files before starting engineering tasks.
+  1. Verify presence and SHA-256 of the 6 tracked files under `docs/engineering/skills/` before starting engineering tasks.
   2. If any are missing in a snapshot, restore byte-for-byte from a pinned known-good GitHub commit (`raw.githubusercontent.com/DZT711/GeminiDevChatbot/<sha>/<path>`) and verify SHA-256 checksums immediately post-write (never overwrite or edit `skill-registry.json`, `skill-routing.md`, or `PROJECT_NOTES.md` heuristically).
   3. Run `npm run bootstrap:skills` (`9` skills / `18` assets) → `npm run verify:skills` → `npm run verify:portability`.
   4. Never declare a snapshot export-ready while any required tracked source file is missing; explicitly record:
@@ -114,7 +114,7 @@ When executing authorized live model smoke checks outside Google AI Studio:
      - `REMOTE_GIT_CONFIRMATION_PENDING` — until the owner pushes/syncs and hosted GitHub Actions CI passes on the exact commit SHA.
 
 
-## ENG-01 — Verify the visible engineering directory after sync
+## ENG-02B — Verify tracked sources after sync
 
-Use a pinned commit containing `agents/` for recovery. Pre-ENG-01 registry and routing files point to the retired directory. Do not copy them into the new tree.
-After importing into AI Studio, compare the two control files and four project notes with the pinned commit before bootstrap. Inspect the export diff for deletions or unexpected generated files before syncing. Verify the same six paths and hashes on GitHub after an authorized round trip. A local or hosted CI pass alone does not prove snapshot persistence.
+Recover only from a pinned ENG-02B or later commit with the same layout. The registry and routing live under `docs/engineering/skills/`. Follow each `notesPath` for project notes. Never recover these from the generated cache. A clean checkout may lack `agents/` entirely. Bootstrap recreates only the pinned downloads.
+After importing into AI Studio and again after a genuine workspace recreation, compare the two control files and four project notes with the pinned commit before bootstrap. Inspect the export diff for deletions or unexpected generated files before syncing. Verify the same six paths and hashes on GitHub after an authorized round trip. A local or hosted CI pass alone does not prove snapshot persistence.
