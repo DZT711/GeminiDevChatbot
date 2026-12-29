@@ -38,7 +38,7 @@ Execute this procedure on **every task**:
 5. **Keep It Clean, Honest & Safe**
    - **Never** include API keys, tokens, passwords, `.env` values, raw chat transcripts, or personal user data in `Lessons.md` or Notion.
    - **Never** invent Git SHAs, unverified causes, or claim a lesson is enforced automatically when it is instruction-based.
-   - After editing `docs/brain/pages/Lessons.md`, `AGENTS.md`, or `agents/skill-routing.md`, run `npm run verify:skills` and `npm run verify:portability` before closing the task (reporting any pre-existing artifacts honestly).
+   - After editing `docs/brain/pages/Lessons.md`, `AGENTS.md`, or `docs/engineering/skills/skill-routing.md`, run `npm run verify:skills` and `npm run verify:portability` before closing the task (reporting any pre-existing artifacts honestly).
 
 6. **Sync Durable Lessons to Notion (Developer Brain CLI)**
    - After updating `docs/brain/pages/Lessons.md`, preview sanitized entries with:

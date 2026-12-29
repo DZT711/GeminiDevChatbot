@@ -74,8 +74,8 @@ function extractRoutingSkillIds(routingMarkdown, knownSkillIds) {
 
 export function verifySkillRegistry(options = {}) {
   const rootDir = path.resolve(options.rootDir || process.cwd());
-  const registryRel = options.registryPath || 'agents/skill-registry.json';
-  const routingRel = options.routingPath || 'agents/skill-routing.md';
+  const registryRel = options.registryPath || 'docs/engineering/skills/skill-registry.json';
+  const routingRel = options.routingPath || 'docs/engineering/skills/skill-routing.md';
   const requireLicenseIntegrity = Boolean(options.requireLicenseIntegrity);
   const errors = [];
 
@@ -212,7 +212,8 @@ export function verifySkillRegistry(options = {}) {
     }
 
     if (entry.notesPath !== undefined) {
-      if (typeof entry.notesPath !== 'string' || !isSafeRelativePath(entry.notesPath)) {
+      if (typeof entry.notesPath !== 'string' || !isSafeRelativePath(entry.notesPath) ||
+          entry.notesPath !== `docs/engineering/skills/notes/${id}/PROJECT_NOTES.md`) {
         errors.push(`Skill "${id}" has unsafe or invalid notesPath "${String(entry.notesPath)}".`);
       } else {
         const absNotes = resolveInsideRoot(rootDir, entry.notesPath);

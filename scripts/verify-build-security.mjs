@@ -104,6 +104,12 @@ export const FORBIDDEN_PUBLIC_BOUNDARY_RULES = [
     test: (rel) => /aistudio/i.test(rel),
   },
   {
+    id: 'DEV_SKILL_SOURCES',
+    reason: 'Internal skill registry, routing and project notes must stay out of public/ and dist/.',
+    remediation: 'Remove the copied docs/engineering/skills directory and rebuild.',
+    test: (rel) => /(^|[\\/])docs[\\/]engineering[\\/]skills([\\/]|$)/i.test(rel),
+  },
+  {
     id: 'DEV_SKILLS_DIRECTORY',
     reason: 'Internal agents/ or legacy .agents/ engineering directory must not be exposed in public/ or dist/.',
     remediation: 'Remove agents/ or legacy .agents/ copies from public/ and rebuild dist/.',

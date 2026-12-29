@@ -53,12 +53,12 @@ function seedMinimalPortableFixture(root: string) {
   writeRel(root, 'agents/skills/sample-skill/LICENSE', 'MIT License\n');
   writeRel(
     root,
-    'agents/skill-routing.md',
+    'docs/engineering/skills/skill-routing.md',
     '| Task | Primary | Files | Rule |\n|---|---|---|---|\n| **1. Test** | `sample-skill` | `SKILL.md` | Use it. |\n',
   );
   writeRel(
     root,
-    'agents/skill-registry.json',
+    'docs/engineering/skills/skill-registry.json',
     JSON.stringify(
       {
         schemaVersion: '1.0.0',
@@ -92,15 +92,7 @@ function seedMinimalPortableFixture(root: string) {
       'node_modules/',
       '.env*',
       '!.env.example',
-      'agents/*',
-      '!agents/skill-registry.json',
-      '!agents/skill-routing.md',
-      '!agents/skills/',
-      'agents/skills/*',
-      '!agents/skills/sample-skill/',
-      'agents/skills/sample-skill/*',
-      '!agents/skills/sample-skill/SKILL.md',
-      '!agents/skills/sample-skill/LICENSE',
+      '/agents/',
       '/.claude/',
       '.gemini/',
       'test-results/',
@@ -134,13 +126,21 @@ function seedMinimalPortableFixture(root: string) {
 const tests: TestCase[] = [
   // ================= R49: Portable Skill Registry & Unconditional CI =================
   {
-    name: 'R49.1: Real workspace .gitignore allowlists reviewed skill assets and excludes private files',
+    name: 'R49.1: Real workspace .gitignore tracks skill sources and ignores the cache and excludes private files',
     run: async () => {
       const { verifyPortability } = await import(portabilityModPath);
       const res = verifyPortability({ rootDir: process.cwd() });
       assert.equal(res.ok, true, `Expected portability PASS, got: ${res.errors.join('; ')}`);
       assert.equal(res.skillRegistryOk, true);
       assert.equal(res.skillCount, 9);
+      const sources = res.requiredExportFiles.filter((p: string) => p.startsWith('docs/engineering/skills/'));
+      assert.equal(sources.length, 6);
+      assert.equal(res.reproducibleAssets.length, 18);
+      for (const asset of res.files) {
+        if (asset.category !== 'reproducible-reviewed-asset') continue;
+        assert.equal(asset.gitignoreExcluded, true);
+        assert.equal(res.requiredExportFiles.includes(asset.path), false);
+      }
       for (const priv of res.privateExclusions) {
         assert.equal(priv.ok, true, `Expected private path to remain ignored: ${priv.path}`);
       }
@@ -148,7 +148,7 @@ const tests: TestCase[] = [
       assert.match(ciYml, /run:\s*npm run verify:skills/);
       assert.match(ciYml, /run:\s*npm run verify:portability/);
       assert.match(ciYml, /run:\s*npm run test:review-r49-r52/);
-      assert.doesNotMatch(ciYml, /if\s+\[\s+-f\s+\.?agents\/skill-registry\.json\s+\]/);
+      assert.doesNotMatch(ciYml, /if\s+\[\s+-f\s+(?:\.?agents|docs\/engineering\/skills)\/skill-registry\.json\s+\]/);
     },
   },
   // ================= R50: Pre-Handoff Portability Verifier =================
@@ -170,18 +170,18 @@ const tests: TestCase[] = [
     },
   },
   {
-    name: 'R50.2: Portability verifier fails closed on ignored agents/, ignored AGENTS.md, missing skill files, leaked .gemini/, and conditional CI skip',
+    name: 'R50.2: Portability verifier fails closed on ignored skill sources, ignored AGENTS.md, missing skill files, leaked .gemini/, and conditional CI skip',
     run: async () => {
       const { verifyPortability } = await import(portabilityModPath);
 
-      // Case A: blanket agents/ ignore
+      // Case A: ignored skill sources
       let tmp = makeTmpDir('devgenie-r50-a-');
       try {
         seedMinimalPortableFixture(tmp);
-        writeRel(tmp, '.gitignore', 'node_modules/\n.env*\nagents/\n/.claude/\n.gemini/\ntest-results/\nplaywright-report/\nblob-report/\n');
+        writeRel(tmp, '.gitignore', 'node_modules/\n.env*\nagents/\ndocs/engineering/skills/\n/.claude/\n.gemini/\ntest-results/\nplaywright-report/\nblob-report/\n');
         const res = verifyPortability({ rootDir: tmp, forceNoGit: true });
         assert.equal(res.ok, false);
-        assert.ok(res.errors.some((e: string) => /excluded by \.gitignore.*\bagents\/skill-registry\.json/.test(e)));
+        assert.ok(res.errors.some((e: string) => /excluded by \.gitignore.*\bdocs\/engineering\/skills\/skill-registry\.json/.test(e)));
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
@@ -228,7 +228,7 @@ const tests: TestCase[] = [
       tmp = makeTmpDir('devgenie-r50-e-');
       try {
         seedMinimalPortableFixture(tmp);
-        writeRel(tmp, '.github/workflows/ci.yml', 'steps:\n  - run: if [ -f agents/skill-registry.json ]; then npm run verify:skills; fi\n');
+        writeRel(tmp, '.github/workflows/ci.yml', 'steps:\n  - run: if [ -f docs/engineering/skills/skill-registry.json ]; then npm run verify:skills; fi\n');
         const res = verifyPortability({ rootDir: tmp, forceNoGit: true });
         assert.equal(res.ok, false);
         assert.ok(res.errors.some((e: string) => /conditionally skips verify:skills/.test(e)));

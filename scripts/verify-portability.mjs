@@ -459,10 +459,10 @@ export function collectMandatoryExportFiles(rootDir) {
     }
   }
 
-  add('agents/skill-registry.json', 'required-tracked-source', 'skill-registry');
-  add('agents/skill-routing.md', 'required-tracked-source', 'skill-registry');
+  add('docs/engineering/skills/skill-registry.json', 'required-tracked-source', 'skill-registry');
+  add('docs/engineering/skills/skill-routing.md', 'required-tracked-source', 'skill-registry');
 
-  const regPath = path.join(rootDir, 'agents/skill-registry.json');
+  const regPath = path.join(rootDir, 'docs/engineering/skills/skill-registry.json');
   if (fs.existsSync(regPath)) {
     try {
       const reg = JSON.parse(fs.readFileSync(regPath, 'utf-8'));
@@ -533,13 +533,22 @@ export function verifyPortability(options = {}) {
         errors.push(`Missing mandatory file (${item.category}): ${item.path}`);
       }
     }
-    if (gitignoreExcluded) {
+    // Generated downloads must exist after bootstrap, but never belong in the export.
+    if (isReproducible) {
+      if (!gitignoreExcluded || gitTracked === true) {
+        errors.push(`Reproducible skill cache must be ignored and untracked: ${item.path}`);
+      }
+    } else if (gitignoreExcluded) {
       errors.push(`Mandatory file excluded by .gitignore (${item.category}): ${item.path}`);
     } else if (hasGit && gitIgnored === true && !gitTracked) {
       errors.push(`Mandatory file ignored by Git and untracked (${item.category}): ${item.path}`);
     }
     if (hasGit && exists && !gitTracked && !isReproducible) {
-      warnings.push(`Required tracked source file exists locally but is not yet tracked by Git: ${item.path}`);
+      if (item.path.startsWith('docs/engineering/skills/')) {
+        errors.push(`Engineering source missing from Git index: ${item.path}`);
+      } else {
+        warnings.push(`Required tracked source file exists locally but is not yet tracked by Git: ${item.path}`);
+      }
     }
 
     fileReports.push({
@@ -580,8 +589,8 @@ export function verifyPortability(options = {}) {
     if (!ciText.includes('npm run verify:skills')) {
       errors.push('.github/workflows/ci.yml is missing mandatory npm run verify:skills step.');
     }
-    if (/if\s+\[\s+-f\s+\.?agents\/skill-registry\.json\s+\]/.test(ciText)) {
-      errors.push('.github/workflows/ci.yml still conditionally skips verify:skills on missing agents/skill-registry.json.');
+    if (/if\s+\[\s+-f\s+(?:\.?agents|docs\/engineering\/skills)\/skill-registry\.json\s+\]/.test(ciText)) {
+      errors.push('.github/workflows/ci.yml still conditionally skips verify:skills on missing docs/engineering/skills/skill-registry.json.');
     }
     const idxBootstrap = ciText.indexOf('npm run bootstrap:skills');
     const idxVerifySkills = ciText.indexOf('npm run verify:skills');
@@ -657,7 +666,7 @@ export function verifyPortability(options = {}) {
     requiredExportFiles: fileReports
       .filter(
         (f) =>
-          f.path.startsWith('agents/') ||
+          f.path.startsWith('docs/engineering/skills/') ||
           f.path === 'AGENTS.md' ||
           f.path === '.gitignore' ||
           f.path === '.github/workflows/ci.yml' ||

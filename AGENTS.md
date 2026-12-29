@@ -2,7 +2,7 @@
 
 > **Canonical Roadmap Authority**: [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) (`P00–P12` roadmap; `P01-A-01` and `P01-A-02` are **OWNER ACCEPTED**; `P01-A-03`–`P12` remain paused until explicit owner authorization).  
 > **Local Brain & Debt**: `docs/TECHNICAL_DEBT.md`, `docs/brain/pages/Project State.md`, `docs/brain/pages/Tasks.md`, `docs/brain/pages/Decisions.md`.  
-> **Skill Routing**: [`agents/skill-routing.md`](./agents/skill-routing.md) and [`agents/skill-registry.json`](./agents/skill-registry.json).
+> **Skill Routing**: [`docs/engineering/skills/skill-routing.md`](./docs/engineering/skills/skill-routing.md) and [`docs/engineering/skills/skill-registry.json`](./docs/engineering/skills/skill-registry.json).
 
 ---
 
@@ -34,11 +34,11 @@
 Every engineering task MUST begin by executing these 8 steps:
 
 1. **Read project instructions**: `AGENTS.md`, `IMPLEMENTATION_PLAN.md`, `docs/TECHNICAL_DEBT.md`, and `docs/brain/pages/{Project State,Tasks,Decisions}.md`.
-2. **Check the skill registry**: Inspect `agents/skill-registry.json` and `agents/skill-routing.md`.
+2. **Check the skill registry**: Inspect `docs/engineering/skills/skill-registry.json` and `docs/engineering/skills/skill-routing.md`.
 3. **Restore missing approved assets where necessary**: Run `npm run bootstrap:skills` (downloads only missing approved `SKILL.md` / `LICENSE*` assets from immutable pinned 40-char GitHub commit SHAs with SHA-256 verification before atomic writes; zero downloads when valid files already exist; never requires credentials).
 4. **Verify skill integrity**: Run `npm run verify:skills` (enforces schema, provenance, license source path, license SHA-256, `SKILL.md` SHA-256, frontmatter, and routing).
-5. **Select relevant skills automatically** using the deterministic routing table in `agents/skill-routing.md`.
-6. **Load only relevant skill instructions** (`agents/skills/<skill-id>/SKILL.md` and `PROJECT_NOTES.md`, if present) via progressive disclosure.
+5. **Select relevant skills automatically** using the deterministic routing table in `docs/engineering/skills/skill-routing.md`.
+6. **Load only relevant skill instructions** (`agents/skills/<skill-id>/SKILL.md` and the registry’s `notesPath`, if present) via progressive disclosure.
 7. **Apply the selected engineering procedures** (never run `npx skills add ... -g -y` or execute unreviewed third-party scripts; use `find-skills` when coverage is insufficient, and review provenance, compatibility, license, and SHA-256 integrity before registering any new external skill).
 8. **Report skills actually applied** honestly in the final verification summary.
 
@@ -48,13 +48,13 @@ Every engineering task MUST begin by executing these 8 steps:
 
 ## 3. Repository & Security Guardrails
 
-- **Developer Brain Isolation (`ADR-P00-002` / Invariant 17)**: Never inject `docs/brain/`, `agents/`, or `AGENTS.md` into runtime chat prompts or public `dist/` assets.
+- **Developer Brain Isolation (`ADR-P00-002` / Invariant 17)**: Never inject `docs/brain/`, `docs/engineering/skills/`, `agents/`, or `AGENTS.md` into runtime chat prompts or public `dist/` assets.
 - **Sandbox & Tool Execution Safety**: Keep `USE_EXECUTION_TOOLS=false` and `SANDBOX_PROVIDER=e2b` in tests/CI unless explicitly authorized with a live key. Never reintroduce host `child_process`, `os.tmpdir()`, host `fs`, or Judge0 fallbacks.
 - **Fail-Closed Authorization & Pricing**:
   - Distinguish unrestricted (`null`/`undefined` on verified owned key) from explicit allowlist (any array including `[]` or all-`OFF:`) and unavailable metadata (missing DB, DB error, non-owned key -> `'unavailable'`). Deny (`OFF:`) always wins over enabled duplicates.
   - Validate pricing strictly via shared `src/shared/pricingPolicy.ts` (`'free' | 'paid' | 'unknown'`). Malformed, negative, `null`, boolean, `NaN`, `Infinity`, empty/whitespace, object, or **underflowed positive** decimal/scientific strings (e.g., `"1e-400"`, `"1e-9999"`) must return `'unknown'`, never `'free'`.
 - **Untouched Baseline Test**: Keep `src/server/tests/agentActivityPersistence.test.ts` unmodified (`sha256: f1d26799aa813f11692165fb733956e3a01104a8ef40e2d80eb112c1a3696809`).
-- **Selective `.gitignore` Allowlisting (`R49`)**: Root `.gitignore` selectively allowlists `AGENTS.md`, `agents/skill-registry.json`, `agents/skill-routing.md`, and the reviewed `SKILL.md` / `LICENSE*` / `PROJECT_NOTES.md` files for all 9 registered skills, while keeping `.gemini/`, `/.claude/`, `/agent/`, local env/auth files, caches, and unreviewed files excluded. Run `npm run verify:portability` before handoff.
+- **ENG-02B**: Track the six engineering sources under `docs/engineering/skills/`. Ignore the generated `/agents/` cache. Never commit credentials, downloaded code or private tool settings. Run `npm run verify:portability` before handoff.
 - **Feature-Impact Review Rule (`R7.1-06`)**: Before patching bugs or refactoring shared state/persistence/UI code, explicitly check affected existing features — including message key-alias suffixes, model selector / composer chip / context-window parity, Stop/edit/regenerate metadata, and History Archive recovery — and add regression assertions so fixes never silently regress working legacy behavior.
 - **Never** expose credentials, touch `.gemini/settings.json`, push to Git, deploy, alter Vercel env vars, or run destructive DB migrations.
 
