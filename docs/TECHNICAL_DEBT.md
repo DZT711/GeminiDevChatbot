@@ -392,3 +392,15 @@ Single-sample observations (not averages, SLOs, or percentiles). Browser perform
 - **`F03` (`LOCALLY_VERIFIED` — SQLSTATE Allowlist)**: Replaced open `SQL_STATE_PATTERN` regex in `ConversationMessageService.ts` with finite `REVIEWED_PG_SQLSTATES` allowlist (`X9Q7Z`/`EPIPE` rejected; transport classification preserved; `DIAG26-01`–`06`).
 - **Local Verification (`2026-12-28`)**: `test:prc02-reliability` **`103/103 PASS`**, `verify:ci` **`PASS`** (regenerated `api/index.js`), mocked Chromium Playwright **`79 passed (4.1m)`**. Real PG suites (`test:prc02-pg`, `28` DB PW tests) **`BLOCKED_ENVIRONMENT`**. `NOTION_SYNC_SKIPPED`. **`PRC-02` remains `OPEN`**.
 
+---
+
+## `PRC-02.8` Preference Persistence & Keepalive Isolation (`2026-12-28` / `2026-12-29`)
+
+- **Baseline (`REVIEWER_SUPPLIED` — Baseline Only)**: `dd885262232f3cfece8ea7d0c3d171eaf1c6bdea` / hosted CI **`#45`** (`SUCCESS`) / Vercel `READY`. Subsequent `main` commit `4cd3a286a73c8a1cd16469efee48ebe7c4686492` removed the 6 tracked `agents/` files.
+- **`PRC-02.8-R0` (`PASS`, `EXPORT_PERSISTENCE_UNCONFIRMED`)**: All 6 tracked `agents/*` files restored byte-for-byte from pinned commit `dd885262232f3cfece8ea7d0c3d171eaf1c6bdea` (`6/6` SHA-256 verified) twice (`2026-12-28` and `2026-12-29` after AI Studio session restart deleted `agents/`). `bootstrap:skills` (`18/18` assets) and `verify:skills` `PASS`. Proposed `ENG-02` guard pending owner authorization.
+- **`F01` (`LOCALLY_VERIFIED` — Preference Persistence & Unmount Drain Fix)**: Preference-only changes coalesce at **`50ms`** (vs. 300ms session debounce) via `shouldDispatchPreferenceSyncImmediately` (`chatGenerationCoordinator.ts`, `useChatSessions.ts`), preserving atomic `activeKeyId -> currentModel` updates (`R75-PW04`) and literal `coalesceKey` strings (`r4Sync.test.ts:33`). Added `syncQueueRef.current.resetForAccountSwitch()` on `useChatSessions` unmount to fix real cross-account queued `autosave` leak caught by `PRC027-PW04`. Unacknowledged navigation durability remains best-effort; `R7-02` keepalive remains dirty-session-only.
+- **`F02` (`LOCALLY_VERIFIED` — Fail-Closed Keepalive Isolation)**: `buildKeepaliveSessionsPayload` fails closed (`return null`) on explicit `[]` or zero valid IDs (omitted/`undefined` preserved for legacy test callers); `resolveKeepaliveFlushPlan` enforces `!isStateLoaded`, `!hasToken`, non-empty dirty array, and identical-body dedup (`lastKeepaliveSnapshotRef`) without suppressing new mutations at the same revision; `flushWithKeepalive` removes the `undefined` fallback.
+- **`F03` (`LOCALLY_VERIFIED`)**: Added `PRC028-P01`–`P12`, `PRC028-K01`–`K14` (`136/136 PASS`), `PRC028-PW01`–`PW06`; updated superseded `SYNC14`/`PRC026-Q09`/`PRC027-B05` and `PRC027-PW02`/`PW03`/`PW05` fixtures. RED-before-GREEN reproduced for `PW01`, `PW02`, `PW03`, `PW06`, and `dirtyIds=[]`.
+- **Remaining Open Debt**: `PROD-05` (server-side non-OCC `userStateRevisions` `Map` / missing preference `updatedAt`), `A05` (Option A durable fencing decision), `ENG-02` (asset-loss prevention), real PG execution (`BLOCKED_ENVIRONMENT`), `TD-07`, `NOTION_SYNC_SKIPPED`. **`PRC-02` remains `OPEN`**.
+
+

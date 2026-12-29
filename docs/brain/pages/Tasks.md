@@ -374,3 +374,15 @@ type:: [[type/task]]
 - [x] Fresh local checks: `test:prc02-reliability` **`103/103 PASS`**, `verify:ci` **`PASS`** (regenerated `api/index.js`), mocked Chromium PW **`79 passed (4.1m)`**, PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
 - [ ] **Owner decisions**: `A05` durable fencing strategy (`R7-05` Option A vs. bounded metadata vs. migration) and server-side preference OCC for `F01` (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).
 
+---
+
+## Bounded Maintenance: `PRC-02.8` Preference Persistence & Keepalive Isolation — 2026-12-28 / 2026-12-29
+
+- [x] `PRC-02.8-R0` (Pinned 6-File Recovery): Restored all 6 tracked `agents/*` files byte-for-byte from `dd885262232f3cfece8ea7d0c3d171eaf1c6bdea` (SHA-256 verified `6/6`; re-restored `2026-12-29` after second AI Studio session deletion); `bootstrap:skills` (`18/18` assets) & `verify:skills` `PASS`; `EXPORT_PERSISTENCE_UNCONFIRMED`.
+- [x] `PRC-02.8-F01` (`LOCALLY_VERIFIED`): Separated preference-only auto-sync from 300ms session debounce via `shouldDispatchPreferenceSyncImmediately` + `50ms` coalesce timer (`useChatSessions.ts`, preserves atomic `activeKeyId -> currentModel` pair for `R75-PW04` & literal `coalesceKey` strings for `r4Sync.test.ts:33`); added `syncQueueRef.current.resetForAccountSwitch()` on unmount (fixes real cross-account leak caught by `PRC027-PW04`). Unacknowledged navigation durability remains best-effort; `R7-02` keepalive stays dirty-session-only.
+- [x] `PRC-02.8-F02` (`LOCALLY_VERIFIED`): Failed closed in `buildKeepaliveSessionsPayload` on explicit `[]` / empty dirty IDs; added `resolveKeepaliveFlushPlan` with identical-body dedup (`lastKeepaliveSnapshotRef`); removed `dirtyIds.length > 0 ? dirtyIds : undefined` fallback in `flushWithKeepalive`.
+- [x] `PRC-02.8-F03` (`LOCALLY_VERIFIED`): Added `PRC028-P01`–`P12`, `PRC028-K01`–`K14`, `PRC028-PW01`–`PW06`; updated superseded `SYNC14`/`PRC026-Q09`/`PRC027-B05` & `PRC027-PW02`/`PW03`/`PW05` fixtures; captured RED-before-GREEN proof (`PW01`, `PW02`, `PW03`, `PW06`, empty `dirtyIds=[]`).
+- [x] Fresh local checks: `typecheck`/`lint` `PASS`, `test:prc02-reliability` **`136/136 PASS`**, isolated `verify:ci` **`PASS`** (`api/index.js` untouched), 7 core PW specs **`67/67`**, `r75Corrections` **`4/4`**, `prc02Reliability` `19/20` + `PW04` `3/3`, final post-`coalesceKey`-edit targeted PW check **`12/12`**, real PG **`BLOCKED_ENVIRONMENT`** (`28 tests in 3 files` discovered).
+- [ ] **Owner decisions & gates**: Proposed `ENG-02` asset-loss guard, `PROD-05` server-side preference OCC, `A05` durable fencing strategy, exact-commit hosted CI (incl. real PG), production requalification & owner acceptance (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).
+
+

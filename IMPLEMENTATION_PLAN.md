@@ -1263,3 +1263,18 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
   - `F03` (`A05` / Option A — READ-ONLY): Primary conclusion **`B REQUIRES_ADDITIONAL_DURABLE_STATE`** (additional durable state: `YES`; physical migration: `NO` if `sessions.metadata` JSONB authorized / `YES` if normalized column/table required; `R7-05` change: `YES` for Option A); zero migration/hidden markers; characterization `A05-01`–`A05-14`.
   - Local checks: `test:prc02-reliability` `87/87 PASS`, `verify:ci` `PASS`, mocked Chromium PW `78/78 PASS`, real PG suites `BLOCKED_ENVIRONMENT`, `NOTION_SYNC_SKIPPED`.
 - **Status**: **`IMPLEMENTED LOCALLY — PRC-02 REMAINS OPEN PENDING INDEPENDENT SOURCE REVIEW, EXACT-COMMIT HOSTED CI, PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
+
+---
+
+## 50. Bounded Maintenance: `PRC-02.8` & `PRC-02.8-R0` (2026-12-28 / 2026-12-29)
+
+- **Classification**: **Bounded Maintenance / Corrective Patch** (does **not** advance product milestones, does **not** alter `R7-05`, schema, JSONB fencing, or server contracts; **`PRC-02`, `PROD-05`, and `A05` remain `OPEN`**).
+- **Baseline (`REVIEWER_SUPPLIED` — Baseline Only)**: `dd885262232f3cfece8ea7d0c3d171eaf1c6bdea` / hosted CI **`#45`** (`SUCCESS`) / Vercel `READY`. Commit `4cd3a286a73c8a1cd16469efee48ebe7c4686492` removed the 6 tracked `agents/` files (`REVIEWER_SUPPLIED`).
+- **`PRC-02.8-R0` (`PASS`, `EXPORT_PERSISTENCE_UNCONFIRMED`)**: Byte-for-byte pinned recovery of all 6 tracked `agents/*` files from `dd885262232f3cfece8ea7d0c3d171eaf1c6bdea` (`6/6` SHA-256 verified; restored twice: `2026-12-28` and `2026-12-29` after AI Studio session restart deleted `agents/`). `bootstrap:skills` (`18/18` assets) & `verify:skills` **`PASS`**.
+- **Authorized Workstreams Implemented Locally**:
+  - `F01`: `shouldDispatchPreferenceSyncImmediately` (`chatGenerationCoordinator.ts`) + `50ms` preference-only coalesce timer (`useChatSessions.ts`, preserving atomic `activeKeyId -> currentModel` pair for `R75-PW04` and literal `coalesceKey` strings for `r4Sync.test.ts:33`); added `syncQueueRef.current.resetForAccountSwitch()` on unmount (fixes real cross-account queued `autosave` leak caught by `PRC027-PW04`). Unacknowledged navigation durability remains best-effort; `R7-02` keepalive remains dirty-session-only.
+  - `F02`: Fail-closed explicit `[]` handling in `buildKeepaliveSessionsPayload` (`chatGenerationCoordinator.ts`), `resolveKeepaliveFlushPlan` with identical-body dedup (`lastKeepaliveSnapshotRef`), and unconditional empty-dirty return without `undefined` fallback in `flushWithKeepalive` (`useChatSessions.ts`).
+  - `F03`: Added `PRC028-P01`–`P12`, `PRC028-K01`–`K14` (`136/136 PASS`), `PRC028-PW01`–`PW06`; updated superseded `SYNC14`/`PRC026-Q09`/`PRC027-B05` & `PRC027-PW02`/`PW03`/`PW05` fixtures; authentic RED-before-GREEN reproduced for `PW01`, `PW02`, `PW03`, `PW06`, and empty `dirtyIds=[]`.
+- **Fresh Local Verification**: `typecheck`/`lint` **`PASS`**, `test:prc02-reliability` **`136/136 PASS`**, isolated `verify:ci` **`PASS`** (`api/index.js` untouched), 7 core PW specs **`67/67`**, `r75Corrections` **`4/4`**, `prc02Reliability` `19/20` + `PW04` `3/3`, final post-`coalesceKey`-edit targeted PW **`12/12`**, PG discovery `28 tests in 3 files` (**`BLOCKED_ENVIRONMENT`**), `NOTION_SYNC_SKIPPED`.
+- **Status**: **`IMPLEMENTED LOCALLY — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
+

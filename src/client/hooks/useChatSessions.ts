@@ -25,6 +25,8 @@ import {
   GenerationCancellationRegistry,
   MAX_KEEPALIVE_PAYLOAD_BYTES,
   buildKeepaliveSessionsPayload,
+  resolveKeepaliveFlushPlan,
+  shouldDispatchPreferenceSyncImmediately,
   buildSafeRecoveryRecord,
   createSerializedStateSyncQueue,
   deduplicateSessionMessages,
@@ -2570,6 +2572,7 @@ export function useDevEngineEffects(options: any) {
   ]);
 
   const lastKeepaliveRevisionRef = React.useRef(-1);
+  const lastKeepaliveSnapshotRef = React.useRef<{ epoch: number; body: string } | null>(null);
   const syncTrackerRef = React.useRef(getSharedSessionSyncTracker());
   const syncQueueRef = React.useRef(
     createSerializedStateSyncQueue<Record<string, any> & { clientRevision: number }>(
@@ -3103,6 +3106,7 @@ useEffect(() => {
       pendingSyncRevisionRef.current = 0;
       syncedRevisionRef.current = 0;
       lastKeepaliveRevisionRef.current = -1;
+      lastKeepaliveSnapshotRef.current = null;
     }
     if (!isStateLoaded) return;
     const token = storageService.getItem("session");
@@ -3172,12 +3176,22 @@ useEffect(() => {
         ...(liveDiff.skillsDirty ? { customSkills: snap.customSkills } : {}),
         ...(liveDiff.dirtySessions.length > 0 ? { sessions: liveDiff.dirtySessions } : {}),
       };
-      // R2-11.4 / R2-12: Omit apiKeys from debounced session/preferences sync so it never
-      // races with or erases credentials persisted via /api/user/keys.
-      const result = await syncQueueRef.current.enqueue(body, {
-        targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id),
-        coalesceKey: 'debounced-auto-sync',
-      });
+      const isPrefsOnlyLive = shouldDispatchPreferenceSyncImmediately(liveDiff);
+      // R2-11.4 / R2-12 / PRC-02.8-F01: Omit apiKeys from auto-sync so it never
+      // races with or erases credentials persisted via /api/user/keys. Give immediate
+      // preference-only writes their own coalesceKey so they never drop queued session writes.
+      const result = await syncQueueRef.current.enqueue(
+        body,
+        isPrefsOnlyLive
+          ? {
+              targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id),
+              coalesceKey: 'immediate-preference-sync',
+            }
+          : {
+              targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id),
+              coalesceKey: 'debounced-auto-sync',
+            },
+      );
       if (result.accepted) {
         const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
         syncedRevisionRef.current = Math.max(syncedRevisionRef.current, serverSyncedRev);
@@ -3274,6 +3288,16 @@ useEffect(() => {
       }
     };
 
+    // PRC-02.8-F01: Dispatch preference-only updates promptly (50ms coalesce vs 300ms session debounce)
+    // so rapid user toggles respond quickly while chained preference effects (e.g., activeKeyId ->
+    // currentModel in useModelSettings) settle into one atomic PUT without sending a torn snapshot.
+    if (shouldDispatchPreferenceSyncImmediately(diff)) {
+      const prefTimer = setTimeout(() => {
+        void dispatchAutoSync(false);
+      }, 50);
+      return () => clearTimeout(prefTimer);
+    }
+
     const timer = setTimeout(() => {
       void dispatchAutoSync(false);
     }, 300); // Debounce
@@ -3294,25 +3318,27 @@ useEffect(() => {
     const flushWithKeepalive = () => {
       const snap = latestSyncPayloadRef.current;
       if (!snap.isStateLoaded) return;
-      const rev = pendingSyncRevisionRef.current;
       const dirtyIds = syncTrackerRef.current.getPendingLocalMutationIds();
-      if (dirtyIds.length === 0) {
-        if (rev <= syncedRevisionRef.current) return;
-        if (rev <= lastKeepaliveRevisionRef.current) return;
-      }
+      // R7-02 / PRC-02.8-F02: Fail closed unconditionally when zero local session mutations are dirty.
+      // Never convert empty dirtyIds into an unfiltered historical session keepalive payload.
+      if (dirtyIds.length === 0) return;
       const token = storageService.getItem("session");
       if (!token) return;
-      // R7-02: Send ONLY dirty sessions in unload keepalive payload (never credentials/skills/preferences
-      // or unchanged historical sessions).
-      const effectiveRev = dirtyIds.length > 0 ? Math.max(rev, syncedRevisionRef.current) : rev;
-      const payload = buildKeepaliveSessionsPayload(
-        snap.sessions,
-        MAX_KEEPALIVE_PAYLOAD_BYTES,
-        effectiveRev,
-        dirtyIds.length > 0 ? dirtyIds : undefined,
-      );
-      if (!payload) return;
-      lastKeepaliveRevisionRef.current = Math.max(lastKeepaliveRevisionRef.current, effectiveRev);
+      const currentEpoch = syncTrackerRef.current.getCurrentEpoch();
+      const lastSnap = lastKeepaliveSnapshotRef.current;
+      const plan = resolveKeepaliveFlushPlan({
+        isStateLoaded: snap.isStateLoaded,
+        hasToken: Boolean(token),
+        dirtyIds,
+        sessions: snap.sessions,
+        maxBytes: MAX_KEEPALIVE_PAYLOAD_BYTES,
+        pendingRevision: pendingSyncRevisionRef.current,
+        syncedRevision: syncedRevisionRef.current,
+        lastKeepaliveBody: lastSnap && lastSnap.epoch === currentEpoch ? lastSnap.body : null,
+      });
+      if (!plan) return;
+      lastKeepaliveRevisionRef.current = Math.max(lastKeepaliveRevisionRef.current, plan.effectiveRev);
+      lastKeepaliveSnapshotRef.current = { epoch: currentEpoch, body: plan.payload.body };
       try {
         void fetch("/api/user/state", {
           method: "PUT",
@@ -3320,7 +3346,7 @@ useEffect(() => {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
           },
-          body: payload.body,
+          body: plan.payload.body,
           keepalive: true,
         });
       } catch {
@@ -3332,6 +3358,9 @@ useEffect(() => {
     return () => {
       window.removeEventListener("pagehide", flushWithKeepalive);
       window.removeEventListener("beforeunload", flushWithKeepalive);
+      // Cancel any queued/in-flight normal sync tasks when /app unmounts (e.g. Logout)
+      // so a previous account's queued write can never drain under a new account's token.
+      syncQueueRef.current.resetForAccountSwitch();
     };
   }, []);
 

@@ -46,8 +46,11 @@ import {
 } from '../../shared/persistenceDiagnostics.js';
 import {
   ChatGenerationCoordinator,
+  MAX_KEEPALIVE_PAYLOAD_BYTES,
   buildKeepaliveSessionsPayload,
   createSerializedStateSyncQueue,
+  resolveKeepaliveFlushPlan,
+  shouldDispatchPreferenceSyncImmediately,
 } from '../../client/services/chatGenerationCoordinator.js';
 import { IncrementalSessionSyncTracker } from '../../client/services/incrementalSyncTracker.js';
 import { thinkingStore } from '../../client/utils/transparencyLogger.js';
@@ -3033,11 +3036,13 @@ async function run() {
     assert.deepEqual(ack.appliedSessionIds, []);
   });
 
-  await check('SYNC14', 'Queued write after server revision mismatch stays isolated from keepalive suppression when refs align', () => {
+  await check('SYNC14', 'Queued write after server revision mismatch stays isolated from keepalive suppression when refs align (updated PRC-02.8-F02)', () => {
     assert.ok(userCtrlSrc.includes('const userStateRevisions = new Map<string, number>();'));
     assert.ok(useChatSrc.includes('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, stateData.revision);'));
-    assert.ok(useChatSrc.includes('const rev = pendingSyncRevisionRef.current;'));
-    assert.ok(useChatSrc.includes('if (rev <= syncedRevisionRef.current) return;'));
+    // PRC-02.8-F02: flushWithKeepalive now fails closed unconditionally when dirtyIds.length === 0
+    // instead of allowing rev > syncedRevisionRef to trigger an unfiltered historical session PUT.
+    assert.ok(useChatSrc.includes('if (dirtyIds.length === 0) return;'));
+    assert.ok(useChatSrc.includes('resolveKeepaliveFlushPlan({'));
     // Characterizes UserController.ts process-local Map boundary: cold starts reset server revision to 0.
     assert.ok(userCtrlSrc.includes('const currentRevision = userStateRevisions.get(userId) || 0;'));
   });
@@ -3516,15 +3521,15 @@ async function run() {
     assert.equal(queue.getSyncedRevision(), 9, 'syncedRevision must never regress from 9 to 4');
   });
 
-  await check('PRC026-Q09', 'flushWithKeepalive checks pending dirty session IDs even when pendingSyncRevisionRef <= syncedRevisionRef after ACK jump', () => {
+  await check('PRC026-Q09', 'flushWithKeepalive checks pending dirty session IDs unconditionally and never passes undefined (updated PRC-02.8-F02)', () => {
     const fnStart = useChatSrc.indexOf('const flushWithKeepalive = () => {');
     assert.ok(fnStart > -1);
-    const fnSlice = useChatSrc.slice(fnStart, fnStart + 1100);
+    const fnSlice = useChatSrc.slice(fnStart, fnStart + 1400);
     const dirtyCheckIdx = fnSlice.indexOf('const dirtyIds = syncTrackerRef.current.getPendingLocalMutationIds();');
-    const revReturnIdx = fnSlice.indexOf('if (rev <= syncedRevisionRef.current) return;');
-    assert.ok(dirtyCheckIdx > -1 && revReturnIdx > -1);
-    assert.ok(dirtyCheckIdx < revReturnIdx, 'dirtyIds must be checked BEFORE the rev <= syncedRevisionRef.current early return');
-    assert.ok(fnSlice.includes('if (dirtyIds.length === 0)'), 'Early return must only skip keepalive when zero sessions are dirty');
+    const emptyReturnIdx = fnSlice.indexOf('if (dirtyIds.length === 0) return;');
+    const planIdx = fnSlice.indexOf('resolveKeepaliveFlushPlan({');
+    assert.ok(dirtyCheckIdx > -1 && emptyReturnIdx > dirtyCheckIdx && planIdx > emptyReturnIdx);
+    assert.equal(fnSlice.includes('dirtyIds.length > 0 ? dirtyIds : undefined'), false, 'Never convert empty dirtyIds to undefined');
 
     const payload = buildKeepaliveSessionsPayload(
       [{ id: 's2', title: 'dirty edit', messages: [{ id: 'u1', role: 'user', content: 'hi' }], updatedAt: 500 } as any],
@@ -3891,11 +3896,10 @@ async function run() {
     const unmatchedNeg = buildKeepaliveSessionsPayload(sessions, 60 * 1024, 9, ['s-missing']);
     assert.equal(unmatchedNeg, null, 'Unmatched dirtyIds must produce null keepalive payload');
 
-    // Documented contract for empty dirtyIds: builder treats [] as unfiltered fallback;
-    // useChatSessions guards dirtyIds.length === 0 before calling it (verified live in PRC027-PW05).
-    const unfilteredFallback = buildKeepaliveSessionsPayload(sessions, 60 * 1024, 9, []);
-    assert.ok(unfilteredFallback !== null);
-    assert.equal(unfilteredFallback!.sessionCount, 2);
+    // PRC-02.8-F02 correction: explicit empty dirtyIds array [] previously fell back to all 2 sessions;
+    // it must now fail closed and return null so historical sessions are never leaked on unload.
+    const emptyArrayFailClosed = buildKeepaliveSessionsPayload(sessions, 60 * 1024, 9, []);
+    assert.equal(emptyArrayFailClosed, null, 'Explicit empty dirtyIds array must fail closed to null');
   });
 
   await check('PRC027-B06', 'Partial acceptance acknowledges only applied sessions while keeping stale, unaccepted, and foreign sessions isolated', () => {
@@ -3922,6 +3926,394 @@ async function run() {
     assert.deepEqual(ack.appliedSessionIds, ['s-ok']);
     const after = tracker.computeDiff(updated, 'p0', 'k0');
     assert.deepEqual(after.dirtySessions.map((s: any) => s.id), ['s-stale']);
+  });
+
+  // --- PRC-02.8: Preference Persistence Scheduling (P01..P12) & Keepalive Isolation (K01..K14) ---
+
+  const makeHist = () => ([
+    { id: 'hist-1', title: 'History 1', updatedAt: 100, messages: [{ id: 'h1-u', role: 'user', content: 'old alpha' }] },
+    { id: 'hist-2', title: 'History 2', updatedAt: 200, messages: [{ id: 'h2-u', role: 'user', content: 'old beta' }] },
+  ] as any[]);
+
+  await check('PRC028-P01', 'Initial hydration seeds baseline with zero unintended preference writes', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const sessions = makeHist();
+    const prefsHash = tracker.hashSnapshot({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const skillsHash = tracker.hashSnapshot([]);
+    tracker.seedBaseline(sessions, prefsHash, skillsHash, 'u1');
+    const diff = tracker.computeDiff(sessions, prefsHash, skillsHash);
+    assert.equal(diff.hasChanges, false);
+    assert.equal(diff.prefsDirty, false);
+    assert.equal(shouldDispatchPreferenceSyncImmediately(diff), false);
+  });
+
+  await check('PRC028-P02', 'One genuine preference change marks only prefsDirty with zero dirty sessions or skills', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const sessions = makeHist();
+    const p0 = tracker.hashSnapshot({ theme: 'midnight', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p1 = tracker.hashSnapshot({ theme: 'light', showSkillSuggestions: false, enabledModels: [] });
+    tracker.seedBaseline(sessions, p0, 'sk0', 'u1');
+    const diff = tracker.computeDiff(sessions, p1, 'sk0');
+    assert.equal(diff.prefsDirty, true);
+    assert.equal(diff.skillsDirty, false);
+    assert.equal(diff.dirtySessions.length, 0);
+  });
+
+  await check('PRC028-P03', 'Preference-only diff dispatches immediately while session, skill, and mixed diffs stay debounced', () => {
+    assert.equal(shouldDispatchPreferenceSyncImmediately({ prefsDirty: true, skillsDirty: false, dirtySessions: [] }), true);
+    assert.equal(shouldDispatchPreferenceSyncImmediately({ prefsDirty: true, skillsDirty: true, dirtySessions: [] }), false);
+    assert.equal(shouldDispatchPreferenceSyncImmediately({ prefsDirty: true, skillsDirty: false, dirtySessions: [{ id: 's1' }] }), false);
+    assert.equal(shouldDispatchPreferenceSyncImmediately({ prefsDirty: false, skillsDirty: false, dirtySessions: [{ id: 's1' }] }), false);
+    assert.equal(shouldDispatchPreferenceSyncImmediately({ prefsDirty: false, skillsDirty: true, dirtySessions: [] }), false);
+  });
+
+  await check('PRC028-P04', 'Immediate preference write uses distinct coalesceKey so queued session writes are never dropped', async () => {
+    const sent: any[] = [];
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((res) => { releaseFirst = res; });
+    const queue = createSerializedStateSyncQueue<any>(async (payload) => {
+      sent.push(payload);
+      if (sent.length === 1) await gate;
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) || [] };
+    }, 1);
+
+    const p0 = queue.enqueue({ clientRevision: 2, partial: true, operationType: 'autosave', sessions: [{ id: 's0' }] });
+    const pSess = queue.enqueue(
+      { clientRevision: 3, partial: true, operationType: 'autosave', sessions: [{ id: 's1' }] },
+      { coalesceKey: 'debounced-auto-sync' },
+    );
+    const pPref = queue.enqueue(
+      { clientRevision: 4, partial: true, operationType: 'preference_update', preferences: { theme: 'light' } },
+      { coalesceKey: 'immediate-preference-sync' },
+    );
+    releaseFirst();
+    const [r0, rSess, rPref] = await Promise.all([p0, pSess, pPref]);
+    assert.equal(r0.accepted, true);
+    assert.equal(rSess.accepted, true, 'Immediate preference coalesceKey must NOT drop queued debounced session write');
+    assert.equal(rPref.accepted, true);
+    assert.deepEqual(sent.map((p) => p.clientRevision), [2, 3, 4]);
+  });
+
+  await check('PRC028-P05', 'Rapid successive preference changes coalesce to latest valid user intent (midnight -> light -> midnight -> light)', async () => {
+    const sent: any[] = [];
+    let releaseFirst!: () => void;
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((res) => { markFirstStarted = res; });
+    const gate = new Promise<void>((res) => { releaseFirst = res; });
+    const queue = createSerializedStateSyncQueue<any>(async (payload) => {
+      sent.push(payload);
+      if (sent.length === 1) {
+        markFirstStarted();
+        await gate;
+      }
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [] };
+    }, 0);
+
+    const p1 = queue.enqueue({ clientRevision: 1, partial: true, preferences: { theme: 'light' } }, { coalesceKey: 'immediate-preference-sync' });
+    await firstStarted;
+    const p2 = queue.enqueue({ clientRevision: 2, partial: true, preferences: { theme: 'midnight' } }, { coalesceKey: 'immediate-preference-sync' });
+    const p3 = queue.enqueue({ clientRevision: 3, partial: true, preferences: { theme: 'light' } }, { coalesceKey: 'immediate-preference-sync' });
+    releaseFirst();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.accepted, true);
+    assert.equal(r2.noOp, true, 'Superseded intermediate preference snapshot must coalesce cleanly');
+    assert.equal(r3.accepted, true);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[sent.length - 1].preferences.theme, 'light');
+  });
+
+  await check('PRC028-P06', 'Older preference ACK cannot mark a newer desired preference as saved', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p0', 'k0', 'u1');
+    const b1 = tracker.beginDispatch(tracker.computeDiff([], 'p1', 'k0'), 'p1', 'k0');
+    const b2 = tracker.beginDispatch(tracker.computeDiff([], 'p2', 'k0'), 'p2', 'k0');
+    tracker.acknowledge(b2, { accepted: true, appliedSessionIds: [] });
+    const late = tracker.acknowledge(b1, { accepted: true, appliedSessionIds: [] });
+    assert.equal(late.ignoredPrefsStale, true);
+    assert.equal(tracker.getPrefsSyncState('p2').lastSyncedPrefsHash, 'p2');
+    assert.equal(tracker.needsPrefsReconcile('p2'), false);
+  });
+
+  await check('PRC028-P07', 'Session-only ACK never falsely acknowledges an unsaved preference change', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const s0 = [{ id: 's1', title: 'v0', messages: [], updatedAt: 1 }];
+    const s1 = [{ id: 's1', title: 'v1', messages: [], updatedAt: 2 }];
+    tracker.seedBaseline(s0, 'p0', 'k0', 'u1');
+    const sessDiff = { ...tracker.computeDiff(s1, 'p0', 'k0'), prefsDirty: false };
+    const sessBatch = tracker.beginDispatch(sessDiff, 'p0', 'k0');
+    tracker.recordDesiredPreferences('p1');
+    tracker.acknowledge(sessBatch, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.equal(tracker.needsPrefsReconcile('p1'), true);
+    assert.equal(tracker.computeDiff(s1, 'p1', 'k0').prefsDirty, true);
+  });
+
+  await check('PRC028-P08', 'Failed, rejected, or aborted preference writes never create false successful persistence state', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p0', 'k0', 'u1');
+    const b1 = tracker.beginDispatch(tracker.computeDiff([], 'p1', 'k0'), 'p1', 'k0');
+    const ackFail = tracker.acknowledge(b1, { accepted: false });
+    assert.equal(ackFail.applied, false);
+    assert.equal(tracker.needsPrefsReconcile('p1'), true);
+
+    const queue = createSerializedStateSyncQueue<any>(async () => {
+      throw new Error('AbortError: navigation cancelled');
+    }, 4);
+    const res = await queue.enqueue({ clientRevision: 5, partial: true, preferences: { theme: 'light' } });
+    assert.equal(res.accepted, false);
+    assert.equal(queue.getSyncedRevision(), 4);
+  });
+
+  await check('PRC028-P09', 'staleIgnored preference write does not silently advance syncedRevision or report accepted=true', async () => {
+    const queue = createSerializedStateSyncQueue<any>(async () => ({
+      success: false,
+      acceptedWrite: false,
+      staleIgnored: true,
+      noOp: true,
+      partial: false,
+      revision: 9,
+      appliedSessionIds: [],
+      staleSessionIds: [],
+    }), 4);
+    const res = await queue.enqueue({ clientRevision: 5, partial: true, preferences: { theme: 'light' } });
+    assert.equal(res.accepted, false);
+    assert.equal(res.staleIgnored, true);
+    assert.equal(res.revision, 9);
+    assert.equal(queue.getSyncedRevision(), 4);
+  });
+
+  await check('PRC028-P10', 'Acknowledged preference write stays clean across subsequent server-backed rehydration', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const pLight = tracker.hashSnapshot({ theme: 'light', showSkillSuggestions: true, enabledModels: ['m1'] });
+    tracker.seedBaseline([], 'p0', 'k0', 'u1');
+    const b1 = tracker.beginDispatch(tracker.computeDiff([], pLight, 'k0'), pLight, 'k0');
+    tracker.acknowledge(b1, { accepted: true, appliedSessionIds: [] });
+    assert.equal(tracker.computeDiff([], pLight, 'k0').prefsDirty, false);
+    // Simulate reload seeding from server truth
+    const reloaded = new IncrementalSessionSyncTracker();
+    reloaded.seedBaseline([], pLight, 'k0', 'u1');
+    assert.equal(reloaded.computeDiff([], pLight, 'k0').hasChanges, false);
+  });
+
+  await check('PRC028-P11', 'Preference-only diff preserves explicit falsy/empty values without touching sessions, skills, or apiKeys', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const prefObj = { theme: 'light', showSkillSuggestions: false, enabledModels: [] as string[], currentModel: '', activeKeyId: '' };
+    const p0 = tracker.hashSnapshot({ theme: 'midnight', showSkillSuggestions: true, enabledModels: ['m1'], currentModel: 'm1', activeKeyId: 'k1' });
+    const p1 = tracker.hashSnapshot(prefObj);
+    tracker.seedBaseline(makeHist(), p0, 'sk-keep', 'u1');
+    const diff = tracker.computeDiff(makeHist(), p1, 'sk-keep');
+    assert.equal(diff.prefsDirty, true);
+    assert.equal(diff.skillsDirty, false);
+    assert.equal(diff.dirtySessions.length, 0);
+    assert.equal(prefObj.showSkillSuggestions, false);
+    assert.deepEqual(prefObj.enabledModels, []);
+  });
+
+  await check('PRC028-P12', 'Account switch/logout resets pending preference state and rejects old-user ACK', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p-user-a', 'k0', 'user-a');
+    const bA = tracker.beginDispatch(tracker.computeDiff([], 'p-user-a-new', 'k0'), 'p-user-a-new', 'k0');
+    tracker.reset('user-b');
+    const lateA = tracker.acknowledge(bA, { accepted: true, appliedSessionIds: [] });
+    assert.equal(lateA.applied, false);
+    assert.equal(lateA.reason, 'wrong_account');
+    assert.equal(tracker.getPrefsSyncState('p-user-b').lastSyncedPrefsHash, '');
+  });
+
+  await check('PRC028-K01', 'pending=10, synced=9, lastKeepalive=0, dirtyIds=[], 2 historical sessions -> ZERO keepalive dispatches', () => {
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: [],
+      sessions: makeHist(),
+      pendingRevision: 10,
+      syncedRevision: 9,
+      lastKeepaliveBody: null,
+    });
+    assert.equal(plan, null);
+  });
+
+  await check('PRC028-K02', 'pending=9, synced=9, dirtyIds=[] -> ZERO keepalive dispatches', () => {
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: [],
+      sessions: makeHist(),
+      pendingRevision: 9,
+      syncedRevision: 9,
+    });
+    assert.equal(plan, null);
+  });
+
+  await check('PRC028-K03', 'Preference-only mutation with pending PUT and historical sessions -> ZERO keepalive dispatches', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline(makeHist(), 'p0', 'k0', 'u1');
+    tracker.computeDiff(makeHist(), 'p1-light', 'k0');
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: tracker.getPendingLocalMutationIds(),
+      sessions: makeHist(),
+      pendingRevision: 10,
+      syncedRevision: 9,
+    });
+    assert.equal(plan, null);
+  });
+
+  await check('PRC028-K04', 'Skill-only mutation with zero dirty sessions -> ZERO keepalive dispatches', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline(makeHist(), 'p0', 'k0', 'u1');
+    tracker.computeDiff(makeHist(), 'p0', 'k1-new-skill');
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: tracker.getPendingLocalMutationIds(),
+      sessions: makeHist(),
+      pendingRevision: 12,
+      syncedRevision: 9,
+    });
+    assert.equal(plan, null);
+  });
+
+  await check('PRC028-K05', 'Genuine dirty session before debounce IS eligible for keepalive', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const sessions = [...makeHist(), { id: 's-dirty', title: 'Fresh', updatedAt: 999, messages: [{ id: 'u1', role: 'user', content: 'draft' }] } as any];
+    tracker.seedBaseline(makeHist(), 'p0', 'k0', 'u1');
+    tracker.markLocalMutation('s-dirty');
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: tracker.getPendingLocalMutationIds(),
+      sessions,
+      pendingRevision: 2,
+      syncedRevision: 1,
+    });
+    assert.ok(plan !== null);
+    assert.equal(plan!.payload.sessionCount, 1);
+    assert.deepEqual(JSON.parse(plan!.payload.body).sessions.map((s: any) => s.id), ['s-dirty']);
+  });
+
+  await check('PRC028-K06', 'One dirty session plus multiple clean historical sessions includes ONLY dirty session', () => {
+    const sessions = [...makeHist(), { id: 's-only-dirty', title: 'Dirty', updatedAt: 500, messages: [{ id: 'u1', role: 'user', content: 'msg' }] } as any];
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: ['s-only-dirty'],
+      sessions,
+      pendingRevision: 4,
+      syncedRevision: 3,
+    });
+    assert.ok(plan !== null);
+    const ids = JSON.parse(plan!.payload.body).sessions.map((s: any) => s.id);
+    assert.deepEqual(ids, ['s-only-dirty']);
+  });
+
+  await check('PRC028-K07', 'All dirty IDs unmatched or empty/whitespace strings -> ZERO keepalive dispatches', () => {
+    assert.equal(resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['does-not-exist'], sessions: makeHist(), pendingRevision: 5, syncedRevision: 4 }), null);
+    assert.equal(resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: [''], sessions: makeHist(), pendingRevision: 5, syncedRevision: 4 }), null);
+    assert.equal(buildKeepaliveSessionsPayload(makeHist(), MAX_KEEPALIVE_PAYLOAD_BYTES, 9, []), null);
+  });
+
+  await check('PRC028-K08', 'ACK revision jump to 9 followed by new dirty session stays eligible at effectiveRev=9', () => {
+    const sessions = [...makeHist(), { id: 's-post-jump', title: 'Jump', updatedAt: 888, messages: [{ id: 'u1', role: 'user', content: 'after jump' }] } as any];
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: ['s-post-jump'],
+      sessions,
+      pendingRevision: 3,
+      syncedRevision: 9,
+    });
+    assert.ok(plan !== null);
+    assert.equal(plan!.effectiveRev, 9);
+    assert.equal(JSON.parse(plan!.payload.body).clientRevision, 9);
+    assert.deepEqual(JSON.parse(plan!.payload.body).sessions.map((s: any) => s.id), ['s-post-jump']);
+  });
+
+  await check('PRC028-K09', 'Mixed preference + dirty session mutations keep preference out of keepalive channel', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const sessions = [...makeHist(), { id: 's-mix', title: 'Mix', updatedAt: 700, messages: [{ id: 'u1', role: 'user', content: 'mix turn' }] } as any];
+    tracker.seedBaseline(makeHist(), 'p0', 'k0', 'u1');
+    tracker.markLocalMutation('s-mix');
+    const diff = tracker.computeDiff(sessions, 'p1-light', 'k0');
+    assert.equal(diff.prefsDirty, true);
+    assert.equal(shouldDispatchPreferenceSyncImmediately(diff), false);
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: tracker.getPendingLocalMutationIds(),
+      sessions,
+      pendingRevision: 6,
+      syncedRevision: 5,
+    });
+    assert.ok(plan !== null);
+    const parsed = JSON.parse(plan!.payload.body);
+    assert.equal(parsed.preferences, undefined);
+    assert.deepEqual(parsed.sessions.map((s: any) => s.id), ['s-mix']);
+  });
+
+  await check('PRC028-K10', 'Repeated lifecycle notifications with identical unchanged snapshot are deduplicated', () => {
+    const sessions = [{ id: 's-dup', title: 'Dup', updatedAt: 500, messages: [{ id: 'u1', role: 'user', content: 'same' }] } as any];
+    const first = resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-dup'], sessions, pendingRevision: 5, syncedRevision: 5, lastKeepaliveBody: null });
+    assert.ok(first !== null);
+    const second = resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-dup'], sessions, pendingRevision: 5, syncedRevision: 5, lastKeepaliveBody: first!.payload.body });
+    assert.equal(second, null);
+  });
+
+  await check('PRC028-K11', 'New genuine dirty mutation sharing same revision after earlier flush is NOT suppressed', () => {
+    const sV1 = [{ id: 's-dup', title: 'Dup', updatedAt: 500, messages: [{ id: 'u1', role: 'user', content: 'v1' }] } as any];
+    const sV2 = [{ id: 's-dup', title: 'Dup', updatedAt: 501, messages: [{ id: 'u1', role: 'user', content: 'v1' }, { id: 'a1', role: 'model', content: 'v2' }] } as any];
+    const first = resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-dup'], sessions: sV1, pendingRevision: 9, syncedRevision: 9, lastKeepaliveBody: null });
+    assert.ok(first !== null);
+    const second = resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-dup'], sessions: sV2, pendingRevision: 9, syncedRevision: 9, lastKeepaliveBody: first!.payload.body });
+    assert.ok(second !== null, 'New dirty content at same revision must still flush');
+    assert.ok(second!.payload.body.includes('v2'));
+  });
+
+  await check('PRC028-K12', 'Oversized UTF-8 dirty payload returns null without falling back to clean historical sessions', () => {
+    const sessions = [
+      ...makeHist(),
+      { id: 's-big-utf8', title: 'Big', updatedAt: 999, messages: [{ id: 'u1', role: 'user', content: 'đ'.repeat(Math.ceil(MAX_KEEPALIVE_PAYLOAD_BYTES / 2) + 100) }] } as any,
+    ];
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: ['s-big-utf8'],
+      sessions,
+      maxBytes: MAX_KEEPALIVE_PAYLOAD_BYTES,
+      pendingRevision: 5,
+      syncedRevision: 4,
+    });
+    assert.equal(plan, null);
+  });
+
+  await check('PRC028-K13', 'Serialized keepalive body omits preferences, customSkills, apiKeys, credentials, thinkingContent, and unrelated sessions', () => {
+    const sessions = [
+      ...makeHist(),
+      {
+        id: 's-sec',
+        title: 'Sec',
+        updatedAt: 900,
+        messages: [{ id: 'm1', role: 'model', content: 'ok', thinkingContent: 'SECRET_THOUGHT', apiKeys: 'SECRET_KEY' }],
+      } as any,
+    ];
+    const plan = resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: true, dirtyIds: ['s-sec'], sessions, pendingRevision: 7, syncedRevision: 6 });
+    assert.ok(plan !== null);
+    const raw = plan!.payload.body;
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.preferences, undefined);
+    assert.equal(parsed.customSkills, undefined);
+    assert.equal(parsed.apiKeys, undefined);
+    assert.equal(parsed.credentials, undefined);
+    assert.equal(raw.includes('SECRET_THOUGHT'), false);
+    assert.equal(raw.includes('SECRET_KEY'), false);
+    assert.equal(raw.includes('hist-1'), false);
+    assert.equal(raw.includes('hist-2'), false);
+  });
+
+  await check('PRC028-K14', 'Missing auth token or unloaded state prevents unauthorized keepalive dispatch', () => {
+    const dirty = [{ id: 's-d', title: 'D', updatedAt: 100, messages: [{ id: 'u1', role: 'user', content: 'x' }] } as any];
+    assert.equal(resolveKeepaliveFlushPlan({ isStateLoaded: false, hasToken: true, dirtyIds: ['s-d'], sessions: dirty, pendingRevision: 5, syncedRevision: 4 }), null);
+    assert.equal(resolveKeepaliveFlushPlan({ isStateLoaded: true, hasToken: false, dirtyIds: ['s-d'], sessions: dirty, pendingRevision: 5, syncedRevision: 4 }), null);
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

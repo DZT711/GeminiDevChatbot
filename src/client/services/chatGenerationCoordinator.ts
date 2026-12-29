@@ -468,14 +468,19 @@ export function buildKeepaliveSessionsPayload(
 ): { body: string; sessionCount: number; byteLength: number; omittedOlder: boolean } | null {
   if (!Array.isArray(sessions) || sessions.length === 0) return null;
 
-  // R7-02: When dirtySessionIds are provided, include ONLY those dirty sessions so unload recovery
-  // stays tiny even for accounts with 100+ historical sessions.
-  const dirtySet = Array.isArray(dirtySessionIds) && dirtySessionIds.length > 0
-    ? new Set(dirtySessionIds.filter((id) => typeof id === 'string' && id.length > 0))
-    : null;
-  const candidateSessions = dirtySet
-    ? sessions.filter((s) => s && typeof s.id === 'string' && dirtySet.has(s.id))
-    : sessions;
+  // R7-02 / PRC-02.8-F02: When dirtySessionIds is explicitly passed as an array (including []),
+  // fail closed so empty/invalid arrays NEVER fall back to transmitting clean historical sessions.
+  // Omitted/undefined remains legacy-compatible for existing non-production callers only.
+  let candidateSessions: ChatSession[];
+  if (Array.isArray(dirtySessionIds)) {
+    const dirtySet = new Set(
+      dirtySessionIds.filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    if (dirtySet.size === 0) return null;
+    candidateSessions = sessions.filter((s) => s && typeof s.id === 'string' && dirtySet.has(s.id));
+  } else {
+    candidateSessions = sessions;
+  }
   if (candidateSessions.length === 0) return null;
 
   const sorted = [...candidateSessions].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -542,6 +547,65 @@ export function buildKeepaliveSessionsPayload(
     byteLength: measureBytes(body),
     omittedOlder: false,
   };
+}
+
+/**
+ * PRC-02.8-F01: Determines whether an auto-sync diff is strictly preference-only
+ * and therefore eligible for immediate serialized dispatch without waiting for
+ * the 300ms session debounce window.
+ */
+export function shouldDispatchPreferenceSyncImmediately(diff: {
+  prefsDirty: boolean;
+  skillsDirty: boolean;
+  dirtySessions: readonly unknown[];
+}): boolean {
+  return Boolean(
+    diff &&
+    diff.prefsDirty === true &&
+    diff.skillsDirty === false &&
+    Array.isArray(diff.dirtySessions) &&
+    diff.dirtySessions.length === 0,
+  );
+}
+
+export interface KeepaliveFlushPlanInput {
+  isStateLoaded: boolean;
+  hasToken: boolean;
+  dirtyIds: readonly string[];
+  sessions: ChatSession[];
+  maxBytes?: number;
+  pendingRevision: number;
+  syncedRevision: number;
+  lastKeepaliveBody?: string | null;
+}
+
+export interface KeepaliveFlushPlan {
+  payload: NonNullable<ReturnType<typeof buildKeepaliveSessionsPayload>>;
+  effectiveRev: number;
+}
+
+/**
+ * PRC-02.8-F02 / R7-02: Fail-closed unload keepalive decision planner.
+ * Guarantees zero keepalive dispatches whenever there are no genuine local dirty
+ * session IDs, regardless of revision deltas, preference/skill edits, or historical
+ * session count. Deduplicates identical consecutive unload snapshots without
+ * suppressing genuinely new dirty mutations sharing the same revision.
+ */
+export function resolveKeepaliveFlushPlan(input: KeepaliveFlushPlanInput): KeepaliveFlushPlan | null {
+  if (!input.isStateLoaded || !input.hasToken) return null;
+  if (!Array.isArray(input.dirtyIds) || input.dirtyIds.length === 0) return null;
+  const effectiveRev = Math.max(input.pendingRevision, input.syncedRevision);
+  const payload = buildKeepaliveSessionsPayload(
+    input.sessions,
+    input.maxBytes ?? MAX_KEEPALIVE_PAYLOAD_BYTES,
+    effectiveRev,
+    input.dirtyIds,
+  );
+  if (!payload) return null;
+  if (typeof input.lastKeepaliveBody === 'string' && input.lastKeepaliveBody === payload.body) {
+    return null;
+  }
+  return { payload, effectiveRev };
 }
 
 export interface StateSyncResponse {

@@ -1213,6 +1213,7 @@ test('PRC027-PW02: [B02] Genuine mixed-batch staleIgnored triggers one bounded s
   const serverSessions = new Map<string, any>();
   const capturedPuts: Array<Record<string, any>> = [];
   let mixedBatchRejected = false;
+  let initialPrefDeferredOnce = false;
 
   await page.route('**/api/user/state', async (route) => {
     const req = route.request();
@@ -1247,6 +1248,14 @@ test('PRC027-PW02: [B02] Genuine mixed-batch staleIgnored triggers one bounded s
       !body.customSkills &&
       !body.apiKeys &&
       !body.deletedSessionIds;
+
+    // Under PRC-02.8-F01, preference-only changes dispatch immediately instead of waiting
+    // for the 300ms session debounce. Fail the initial preference-only PUT once so prefsDirty
+    // remains true when the prompt submits, deterministically producing a genuine mixed batch.
+    if (!initialPrefDeferredOnce && hasPrefs && !hasSessions) {
+      initialPrefDeferredOnce = true;
+      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'transient' }) });
+    }
 
     // Reject the genuine mixed batch (sessions + preferences) at server rev 9 gate
     if (!mixedBatchRejected && hasSessions && hasPrefs) {
@@ -1316,14 +1325,34 @@ test('PRC027-PW02: [B02] Genuine mixed-batch staleIgnored triggers one bounded s
   await page.setViewportSize({ width: 1280, height: 720 });
   const composer = await gotoWorkspaceReady(page);
 
-  // Pre-fill composer, then switch model and immediately submit so BOTH preference and session
-  // mutations land inside the same 300ms debounce window (genuine mixed sessions+preferences PUT).
+  // Pre-fill composer, then switch model (initial immediate preference PUT fails once with 503
+  // keeping prefsDirty=true) and submit so BOTH preference and session mutations form a genuine mixed PUT.
   await composer.fill('PRC027_B02_MIXED_PROMPT');
   await selectHeaderModel(page, 'nemotron-70b-instruct');
+  await expect.poll(() => initialPrefDeferredOnce, { timeout: 5000 }).toBe(true);
   await composer.press('Enter');
   await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
 
-  await expect.poll(() => capturedPuts.length, { timeout: 6000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => mixedBatchRejected, { timeout: 6000 }).toBe(true);
+  await expect.poll(
+    () => {
+      const mIdx = capturedPuts.findIndex((p) => Array.isArray(p.sessions) && p.sessions.length > 0 && Boolean(p.preferences));
+      if (mIdx < 0) return 0;
+      return capturedPuts
+        .slice(mIdx + 1)
+        .filter(
+          (p) =>
+            p.partial === true &&
+            p.operationType === 'autosave' &&
+            Array.isArray(p.sessions) &&
+            p.sessions.length > 0 &&
+            !p.preferences &&
+            !p.customSkills &&
+            !p.apiKeys,
+        ).length;
+    },
+    { timeout: 6000 },
+  ).toBeGreaterThanOrEqual(1);
 
   // Verify PUT was a genuine mixed batch and strictly ONE post-mixed session-only autosave rescue fired
   const putSummary = capturedPuts.map((p) => ({
@@ -1374,6 +1403,7 @@ test('PRC027-PW03: [B03] Rejected session-only rescue stays bounded to 1 attempt
   let serverRevision = 1;
   let mixedCount = 0;
   let rescueCount = 0;
+  let initialPrefDeferredOnce = false;
   let livenessAccepted = false;
   const capturedPuts: Array<Record<string, any>> = [];
 
@@ -1404,6 +1434,13 @@ test('PRC027-PW03: [B03] Rejected session-only rescue stays bounded to 1 attempt
     const hasPrefs = Boolean(body.preferences);
     const hasSessions = Array.isArray(body.sessions) && body.sessions.length > 0;
     const isSessionOnly = body.partial === true && hasSessions && !hasPrefs && !body.customSkills && !body.apiKeys;
+
+    // Under PRC-02.8-F01, preference-only changes dispatch immediately. Fail once with 503
+    // so prefsDirty remains true when composer.press('Enter') produces a genuine mixed batch.
+    if (!initialPrefDeferredOnce && hasPrefs && !hasSessions) {
+      initialPrefDeferredOnce = true;
+      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'transient' }) });
+    }
 
     if (hasSessions && hasPrefs && mixedCount === 0) {
       mixedCount += 1;
@@ -1452,6 +1489,7 @@ test('PRC027-PW03: [B03] Rejected session-only rescue stays bounded to 1 attempt
 
   await composer.fill('PRC027_B03_RESCUE_FAIL');
   await selectHeaderModel(page, 'nemotron-70b-instruct');
+  await expect.poll(() => initialPrefDeferredOnce, { timeout: 5000 }).toBe(true);
   await composer.press('Enter');
   await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
 
@@ -1610,6 +1648,9 @@ test('PRC027-PW05: [B05] Real pagehide keepalive handles pre-debounce (Case 1), 
   ]);
   let serverRevision = 1;
   let forceJumpOnNextNonKeepalive = false;
+  let holdCase1NormalPut = true;
+  let releaseCase1NormalPut!: () => void;
+  const case1NormalPutGate = new Promise<void>((res) => { releaseCase1NormalPut = res; });
 
   await page.route('**/api/user/state', async (route) => {
     const req = route.request();
@@ -1634,6 +1675,9 @@ test('PRC027-PW05: [B05] Real pagehide keepalive handles pre-debounce (Case 1), 
     }
 
     const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (holdCase1NormalPut && body.keepalive !== true) {
+      await case1NormalPutGate;
+    }
     const appliedIds: string[] = [];
     if (Array.isArray(body.sessions)) {
       for (const s of body.sessions) {
@@ -1681,6 +1725,8 @@ test('PRC027-PW05: [B05] Real pagehide keepalive handles pre-debounce (Case 1), 
   expect(case1Keepalive!.body?.apiKeys).toBeUndefined();
   expect(JSON.stringify(case1Keepalive!.body?.sessions)).toContain('PRC027_KH_CASE1');
   expect(JSON.stringify(case1Keepalive!.body?.sessions)).not.toContain('hist-clean-01');
+  holdCase1NormalPut = false;
+  releaseCase1NormalPut();
 
   // Reload and confirm server hydrated Case 1 strictly from the keepalive PUT mutation
   await page.reload();
@@ -1814,5 +1860,624 @@ test('PRC027-PW06: [B06] Partial acceptance and foreign/stale session ACK keeps 
   await expect(page.getByText('PARTIAL_BASE_REPLY')).toHaveCount(1);
   expect(await page.locator('body').innerText()).not.toContain('s-foreign-injected');
 });
+
+// --- PRC-02.8: Preference Persistence Scheduling & Dirty-Session Keepalive Isolation (PRC028-PW01..PW06) ---
+
+async function openSettingsThemeTab(page: Page) {
+  const settingsBtn = page.getByTitle('System Settings');
+  await expect(settingsBtn).toBeVisible();
+  await settingsBtn.click();
+  const themeTab = page.getByRole('button', { name: /^Theme$/i });
+  await expect(themeTab).toBeVisible();
+  await themeTab.click();
+}
+
+async function attachPrc028TimingObserver(page: Page) {
+  await page.addInitScript(() => {
+    const win = window as any;
+    win.__prc028Fetches = [];
+    let seq = 0;
+    const prevFetch = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.includes('/api/user/state') && !urlStr.includes('/api/user/state/stream')) {
+        let parsed: Record<string, any> | null = null;
+        try {
+          parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+        } catch {
+          parsed = null;
+        }
+        win.__prc028Fetches.push({
+          seq: ++seq,
+          atMs: performance.now(),
+          url: urlStr,
+          method: String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase(),
+          keepalive: Boolean(init?.keepalive),
+          body: parsed,
+        });
+      }
+      return prevFetch(input as any, init);
+    };
+  });
+}
+
+function makeCleanHistorySessions() {
+  return [
+    {
+      id: 'hist-clean-alpha',
+      title: 'HIST_CLEAN_ALPHA',
+      updatedAt: 100,
+      messages: [
+        { id: 'hca-u1', role: 'user', content: 'alpha historical prompt', interactionType: 'CHAT' },
+        { id: 'hca-a1', role: 'model', content: 'alpha historical answer', parentMessageId: 'hca-u1', interactionType: 'CHAT', messageRole: 'ASSISTANT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', generationPhase: 'done' },
+      ],
+    },
+    {
+      id: 'hist-clean-beta',
+      title: 'HIST_CLEAN_BETA',
+      updatedAt: 200,
+      messages: [
+        { id: 'hcb-u1', role: 'user', content: 'beta historical prompt', interactionType: 'CHAT' },
+        { id: 'hcb-a1', role: 'model', content: 'beta historical answer', parentMessageId: 'hcb-u1', interactionType: 'CHAT', messageRole: 'ASSISTANT', messageKind: 'CHAT_RESPONSE', responseCode: 'CHAT_FINAL', generationPhase: 'done' },
+      ],
+    },
+  ];
+}
+
+test('PRC028-PW01: [F01] Preference-only change dispatches promptly without waiting for 300ms session debounce and persists after ACK', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 9;
+  const serverPrefsPuts: Array<{ revision: number; theme: string; hasSessions: boolean; hasSkills: boolean; hasKeys: boolean }> = [];
+  let releasePut!: () => void;
+  let putArrived = false;
+  const putGate = new Promise<void>((res) => { releasePut = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [{ id: 'sk-1', name: 'Preserve Skill', trigger: '/p', description: 'keep', content: 'keep' }],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (body.preferences && body.keepalive !== true) {
+      putArrived = true;
+      await putGate;
+      serverTheme = body.preferences.theme ?? serverTheme;
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+      serverPrefsPuts.push({
+        revision: serverRevision,
+        theme: serverTheme,
+        hasSessions: Array.isArray(body.sessions) && body.sessions.length > 0,
+        hasSkills: Array.isArray(body.customSkills),
+        hasKeys: Array.isArray(body.apiKeys),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await gotoWorkspaceReady(page);
+
+  // Hydration must emit zero PUT writes
+  const postHydrationPuts = await page.evaluate(() => ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT').length);
+  expect(postHydrationPuts).toBe(0);
+
+  await openSettingsThemeTab(page);
+  const lightBtn = page.getByRole('button', { name: /Lab Light/i });
+  await expect(lightBtn).toBeVisible();
+
+  await lightBtn.evaluate((el) => {
+    (window as any).__prc028ClickAtMs = null;
+    el.addEventListener('click', () => {
+      (window as any).__prc028ClickAtMs = performance.now();
+    }, { capture: true, once: true });
+  });
+  await lightBtn.click();
+
+  await expect.poll(() => putArrived, { timeout: 2000 }).toBe(true);
+  const timing = await page.evaluate(() => ({
+    clickAtMs: Number((window as any).__prc028ClickAtMs ?? 0),
+    observed: ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && !f.keepalive),
+  }));
+  const observed = timing.observed;
+  expect(timing.clickAtMs).toBeGreaterThan(0);
+  expect(observed.length).toBeGreaterThanOrEqual(1);
+  const dispatchLatencyMs = observed[0].atMs - timing.clickAtMs;
+
+  // Must dispatch immediately (strictly below the 300ms session debounce window)
+  expect(dispatchLatencyMs, `Preference-only PUT waited ${Math.round(dispatchLatencyMs)}ms after DOM click (expected < 150ms without 300ms session debounce)`).toBeLessThan(150);
+  expect(observed[0].body?.operationType).toBe('preference_update');
+  expect(observed[0].body?.partial).toBe(true);
+  expect(observed[0].body?.sessions).toBeUndefined();
+  expect(observed[0].body?.customSkills).toBeUndefined();
+  expect(observed[0].body?.apiKeys).toBeUndefined();
+
+  // Release PUT so server acknowledges before reload
+  releasePut();
+  await expect.poll(() => serverPrefsPuts.length, { timeout: 5000 }).toBe(1);
+  expect(serverPrefsPuts[0]).toEqual({
+    revision: 10,
+    theme: 'light',
+    hasSessions: false,
+    hasSkills: false,
+    hasKeys: false,
+  });
+
+  // Real browser reload verifies persisted server-backed hydration (not cached UI state)
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+});
+
+test('PRC028-PW02: [F02] Preference-only mutation with pending PUT and historical sessions emits ZERO keepalive session requests on pagehide', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverRevision = 9;
+  let normalPrefPutInFlight = false;
+  let releasePrefPut!: () => void;
+  const prefPutGate = new Promise<void>((res) => { releasePrefPut = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [{ id: 'sk-1', name: 'Skill Keep', trigger: '/s', description: 'd', content: 'c' }],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: 'midnight',
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (body.keepalive !== true && body.preferences) {
+      normalPrefPutInFlight = true;
+      await prefPutGate;
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await gotoWorkspaceReady(page);
+
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+
+  // Wait until the normal preference PUT is actively in flight (pendingSyncRevisionRef = 10 > syncedRevisionRef = 9, dirtyIds = [])
+  await expect.poll(() => normalPrefPutInFlight, { timeout: 5000 }).toBe(true);
+
+  // Trigger mounted pagehide while pending=10 > synced=9 and zero sessions are dirty
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('pagehide'));
+    window.dispatchEvent(new Event('beforeunload'));
+  });
+
+  const fetches = await page.evaluate(() => ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT'));
+  const keepalivePuts = fetches.filter((f: any) => f.keepalive);
+  expect(keepalivePuts, `R7-02 violation: preference-only unload emitted keepalive PUT(s): ${JSON.stringify(keepalivePuts)}`).toHaveLength(0);
+
+  const normalPrefPut = fetches.find((f: any) => !f.keepalive && f.body?.preferences);
+  expect(normalPrefPut).toBeTruthy();
+  expect(normalPrefPut.body?.sessions).toBeUndefined();
+  expect(JSON.stringify(fetches)).not.toContain('hist-clean-alpha');
+  expect(JSON.stringify(fetches)).not.toContain('hist-clean-beta');
+
+  // Safely release held PUT
+  releasePrefPut();
+  await expect.poll(() => serverRevision, { timeout: 5000 }).toBe(10);
+});
+
+test('PRC028-PW03: [F02] Genuine dirty session positive control flushes ONLY the dirty session before debounce without private or historical fields', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let releaseNormalPut!: () => void;
+  const normalPutGate = new Promise<void>((res) => { releaseNormalPut = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [{ id: 'sk-priv', name: 'PrivateSkill', trigger: '/p', description: 'd', content: 'SECRET_SKILL_BODY' }],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: 'midnight',
+            showSkillSuggestions: true,
+          },
+          revision: 5,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (body.keepalive !== true) {
+      await normalPutGate;
+    }
+    const appliedIds = Array.isArray(body.sessions) ? body.sessions.map((s: any) => String(s.id)) : [];
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: Math.max(5, Number(body.clientRevision || 0)),
+        appliedSessionIds: appliedIds,
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const composer = await gotoWorkspaceReady(page);
+  await composer.fill('PRC028_DIRTY_POSITIVE_CONTROL');
+  await composer.press('Enter');
+  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+  await expect(page.getByText('PRC028_DIRTY_POSITIVE_CONTROL')).toBeVisible();
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('pagehide'));
+    window.dispatchEvent(new Event('beforeunload'));
+  });
+
+  await expect.poll(
+    async () => (await page.evaluate(() => ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive).length)),
+    { timeout: 5000 },
+  ).toBe(1);
+
+  const keepalivePuts = await page.evaluate(() => ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive));
+  expect(keepalivePuts).toHaveLength(1);
+  const body = keepalivePuts[0].body!;
+  expect(body.partial).toBe(true);
+  expect(body.keepalive).toBe(true);
+  expect(body.preferences).toBeUndefined();
+  expect(body.customSkills).toBeUndefined();
+  expect(body.apiKeys).toBeUndefined();
+  expect(body.sessions).toHaveLength(1);
+  expect(JSON.stringify(body.sessions)).toContain('PRC028_DIRTY_POSITIVE_CONTROL');
+  expect(JSON.stringify(body)).not.toContain('hist-clean-alpha');
+  expect(JSON.stringify(body)).not.toContain('hist-clean-beta');
+  expect(JSON.stringify(body)).not.toContain('SECRET_SKILL_BODY');
+  releaseNormalPut();
+});
+
+test('PRC028-PW04: [F01/F02] Mixed preference + session mutations keep keepalive isolated and preserve latest preference & dirty session ordering', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 2;
+  const serverSessions = new Map<string, any>(makeCleanHistorySessions().map((s) => [s.id, s]));
+  let releaseFirstPref!: () => void;
+  let firstPrefHeld = false;
+  const firstPrefGate = new Promise<void>((res) => { releaseFirstPref = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: Array.from(serverSessions.values()),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences && !firstPrefHeld) {
+      firstPrefHeld = true;
+      await firstPrefGate;
+    }
+    const appliedIds: string[] = [];
+    if (Array.isArray(body.sessions)) {
+      for (const s of body.sessions) {
+        serverSessions.set(String(s.id), JSON.parse(JSON.stringify(s)));
+        appliedIds.push(String(s.id));
+      }
+    }
+    if (!body.keepalive && body.preferences?.theme) {
+      serverTheme = body.preferences.theme;
+    }
+    serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: appliedIds,
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const composer = await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => firstPrefHeld, { timeout: 5000 }).toBe(true);
+
+  // Close settings, create a genuine dirty session while preference PUT is still held
+  const closeBtn = page.getByRole('button', { name: /Close/i }).first();
+  if (await closeBtn.isVisible().catch(() => false)) {
+    await closeBtn.click();
+  } else {
+    await page.keyboard.press('Escape');
+  }
+  const themeTabAfterClose = page.getByRole('button', { name: /^Theme$/i });
+  await expect(themeTabAfterClose).toBeHidden({ timeout: 5000 });
+  await composer.fill('PRC028_MIXED_SESSION');
+  await composer.press('Enter');
+  await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+  await expect(page.getByText('PRC028_MIXED_SESSION')).toBeVisible();
+
+  // pagehide must include ONLY the dirty session (no clean history, no preferences)
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await expect.poll(
+    async () => (await page.evaluate(() => ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive).length)),
+    { timeout: 5000 },
+  ).toBeGreaterThanOrEqual(1);
+  const kp = await page.evaluate(() => ((window as any).__prc028Fetches || []).find((f: any) => f.method === 'PUT' && f.keepalive));
+  expect(kp.body?.preferences).toBeUndefined();
+  expect(JSON.stringify(kp.body?.sessions)).toContain('PRC028_MIXED_SESSION');
+  expect(JSON.stringify(kp.body?.sessions)).not.toContain('hist-clean-alpha');
+  expect(JSON.stringify(kp.body?.sessions)).not.toContain('hist-clean-beta');
+
+  releaseFirstPref();
+  await page.evaluate(() => {
+    (window as any).__prc02Emit(0, 'text', 'PRC028_MIXED_REPLY');
+    (window as any).__prc02End(0);
+  });
+  await expect.poll(() => serverTheme, { timeout: 5000 }).toBe('light');
+  await expect.poll(
+    () => Array.from(serverSessions.values()).some((s) => JSON.stringify(s).includes('PRC028_MIXED_REPLY')),
+    { timeout: 5000 },
+  ).toBe(true);
+});
+
+test('PRC028-PW05: [F01] Rapid successive preference clicks (midnight -> Lab Light -> midnight -> Lab Light) converge on final intent', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 1;
+  let heldOnce = false;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((res) => { releaseFirst = res; });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences?.theme) {
+      if (!heldOnce) {
+        heldOnce = true;
+        await firstGate;
+      }
+      serverTheme = body.preferences.theme;
+    }
+    serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => heldOnce, { timeout: 5000 }).toBe(true);
+  await page.getByRole('button', { name: /midnight/i }).click();
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+
+  releaseFirst();
+  await expect.poll(() => serverTheme, { timeout: 5000 }).toBe('light');
+
+  // Verify subsequent normal PUTs never restored midnight after convergence
+  const finalPrefPuts = await page.evaluate(() =>
+    ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && !f.keepalive && f.body?.preferences?.theme),
+  );
+  expect(finalPrefPuts[finalPrefPuts.length - 1].body.preferences.theme).toBe('light');
+
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+});
+
+test('PRC028-PW06: [F01/F02] Separates synthetic pagehide, unacknowledged abort-on-reload, and acknowledged server-backed hydration', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 4;
+  let allowCommit = false;
+  let abortedObserved = false;
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!allowCommit) {
+      // Simulate unacknowledged request in flight before reload
+      abortedObserved = true;
+      return route.abort('failed');
+    }
+    if (!body.keepalive && body.preferences?.theme) {
+      serverTheme = body.preferences.theme;
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+
+  // Part A: Synthetic pagehide while preference PUT fails/unacknowledged -> ZERO keepalive historical sessions, server stays midnight
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => abortedObserved, { timeout: 5000 }).toBe(true);
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  const partAKeepalives = await page.evaluate(() => ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive));
+  expect(partAKeepalives).toHaveLength(0);
+  expect(serverTheme).toBe('midnight');
+
+  // Part B: Real browser reload after failed/unacknowledged write must hydrate server truth (midnight)
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /midnight/i })).toHaveClass(/border-cyan-500/);
+
+  // Part C: After allowing server ACK, real browser reload hydrates Lab Light from server state
+  allowCommit = true;
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => serverTheme, { timeout: 5000 }).toBe('light');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+});
+
 
 
