@@ -5335,3 +5335,407 @@ test('PRC0212-R12: [F01][R7-02] Mixed dirty session + model change keeps keepali
   }
 });
 
+// ===========================================================================
+// PREF-01A-F03: Mounted Browser Regression Tests (PREF01A-PW01..PW12)
+// ===========================================================================
+
+test('PREF01A-PW01: [F01] Explicit OpenRouter qwen4 -> flint-v1.1:free switch dispatches matching preference_update PUT and survives two reloads', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+  const targetAckPromise = page.waitForResponse((res) => {
+    if (!res.url().includes('/api/user/state') || res.request().method() !== 'PUT') return false;
+    const reqBody = (res.request().postDataJSON() ?? {}) as Record<string, any>;
+    return reqBody.preferences?.currentModel === 'recursive/flint-v1.1:free';
+  });
+  await selectHeaderModel(page, 'flint-v1.1:free');
+  const targetAck = await targetAckPromise;
+  expect(targetAck.status()).toBe(200);
+  const ackJson = await targetAck.json();
+  expect(ackJson.acceptedWrite).toBe(true);
+  expect(ackJson.staleIgnored).toBe(false);
+  expect(ackJson.noOp).not.toBe(true);
+  const matchedTx = srv.txLog.find((tx) => tx.body.preferences?.currentModel === 'recursive/flint-v1.1:free');
+  expect(matchedTx?.body.operationType).toBe('preference_update');
+  expect(matchedTx?.body.preferences?.activeKeyId).toBe('key-or-12');
+  expect(matchedTx?.deliveredAt).not.toBeNull();
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/flint/i, { timeout: 10000 });
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/flint/i, { timeout: 10000 });
+});
+
+test('PREF01A-PW02: [F01] Explicit no-op selection of already-active model emits zero preference_update PUTs', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+  const initialCount = srv.txLog.length;
+  await selectHeaderModel(page, 'qwen4-35b-a3b');
+  await page.waitForTimeout(250);
+  expect(srv.txLog.length).toBe(initialCount);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+});
+
+test('PREF01A-PW03: [F01] Genuine rapid reload while target PUT is held uncommitted reconciles honestly to previous committed model', async ({ page }) => {
+  const gate = createDeferredBarrier();
+  let held = false;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+    txControl: async ({ body }) => {
+      if (body.preferences?.currentModel === 'recursive/flint-v1.1:free' && !held) {
+        held = true;
+        await gate.promise;
+        return { status: 503, body: { error: 'withheld_uncommitted' } };
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+    await selectHeaderModel(page, 'flint-v1.1:free');
+    await expect.poll(() => held, { timeout: 5000 }).toBe(true);
+    const tx = srv.txLog.find((t) => t.body.preferences?.currentModel === 'recursive/flint-v1.1:free');
+    expect(tx?.committedAt).toBeNull();
+    expect(tx?.deliveredAt).toBeNull();
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+  } finally {
+    gate.resolve();
+  }
+});
+
+test('PREF01A-PW04: [F02] Malformed empty HTTP 200 {} on target PUT does not falsely confirm or persist target across reload', async ({ page }) => {
+  let putHits = 0;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+    txControl: async ({ body }) => {
+      if (body.preferences?.currentModel === 'recursive/flint-v1.1:free') {
+        putHits += 1;
+        return { status: 200, body: {}, skipDefaultCommit: true };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+  await selectHeaderModel(page, 'flint-v1.1:free');
+  await expect.poll(() => putHits, { timeout: 5000 }).toBe(1);
+  await expect.poll(
+    () => srv.warnLog.some((w) => w.toLowerCase().includes('ambiguous')),
+    { timeout: 3000 },
+  ).toBe(true);
+  // Zero uncontrolled blind retries
+  await page.waitForTimeout(200);
+  expect(putHits).toBe(1);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+});
+
+test('PREF01A-PW05: [F02] HTTP 200 server NO_OP (acceptedWrite:false, noOp:true) is never treated as confirmed commit', async ({ page }) => {
+  let noOpHits = 0;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+    txControl: async ({ body }) => {
+      if (body.preferences?.currentModel === 'recursive/flint-v1.1:free') {
+        noOpHits += 1;
+        return {
+          status: 200,
+          skipDefaultCommit: true,
+          body: {
+            success: true,
+            acceptedWrite: false,
+            staleIgnored: false,
+            noOp: true,
+            partial: false,
+            revision: 1,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+  await selectHeaderModel(page, 'flint-v1.1:free');
+  await expect.poll(() => noOpHits, { timeout: 5000 }).toBe(1);
+  await page.waitForTimeout(200);
+  expect(noOpHits).toBe(1);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+  expect(srv.getPrefs().currentModel).toBe('qwen/qwen4-35b-a3b');
+});
+
+test('PREF01A-PW06: [F02] HTTP 200 staleIgnored logs sanitized warning, runs zero blind retry, and preserves server state on reload', async ({ page }) => {
+  let staleHits = 0;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+    txControl: async ({ body }) => {
+      if (body.preferences?.currentModel === 'recursive/flint-v1.1:free') {
+        staleHits += 1;
+        return {
+          status: 200,
+          skipDefaultCommit: true,
+          body: {
+            success: false,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: false,
+            revision: 19,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'flint-v1.1:free');
+  await expect.poll(() => staleHits, { timeout: 5000 }).toBe(1);
+  await expect.poll(
+    () => srv.warnLog.some((w) => w.includes('State sync ignored as stale by server; server revision:') && w.includes('19')),
+    { timeout: 3000 },
+  ).toBe(true);
+  await page.waitForTimeout(200);
+  expect(staleHits).toBe(1);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+});
+
+test('PREF01A-PW07: [F02] Contradictory HTTP 200 (acceptedWrite:true + noOp:true) fails closed as AMBIGUOUS without blind retry', async ({ page }) => {
+  let hits = 0;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
+        hits += 1;
+        return {
+          status: 200,
+          skipDefaultCommit: true,
+          body: {
+            success: true,
+            acceptedWrite: true,
+            noOp: true,
+            revision: 5,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  await expect.poll(() => hits, { timeout: 5000 }).toBe(1);
+  await expect.poll(
+    () => srv.warnLog.some((w) => w.toLowerCase().includes('ambiguous')),
+    { timeout: 3000 },
+  ).toBe(true);
+  await page.waitForTimeout(200);
+  expect(hits).toBe(1);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+});
+
+test('PREF01A-PW08: [F01][F02] Rapid A -> B -> C explicit switches with held first ACK converge to C across two reloads', async ({ page }) => {
+  const firstGate = createDeferredBarrier();
+  let firstHeld = false;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body, commit }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' && !firstHeld) {
+        firstHeld = true;
+        commit();
+        await firstGate.promise;
+        return null;
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    await expect.poll(() => firstHeld, { timeout: 5000 }).toBe(true);
+    await selectHeaderModel(page, 'nemotron-super-49b');
+    firstGate.resolve();
+    await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/llama-3.3-nemotron-super-49b-v1');
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/super 49b/i, { timeout: 10000 });
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/super 49b/i, { timeout: 10000 });
+  } finally {
+    firstGate.resolve();
+  }
+});
+
+test('PREF01A-PW09: [F02] HTTP 200 with omitted revision accepts write honestly without fabricating clientRevision into server state', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    initialRevision: 4,
+    txControl: async ({ body, commit }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
+        commit();
+        return {
+          status: 200,
+          body: {
+            success: true,
+            acceptedWrite: true,
+            staleIgnored: false,
+            noOp: false,
+            partial: false,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+  const targetAckPromise = page.waitForResponse((res) => {
+    if (!res.url().includes('/api/user/state') || res.request().method() !== 'PUT') return false;
+    return (res.request().postDataJSON() ?? {}).preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
+  });
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  const ack = await targetAckPromise;
+  const json = await ack.json();
+  expect(json.revision).toBeUndefined();
+  expect(srv.getPrefs().currentModel).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+});
+
+test('PREF01A-PW10: [F01] Explicit switch followed by server commit with lost ACK preserves committed target on reload', async ({ page }) => {
+  const ackGate = createDeferredBarrier();
+  let committed = false;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+    txControl: async ({ body, commit, getRevision }) => {
+      if (body.preferences?.currentModel === 'recursive/flint-v1.1:free' && !committed) {
+        commit();
+        committed = true;
+        await ackGate.promise;
+        return { status: 502, body: { error: 'ack_lost_post_commit', revision: getRevision() } };
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'flint-v1.1:free');
+    await expect.poll(() => committed, { timeout: 5000 }).toBe(true);
+    const tx = srv.txLog.find((t) => t.body.preferences?.currentModel === 'recursive/flint-v1.1:free');
+    expect(tx?.committedAt).not.toBeNull();
+    expect(tx?.deliveredAt).toBeNull();
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/flint/i, { timeout: 10000 });
+  } finally {
+    ackGate.resolve();
+  }
+});
+
+test('PREF01A-PW11: [F02] A1 -> B -> A2 delayed A1 ACK (simulated stale revision) does not regress final committed A2 target across reload', async ({ page }) => {
+  const a1Gate = createDeferredBarrier();
+  let a1Held = false;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body, commit }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' && !a1Held) {
+        a1Held = true;
+        commit();
+        await a1Gate.promise;
+        return null;
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    await expect.poll(() => a1Held, { timeout: 5000 }).toBe(true);
+    await selectHeaderModel(page, 'nemotron-super-49b');
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    a1Gate.resolve();
+    await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+  } finally {
+    a1Gate.resolve();
+  }
+});
+
+test('PREF01A-PW12: [F01][R7-02] Mixed explicit OpenRouter model switch + dirty session keeps keepalive strictly session-only', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+  });
+  const composer = await gotoWorkspaceReady(page);
+  await composer.fill('PREF01A_MIXED_KEEPALIVE');
+  await page.locator('#model-selector-container').click();
+  const opt = page.locator('div.relative:has(> #model-selector-container)').getByRole('button', { name: /flint-v1\.1:free/i }).first();
+  await expect(opt).toBeVisible();
+  await opt.evaluate((optBtn) => {
+    (optBtn as HTMLButtonElement).click();
+    const ta = document.querySelector('textarea[placeholder*="Type a prompt"]') as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.focus();
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    }
+    window.dispatchEvent(new Event('pagehide'));
+  });
+  await expect.poll(
+    () => srv.txLog.some((tx) => tx.body.keepalive === true || Array.isArray(tx.body.sessions)),
+    { timeout: 5000 },
+  ).toBe(true);
+  for (const ka of srv.txLog.filter((tx) => tx.body.keepalive === true)) {
+    expect(ka.body.preferences).toBeUndefined();
+    expect(ka.body.customSkills).toBeUndefined();
+    expect(ka.body.apiKeys).toBeUndefined();
+  }
+});

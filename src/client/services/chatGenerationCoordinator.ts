@@ -616,12 +616,16 @@ export interface ExplicitModelIntentQuery {
   activeKeyId?: string | null;
   modelId?: string | null;
   epoch: number;
+  seq?: number;
 }
 
 export interface ExplicitModelIntentTracker {
   record(input: ExplicitModelIntentQuery): ExplicitModelIntentRecord | null;
   matches(query: ExplicitModelIntentQuery): boolean;
+  getMatching(query: ExplicitModelIntentQuery): ExplicitModelIntentRecord | null;
   consumeMatching(query: ExplicitModelIntentQuery): boolean;
+  invalidateMatching(query: ExplicitModelIntentQuery): boolean;
+  invalidateIfMismatch(query: Omit<ExplicitModelIntentQuery, 'seq'>): boolean;
   clear(): void;
   getCurrent(): ExplicitModelIntentRecord | null;
 }
@@ -640,11 +644,16 @@ function normalizeIntentModelId(modelId?: string | null): string {
   return clean;
 }
 
+function isValidIntentSeq(seq: number | undefined): boolean {
+  if (seq === undefined) return true;
+  return typeof seq === 'number' && Number.isFinite(seq) && Number.isInteger(seq) && seq > 0;
+}
+
 /**
- * PRC-02.12-F02: Bounded, ephemeral in-memory tracker identifying explicit user
- * model selections strictly scoped by `(userId, activeKeyId, exact modelId, epoch)`.
+ * PRC-02.12-F02 / PREF-01A-F01: Bounded, ephemeral in-memory tracker identifying explicit user
+ * model selections strictly scoped by `(userId, activeKeyId, exact modelId, epoch, causal seq)`.
  * Never persists to browser storage, never alters server payloads, and clears cleanly
- * on account switch, unmount, supersede, or matching dispatch consume.
+ * on account switch, unmount, supersede, no-op, tuple mismatch, or causal matching consume.
  */
 export function createExplicitModelIntentTracker(): ExplicitModelIntentTracker {
   let seqCounter = 0;
@@ -652,6 +661,8 @@ export function createExplicitModelIntentTracker(): ExplicitModelIntentTracker {
 
   const isMatch = (rec: ExplicitModelIntentRecord | null, query: ExplicitModelIntentQuery): boolean => {
     if (!rec) return false;
+    if (!isValidIntentSeq(query.seq)) return false;
+    if (query.seq !== undefined && rec.seq !== query.seq) return false;
     const modelId = normalizeIntentModelId(query.modelId);
     if (!modelId) return false;
     return (
@@ -679,8 +690,29 @@ export function createExplicitModelIntentTracker(): ExplicitModelIntentTracker {
     matches(query: ExplicitModelIntentQuery): boolean {
       return isMatch(current, query);
     },
+    getMatching(query: ExplicitModelIntentQuery): ExplicitModelIntentRecord | null {
+      return isMatch(current, query) ? current : null;
+    },
     consumeMatching(query: ExplicitModelIntentQuery): boolean {
       if (!isMatch(current, query)) return false;
+      current = null;
+      return true;
+    },
+    invalidateMatching(query: ExplicitModelIntentQuery): boolean {
+      if (!isMatch(current, query)) return false;
+      current = null;
+      return true;
+    },
+    invalidateIfMismatch(query: Omit<ExplicitModelIntentQuery, 'seq'>): boolean {
+      if (!current) return false;
+      const modelId = normalizeIntentModelId(query.modelId);
+      const stillMatches =
+        Boolean(modelId) &&
+        current.epoch === query.epoch &&
+        current.userId === normalizeIntentUserId(query.userId) &&
+        current.activeKeyId === normalizeIntentKeyId(query.activeKeyId) &&
+        current.modelId === modelId;
+      if (stillMatches) return false;
       current = null;
       return true;
     },
@@ -891,6 +923,15 @@ export function createKeepaliveDeduplicationTracker() {
   };
 }
 
+export type StateSyncAckOutcome =
+  | 'ACCEPTED'
+  | 'STALE_IGNORED'
+  | 'REJECTED'
+  | 'NO_OP'
+  | 'AMBIGUOUS'
+  | 'TRANSPORT_FAILURE'
+  | 'OBSOLETE_RESPONSE';
+
 export interface StateSyncResponse {
   success?: boolean;
   acceptedWrite?: boolean;
@@ -907,6 +948,7 @@ export interface StateSyncResponse {
 }
 
 export interface StateSyncResult {
+  ackOutcome: StateSyncAckOutcome;
   accepted: boolean;
   staleIgnored: boolean;
   partial: boolean;
@@ -919,6 +961,180 @@ export interface StateSyncResult {
   correlationId?: string;
   timingsMs?: Record<string, unknown>;
   error?: unknown;
+}
+
+export interface ClassifiedStateSyncAck {
+  ackOutcome: Exclude<StateSyncAckOutcome, 'TRANSPORT_FAILURE' | 'OBSOLETE_RESPONSE'>;
+  accepted: boolean;
+  staleIgnored: boolean;
+  partial: boolean;
+  noOp: boolean;
+  revision: number | null;
+  appliedSessionIds: string[];
+  hasAppliedSessionIdsContract: boolean;
+  staleSessionIds: string[];
+  correlationId?: string;
+  timingsMs?: Record<string, unknown>;
+}
+
+/**
+ * PREF-01A-F02: Pure, fail-closed client classifier for `/api/user/state` PUT responses.
+ * - Never invents server confirmation on empty, null, array, primitive, malformed, or
+ *   contradictory payloads (`AMBIGUOUS`).
+ * - Never fabricates `clientRevision` when the server omits `revision` (`revision: null`).
+ * - Treats server `{ success: true, acceptedWrite: false, noOp: true }` and omitted-flag
+ *   `{ noOp: true }` honestly as `NO_OP` (`accepted: false`).
+ * - Preserves legacy `{ success: true, revision: N }` compatibility when no contradictory
+ *   or malformed flags are present.
+ */
+export function classifyStateSyncResponse(
+  resp: unknown,
+  targetSessionIds: readonly string[] = [],
+): ClassifiedStateSyncAck {
+  const ambiguous = (correlationId?: string): ClassifiedStateSyncAck => ({
+    ackOutcome: 'AMBIGUOUS',
+    accepted: false,
+    staleIgnored: false,
+    partial: false,
+    noOp: false,
+    revision: null,
+    appliedSessionIds: [],
+    hasAppliedSessionIdsContract: false,
+    staleSessionIds: [],
+    ...(correlationId ? { correlationId } : {}),
+  });
+
+  if (resp === null || resp === undefined || typeof resp !== 'object' || Array.isArray(resp)) {
+    return ambiguous();
+  }
+
+  const r = resp as Record<string, unknown>;
+  const correlationId = typeof r.correlationId === 'string' && r.correlationId.trim()
+    ? r.correlationId.trim()
+    : undefined;
+
+  const booleanFields = ['success', 'acceptedWrite', 'staleIgnored', 'noOp', 'partial', 'conflict'] as const;
+  for (const field of booleanFields) {
+    if (r[field] !== undefined && typeof r[field] !== 'boolean') {
+      return ambiguous(correlationId);
+    }
+  }
+
+  let parsedRev: number | null = null;
+  if (r.revision !== undefined && r.revision !== null) {
+    if (
+      typeof r.revision !== 'number' ||
+      !Number.isFinite(r.revision) ||
+      r.revision < 0 ||
+      Math.floor(r.revision) !== r.revision
+    ) {
+      return ambiguous(correlationId);
+    }
+    parsedRev = r.revision;
+  }
+
+  const isStringArray = (val: unknown): val is string[] =>
+    Array.isArray(val) && val.every((item) => typeof item === 'string');
+
+  if (r.appliedSessionIds !== undefined && !isStringArray(r.appliedSessionIds)) {
+    return ambiguous(correlationId);
+  }
+  if (r.staleSessionIds !== undefined && !isStringArray(r.staleSessionIds)) {
+    return ambiguous(correlationId);
+  }
+
+  const hasAppliedSessionIdsContract = Array.isArray(r.appliedSessionIds);
+  const appliedSessionIds = hasAppliedSessionIdsContract ? (r.appliedSessionIds as string[]) : [];
+  const hasStaleSessionIdsContract = Array.isArray(r.staleSessionIds);
+  const staleSessionIds = hasStaleSessionIdsContract ? (r.staleSessionIds as string[]) : [];
+  const hasSessionAckContract = hasAppliedSessionIdsContract || hasStaleSessionIdsContract;
+
+  const success = r.success as boolean | undefined;
+  const acceptedWrite = r.acceptedWrite as boolean | undefined;
+  const staleIgnored = r.staleIgnored as boolean | undefined;
+  const noOp = r.noOp as boolean | undefined;
+  const partial = Boolean(r.partial);
+  const conflict = r.conflict as boolean | undefined;
+
+  // Reject contradictory write-confirmation combinations fail-closed as AMBIGUOUS.
+  // Legacy HTTP 200 `{ success: true, staleIgnored: true }` (acceptedWrite omitted) is
+  // handled fail-closed as STALE_IGNORED below (`R56.2-b` contract).
+  if (
+    (acceptedWrite === true && (success === false || staleIgnored === true || noOp === true || conflict === true)) ||
+    (success === true && conflict === true) ||
+    (acceptedWrite === false && success === true && noOp !== true && staleIgnored !== true)
+  ) {
+    return ambiguous(correlationId);
+  }
+
+  const base = {
+    partial,
+    revision: parsedRev,
+    appliedSessionIds,
+    hasAppliedSessionIdsContract,
+    staleSessionIds,
+    ...(correlationId ? { correlationId } : {}),
+  };
+
+  const targetMarkedStale = targetSessionIds.some((id) => staleSessionIds.includes(id));
+  const targetMissingFromApplied =
+    hasSessionAckContract &&
+    targetSessionIds.length > 0 &&
+    targetSessionIds.some((id) => !appliedSessionIds.includes(id));
+
+  if (staleIgnored === true || targetMarkedStale) {
+    return {
+      ...base,
+      ackOutcome: 'STALE_IGNORED',
+      accepted: false,
+      staleIgnored: true,
+      noOp: Boolean(noOp),
+    };
+  }
+
+  if (targetMissingFromApplied) {
+    return {
+      ...base,
+      ackOutcome: 'REJECTED',
+      accepted: false,
+      staleIgnored: false,
+      noOp: Boolean(noOp),
+    };
+  }
+
+  if (noOp === true) {
+    return {
+      ...base,
+      ackOutcome: 'NO_OP',
+      accepted: false,
+      staleIgnored: false,
+      noOp: true,
+    };
+  }
+
+  if (acceptedWrite === false || success === false || conflict === true) {
+    return {
+      ...base,
+      ackOutcome: 'REJECTED',
+      accepted: false,
+      staleIgnored: false,
+      noOp: false,
+    };
+  }
+
+  // Confirmed write: explicit acceptedWrite:true OR legacy { success:true } with no contradictions.
+  if (acceptedWrite === true || (acceptedWrite === undefined && success === true)) {
+    return {
+      ...base,
+      ackOutcome: 'ACCEPTED',
+      accepted: true,
+      staleIgnored: false,
+      noOp: false,
+      ...(r.timingsMs && typeof r.timingsMs === 'object' ? { timingsMs: r.timingsMs as Record<string, unknown> } : {}),
+    };
+  }
+
+  return ambiguous(correlationId);
 }
 
 export interface SerializedStateSyncQueueOptions {
@@ -934,7 +1150,8 @@ export const DEFAULT_STATE_SYNC_TIMEOUT_MS = 15_000;
  * Guarantees out-of-order HTTP arrival cannot occur, checks per-session
  * acknowledgement (`appliedSessionIds` / `staleSessionIds`), enforces a bounded
  * per-request timeout so one hung PUT cannot block subsequent writes, and refuses
- * to advance `syncedRevision` when the server rejects or ignores writes (R56.2, R2-06, R2-11.3).
+ * to advance `syncedRevision` when the server rejects, ignores, or omits confirmation
+ * (R56.2, R2-06, R2-11.3, PREF-01A-F02).
  */
 export function createSerializedStateSyncQueue<TPayload extends { clientRevision: number }>(
   sender: (payload: TPayload, signal?: AbortSignal) => Promise<StateSyncResponse>,
@@ -980,6 +1197,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
             latestByCoalesceKey.get(coalesceKey) !== coalesceToken
           ) {
             resolve({
+              ackOutcome: 'NO_OP',
               accepted: false,
               staleIgnored: false,
               partial: false,
@@ -994,6 +1212,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
 
           if (enqueuedEpoch !== epoch) {
             resolve({
+              ackOutcome: 'OBSOLETE_RESPONSE',
               accepted: false,
               staleIgnored: false,
               partial: false,
@@ -1033,6 +1252,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
 
             if (enqueuedEpoch !== epoch) {
               resolve({
+                ackOutcome: 'OBSOLETE_RESPONSE',
                 accepted: false,
                 staleIgnored: false,
                 partial: false,
@@ -1046,82 +1266,32 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               return;
             }
 
-            const serverRev =
-              typeof resp?.revision === 'number' && Number.isFinite(resp.revision)
-                ? resp.revision
-                : null;
-            const hasAppliedSessionIdsContract = Array.isArray(resp?.appliedSessionIds);
-            const appliedSessionIds = hasAppliedSessionIdsContract ? resp.appliedSessionIds! : [];
-            const staleSessionIds = Array.isArray(resp?.staleSessionIds) ? resp.staleSessionIds : [];
-            const hasSessionAckContract =
-              hasAppliedSessionIdsContract || Array.isArray(resp?.staleSessionIds);
-
-            const targetMarkedStale = targetSessionIds.some((id) => staleSessionIds.includes(id));
-            const targetMissingFromApplied =
-              hasSessionAckContract &&
-              targetSessionIds.length > 0 &&
-              targetSessionIds.some((id) => !appliedSessionIds.includes(id));
-
-            if (
-              resp?.staleIgnored === true ||
-              targetMarkedStale ||
-              targetMissingFromApplied ||
-              resp?.acceptedWrite === false
-            ) {
-              resolve({
-                accepted: false,
-                staleIgnored: resp?.staleIgnored === true || targetMarkedStale,
-                partial: Boolean(resp?.partial),
-                noOp: Boolean(resp?.noOp),
-                timedOut: false,
-                revision: serverRev,
-                appliedSessionIds,
-                hasAppliedSessionIdsContract,
-                staleSessionIds,
-                correlationId: resp?.correlationId,
-              });
-              return;
+            const classified = classifyStateSyncResponse(resp, targetSessionIds);
+            if (classified.accepted && classified.revision !== null && classified.revision > syncedRevision) {
+              syncedRevision = classified.revision;
             }
 
-            if (resp?.success === false || resp?.conflict === true) {
-              resolve({
-                accepted: false,
-                staleIgnored: false,
-                partial: Boolean(resp?.partial),
-                noOp: Boolean(resp?.noOp),
-                timedOut: false,
-                revision: serverRev,
-                appliedSessionIds,
-                hasAppliedSessionIdsContract,
-                staleSessionIds,
-                correlationId: resp?.correlationId,
-              });
-              return;
-            }
-
-            const ackRev = serverRev !== null ? serverRev : payload.clientRevision;
-            if (ackRev > syncedRevision) {
-              syncedRevision = ackRev;
-            }
             resolve({
-              accepted: true,
-              staleIgnored: false,
-              partial: Boolean(resp?.partial),
-              noOp: Boolean(resp?.noOp),
+              ackOutcome: classified.ackOutcome,
+              accepted: classified.accepted,
+              staleIgnored: classified.staleIgnored,
+              partial: classified.partial,
+              noOp: classified.noOp,
               timedOut: false,
-              revision: ackRev,
-              appliedSessionIds,
-              hasAppliedSessionIdsContract,
-              staleSessionIds,
-              correlationId: resp?.correlationId,
-              timingsMs: resp?.timingsMs,
+              revision: classified.revision,
+              appliedSessionIds: classified.appliedSessionIds,
+              hasAppliedSessionIdsContract: classified.hasAppliedSessionIdsContract,
+              staleSessionIds: classified.staleSessionIds,
+              ...(classified.correlationId ? { correlationId: classified.correlationId } : {}),
+              ...(classified.timingsMs ? { timingsMs: classified.timingsMs } : {}),
             });
           } catch (error) {
             resolve({
+              ackOutcome: enqueuedEpoch !== epoch ? 'OBSOLETE_RESPONSE' : 'TRANSPORT_FAILURE',
               accepted: false,
               staleIgnored: false,
               partial: false,
-              noOp: false,
+              noOp: enqueuedEpoch !== epoch,
               timedOut,
               revision: null,
               appliedSessionIds: [],

@@ -438,8 +438,6 @@ export class IncrementalSessionSyncTracker {
     batch: DispatchedSyncBatch,
     result: { accepted: boolean; appliedSessionIds?: string[] },
   ): AckResult {
-    this.inFlightBatches.delete(batch.token);
-
     const emptyMeta = {
       ignoredStaleSessionIds: [] as string[],
       ignoredDeletedSessionIds: [] as string[],
@@ -453,6 +451,20 @@ export class IncrementalSessionSyncTracker {
     if (batch.epoch !== this.epoch) {
       return { applied: false, reason: 'stale_epoch', appliedSessionIds: [], ...emptyMeta };
     }
+    const tracked = this.inFlightBatches.get(batch.token);
+    if (
+      !tracked ||
+      tracked.epoch !== batch.epoch ||
+      tracked.userId !== batch.userId ||
+      tracked.prefsDirty !== batch.prefsDirty ||
+      tracked.prefsHash !== batch.prefsHash ||
+      tracked.prefsVersion !== batch.prefsVersion ||
+      tracked.skillsDirty !== batch.skillsDirty ||
+      tracked.skillsHash !== batch.skillsHash
+    ) {
+      return { applied: false, reason: 'unknown_batch', appliedSessionIds: [], ...emptyMeta };
+    }
+    this.inFlightBatches.delete(batch.token);
     if (!result.accepted) {
       return { applied: false, reason: 'failed', appliedSessionIds: [], ...emptyMeta };
     }

@@ -752,25 +752,44 @@ export default function DevEngine() {
   const activeKey = apiKeys.find((k) => k.id === activeKeyId);
   const activeApiKey = activeKey?.key || "";
   const explicitModelIntentRef = useRef(createExplicitModelIntentTracker());
-  // PRC-02.12-F02: Record explicit user intent ONLY for manual UI selection callbacks
-  // (ModelSelector, ChatWindow skill button, ModelsView Set Primary) without touching
+  // PRC-02.12-F02 / PREF-01A-F01: Record explicit user intent ONLY for valid, changed manual UI
+  // selections (ModelSelector, ChatWindow skill button, ModelsView Set Primary) without touching
   // protected ChatWindow.tsx or automatic callers (useModelSettings, onModelSwitch, hydration).
   const handleExplicitModelSelect = useCallback((nextModel: string) => {
     const clean = typeof nextModel === "string" ? nextModel.trim() : "";
-    if (clean) {
-      const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
-      const keyModels = Array.isArray(activeKey?.models) ? activeKey.models : undefined;
-      if (isModelCompatibleWithProvider(clean, activeProvider, keyModels, modelCatalog)) {
-        explicitModelIntentRef.current.record({
-          userId: user?.id ?? null,
-          activeKeyId: activeKeyId || "",
-          modelId: clean,
-          epoch: getSharedSessionSyncTracker().getCurrentEpoch(),
-        });
-      }
+    const cleanCurrent = typeof currentModel === "string" ? currentModel.trim() : "";
+    const currentEpoch = getSharedSessionSyncTracker().getCurrentEpoch();
+    const keyId = activeKeyId || "";
+    const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
+    const keyModels = Array.isArray(activeKey?.models) ? activeKey.models : undefined;
+    const isCompatible = Boolean(clean && isModelCompatibleWithProvider(clean, activeProvider, keyModels, modelCatalog));
+    const isNoOp = Boolean(clean && clean === cleanCurrent);
+
+    if (!clean || !isCompatible) {
+      explicitModelIntentRef.current.clear();
+    } else if (isNoOp) {
+      explicitModelIntentRef.current.invalidateMatching({
+        userId: user?.id ?? null,
+        activeKeyId: keyId,
+        modelId: clean,
+        epoch: currentEpoch,
+      });
+      explicitModelIntentRef.current.invalidateIfMismatch({
+        userId: user?.id ?? null,
+        activeKeyId: keyId,
+        modelId: clean,
+        epoch: currentEpoch,
+      });
+    } else {
+      explicitModelIntentRef.current.record({
+        userId: user?.id ?? null,
+        activeKeyId: keyId,
+        modelId: clean,
+        epoch: currentEpoch,
+      });
     }
     setCurrentModel(nextModel);
-  }, [activeKey, activeKeyId, modelCatalog, user?.id, setCurrentModel]);
+  }, [activeKey, activeKeyId, currentModel, modelCatalog, user?.id, setCurrentModel]);
   const currentSession = sessions.find((s) => s.id === currentSessionId);
 
   // Update Page Title based on current session

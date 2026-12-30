@@ -1392,3 +1392,14 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
 14. **Decision status**: `PROPOSED — READ_ONLY_ASSESSMENT — PENDING_OWNER_APPROVAL` (no ADR created; no implementation performed).
 
 - **Status**: **`IMPLEMENTED LOCALLY (F01–F03) + READ-ONLY ASSESSMENT (A01) — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), OWNER DECISIONS, PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
+
+---
+
+## 55. `PREF-01A` — Explicit Preference Intent Lifecycle, ACK Semantics & Behavioral Regression Hardening (`2026-12-30`)
+
+- **Authorization**: Master authorized **`PREF-01A` ONLY** (`F01`, `F02`, `F03`). **`PREF-01B`, `PREF-01C`, and `PREF-01D` remain `HOLD / NOT AUTHORIZED`**. Zero DB/server/schema/wire-protocol/storage/dependency changes.
+- **Baseline (`REVIEWER_SUPPLIED` — Baseline Only)**: `d2255118d43fc74ed232a9abb8ded581150d8d9e` (`main`), CI `#54` run `52750614033` (`SUCCESS`), Vercel `dpl_7iCTDQhgqoBefHSMWJWmvBvJUTGT` (`READY`).
+- **`F01` (`LOCALLY_VERIFIED`)**: Causal `seq` checking & invalidation helpers (`getMatching`, `invalidateMatching`, `invalidateIfMismatch`) added to `ExplicitModelIntentTracker`; no-op & incompatible selection guard in `DevEngine.tsx`; `lastObservedPrefsTupleRef` mismatch retirement, no-diff retirement, and `scheduledIntentSeq`-pinned `consumeMatching()` in `useChatSessions.ts` (`0ms` fast path and `50ms` atomic key+model coalesce preserved).
+- **`F02` (`LOCALLY_VERIFIED`)**: Pure fail-closed `classifyStateSyncResponse()` exported from `chatGenerationCoordinator.ts` (`ACCEPTED`, `STALE_IGNORED`, `REJECTED`, `NO_OP`, `AMBIGUOUS`, `TRANSPORT_FAILURE`, `OBSOLETE_RESPONSE`), eliminating `clientRevision` fabrication on omitted `revision` and preserving legacy `{ success: true, revision: N }` and `R56.2-b` `{ success: true, staleIgnored: true, revision: 99 }`. Duplicate/replayed `tracker.acknowledge(batch)` rejected as `unknown_batch`. `useChatSessions.ts` gates `serverSyncedRev` advancement behind finite `result.revision` while keeping `SYNC01` and `PRC0210-R03/R04/R05` intact.
+- **`F03` (`LOCALLY_VERIFIED`)**: `PREF01A-I01..I14`, `PREF01A-A01..A18`, and `PREF01A-PW01..PW12` added to existing suites (`test:prc02-reliability` `295/295 PASS`, `verify:ci` isolated `PASS`, `PREF01A-PW01..PW12` `--repeat-each=3` `36/36 PASS`, full mocked PW `158/158 PASS`, PG discovery `28 tests in 3 files` `BLOCKED_ENVIRONMENT`).
+- **Status**: **`IMPLEMENTED LOCALLY (PREF-01A ONLY) — PREF-01B/C/D HOLD — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), OWNER DECISIONS, PRODUCTION REQUALIFICATION, AND OWNER ACCEPTANCE`**.

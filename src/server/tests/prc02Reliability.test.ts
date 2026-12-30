@@ -5787,6 +5787,500 @@ async function run() {
     assert.ok(useChatSrc.includes('explicitModelIntentRef.current.consumeMatching('), 'useChatSessions must consume matching explicit intent during dispatch');
   });
 
+  // =========================================================================
+  // PREF-01A-F01: Explicit Preference Intent Lifecycle (PREF01A-I01..I14)
+  // =========================================================================
+  const getClassifyAck = () => (coordMod as any).classifyStateSyncResponse as ((resp: unknown, targetSessionIds?: readonly string[]) => any) | undefined;
+
+  await check('PREF01A-I01', '[F01] Explicit no-op selection on already-active (userId, activeKeyId, provider, modelId) does not record reusable intent', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    assert.equal(typeof tracker.invalidateMatching, 'function', 'invalidateMatching must be exported on ExplicitModelIntentTracker');
+    assert.equal(typeof tracker.invalidateIfMismatch, 'function', 'invalidateIfMismatch must be exported on ExplicitModelIntentTracker');
+    assert.equal(typeof tracker.getMatching, 'function', 'getMatching must be exported on ExplicitModelIntentTracker');
+    // Simulate DevEngine guard: when clean === currentModel on same (userId, keyId, provider), must not record reusable intent
+    assert.ok(
+      devEngineSrc.includes('invalidateMatching') && devEngineSrc.includes('isNoOp'),
+      'DevEngine handleExplicitModelSelect must detect explicit no-op and avoid recording reusable intent',
+    );
+  });
+
+  await check('PREF01A-I02', '[F01] Causal seq identity prevents delayed A1 consumeMatching from consuming or clearing newer A2', () => {
+    const tracker = getIntentFactory()!();
+    const recA1 = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1 });
+    tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 });
+    const recA2 = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1 });
+    assert.ok(recA1 && recA2 && recA2.seq > recA1.seq);
+    assert.equal(
+      tracker.matches({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1, seq: recA1.seq }),
+      false,
+      'matches() must reject stale A1 seq when A2 is current',
+    );
+    assert.equal(
+      tracker.consumeMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1, seq: recA1.seq }),
+      false,
+      'delayed A1 consumeMatching must NOT clear newer A2 intent',
+    );
+    assert.equal(
+      tracker.matches({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1, seq: recA2.seq }),
+      true,
+      'A2 intent must remain intact after stale A1 consume attempt',
+    );
+    assert.equal(
+      tracker.consumeMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1, seq: recA2.seq }),
+      true,
+    );
+    assert.equal(tracker.getCurrent(), null);
+  });
+
+  await check('PREF01A-I03', '[F01] invalidateIfMismatch retires stale intent A after automatic fallback to B so auto-return to A cannot fire 0ms', () => {
+    const tracker = getIntentFactory()!();
+    const shouldImmediate = getDelayFn()!;
+    tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1 });
+    // Auto fallback shifts effective selection to flint without manual click
+    assert.equal(
+      tracker.invalidateIfMismatch({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 }),
+      true,
+      'invalidateIfMismatch must retire stale A intent on auto fallback to B',
+    );
+    assert.equal(tracker.getCurrent(), null);
+    // Auto reconciliation later returns to A
+    const prev = { activeKeyId: 'key-or-12', currentModel: 'recursive/flint-v1.1:free', theme: 'dark', showSkillSuggestions: true, enabledModels: [] };
+    const next = { ...prev, currentModel: 'qwen/qwen4-35b-a3b' };
+    assert.equal(
+      shouldImmediate({
+        prev,
+        next,
+        hasMatchingExplicitIntent: tracker.matches({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1 }),
+      }),
+      false,
+    );
+  });
+
+  await check('PREF01A-I04', '[F01] invalidateMatching with seq only retires exact matching intent and preserves newer intent', () => {
+    const tracker = getIntentFactory()!();
+    const rec1 = tracker.record({ userId: 'u1', activeKeyId: 'key-nv-12', modelId: 'nvidia/a', epoch: 1 });
+    const rec2 = tracker.record({ userId: 'u1', activeKeyId: 'key-nv-12', modelId: 'nvidia/a', epoch: 1 });
+    assert.equal(
+      tracker.invalidateMatching({ userId: 'u1', activeKeyId: 'key-nv-12', modelId: 'nvidia/a', epoch: 1, seq: rec1.seq }),
+      false,
+    );
+    assert.equal(tracker.getCurrent()?.seq, rec2.seq);
+    assert.equal(
+      tracker.invalidateMatching({ userId: 'u1', activeKeyId: 'key-nv-12', modelId: 'nvidia/a', epoch: 1, seq: rec2.seq }),
+      true,
+    );
+    assert.equal(tracker.getCurrent(), null);
+  });
+
+  await check('PREF01A-I05', '[F01] getMatching returns exact frozen record including seq when matching and null otherwise', () => {
+    const tracker = getIntentFactory()!();
+    const rec = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 3 });
+    const found = tracker.getMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 3 });
+    assert.equal(found?.seq, rec.seq);
+    assert.equal(tracker.getMatching({ userId: 'u2', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 3 }), null);
+    assert.equal(tracker.getMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 4 }), null);
+    assert.equal(tracker.getMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 3, seq: rec.seq + 1 }), null);
+  });
+
+  await check('PREF01A-I06', '[F01] Key switch retires previous key intent via invalidateIfMismatch even when modelId is identical', () => {
+    const tracker = getIntentFactory()!();
+    tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'meta/llama-3.1-70b-instruct', epoch: 1 });
+    assert.equal(
+      tracker.invalidateIfMismatch({ userId: 'u1', activeKeyId: 'key-nv-12', modelId: 'meta/llama-3.1-70b-instruct', epoch: 1 }),
+      true,
+    );
+    assert.equal(tracker.getCurrent(), null);
+  });
+
+  await check('PREF01A-I07', '[F01] Account switch or epoch change retires obsolete intent cleanly', () => {
+    const tracker = getIntentFactory()!();
+    tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 });
+    assert.equal(
+      tracker.invalidateIfMismatch({ userId: 'u2', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 }),
+      true,
+    );
+    tracker.record({ userId: 'u2', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 2 });
+    assert.equal(
+      tracker.invalidateIfMismatch({ userId: 'u2', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 3 }),
+      true,
+    );
+    assert.equal(tracker.getCurrent(), null);
+  });
+
+  await check('PREF01A-I08', '[F01] Matching tuple in invalidateIfMismatch preserves valid pending explicit intent (StrictMode / same-commit safe)', () => {
+    const tracker = getIntentFactory()!();
+    const rec = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 });
+    assert.equal(
+      tracker.invalidateIfMismatch({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 }),
+      false,
+    );
+    assert.equal(tracker.getCurrent()?.seq, rec.seq);
+  });
+
+  await check('PREF01A-I09', '[F01] Explicit invalid/empty/whitespace/OFF: selection cannot record intent and returns null', () => {
+    const tracker = getIntentFactory()!();
+    assert.equal(tracker.record({ userId: 'u1', activeKeyId: 'k1', modelId: '', epoch: 1 }), null);
+    assert.equal(tracker.record({ userId: 'u1', activeKeyId: 'k1', modelId: '   ', epoch: 1 }), null);
+    assert.equal(tracker.record({ userId: 'u1', activeKeyId: 'k1', modelId: 'off:nvidia/a', epoch: 1 }), null);
+    assert.equal(tracker.record({ userId: 'u1', activeKeyId: 'k1', modelId: 'OFF:recursive/flint-v1.1:free', epoch: 1 }), null);
+    assert.equal(tracker.getCurrent(), null);
+  });
+
+  await check('PREF01A-I10', '[F01] Explicit fast path (0ms) preserved ONLY for valid model-only diff with matching explicit intent', () => {
+    const tracker = getIntentFactory()!();
+    const shouldImmediate = getDelayFn()!;
+    const prev = { activeKeyId: 'key-or-12', currentModel: 'qwen/qwen4-35b-a3b', theme: 'dark', showSkillSuggestions: true, enabledModels: ['qwen/qwen4-35b-a3b', 'recursive/flint-v1.1:free'] };
+    const next = { ...prev, currentModel: 'recursive/flint-v1.1:free' };
+    tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 });
+    assert.equal(shouldImmediate({ prev, next, hasMatchingExplicitIntent: tracker.matches({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 }) }), true);
+    // Changing theme simultaneously must NOT take 0ms path
+    assert.equal(shouldImmediate({ prev, next: { ...next, theme: 'light' }, hasMatchingExplicitIntent: true }), false);
+    // Changing key simultaneously must NOT take 0ms path (protects R75-PW04 50ms atomic coalesce)
+    assert.equal(shouldImmediate({ prev, next: { ...next, activeKeyId: 'key-nv-12' }, hasMatchingExplicitIntent: true }), false);
+  });
+
+  await check('PREF01A-I11', '[F01] Queue replacement / consume uses exact captured seq without adding wire fields', () => {
+    const tracker = getIntentFactory()!();
+    const rec = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 2 });
+    const matched = tracker.getMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 2 });
+    assert.equal(matched?.seq, rec.seq);
+    assert.deepEqual(Object.keys(rec).sort(), ['activeKeyId', 'epoch', 'modelId', 'seq', 'userId']);
+    assert.ok(useChatSrc.includes('scheduledIntentSeq'), 'useChatSessions must pass causal scheduledIntentSeq into dispatchAutoSync');
+  });
+
+  await check('PREF01A-I12', '[F01] No-diff paths in useChatSessions retire obsolete matching intent instead of returning with dangling intent', () => {
+    assert.ok(
+      useChatSrc.includes('invalidateMatching(') && useChatSrc.includes('invalidateIfMismatch('),
+      'useChatSessions must retire obsolete intent on no-diff and tuple mismatch transitions',
+    );
+  });
+
+  await check('PREF01A-I13', '[F01] Negative, zero, or non-finite seq query fails closed and never matches or consumes current intent', () => {
+    const tracker = getIntentFactory()!();
+    const rec = tracker.record({ userId: 'u1', activeKeyId: 'k1', modelId: 'nvidia/a', epoch: 1 });
+    for (const badSeq of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k1', modelId: 'nvidia/a', epoch: 1, seq: badSeq }), false);
+      assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'k1', modelId: 'nvidia/a', epoch: 1, seq: badSeq }), false);
+    }
+    assert.equal(tracker.getCurrent()?.seq, rec.seq);
+  });
+
+  await check('PREF01A-I14', '[F01] Rapid A1 -> B -> A2 -> C leaves only C active; stale consumes for A1/B/A2 all return false', () => {
+    const tracker = getIntentFactory()!();
+    const rA1 = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1 });
+    const rB = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1 });
+    const rA2 = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1 });
+    const rC = tracker.record({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'nvidia/llama-3.3-nemotron-super-49b-v1', epoch: 1 });
+    assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1, seq: rA1.seq }), false);
+    assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'recursive/flint-v1.1:free', epoch: 1, seq: rB.seq }), false);
+    assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'qwen/qwen4-35b-a3b', epoch: 1, seq: rA2.seq }), false);
+    assert.equal(tracker.getCurrent()?.seq, rC.seq);
+    assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'key-or-12', modelId: 'nvidia/llama-3.3-nemotron-super-49b-v1', epoch: 1, seq: rC.seq }), true);
+    assert.equal(tracker.getCurrent(), null);
+  });
+
+  // =========================================================================
+  // PREF-01A-F02: Client-Side ACK Semantics & Correlation (PREF01A-A01..A18)
+  // =========================================================================
+  await check('PREF01A-A01', '[F02] classifyStateSyncResponse classifies normal acceptedWrite:true response as ACCEPTED with exact server revision', () => {
+    const classify = getClassifyAck();
+    assert.equal(typeof classify, 'function', 'classifyStateSyncResponse must be exported');
+    const out = classify!({
+      success: true,
+      acceptedWrite: true,
+      staleIgnored: false,
+      noOp: false,
+      partial: false,
+      revision: 7,
+      appliedSessionIds: [],
+      staleSessionIds: [],
+      correlationId: 'cid-1',
+    });
+    assert.equal(out.ackOutcome, 'ACCEPTED');
+    assert.equal(out.accepted, true);
+    assert.equal(out.revision, 7);
+    assert.equal(out.hasAppliedSessionIdsContract, true);
+    assert.equal(out.correlationId, 'cid-1');
+  });
+
+  await check('PREF01A-A02', '[F02] Empty object {}, null, undefined, primitives, and arrays classify as AMBIGUOUS (never ACCEPTED)', () => {
+    const classify = getClassifyAck()!;
+    for (const bad of [{}, null, undefined, 'ok', 200, true, [], { revision: 5 }, { partial: false }]) {
+      const out = classify(bad);
+      assert.equal(out.ackOutcome, 'AMBIGUOUS', `Expected AMBIGUOUS for ${JSON.stringify(bad)}`);
+      assert.equal(out.accepted, false, `Expected accepted=false for ${JSON.stringify(bad)}`);
+      assert.equal(out.revision, null, `Expected revision=null for ${JSON.stringify(bad)}`);
+    }
+  });
+
+  await check('PREF01A-A03', '[F02] Queue never fabricates clientRevision as confirmed server revision when server omits revision', async () => {
+    const queue = createSerializedStateSyncQueue<{ clientRevision: number }>(
+      async () => ({ success: true, acceptedWrite: true }),
+      3,
+    );
+    const res = await queue.enqueue({ clientRevision: 99 });
+    assert.equal(res.accepted, true);
+    assert.equal((res as any).ackOutcome, 'ACCEPTED');
+    assert.equal(res.revision, null, 'Must never invent clientRevision=99 when server omitted revision');
+    assert.equal(queue.getSyncedRevision(), 3, 'syncedRevision must not advance on omitted server revision');
+  });
+
+  await check('PREF01A-A04', '[F02] Malformed revision values (string, NaN, Infinity, negative, float) classify as AMBIGUOUS and never advance syncedRevision', async () => {
+    for (const badRev of ['5', Number.NaN, Number.POSITIVE_INFINITY, -1, 2.5, {}]) {
+      const queue = createSerializedStateSyncQueue<{ clientRevision: number }>(
+        async () => ({ success: true, acceptedWrite: true, revision: badRev as any }),
+        2,
+      );
+      const res = await queue.enqueue({ clientRevision: 10 });
+      assert.equal((res as any).ackOutcome, 'AMBIGUOUS', `Expected AMBIGUOUS for revision=${String(badRev)}`);
+      assert.equal(res.accepted, false);
+      assert.equal(res.revision, null);
+      assert.equal(queue.getSyncedRevision(), 2);
+    }
+  });
+
+  await check('PREF01A-A05', '[F02] Server NO_OP response ({ success:true, acceptedWrite:false, noOp:true }) classifies as NO_OP (accepted=false)', async () => {
+    const queue = createSerializedStateSyncQueue<{ clientRevision: number }>(
+      async () => ({
+        success: true,
+        acceptedWrite: false,
+        staleIgnored: false,
+        noOp: true,
+        partial: false,
+        revision: 4,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+      2,
+    );
+    const res = await queue.enqueue({ clientRevision: 5 });
+    assert.equal((res as any).ackOutcome, 'NO_OP');
+    assert.equal(res.accepted, false);
+    assert.equal(res.noOp, true);
+    assert.equal(res.staleIgnored, false);
+    assert.equal(res.revision, 4);
+    assert.equal(queue.getSyncedRevision(), 2, 'NO_OP must not advance syncedRevision');
+  });
+
+  await check('PREF01A-A06', '[F02] noOp:true with omitted acceptedWrite still classifies as NO_OP (never ACCEPTED)', () => {
+    const out = getClassifyAck()!({ noOp: true, revision: 6 });
+    assert.equal(out.ackOutcome, 'NO_OP');
+    assert.equal(out.accepted, false);
+    assert.equal(out.noOp, true);
+    assert.equal(out.revision, 6);
+  });
+
+  await check('PREF01A-A07', '[F02] staleIgnored:true response classifies as STALE_IGNORED without advancing syncedRevision', async () => {
+    const queue = createSerializedStateSyncQueue<{ clientRevision: number }>(
+      async () => ({
+        success: false,
+        acceptedWrite: false,
+        staleIgnored: true,
+        noOp: true,
+        partial: false,
+        revision: 12,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+      2,
+    );
+    const res = await queue.enqueue({ clientRevision: 3 });
+    assert.equal((res as any).ackOutcome, 'STALE_IGNORED');
+    assert.equal(res.accepted, false);
+    assert.equal(res.staleIgnored, true);
+    assert.equal(res.revision, 12);
+    assert.equal(queue.getSyncedRevision(), 2);
+  });
+
+  await check('PREF01A-A08', '[F02] Contradictory flags (acceptedWrite:true + noOp:true / staleIgnored:true / success:false / conflict:true) classify as AMBIGUOUS; legacy { success:true, staleIgnored:true } fails closed as STALE_IGNORED', () => {
+    const classify = getClassifyAck()!;
+    const cases = [
+      { acceptedWrite: true, noOp: true, revision: 5 },
+      { acceptedWrite: true, staleIgnored: true, revision: 5 },
+      { acceptedWrite: true, success: false, revision: 5 },
+      { acceptedWrite: true, conflict: true, revision: 5 },
+      { success: true, conflict: true, revision: 5 },
+      { acceptedWrite: false, success: true, revision: 5 },
+    ];
+    for (const c of cases) {
+      const out = classify(c);
+      assert.equal(out.ackOutcome, 'AMBIGUOUS', `Expected AMBIGUOUS for ${JSON.stringify(c)}`);
+      assert.equal(out.accepted, false);
+      assert.equal(out.revision, null);
+    }
+    const legacyStale = classify({ success: true, staleIgnored: true, revision: 99 });
+    assert.equal(legacyStale.ackOutcome, 'STALE_IGNORED');
+    assert.equal(legacyStale.accepted, false);
+    assert.equal(legacyStale.staleIgnored, true);
+    assert.equal(legacyStale.revision, 99);
+  });
+
+  await check('PREF01A-A09', '[F02] Non-boolean flag types and invalid session ID arrays classify as AMBIGUOUS', () => {
+    const classify = getClassifyAck()!;
+    const cases = [
+      { acceptedWrite: 'true', revision: 1 },
+      { acceptedWrite: 1, revision: 1 },
+      { success: 'yes', revision: 1 },
+      { acceptedWrite: true, staleIgnored: 'false', revision: 1 },
+      { acceptedWrite: true, appliedSessionIds: [123], revision: 1 },
+      { acceptedWrite: true, staleSessionIds: 's1', revision: 1 },
+    ];
+    for (const c of cases) {
+      const out = classify(c);
+      assert.equal(out.ackOutcome, 'AMBIGUOUS', `Expected AMBIGUOUS for ${JSON.stringify(c)}`);
+      assert.equal(out.accepted, false);
+      assert.equal(out.revision, null);
+    }
+  });
+
+  await check('PREF01A-A10', '[F02] Explicit REJECTED responses (acceptedWrite:false, success:false, conflict:true) classify as REJECTED', () => {
+    const classify = getClassifyAck()!;
+    for (const c of [
+      { acceptedWrite: false, revision: 3 },
+      { success: false, revision: 3 },
+      { conflict: true, revision: 3 },
+    ]) {
+      const out = classify(c);
+      assert.equal(out.ackOutcome, 'REJECTED', `Expected REJECTED for ${JSON.stringify(c)}`);
+      assert.equal(out.accepted, false);
+    }
+  });
+
+  await check('PREF01A-A11', '[F02] Legacy { success: true, revision: N } contract remains ACCEPTED with exact server revision', async () => {
+    const queue = createSerializedStateSyncQueue<{ clientRevision: number }>(
+      async () => ({ success: true, revision: 8 }),
+      1,
+    );
+    const res = await queue.enqueue({ clientRevision: 8 });
+    assert.equal((res as any).ackOutcome, 'ACCEPTED');
+    assert.equal(res.accepted, true);
+    assert.equal(res.revision, 8);
+    assert.equal(queue.getSyncedRevision(), 8);
+  });
+
+  await check('PREF01A-A12', '[F02] Transport throw and timeout classify as TRANSPORT_FAILURE with null revision', async () => {
+    const qErr = createSerializedStateSyncQueue<{ clientRevision: number }>(async () => {
+      throw new Error('network down');
+    }, 2);
+    const rErr = await qErr.enqueue({ clientRevision: 5 });
+    assert.equal((rErr as any).ackOutcome, 'TRANSPORT_FAILURE');
+    assert.equal(rErr.accepted, false);
+    assert.equal(rErr.revision, null);
+    assert.equal(qErr.getSyncedRevision(), 2);
+
+    const qTimeout = createSerializedStateSyncQueue<{ clientRevision: number }>(
+      async (_p, signal) => new Promise((_res, rej) => {
+        signal?.addEventListener('abort', () => rej(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+      }),
+      { initialSyncedRevision: 2, timeoutMs: 40 },
+    );
+    const rTo = await qTimeout.enqueue({ clientRevision: 6 });
+    assert.equal((rTo as any).ackOutcome, 'TRANSPORT_FAILURE');
+    assert.equal(rTo.timedOut, true);
+    assert.equal(rTo.accepted, false);
+    assert.equal(qTimeout.getSyncedRevision(), 2);
+  });
+
+  await check('PREF01A-A13', '[F02] Account switch while in-flight or queued classifies as OBSOLETE_RESPONSE and resets revision', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const queue = createSerializedStateSyncQueue<{ clientRevision: number }>(async () => {
+      await gate;
+      return { success: true, acceptedWrite: true, revision: 9 };
+    }, 3);
+    const p1 = queue.enqueue({ clientRevision: 4 });
+    const p2 = queue.enqueue({ clientRevision: 5 });
+    queue.resetForAccountSwitch();
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal((r1 as any).ackOutcome, 'OBSOLETE_RESPONSE');
+    assert.equal((r2 as any).ackOutcome, 'OBSOLETE_RESPONSE');
+    assert.equal(r1.accepted, false);
+    assert.equal(r2.accepted, false);
+    assert.equal(queue.getSyncedRevision(), 0);
+  });
+
+  await check('PREF01A-A14', '[F02] Partial mixed response with target session stale or missing fails closed (never confirms prefs)', () => {
+    const classify = getClassifyAck()!;
+    const outStale = classify(
+      { success: true, acceptedWrite: true, partial: true, revision: 7, appliedSessionIds: ['s1'], staleSessionIds: ['s2'] },
+      ['s1', 's2'],
+    );
+    assert.equal(outStale.ackOutcome, 'STALE_IGNORED');
+    assert.equal(outStale.accepted, false);
+    assert.equal(outStale.partial, true);
+
+    const outMissing = classify(
+      { success: true, acceptedWrite: true, partial: true, revision: 7, appliedSessionIds: ['s1'], staleSessionIds: [] },
+      ['s1', 's2'],
+    );
+    assert.equal(outMissing.ackOutcome, 'REJECTED');
+    assert.equal(outMissing.accepted, false);
+  });
+
+  await check('PREF01A-A15', '[F02] Duplicate/replayed tracker.acknowledge(batch) is rejected as unknown_batch and cannot re-advance baselines', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1000, messages: [] }], 'p0', 'k0', 'u1');
+    const diff = tracker.computeDiff([{ id: 's1', title: 'v0', updatedAt: 1000, messages: [] }], 'p1', 'k0');
+    const batch = tracker.beginDispatch(diff, 'p1', 'k0');
+    const first = tracker.acknowledge(batch, { accepted: true, appliedSessionIds: [] });
+    assert.equal(first.applied, true);
+    const replay = tracker.acknowledge(batch, { accepted: true, appliedSessionIds: [] });
+    assert.equal(replay.applied, false);
+    assert.equal(replay.reason, 'unknown_batch');
+  });
+
+  await check('PREF01A-A16', '[F02] A1 -> B -> A2 delayed A1 ACK records only A1 prefsVersion and keeps A2/B conflict tracking intact', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p0', 'k0', 'u1');
+    const bA1 = tracker.beginDispatch(tracker.computeDiff([], 'pA', 'k0'), 'pA', 'k0');
+    const bB = tracker.beginDispatch(tracker.computeDiff([], 'pB', 'k0'), 'pB', 'k0');
+    const bA2 = tracker.beginDispatch(tracker.computeDiff([], 'pA', 'k0'), 'pA', 'k0');
+    assert.ok(bA1.prefsVersion! < bB.prefsVersion! && bB.prefsVersion! < bA2.prefsVersion!);
+    // A1 returns while B and A2 are still in flight
+    const ackA1 = tracker.acknowledge(bA1, { accepted: true, appliedSessionIds: [] });
+    assert.equal(ackA1.applied, true);
+    const st1 = tracker.getPrefsSyncState('pA');
+    assert.equal(st1.lastAckedPrefsVersion, bA1.prefsVersion);
+    assert.equal(st1.pendingPrefWrites, 2);
+    assert.equal(st1.hasInFlightConflict, true, 'In-flight B must keep conflict flag true while A2 is unresolved');
+    // B returns late after A1
+    tracker.acknowledge(bB, { accepted: true, appliedSessionIds: [] });
+    assert.equal(tracker.getPrefsSyncState('pA').lastSyncedPrefsHash, 'pB');
+    // A2 finally settles
+    tracker.acknowledge(bA2, { accepted: true, appliedSessionIds: [] });
+    const stFinal = tracker.getPrefsSyncState('pA');
+    assert.equal(stFinal.lastSyncedPrefsHash, 'pA');
+    assert.equal(stFinal.lastAckedPrefsVersion, bA2.prefsVersion);
+    assert.equal(stFinal.pendingPrefWrites, 0);
+  });
+
+  await check('PREF01A-A17', '[F02] R6-03 preserved: explicit [] appliedSessionIds acknowledges zero sessions while undefined retains legacy compat', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1000, messages: [] }], 'p0', 'k0', 'u1');
+    tracker.markLocalMutation('s1');
+    const diff1 = tracker.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2000, messages: [] }], 'p0', 'k0');
+    const batch1 = tracker.beginDispatch(diff1, 'p0', 'k0');
+    const ackEmpty = tracker.acknowledge(batch1, { accepted: true, appliedSessionIds: [] });
+    assert.deepEqual(ackEmpty.appliedSessionIds, []);
+    assert.equal(tracker.hasPendingLocalMutation('s1'), true);
+
+    const diff2 = tracker.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2000, messages: [] }], 'p0', 'k0');
+    const batch2 = tracker.beginDispatch(diff2, 'p0', 'k0');
+    const ackLegacy = tracker.acknowledge(batch2, { accepted: true, appliedSessionIds: undefined });
+    assert.deepEqual(ackLegacy.appliedSessionIds, ['s1']);
+    assert.equal(tracker.hasPendingLocalMutation('s1'), false);
+  });
+
+  await check('PREF01A-A18', '[F02] useChatSessions checks ackOutcome and never advances syncedRevisionRef from unconfirmed null revision', () => {
+    assert.ok(useChatSrc.includes('OBSOLETE_RESPONSE'), 'useChatSessions must discard OBSOLETE_RESPONSE before advancing baseline');
+    assert.ok(useChatSrc.includes("ackOutcome === 'AMBIGUOUS'"), 'useChatSessions must handle AMBIGUOUS without confirming baseline');
+    const guardMatches = (useChatSrc.match(/if \(typeof result\.revision === 'number' && Number\.isFinite\(result\.revision\)\) \{\s*const serverSyncedRev = syncQueueRef\.current\.getSyncedRevision\(\);/g) || []).length;
+    assert.equal(guardMatches, 2, 'Both flushUserState and dispatchAutoSync must gate syncedRevisionRef advancement on finite result.revision');
+  });
+
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);
   if (failed > 0) process.exit(1);
 }

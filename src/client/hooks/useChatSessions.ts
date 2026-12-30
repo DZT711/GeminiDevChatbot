@@ -2583,6 +2583,7 @@ export function useDevEngineEffects(options: any) {
 
   const lastKeepaliveRevisionRef = React.useRef(-1);
   const lastDispatchedPrefsSnapshotRef = React.useRef<PreferenceSnapshotForDispatch | null>(null);
+  const lastObservedPrefsTupleRef = React.useRef<{ userId: string | null; activeKeyId: string; modelId: string; epoch: number } | null>(null);
   const keepaliveDedupRef = React.useRef(createKeepaliveDeduplicationTracker());
   const syncTrackerRef = React.useRef(getSharedSessionSyncTracker());
   const syncQueueRef = React.useRef(
@@ -2665,10 +2666,12 @@ export function useDevEngineEffects(options: any) {
       targetSessionIds,
       ...(override?.timeoutMs ? { timeoutMs: override.timeoutMs } : {}),
     });
-    if (result.accepted) {
-      const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
-      syncedRevisionRef.current = Math.max(syncedRevisionRef.current, serverSyncedRev);
-      pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);
+    if (result.accepted && result.ackOutcome === 'ACCEPTED') {
+      if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
+        const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
+        syncedRevisionRef.current = Math.max(syncedRevisionRef.current, result.revision, serverSyncedRev);
+        pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);
+      }
       if (result.timingsMs && typeof result.timingsMs === 'object') {
         const tm = result.timingsMs as Record<string, unknown>;
         recordPersistenceDiagnostics({
@@ -2695,6 +2698,9 @@ export function useDevEngineEffects(options: any) {
       }
       return true;
     }
+    if (result.ackOutcome === 'OBSOLETE_RESPONSE') {
+      return false;
+    }
     if (result.error) {
       console.warn("Immediate state sync failed:", (result.error as Error)?.message || 'unknown error');
     } else if (result.staleIgnored) {
@@ -2702,6 +2708,8 @@ export function useDevEngineEffects(options: any) {
       if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
         pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
       }
+    } else if (result.ackOutcome === 'AMBIGUOUS') {
+      console.warn("State sync returned an ambiguous acknowledgement; baseline was not advanced.");
     }
     return false;
   }, []);
@@ -3118,6 +3126,7 @@ useEffect(() => {
       syncedRevisionRef.current = 0;
       lastKeepaliveRevisionRef.current = -1;
       lastDispatchedPrefsSnapshotRef.current = null;
+      lastObservedPrefsTupleRef.current = null;
       keepaliveDedupRef.current.reset();
       explicitModelIntentRef.current.clear();
     }
@@ -3125,6 +3134,7 @@ useEffect(() => {
     const token = storageService.getItem("session");
     if (!token) return;
 
+    const scheduledEpoch = tracker.getCurrentEpoch();
     const prefsSnapshot = {
       theme,
       currentModel,
@@ -3140,20 +3150,45 @@ useEffect(() => {
     if (!tracker.isSeeded()) {
       tracker.seedBaseline(sessions || [], prefsHash, skillsHash, activeUserId);
       lastDispatchedPrefsSnapshotRef.current = prefsSnapshot;
+      lastObservedPrefsTupleRef.current = {
+        userId: activeUserId,
+        activeKeyId,
+        modelId: currentModel,
+        epoch: scheduledEpoch,
+      };
       if (!tracker.hasAnyPendingLocalMutations()) {
         return;
       }
     }
 
+    const currentTuple = {
+      userId: activeUserId,
+      activeKeyId,
+      modelId: currentModel,
+      epoch: scheduledEpoch,
+    };
+    const prevTuple = lastObservedPrefsTupleRef.current;
+    if (
+      prevTuple &&
+      (prevTuple.userId !== currentTuple.userId ||
+        prevTuple.activeKeyId !== currentTuple.activeKeyId ||
+        prevTuple.modelId !== currentTuple.modelId ||
+        prevTuple.epoch !== currentTuple.epoch)
+    ) {
+      explicitModelIntentRef.current.invalidateIfMismatch(currentTuple);
+    }
+    lastObservedPrefsTupleRef.current = currentTuple;
+
     const diff = tracker.computeDiff(sessions || [], prefsHash, skillsHash);
 
     // Skip network PUT completely when nothing changed (0 redundant writes!).
+    // Also retire any obsolete explicit intent matching this unchanged selection.
     if (!diff.hasChanges) {
+      explicitModelIntentRef.current.invalidateMatching(currentTuple);
       return;
     }
 
-    const scheduledEpoch = tracker.getCurrentEpoch();
-    const dispatchAutoSync = async (isReconcile = false): Promise<void> => {
+    const dispatchAutoSync = async (isReconcile = false, scheduledIntentSeq?: number): Promise<void> => {
       if (scheduledEpoch !== tracker.getCurrentEpoch()) {
         return;
       }
@@ -3170,6 +3205,15 @@ useEffect(() => {
       const liveSkillsHash = tracker.hashSnapshot(snap.customSkills || []);
       const liveDiff = tracker.computeDiff(snap.sessions || [], livePrefsHash, liveSkillsHash);
       if (!liveDiff.hasChanges) {
+        if (scheduledIntentSeq !== undefined) {
+          explicitModelIntentRef.current.consumeMatching({
+            userId: activeUserId,
+            activeKeyId: livePrefsSnapshot.activeKeyId,
+            modelId: livePrefsSnapshot.currentModel,
+            epoch: scheduledEpoch,
+            seq: scheduledIntentSeq,
+          });
+        }
         return;
       }
       if (isReconcile && !liveDiff.prefsDirty) {
@@ -3178,12 +3222,15 @@ useEffect(() => {
       const batch = tracker.beginDispatch(liveDiff, livePrefsHash, liveSkillsHash);
       if (liveDiff.prefsDirty) {
         lastDispatchedPrefsSnapshotRef.current = livePrefsSnapshot;
-        explicitModelIntentRef.current.consumeMatching({
-          userId: user?.id ?? null,
-          activeKeyId: livePrefsSnapshot.activeKeyId,
-          modelId: livePrefsSnapshot.currentModel,
-          epoch: scheduledEpoch,
-        });
+        if (scheduledIntentSeq !== undefined) {
+          explicitModelIntentRef.current.consumeMatching({
+            userId: activeUserId,
+            activeKeyId: livePrefsSnapshot.activeKeyId,
+            modelId: livePrefsSnapshot.currentModel,
+            epoch: scheduledEpoch,
+            seq: scheduledIntentSeq,
+          });
+        }
       }
       const myRevision = ++pendingSyncRevisionRef.current;
       const opType: PersistenceOperationType = liveDiff.dirtySessions.length > 0
@@ -3215,10 +3262,16 @@ useEffect(() => {
               coalesceKey: 'debounced-auto-sync',
             },
       );
-      if (result.accepted) {
-        const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
-        syncedRevisionRef.current = Math.max(syncedRevisionRef.current, serverSyncedRev);
-        pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);
+      if (scheduledEpoch !== tracker.getCurrentEpoch() || result.ackOutcome === 'OBSOLETE_RESPONSE') {
+        tracker.acknowledge(batch, { accepted: false });
+        return;
+      }
+      if (result.accepted && result.ackOutcome === 'ACCEPTED') {
+        if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
+          const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
+          syncedRevisionRef.current = Math.max(syncedRevisionRef.current, result.revision, serverSyncedRev);
+          pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);
+        }
         // R6-03: Preserve explicit empty `appliedSessionIds: []` vs legacy `undefined`.
         tracker.acknowledge(batch, {
           accepted: true,
@@ -3294,10 +3347,15 @@ useEffect(() => {
                   coalesceKey: 'debounced-session-rescue',
                 },
               );
-              if (rescueResult.accepted) {
-                const rescueSyncedRev = syncQueueRef.current.getSyncedRevision();
-                syncedRevisionRef.current = Math.max(syncedRevisionRef.current, rescueSyncedRev);
-                pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, rescueSyncedRev);
+              if (
+                scheduledEpoch === tracker.getCurrentEpoch() &&
+                rescueResult.accepted &&
+                rescueResult.ackOutcome === 'ACCEPTED'
+              ) {
+                if (typeof rescueResult.revision === 'number' && Number.isFinite(rescueResult.revision)) {
+                  syncedRevisionRef.current = Math.max(syncedRevisionRef.current, rescueResult.revision);
+                  pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, rescueResult.revision);
+                }
                 tracker.acknowledge(rescueBatch, {
                   accepted: true,
                   appliedSessionIds: rescueResult.hasAppliedSessionIdsContract ? rescueResult.appliedSessionIds : undefined,
@@ -3308,6 +3366,9 @@ useEffect(() => {
             }
           }
         }
+      } else if (result.ackOutcome === 'AMBIGUOUS') {
+        tracker.acknowledge(batch, { accepted: false });
+        console.warn("State sync returned an ambiguous acknowledgement; baseline was not advanced.");
       } else {
         tracker.acknowledge(batch, { accepted: false });
         if (result.error) {
@@ -3316,17 +3377,16 @@ useEffect(() => {
       }
     };
 
-    // PRC-02.8-F01 / PRC-02.11-F01 / PRC-02.12-F02: Dispatch preference-only updates promptly.
-    // Explicit user-initiated model-only switches on the same key/theme/enabledModels dispatch
-    // immediately (0ms); automatic model changes (fallback, hydration, catalog reconciliation)
-    // and chained key->model switches retain the 50ms coalesce window.
+    const matchedIntent = explicitModelIntentRef.current.getMatching(currentTuple);
+    const scheduledIntentSeq = matchedIntent?.seq;
+
+    // PRC-02.8-F01 / PRC-02.11-F01 / PRC-02.12-F02 / PREF-01A-F01: Dispatch preference-only
+    // updates promptly. Explicit user-initiated model-only switches on the same key/theme/
+    // enabledModels dispatch immediately (0ms) with causal seq ownership; automatic model
+    // changes (fallback, hydration, catalog reconciliation) and chained key->model switches
+    // retain the 50ms coalesce window.
     if (shouldDispatchPreferenceSyncImmediately(diff)) {
-      const hasMatchingExplicitIntent = explicitModelIntentRef.current.matches({
-        userId: activeUserId,
-        activeKeyId,
-        modelId: currentModel,
-        epoch: scheduledEpoch,
-      });
+      const hasMatchingExplicitIntent = Boolean(matchedIntent);
       if (
         shouldDispatchModelSyncImmediately({
           prev: lastDispatchedPrefsSnapshotRef.current,
@@ -3334,17 +3394,17 @@ useEffect(() => {
           hasMatchingExplicitIntent,
         })
       ) {
-        void dispatchAutoSync(false);
+        void dispatchAutoSync(false, scheduledIntentSeq);
         return;
       }
       const prefTimer = setTimeout(() => {
-        void dispatchAutoSync(false);
+        void dispatchAutoSync(false, scheduledIntentSeq);
       }, 50);
       return () => clearTimeout(prefTimer);
     }
 
     const timer = setTimeout(() => {
-      void dispatchAutoSync(false);
+      void dispatchAutoSync(false, scheduledIntentSeq);
     }, 300); // Debounce
     return () => clearTimeout(timer);
   }, [
