@@ -3218,15 +3218,20 @@ useEffect(() => {
             void dispatchAutoSync(true);
           }
         }
-      } else if (result.staleIgnored && typeof result.revision === 'number' && Number.isFinite(result.revision)) {
+      } else if (result.staleIgnored) {
         tracker.acknowledge(batch, { accepted: false });
-        pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
+        console.warn("State sync ignored as stale by server; server revision:", result.revision);
+        const hasFiniteServerRev = typeof result.revision === 'number' && Number.isFinite(result.revision);
+        if (hasFiniteServerRev) {
+          pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
+        }
         // PRC-02.6 F01: When a mixed batch (sessions + preferences/skills) is rejected at the
         // server revision gate, do NOT blind-bump clientRevision to overwrite potentially fresher
         // server preferences/skills (no preference OCC exists). Issue at most ONE bounded
         // session-only partial write for demonstrably still-dirty sessions under the existing
         // server session-only exemption while keeping preferences/skills unacknowledged.
         if (
+          hasFiniteServerRev &&
           !isReconcile &&
           scheduledEpoch === tracker.getCurrentEpoch() &&
           batch.sessionFingerprints.size > 0 &&

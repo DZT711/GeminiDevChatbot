@@ -140,6 +140,18 @@ type:: [[type/lesson]]
     - **Mistake**: Holding only the initial `chat_completion` PUT allowed the `300ms` `autosave` timer to bump `pendingSyncRevisionRef` mid-test, changing `clientRevision` in the serialized keepalive payload between retry/suppression assertions (`--repeat-each=3` flake).
     - **Prevention Rule**: In keepalive retry/suppression browser specs, return non-accepted for initial `chat_completion` so the `300ms` `autosave` starts and holds behind the test gate before the first `pagehide`, keeping `clientRevision` stable while the session stays dirty; always verify newly added timing-sensitive E2E specs with `--repeat-each=3`.
     - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC029-PW04`–`PW06`).
+  - **Preserve Server-Hydrated `currentModel` on Initial `isStateLoaded` Scope Transitions** (`2026-12-29`, `[Locally Verified — PRC-02.10; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `useModelSettings.ts:184` discarded `currentModelRef.current` whenever `scopeChanged` was true, overwriting the authoritative server-hydrated model with stale/empty `localStorage` if `storageService.setItem` failed or was blocked during the initial `isStateLoaded` `false -> true` transition.
+    - **Prevention Rule**: Track `wasStateLoadedRef` and prefer `liveCurrentModel || scopedSavedModel` during the initial hydration transition (`isStateLoaded && !wasStateLoadedRef.current`), while preserving `scopedSavedModel` restoration on post-hydration user key switches.
+    - **Guard**: `src/client/hooks/useModelSettings.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC0210-P01`, `P02`), `e2e/prc02Reliability.spec.ts` (`PRC0210-PW-O`).
+  - **Surface `staleIgnored` Rejections in Both `flushUserState` and `dispatchAutoSync` Without Blind Retries** (`2026-12-29`, `[Locally Verified — PRC-02.10; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `dispatchAutoSync` silently dropped `staleIgnored` preference rejections (and fell through when `result.revision` was omitted/non-finite), making cold-vs-warm serverless HTTP `200 staleIgnored` drops invisible in Admin Console diagnostics.
+    - **Prevention Rule**: Emit the sanitized `"State sync ignored as stale by server; server revision:"` warning unconditionally on `result.staleIgnored` and guard `pendingSyncRevisionRef` bumps and bounded `debounced-session-rescue` behind finite numeric revision checks — never blind-retry non-OCC preferences.
+    - **Guard**: `src/client/hooks/useChatSessions.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC0210-R03`–`R05`), `e2e/prc02Reliability.spec.ts` (`PRC0210-PW-H`, `PW-J`).
+  - **Use Flat `/api/auth/me` Fixtures & Real `devgenie_model_pref` Prefix in E2E Specs** (`2026-12-29`, `[Locally Verified — PRC-02.10; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: Copying `{ user: ... }` from older specs diverged from real `AuthController.ts:163` flat `{ id, email, name, role }`, and guessing `devengine_model_pref` missed the actual `devgenie_model_pref` constant in `modelSelectionPolicy.ts:43`.
+    - **Prevention Rule**: Always verify mock response envelopes and storage key constants directly in source (`AuthController.ts:163`, `modelSelectionPolicy.ts:43`) before authoring E2E assertions.
+    - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC0210-PW-A`–`O`).
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

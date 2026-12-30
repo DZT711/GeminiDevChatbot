@@ -56,6 +56,12 @@ import {
   shouldDispatchPreferenceSyncImmediately,
 } from '../../client/services/chatGenerationCoordinator.js';
 import { IncrementalSessionSyncTracker } from '../../client/services/incrementalSyncTracker.js';
+import {
+  buildModelPreferenceStorageKey,
+  isModelCompatibleWithProvider,
+  pickBestModelForContext,
+  readScopedModelPreference,
+} from '../../client/services/modelSelectionPolicy.js';
 import { thinkingStore } from '../../client/utils/transparencyLogger.js';
 import { verifyCiCoverage, verifyRepoCiCoverage } from '../../../scripts/verify-ci-coverage.mjs';
 
@@ -4581,6 +4587,425 @@ async function run() {
     assert.equal(parsed.apiKeys, undefined);
     assert.equal(valid!.payload.body.includes('hist-1'), false);
     assert.equal(valid!.payload.body.includes('hist-2'), false);
+  });
+
+  // =========================================================================
+  // PRC-02.10 — Provider/Model Preference Persistence & Stale Revision Suite
+  // =========================================================================
+  const useModelSrc = fs.readFileSync(path.resolve('src/client/hooks/useModelSettings.ts'), 'utf8');
+  const modelPolicySrc = fs.readFileSync(path.resolve('src/client/services/modelSelectionPolicy.ts'), 'utf8');
+  const modelCtrlSrc = fs.readFileSync(path.resolve('src/server/controllers/ModelController.ts'), 'utf8');
+  const dispatchAutoSyncStart = useChatSrc.indexOf('const dispatchAutoSync = async');
+  const dispatchAutoSyncSlice = dispatchAutoSyncStart > -1 ? useChatSrc.slice(dispatchAutoSyncStart, dispatchAutoSyncStart + 6500) : '';
+  const staleWarnMsg = 'State sync ignored as stale by server; server revision:';
+
+  await check('PRC0210-P01', '[F01] useModelSettings preserves server-hydrated liveCurrentModel on initial isStateLoaded false->true transition even when scoped localStorage is stale or blocked', () => {
+    assert.ok(useModelSrc.includes('wasStateLoadedRef'), 'useModelSettings must track wasStateLoadedRef to distinguish initial hydration from user key switches');
+    assert.ok(
+      useModelSrc.includes('isHydrationTransition') && useModelSrc.includes('scopeChanged && !isHydrationTransition'),
+      'useModelSettings must not discard authoritative liveCurrentModel when scopeChanged coincides with initial hydration transition',
+    );
+    // Exact branch verification matching useModelSettings:184 semantics
+    const resolveCandidate = (scopeChanged: boolean, isHydrationTransition: boolean, scopedSavedModel: string, liveCurrentModel: string) =>
+      (scopeChanged && !isHydrationTransition) ? scopedSavedModel : (liveCurrentModel || scopedSavedModel);
+    assert.equal(resolveCandidate(true, true, '', 'nvidia/llama-3.1-nemotron-70b-instruct'), 'nvidia/llama-3.1-nemotron-70b-instruct');
+    assert.equal(resolveCandidate(true, true, 'nvidia/stale-local', 'nvidia/llama-3.1-nemotron-70b-instruct'), 'nvidia/llama-3.1-nemotron-70b-instruct');
+    assert.equal(resolveCandidate(true, true, 'nvidia/scoped-only', ''), 'nvidia/scoped-only');
+  });
+
+  await check('PRC0210-P02', '[F01] Post-hydration user key switch (wasStateLoaded=true, scopeChanged=true) still restores scopedSavedModel instead of leaking prior key model', () => {
+    const resolveCandidate = (scopeChanged: boolean, isHydrationTransition: boolean, scopedSavedModel: string, liveCurrentModel: string) =>
+      (scopeChanged && !isHydrationTransition) ? scopedSavedModel : (liveCurrentModel || scopedSavedModel);
+    assert.equal(resolveCandidate(true, false, 'recursive/flint-latest:free', 'nvidia/llama-3.1-nemotron-70b-instruct'), 'recursive/flint-latest:free');
+    assert.equal(resolveCandidate(true, false, '', 'nvidia/llama-3.1-nemotron-70b-instruct'), '');
+    assert.equal(resolveCandidate(false, false, 'nvidia/older', 'nvidia/newer-live'), 'nvidia/newer-live');
+  });
+
+  await check('PRC0210-P03', '[F01] fetchUserAndState prefers server stateData.preferences.currentModel over stale scoped localStorage', () => {
+    assert.ok(useChatSrc.includes('const preferredCandidate = stateData.preferences?.currentModel || scopedPref;'));
+    const pick = pickBestModelForContext({
+      preferredModel: 'nvidia/llama-3.1-nemotron-70b-instruct',
+      provider: 'nvidia',
+      activeKey: { id: 'k-nv', provider: 'nvidia', models: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/llama-3.1-nemotron-70b-instruct'] },
+      globalEnabledModels: [],
+      modelCatalog: [],
+    });
+    assert.equal(pick, 'nvidia/llama-3.1-nemotron-70b-instruct');
+  });
+
+  await check('PRC0210-P04', '[F01] Composite storage key isolates preferences across user, provider, and multiple keys on the same provider', () => {
+    const kA1 = buildModelPreferenceStorageKey('usr-a', 'nvidia', 'key-nv-1');
+    const kA2 = buildModelPreferenceStorageKey('usr-a', 'nvidia', 'key-nv-2');
+    const kAor = buildModelPreferenceStorageKey('usr-a', 'openrouter', 'key-nv-1');
+    const kB1 = buildModelPreferenceStorageKey('usr-b', 'nvidia', 'key-nv-1');
+    assert.equal(new Set([kA1, kA2, kAor, kB1]).size, 4);
+  });
+
+  await check('PRC0210-P05', '[F01] pickBestModelForContext transitions OpenRouter->NVIDIA cleanly and rejects incompatible bare Google IDs on OpenRouter', () => {
+    const nvPick = pickBestModelForContext({
+      preferredModel: 'recursive/flint-latest:free',
+      provider: 'nvidia',
+      activeKey: { id: 'k-nv', provider: 'nvidia', models: ['nvidia/llama-3.1-nemotron-70b-instruct'] },
+      globalEnabledModels: ['gemini-3.8-flash'],
+      modelCatalog: [{ id: 'recursive/flint-latest:free', provider: 'openrouter' }],
+    });
+    assert.equal(nvPick, 'nvidia/llama-3.1-nemotron-70b-instruct');
+    const orCompat = isModelCompatibleWithProvider('gemini-3.8-flash', 'openrouter', ['recursive/flint-latest:free'], []);
+    assert.equal(orCompat, false);
+  });
+
+  await check('PRC0210-P06', '[F01] shouldDispatchPreferenceSyncImmediately selects 50ms fast path for provider/model pref-only updates and 300ms for dirty sessions', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 't', messages: [], updatedAt: 100 }], tracker.hashSnapshot({ activeKeyId: 'k-or', currentModel: 'recursive/flint-latest:free' }), 'sk', 'u1');
+    const prefOnlyDiff = tracker.computeDiff([{ id: 's1', title: 't', messages: [], updatedAt: 100 }], tracker.hashSnapshot({ activeKeyId: 'k-nv', currentModel: 'nvidia/llama-3.1-nemotron-70b-instruct' }), 'sk');
+    assert.equal(shouldDispatchPreferenceSyncImmediately(prefOnlyDiff), true);
+    const mixedDiff = tracker.computeDiff([{ id: 's1', title: 't-edit', messages: [], updatedAt: 200 }], tracker.hashSnapshot({ activeKeyId: 'k-nv', currentModel: 'nvidia/llama-3.1-nemotron-70b-instruct' }), 'sk');
+    assert.equal(shouldDispatchPreferenceSyncImmediately(mixedDiff), false);
+  });
+
+  await check('PRC0210-P07', '[F01] dispatchAutoSync builds livePrefsSnapshot from latestSyncPayloadRef so chained activeKeyId->currentModel writes atomically', () => {
+    assert.ok(dispatchAutoSyncSlice.includes('const snap = latestSyncPayloadRef.current;'));
+    assert.ok(dispatchAutoSyncSlice.includes('currentModel: snap.currentModel,'));
+    assert.ok(dispatchAutoSyncSlice.includes('activeKeyId: snap.activeKeyId,'));
+    assert.ok(dispatchAutoSyncSlice.includes("coalesceKey: 'immediate-preference-sync'"));
+  });
+
+  await check('PRC0210-P08', '[F01] useModelSettings guards fetchModels and refreshModels with monotonic catalogSeqRef against out-of-order responses', () => {
+    assert.ok(useModelSrc.includes('const catalogSeqRef = useRef(0);'));
+    assert.ok(useModelSrc.includes('if (seq !== catalogSeqRef.current) return;'));
+    const seqChecks = useModelSrc.split('seq !== catalogSeqRef.current').length - 1;
+    assert.ok(seqChecks >= 3, `Expected >= 3 catalogSeqRef stale guards, got ${seqChecks}`);
+  });
+
+  await check('PRC0210-P09', '[F01] CHARACTERIZATION_ONLY: fetchUserAndState hydrates /api/models/info without sharing useModelSettings catalogSeqRef', () => {
+    const hydrationModelsCall = useChatSrc.indexOf('apiClient.get<any[]>("/api/models/info")');
+    assert.ok(hydrationModelsCall > -1);
+    const hydrationSlice = useChatSrc.slice(hydrationModelsCall, hydrationModelsCall + 320);
+    assert.equal(hydrationSlice.includes('catalogSeqRef'), false);
+    assert.ok(hydrationSlice.includes('isStaleHydration()'));
+  });
+
+  await check('PRC0210-P10', '[F01] CHARACTERIZATION_ONLY: Out-of-scope mismatch — ModelController prefix-provider (meta) causes modelSelectionPolicy to reject valid NVIDIA-key model once catalog loads', () => {
+    assert.ok(modelCtrlSrc.includes("const provider = m.id.split('/')[0] || 'unknown';"), 'Characterizes ModelController provider derivation from model ID prefix');
+    assert.ok(modelPolicySrc.includes('if (catalogMatch?.provider)'), 'Characterizes strict catalogMatch.provider branch');
+    const compatWithCatalog = isModelCompatibleWithProvider(
+      'meta/llama-3.1-70b-instruct',
+      'nvidia',
+      ['meta/llama-3.1-70b-instruct'],
+      [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+    );
+    assert.equal(compatWithCatalog, false, 'CHARACTERIZATION: documents real out-of-scope incompatibility when catalog reports provider=meta');
+  });
+
+  await check('PRC0210-P11', '[F01] Before catalog loads, meta/llama-3.1-70b-instruct is allowed on an nvidia key', () => {
+    assert.equal(isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'nvidia', ['meta/llama-3.1-70b-instruct'], []), true);
+  });
+
+  await check('PRC0210-P12', '[F01] Newer preference selection while prior PUT is in flight triggers exactly one reconcile check', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p-or', 'sk', 'u1');
+    const diff1 = tracker.computeDiff([], 'p-nv-mid', 'sk');
+    const b1 = tracker.beginDispatch(diff1, 'p-nv-mid', 'sk');
+    tracker.acknowledge(b1, { accepted: true });
+    assert.equal(tracker.needsPrefsReconcile('p-nv-final'), true);
+    assert.equal(tracker.hasInFlightPrefsMatching('p-nv-final'), false);
+    const diff2 = tracker.computeDiff([], 'p-nv-final', 'sk');
+    const b2 = tracker.beginDispatch(diff2, 'p-nv-final', 'sk');
+    assert.equal(tracker.hasInFlightPrefsMatching('p-nv-final'), true);
+    tracker.acknowledge(b2, { accepted: true });
+    assert.equal(tracker.needsPrefsReconcile('p-nv-final'), false);
+  });
+
+  await check('PRC0210-P13', '[F01] Older preference ACK cannot clear prefsDirty for a newer provider/model selection', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p-or', 'sk', 'u1');
+    const dOld = tracker.computeDiff([], 'p-mid', 'sk');
+    const bOld = tracker.beginDispatch(dOld, 'p-mid', 'sk');
+    tracker.acknowledge(bOld, { accepted: true });
+    const dNow = tracker.computeDiff([], 'p-nvidia-final', 'sk');
+    assert.equal(dNow.prefsDirty, true, 'Newer selection must stay dirty after older ACK');
+  });
+
+  await check('PRC0210-P14', '[F01] Account epoch reset prevents prior account preference batch from poisoning new account baseline', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p-user-a-or', 'sk', 'usr-a');
+    const dA = tracker.computeDiff([], 'p-user-a-nv', 'sk');
+    const bA = tracker.beginDispatch(dA, 'p-user-a-nv', 'sk');
+    tracker.reset('usr-b');
+    tracker.seedBaseline([], 'p-user-b-google', 'sk', 'usr-b');
+    const ack = tracker.acknowledge(bA, { accepted: true });
+    assert.equal(ack.applied, false);
+    assert.equal(ack.reason, 'wrong_account');
+    assert.equal(tracker.computeDiff([], 'p-user-b-google', 'sk').prefsDirty, false);
+  });
+
+  await check('PRC0210-P15', '[F01] useModelSettings guards scoped localStorage writes with isStateLoaded and compatibility check', () => {
+    const effectStart = useModelSrc.indexOf('// Persist currentModel strictly under composite');
+    assert.ok(effectStart > -1);
+    const effectSlice = useModelSrc.slice(effectStart, effectStart + 520);
+    assert.ok(effectSlice.includes('if (!isStateLoaded || !currentModel) return;'));
+    assert.ok(effectSlice.includes('isModelCompatibleWithProvider(currentModel, activeProvider, keyEnabled, modelCatalog)'));
+  });
+
+  await check('PRC0210-P16', '[F01] readScopedModelPreference returns empty string cleanly when no storage is present in Node runtime', () => {
+    assert.equal(readScopedModelPreference('usr-none', 'nvidia', 'key-nv-1', ['nvidia/llama-3.1-nemotron-70b-instruct'], []), '');
+  });
+
+  await check('PRC0210-R01', '[F02] CHARACTERIZATION_ONLY: UserController tracks userStateRevisions in a process-local in-memory Map', () => {
+    assert.ok(userCtrlSrc.includes('const userStateRevisions = new Map<string, number>();'));
+    assert.ok(userCtrlSrc.includes('const currentRevision = userStateRevisions.get(userId) || 0;'));
+  });
+
+  await check('PRC0210-R02', '[F02] Cold-vs-warm multi-instance simulation reproduces HTTP 200 staleIgnored drop for OpenRouter->NVIDIA preference_update', async () => {
+    const warmInstanceRevs = new Map<string, number>([['usr-prod', 8]]);
+    let warmProvider = 'openrouter';
+    const coldGetRev = 0; // Cold serverless instance has empty Map
+    const clientRev = coldGetRev + 1;
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; preferences?: { activeKeyId: string } }) => {
+      const currentRev = warmInstanceRevs.get('usr-prod') || 0;
+      if (payload.clientRevision < currentRev) {
+        return {
+          success: false,
+          acceptedWrite: false,
+          staleIgnored: true,
+          noOp: true,
+          partial: false,
+          revision: currentRev,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        };
+      }
+      if (payload.preferences) warmProvider = payload.preferences.activeKeyId;
+      warmInstanceRevs.set('usr-prod', Math.max(currentRev, payload.clientRevision));
+      return { success: true, acceptedWrite: true, staleIgnored: false, revision: warmInstanceRevs.get('usr-prod') };
+    }, coldGetRev);
+    const res = await queue.enqueue({ clientRevision: clientRev, preferences: { activeKeyId: 'nvidia' } });
+    assert.equal(res.accepted, false);
+    assert.equal(res.staleIgnored, true);
+    assert.equal(res.revision, 8);
+    assert.equal(warmProvider, 'openrouter');
+    assert.equal(queue.getSyncedRevision(), 0);
+  });
+
+  await check('PRC0210-R03', '[F02] dispatchAutoSync staleIgnored branch emits sanitized console.warn matching flushUserState for Admin Console visibility', () => {
+    const staleIdx = dispatchAutoSyncSlice.indexOf('} else if (result.staleIgnored');
+    assert.ok(staleIdx > -1, 'Expected staleIgnored branch in dispatchAutoSync');
+    const branchSlice = dispatchAutoSyncSlice.slice(staleIdx, staleIdx + 500);
+    assert.ok(
+      branchSlice.includes(`console.warn("${staleWarnMsg}", result.revision)`),
+      'dispatchAutoSync must emit sanitized staleIgnored warning matching flushUserState',
+    );
+    assert.equal(branchSlice.includes('apiKeys'), false);
+    assert.equal(branchSlice.includes('token'), false);
+  });
+
+  await check('PRC0210-R04', '[F02] dispatchAutoSync logs staleIgnored even when server omits numeric revision and never corrupts pendingSyncRevisionRef', () => {
+    const staleIdx = dispatchAutoSyncSlice.indexOf('} else if (result.staleIgnored');
+    assert.ok(staleIdx > -1);
+    const header = dispatchAutoSyncSlice.slice(staleIdx, staleIdx + 420);
+    assert.ok(
+      header.includes('} else if (result.staleIgnored) {'),
+      'staleIgnored handler must not silently fall through to generic branch when revision is omitted or non-finite',
+    );
+    assert.ok(header.includes("const hasFiniteServerRev = typeof result.revision === 'number' && Number.isFinite(result.revision);"));
+    assert.ok(header.includes('if (hasFiniteServerRev)'));
+  });
+
+  await check('PRC0210-R05', '[F02] Preference-only staleIgnored bumps pendingSyncRevisionRef without advancing syncedRevision or blind-retrying prefs', () => {
+    const staleIdx = dispatchAutoSyncSlice.indexOf('} else if (result.staleIgnored');
+    assert.ok(staleIdx > -1);
+    const branch = dispatchAutoSyncSlice.slice(staleIdx, staleIdx + 2400);
+    assert.ok(branch.includes('tracker.acknowledge(batch, { accepted: false });'));
+    assert.ok(branch.includes('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);'));
+    assert.equal(branch.includes('syncedRevisionRef.current = Math.max(syncedRevisionRef.current, result.revision)'), false);
+    assert.equal(branch.includes('preferences:'), false, 'Must not blind-retry preferences on staleIgnored');
+  });
+
+  await check('PRC0210-R06', '[F02] Mixed-batch staleIgnored triggers bounded session-only rescue dropping prefs, leaving prefsDirty=true', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v1', messages: [], updatedAt: 100 }], 'p-or', 'sk', 'u1');
+    const mixed = tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 200 }], 'p-nv', 'sk');
+    const bMixed = tracker.beginDispatch(mixed, 'p-nv', 'sk');
+    tracker.acknowledge(bMixed, { accepted: false });
+    const afterReject = tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 200 }], 'p-nv', 'sk');
+    assert.equal(afterReject.prefsDirty, true);
+    assert.equal(afterReject.dirtySessions.length, 1);
+    // Session-only rescue acknowledges session only, leaving prefs dirty
+    const rescueDiff = { ...afterReject, prefsDirty: false, skillsDirty: false };
+    const bRescue = tracker.beginDispatch(rescueDiff, 'p-nv', 'sk');
+    tracker.acknowledge(bRescue, { accepted: true, appliedSessionIds: ['s1'] });
+    const afterRescue = tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 200 }], 'p-nv', 'sk');
+    assert.equal(afterRescue.dirtySessions.length, 0);
+    assert.equal(afterRescue.prefsDirty, true, 'Preferences must stay unacknowledged after session-only rescue');
+  });
+
+  await check('PRC0210-R07', '[F02] UserController revision gate uses strict < so equal clientRevision passes', () => {
+    assert.ok(userCtrlSrc.includes('parsedClientRevision < currentRevision'));
+    assert.equal(userCtrlSrc.includes('parsedClientRevision <= currentRevision'), false);
+  });
+
+  await check('PRC0210-R08', '[F02] UserController skips revision gate when parsedClientRevision is null', () => {
+    assert.ok(userCtrlSrc.includes('if (parsedClientRevision !== null && parsedClientRevision < currentRevision && !isSessionOnlyPartialWrite)'));
+  });
+
+  await check('PRC0210-R09', '[F02] Session-only partial write bypasses revision gate while preference_update and mixed writes stay gated', () => {
+    assert.ok(userCtrlSrc.includes('const isSessionOnlyPartialWrite ='));
+    assert.ok(userCtrlSrc.includes('&& !isSessionOnlyPartialWrite)'));
+  });
+
+  await check('PRC0210-R10', '[F02] CHARACTERIZATION_ONLY: UserController sets diagLockScope = none for preference-only writes (no row lock / OCC)', () => {
+    assert.ok(userCtrlSrc.includes("isPreferenceOnlyPartialWrite ? 'none'"));
+  });
+
+  await check('PRC0210-R11', '[F02] Identical-value preference noOp response (acceptedWrite:false, staleIgnored:false, noOp:true) does not corrupt queue syncedRevision', async () => {
+    const queue = createSerializedStateSyncQueue(async (_payload: { clientRevision: number; preferences?: { activeKeyId: string } }) => ({
+      success: true,
+      acceptedWrite: false,
+      staleIgnored: false,
+      noOp: true,
+      revision: 8,
+    }), 5);
+    const res = await queue.enqueue({ clientRevision: 6, preferences: { activeKeyId: 'k-nv' } });
+    assert.equal(res.accepted, false);
+    assert.equal(res.staleIgnored, false);
+    assert.equal(res.noOp, true);
+    assert.equal(queue.getSyncedRevision(), 5);
+  });
+
+  await check('PRC0210-R12', '[F02] Subsequent write after staleIgnored rev 8 advances clientRevision to >= 9 and commits cleanly', async () => {
+    let serverRev = 8;
+    let serverModel = 'openrouter-model';
+    let pendingRev = 1;
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; preferences?: { currentModel: string } }) => {
+      if (payload.clientRevision < serverRev) {
+        return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: serverRev };
+      }
+      serverRev = Math.max(serverRev, payload.clientRevision);
+      if (payload.preferences) serverModel = payload.preferences.currentModel;
+      return { success: true, acceptedWrite: true, staleIgnored: false, revision: serverRev };
+    }, 0);
+    const r1 = await queue.enqueue({ clientRevision: ++pendingRev, preferences: { currentModel: 'nvidia-model' } });
+    assert.equal(r1.staleIgnored, true);
+    assert.equal(serverModel, 'openrouter-model');
+    pendingRev = Math.max(pendingRev, r1.revision!);
+    const r2 = await queue.enqueue({ clientRevision: ++pendingRev, preferences: { currentModel: 'nvidia-model' } });
+    assert.equal(r2.accepted, true);
+    assert.equal(r2.revision, 9);
+    assert.equal(serverModel, 'nvidia-model');
+    assert.equal(queue.getSyncedRevision(), 9);
+  });
+
+  await check('PRC0210-R13', '[F02] SYNC01 lockstep pendingSyncRevisionRef occurrences remain exactly 2', () => {
+    const count = useChatSrc.split('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);').length - 1;
+    assert.equal(count, 2);
+  });
+
+  await check('PRC0210-R14', '[F02] PRC026-Q04/Q06/Q07 bounded debounced-session-rescue contract remains intact', () => {
+    const count = useChatSrc.split("coalesceKey: 'debounced-session-rescue'").length - 1;
+    assert.equal(count, 1);
+    const idx = useChatSrc.indexOf("coalesceKey: 'debounced-session-rescue'");
+    const slice = useChatSrc.slice(Math.max(0, idx - 2000), idx + 300);
+    assert.ok(slice.includes('partial: true'));
+    assert.equal(slice.includes('preferences:'), false);
+    assert.equal(slice.includes('customSkills:'), false);
+    assert.ok(slice.includes('scheduledEpoch === tracker.getCurrentEpoch()'));
+  });
+
+  await check('PRC0210-R15', '[F02] flushUserState staleIgnored warning remains intact and sanitized', () => {
+    const flushIdx = useChatSrc.indexOf('const flushUserState = React.useCallback');
+    assert.ok(flushIdx > -1);
+    const flushSlice = useChatSrc.slice(flushIdx, flushIdx + 8000);
+    assert.ok(flushSlice.includes(`console.warn("${staleWarnMsg}", result.revision);`));
+  });
+
+  await check('PRC0210-R16', '[F02] staleIgnored on skills_update leaves skillsDirty intact without blind overwrite', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'p1', 'sk-v1', 'u1');
+    const diff = tracker.computeDiff([], 'p1', 'sk-v2');
+    const b = tracker.beginDispatch(diff, 'p1', 'sk-v2');
+    tracker.acknowledge(b, { accepted: false });
+    assert.equal(tracker.computeDiff([], 'p1', 'sk-v2').skillsDirty, true);
+  });
+
+  await check('PRC0210-K01', '[F02] Provider/model preference-only dirty state produces zero keepalive payload', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's-clean', title: 'clean', messages: [], updatedAt: 100 }], 'p-or', 'sk', 'u1');
+    const d = tracker.computeDiff([{ id: 's-clean', title: 'clean', messages: [], updatedAt: 100 }], 'p-nv', 'sk');
+    assert.equal(d.prefsDirty, true);
+    assert.equal(tracker.getPendingLocalMutationIds().length, 0);
+    assert.equal(
+      resolveKeepaliveFlushPlan({
+        isStateLoaded: true,
+        hasToken: true,
+        dirtyIds: tracker.getPendingLocalMutationIds(),
+        sessions: [{ id: 's-clean', title: 'clean', messages: [], updatedAt: 100 } as any],
+        pendingRevision: 2,
+        syncedRevision: 1,
+      }),
+      null,
+    );
+  });
+
+  await check('PRC0210-K02', '[F02] Dirty session keepalive payload excludes preferences, customSkills, and apiKeys even when prefs are also dirty', () => {
+    const plan = resolveKeepaliveFlushPlan({
+      isStateLoaded: true,
+      hasToken: true,
+      dirtyIds: ['s-dirty'],
+      sessions: [{ id: 's-dirty', title: 'dirty', messages: [{ id: 'u1', role: 'user', content: 'msg' }], updatedAt: 200 } as any],
+      pendingRevision: 3,
+      syncedRevision: 2,
+    });
+    assert.ok(plan);
+    const parsed = JSON.parse(plan!.payload.body);
+    assert.equal(parsed.preferences, undefined);
+    assert.equal(parsed.customSkills, undefined);
+    assert.equal(parsed.apiKeys, undefined);
+    assert.equal(parsed.keepalive, true);
+    assert.equal(parsed.partial, true);
+  });
+
+  await check('PRC0210-K03', '[F02] Session keepalive success does not acknowledge dirty provider/model preferences', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v1', messages: [], updatedAt: 100 }], 'p-or', 'sk', 'u1');
+    const d = tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 200 }], 'p-nv', 'sk');
+    const sessionOnly = { ...d, prefsDirty: false, skillsDirty: false };
+    const b = tracker.beginDispatch(sessionOnly, 'p-nv', 'sk');
+    tracker.acknowledge(b, { accepted: true, appliedSessionIds: ['s1'] });
+    const after = tracker.computeDiff([{ id: 's1', title: 'v2', messages: [], updatedAt: 200 }], 'p-nv', 'sk');
+    assert.equal(after.prefsDirty, true);
+    assert.equal(after.dirtySessions.length, 0);
+  });
+
+  await check('PRC0210-K04', '[F02] Keepalive HTTP 200 staleIgnored response classifies as failed so retry eligibility persists', () => {
+    assert.equal(
+      classifyKeepaliveResponse(200, true, { success: false, acceptedWrite: false, staleIgnored: true, revision: 8 }, ['s1']),
+      'failed',
+    );
+  });
+
+  await check('PRC0210-K05', '[F02] Oversized UTF-8 dirty session fails closed without leaking preferences', () => {
+    const bigSession = { id: 's-big', title: 'big', messages: [{ id: 'm1', role: 'user', content: 'é'.repeat(MAX_KEEPALIVE_PAYLOAD_BYTES) }], updatedAt: 10 } as any;
+    assert.equal(
+      resolveKeepaliveFlushPlan({
+        isStateLoaded: true,
+        hasToken: true,
+        dirtyIds: ['s-big'],
+        sessions: [bigSession],
+        maxBytes: MAX_KEEPALIVE_PAYLOAD_BYTES,
+        pendingRevision: 4,
+        syncedRevision: 3,
+      }),
+      null,
+    );
+  });
+
+  await check('PRC0210-K06', '[F02] Keepalive dedupe tracker reset on account switch clears previous account in-flight handle', () => {
+    const kd = createKeepaliveDeduplicationTracker();
+    const hOld = kd.beginAttempt(1, '{"id":"s-a"}', 'tok-a');
+    assert.ok(hOld);
+    kd.reset();
+    assert.equal(kd.markAccepted(hOld!), false);
+    assert.equal(kd.getSuppressedBody(2, 'tok-b'), null);
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

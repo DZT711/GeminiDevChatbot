@@ -71,6 +71,7 @@ export function useModelSettings(
 
   const catalogSeqRef = useRef(0);
   const lastScopeRef = useRef<string>("");
+  const wasStateLoadedRef = useRef<boolean>(false);
   const currentModelRef = useRef<string>(currentModel);
   currentModelRef.current = currentModel;
 
@@ -142,7 +143,9 @@ export function useModelSettings(
     const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
     const scopeKey = buildModelPreferenceStorageKey(userId, activeProvider, activeKeyId || "system");
     const scopeChanged = lastScopeRef.current !== scopeKey;
+    const isHydrationTransition = isStateLoaded && !wasStateLoadedRef.current;
     lastScopeRef.current = scopeKey;
+    wasStateLoadedRef.current = isStateLoaded;
 
     if (activeKey) {
       const compatibleKeyModels = filterModelsForProviderContext({
@@ -181,7 +184,9 @@ export function useModelSettings(
     );
 
     const liveCurrentModel = currentModelRef.current;
-    const candidateCurrent = scopeChanged ? scopedSavedModel : (liveCurrentModel || scopedSavedModel);
+    const candidateCurrent = (scopeChanged && !isHydrationTransition)
+      ? scopedSavedModel
+      : (liveCurrentModel || scopedSavedModel);
     const nextModel = pickBestModelForContext({
       preferredModel: candidateCurrent,
       provider: activeProvider,

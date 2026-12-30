@@ -3695,3 +3695,550 @@ test('PRC029-PW08: [F01/F02] Account transition with pending keepalive and prefe
     releaseOldKeepalive();
   }
 });
+
+// =============================================================================
+// PRC-02.10 — Provider/Model Preference Persistence & Stale Revision Browser Suite
+// Flat /api/auth/me response matches AuthController.ts:163 ({ id, email, name, role }).
+// Reload GET /api/user/state derives strictly from accepted PUT mutations.
+// =============================================================================
+
+const PRC0210_KEYS = [
+  {
+    id: 'key-or-10',
+    name: 'OpenRouter Key',
+    provider: 'openrouter',
+    key: 'sk-or-synthetic-prc0210-1111',
+    models: ['recursive/flint-latest:free', 'meta-llama/llama-3.3-70b-instruct:free'],
+  },
+  {
+    id: 'key-nv-10',
+    name: 'NVIDIA Key',
+    provider: 'nvidia',
+    key: 'nvapi-synthetic-prc0210-2222',
+    models: [
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'nvidia/llama-3.1-nemotron-70b-instruct',
+      'nvidia/llama-3.3-nemotron-super-49b-v1',
+    ],
+  },
+  {
+    id: 'key-nv-10b',
+    name: 'NVIDIA Secondary Key',
+    provider: 'nvidia',
+    key: 'nvapi-synthetic-prc0210-3333',
+    models: [
+      'nvidia/llama-3.1-nemotron-70b-instruct',
+      'nvidia/llama-3.3-nemotron-super-49b-v1',
+    ],
+  },
+];
+
+async function setupPrc0210Backend(
+  page: Page,
+  opts?: {
+    initialActiveKeyId?: string;
+    initialModel?: string;
+    initialRevision?: number;
+    keys?: typeof PRC0210_KEYS;
+    user?: { id: string; email: string; name: string; role: string };
+    modelsCatalog?: Array<{ id: string; name: string; provider: string }>;
+    onPut?: (body: Record<string, any>, helpers: {
+      getRevision: () => number;
+      setRevision: (r: number) => void;
+      getPrefs: () => { activeKeyId: string; currentModel: string; theme: string; enabledModels: string[]; showSkillSuggestions: boolean };
+      setPrefs: (p: Partial<{ activeKeyId: string; currentModel: string; theme: string; enabledModels: string[]; showSkillSuggestions: boolean }>) => void;
+      getSessions: () => Array<Record<string, any>>;
+    }) => Promise<{ status: number; body: Record<string, any> } | null> | { status: number; body: Record<string, any> } | null;
+    onModelsInfo?: (route: any, callIndex: number) => Promise<void> | void;
+  },
+) {
+  await setupPrc02Backend(page);
+  await attachPrc029Observer(page);
+
+  const user = opts?.user ?? { id: 'usr-prc0210-main', email: 'prc0210@devgenie.invalid', name: 'PRC0210 User', role: 'user' };
+  const keys = opts?.keys ?? PRC0210_KEYS;
+  let serverRevision = opts?.initialRevision ?? 1;
+  const serverPrefs = {
+    activeKeyId: opts?.initialActiveKeyId ?? 'key-or-10',
+    currentModel: opts?.initialModel ?? 'recursive/flint-latest:free',
+    theme: 'dark',
+    enabledModels: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'nvidia/llama-3.1-nemotron-70b-instruct', 'recursive/flint-latest:free'],
+    showSkillSuggestions: true,
+  };
+  let serverSessions: Array<Record<string, any>> = [];
+  const putLog: Array<{ body: Record<string, any>; status: number; response: Record<string, any> }> = [];
+  const warnLog: string[] = [];
+  let modelsCallCount = 0;
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'warning') {
+      warnLog.push(msg.text());
+    }
+  });
+
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(user),
+    }),
+  );
+
+  await page.route('**/api/models/info', async (route) => {
+    const idx = ++modelsCallCount;
+    if (opts?.onModelsInfo) {
+      await opts.onModelsInfo(route, idx);
+      return;
+    }
+    const catalog = opts?.modelsCatalog ?? [
+      { id: 'recursive/flint-latest:free', name: 'Flint Latest', provider: 'openrouter' },
+      { id: 'meta-llama/llama-3.3-70b-instruct:free', name: 'Llama 3.3 70B Free', provider: 'openrouter' },
+      { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', name: 'Nemotron Nano', provider: 'nvidia' },
+      { id: 'nvidia/llama-3.1-nemotron-70b-instruct', name: 'Nemotron 70B', provider: 'nvidia' },
+      { id: 'nvidia/llama-3.3-nemotron-super-49b-v1', name: 'Nemotron Super 49B', provider: 'nvidia' },
+    ];
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(catalog) });
+  });
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: serverSessions,
+          customSkills: [],
+          apiKeys: keys.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: { ...serverPrefs },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (opts?.onPut) {
+      const custom = await opts.onPut(body, {
+        getRevision: () => serverRevision,
+        setRevision: (r) => { serverRevision = r; },
+        getPrefs: () => ({ ...serverPrefs }),
+        setPrefs: (p) => { Object.assign(serverPrefs, p); },
+        getSessions: () => serverSessions,
+      });
+      if (custom) {
+        putLog.push({ body, status: custom.status, response: custom.body });
+        try {
+          await route.fulfill({ status: custom.status, contentType: 'application/json', body: JSON.stringify(custom.body) });
+        } catch {
+          // detached during navigation
+        }
+        return;
+      }
+    }
+    const clientRev = typeof body.clientRevision === 'number' ? body.clientRevision : null;
+    const isSessionOnly =
+      body.partial === true &&
+      !body.preferences &&
+      !body.customSkills &&
+      Array.isArray(body.sessions);
+    if (clientRev !== null && clientRev < serverRevision && !isSessionOnly) {
+      const resp = {
+        success: false,
+        acceptedWrite: false,
+        staleIgnored: true,
+        noOp: true,
+        partial: false,
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: Array.isArray(body.sessions) ? body.sessions.map((s: any) => String(s.id)) : [],
+      };
+      putLog.push({ body, status: 200, response: resp });
+      try {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(resp) });
+      } catch {
+        // detached
+      }
+      return;
+    }
+    if (clientRev !== null) serverRevision = Math.max(serverRevision, clientRev);
+    if (body.preferences && !body.keepalive) {
+      if (typeof body.preferences.activeKeyId === 'string') serverPrefs.activeKeyId = body.preferences.activeKeyId;
+      if (typeof body.preferences.currentModel === 'string') serverPrefs.currentModel = body.preferences.currentModel;
+      if (typeof body.preferences.theme === 'string') serverPrefs.theme = body.preferences.theme;
+      if (Array.isArray(body.preferences.enabledModels)) serverPrefs.enabledModels = body.preferences.enabledModels;
+      if (typeof body.preferences.showSkillSuggestions === 'boolean') serverPrefs.showSkillSuggestions = body.preferences.showSkillSuggestions;
+    }
+    const appliedIds: string[] = [];
+    if (Array.isArray(body.sessions)) {
+      for (const s of body.sessions) {
+        if (!s?.id) continue;
+        const idx = serverSessions.findIndex((x) => x.id === s.id);
+        if (idx >= 0) serverSessions[idx] = s;
+        else serverSessions.push(s);
+        appliedIds.push(String(s.id));
+      }
+    }
+    const resp = {
+      success: true,
+      acceptedWrite: true,
+      staleIgnored: false,
+      partial: Boolean(body.partial),
+      revision: serverRevision,
+      appliedSessionIds: appliedIds,
+      staleSessionIds: [],
+    };
+    putLog.push({ body, status: 200, response: resp });
+    try {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(resp) });
+    } catch {
+      // detached
+    }
+  });
+
+  return {
+    getPrefs: () => ({ ...serverPrefs }),
+    getRevision: () => serverRevision,
+    setRevision: (r: number) => { serverRevision = r; },
+    putLog,
+    warnLog,
+  };
+}
+
+test('PRC0210-PW-A: [F01] OpenRouter -> NVIDIA switch persists activeKeyId and currentModel across reload', async ({ page }) => {
+  const srv = await setupPrc0210Backend(page, { initialActiveKeyId: 'key-or-10', initialModel: 'recursive/flint-latest:free' });
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA Key');
+  await expect.poll(() => srv.getPrefs().activeKeyId, { timeout: 5000 }).toBe('key-nv-10');
+  expect(srv.getPrefs().currentModel).toContain('nvidia/');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible({ timeout: 10000 });
+  await expect(page.locator('#model-selector-container')).toContainText(/nemotron/i);
+});
+
+test('PRC0210-PW-B: [F01] NVIDIA -> OpenRouter switch persists activeKeyId and currentModel across reload', async ({ page }) => {
+  const srv = await setupPrc0210Backend(page, { initialActiveKeyId: 'key-nv-10', initialModel: 'nvidia/llama-3.1-nemotron-70b-instruct' });
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'OpenRouter Key');
+  await expect.poll(() => srv.getPrefs().activeKeyId, { timeout: 5000 }).toBe('key-or-10');
+  expect(PRC0210_KEYS[0].models).toContain(srv.getPrefs().currentModel);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible({ timeout: 10000 });
+  await expect(page.locator('#model-selector-container')).toContainText(/(flint|llama 3\.3 70b)/i);
+});
+
+test('PRC0210-PW-C: [F01] Immediate reload right after acknowledged provider switch preserves server-committed NVIDIA selection', async ({ page }) => {
+  const srv = await setupPrc0210Backend(page);
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA Key');
+  await expect.poll(() => srv.putLog.some((p) => p.response.acceptedWrite && p.body.preferences?.activeKeyId === 'key-nv-10'), { timeout: 5000 }).toBe(true);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nemotron/i, { timeout: 10000 });
+});
+
+test('PRC0210-PW-D: [F01] Pre-commit reload while PUT is held honestly reverts to last server-committed OpenRouter state', async ({ page }) => {
+  let releasePut!: () => void;
+  const gate = new Promise<void>((res) => { releasePut = res; });
+  let held = false;
+  const srv = await setupPrc0210Backend(page, {
+    onPut: async (body) => {
+      if (body.preferences?.activeKeyId === 'key-nv-10' && !held) {
+        held = true;
+        await gate;
+        return { status: 503, body: { error: 'aborted_before_commit' } };
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await switchProviderKey(page, 'NVIDIA Key');
+    await expect.poll(() => held, { timeout: 5000 }).toBe(true);
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/flint/i, { timeout: 10000 });
+    expect(srv.getPrefs().activeKeyId).toBe('key-or-10');
+  } finally {
+    releasePut();
+  }
+});
+
+test('PRC0210-PW-E: [F01] Post-commit pre-ACK response loss still yields committed NVIDIA selection on reload', async ({ page }) => {
+  let committedBeforeDrop = false;
+  const srv = await setupPrc0210Backend(page, {
+    onPut: async (body, h) => {
+      if (body.preferences?.activeKeyId === 'key-nv-10' && !committedBeforeDrop) {
+        committedBeforeDrop = true;
+        h.setPrefs({ activeKeyId: 'key-nv-10', currentModel: String(body.preferences.currentModel || 'nvidia/llama-3.1-nemotron-70b-instruct') });
+        h.setRevision(Math.max(h.getRevision(), Number(body.clientRevision || 0)));
+        return { status: 502, body: { error: 'dropped_after_commit' } };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA Key');
+  await expect.poll(() => committedBeforeDrop, { timeout: 5000 }).toBe(true);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nemotron/i, { timeout: 10000 });
+  expect(srv.getPrefs().activeKeyId).toBe('key-nv-10');
+});
+
+test('PRC0210-PW-F: [F01] Post-ACK reload preserves explicit NVIDIA model choice', async ({ page }) => {
+  const srv = await setupPrc0210Backend(page, { initialActiveKeyId: 'key-nv-10', initialModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'nemotron-70b-instruct');
+  await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/llama-3.1-nemotron-70b-instruct');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/70b/i, { timeout: 10000 });
+});
+
+test('PRC0210-PW-G: [F01] Stale/reduced /api/models/refresh catalog response does not revert chosen NVIDIA model', async ({ page }) => {
+  let refreshHit = false;
+  const srv = await setupPrc0210Backend(page, {
+    initialActiveKeyId: 'key-nv-10',
+    initialModel: 'nvidia/llama-3.1-nemotron-70b-instruct',
+  });
+  await page.route('**/api/models/refresh', async (route) => {
+    refreshHit = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([{ id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', name: 'Old Nano', provider: 'nvidia' }]),
+    });
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/70b/i, { timeout: 10000 });
+  await page.getByRole('button', { name: /manage api keys/i }).click();
+  await expect(page.getByText('NVIDIA Key').first()).toBeVisible();
+  await page.getByText('NVIDIA Key').first().click();
+  await expect(page.getByRole('button', { name: /refresh global catalog/i })).toBeVisible();
+  await page.getByRole('button', { name: /refresh global catalog/i }).click();
+  await expect.poll(() => refreshHit, { timeout: 5000 }).toBe(true);
+  await page.getByRole('heading', { name: 'DevGenie AI' }).click();
+  await expect(page.locator('#model-selector-container')).toContainText(/70b/i, { timeout: 10000 });
+  expect(srv.getPrefs().currentModel).toBe('nvidia/llama-3.1-nemotron-70b-instruct');
+});
+
+test('PRC0210-PW-H: [F02] HTTP 200 staleIgnored on preference_update emits sanitized Admin Console warning and performs zero blind overwrite', async ({ page }) => {
+  let prefPutCount = 0;
+  const srv = await setupPrc0210Backend(page, {
+    initialActiveKeyId: 'key-or-10',
+    initialModel: 'recursive/flint-latest:free',
+    initialRevision: 0, // Cold serverless GET returns 0
+    onPut: async (body) => {
+      if (body.preferences?.activeKeyId === 'key-nv-10') {
+        prefPutCount += 1;
+        // Warm instance holds revision 8 -> HTTP 200 staleIgnored
+        return {
+          status: 200,
+          body: {
+            success: false,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: false,
+            revision: 8,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA Key');
+  await expect.poll(() => prefPutCount, { timeout: 5000 }).toBe(1);
+  await expect.poll(
+    () => srv.warnLog.some((w) => w.includes('State sync ignored as stale by server; server revision:') && w.includes('8')),
+    { timeout: 3000 },
+  ).toBe(true);
+  // Zero blind retry
+  expect(prefPutCount).toBe(1);
+  // Server stayed OpenRouter
+  expect(srv.getPrefs().activeKeyId).toBe('key-or-10');
+});
+
+test('PRC0210-PW-I: [F01] Older preference ACK arriving before newer choice still reconciles to final NVIDIA model', async ({ page }) => {
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((res) => { releaseFirst = res; });
+  let firstHeld = false;
+  const srv = await setupPrc0210Backend(page, {
+    initialActiveKeyId: 'key-nv-10',
+    initialModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    onPut: async (body) => {
+      if (body.preferences?.currentModel === 'nvidia/llama-3.1-nemotron-70b-instruct' && !firstHeld) {
+        firstHeld = true;
+        await firstGate;
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-70b-instruct');
+    await expect.poll(() => firstHeld, { timeout: 5000 }).toBe(true);
+    await selectHeaderModel(page, 'nemotron-super-49b');
+    releaseFirst();
+    await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/llama-3.3-nemotron-super-49b-v1');
+  } finally {
+    releaseFirst();
+  }
+});
+
+test('PRC0210-PW-J: [F02] Mixed session + preference staleIgnored rescues session only, drops prefs without blind overwrite, and logs warning', async ({ page }) => {
+  let mixedRejected = false;
+  let rescueSeen = false;
+  const srv = await setupPrc0210Backend(page, {
+    initialActiveKeyId: 'key-nv-10',
+    initialModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    initialRevision: 0,
+    onPut: async (body) => {
+      if (body.preferences && Array.isArray(body.sessions) && body.sessions.length > 0 && !mixedRejected) {
+        mixedRejected = true;
+        return {
+          status: 200,
+          body: {
+            success: false,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: false,
+            revision: 8,
+            appliedSessionIds: [],
+            staleSessionIds: body.sessions.map((s: any) => String(s.id)),
+          },
+        };
+      }
+      if (!body.preferences && Array.isArray(body.sessions) && body.sessions.length > 0 && mixedRejected) {
+        rescueSeen = true;
+      }
+      return null;
+    },
+  });
+  const composer = await gotoWorkspaceReady(page);
+  await composer.fill('PRC0210_MIXED_RESCUE_MSG');
+  // Open selector first, then click the model option and submit Enter in the same JS tick
+  // so React deterministically batches sessions + preferences into one mixed PUT.
+  await page.locator('#model-selector-container').click();
+  const option = page.locator('div.relative:has(> #model-selector-container)').getByRole('button', { name: /nemotron-70b-instruct/i }).first();
+  await expect(option).toBeVisible();
+  await option.evaluate((optBtn) => {
+    (optBtn as HTMLButtonElement).click();
+    const ta = document.querySelector('textarea[placeholder*="Type a prompt"]') as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.focus();
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    }
+  });
+  await expect.poll(() => mixedRejected, { timeout: 5000 }).toBe(true);
+  await expect.poll(() => rescueSeen, { timeout: 5000 }).toBe(true);
+  await expect.poll(
+    () => srv.warnLog.some((w) => w.includes('State sync ignored as stale by server; server revision:')),
+    { timeout: 3000 },
+  ).toBe(true);
+  expect(srv.getPrefs().currentModel).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+});
+
+test('PRC0210-PW-K: [F01] Account isolation keeps Account A NVIDIA model preference out of Account B', async ({ page }) => {
+  await setupPrc0210Backend(page, {
+    user: { id: 'usr-prc0210-a', email: 'a10@devgenie.invalid', name: 'A10', role: 'user' },
+    initialActiveKeyId: 'key-nv-10',
+    initialModel: 'nvidia/llama-3.1-nemotron-70b-instruct',
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/70b/i, { timeout: 10000 });
+
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ id: 'usr-prc0210-b', email: 'b10@devgenie.invalid', name: 'B10', role: 'user' }),
+    }),
+  );
+  await page.route('**/api/user/state', (route) => {
+    if (route.request().method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: [],
+          customSkills: [],
+          apiKeys: PRC0210_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-or-10',
+            currentModel: 'recursive/flint-latest:free',
+            theme: 'dark',
+            enabledModels: ['recursive/flint-latest:free'],
+            showSkillSuggestions: true,
+          },
+          revision: 3,
+        }),
+      });
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, acceptedWrite: true, revision: 4, appliedSessionIds: [] }) });
+  });
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/flint/i, { timeout: 10000 });
+});
+
+test('PRC0210-PW-L: [F01] Rapid model switches converge to final selected model on server and after reload', async ({ page }) => {
+  const srv = await setupPrc0210Backend(page, {
+    initialActiveKeyId: 'key-nv-10',
+    initialModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'nemotron-70b-instruct');
+  await selectHeaderModel(page, 'nemotron-super-49b');
+  await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/llama-3.3-nemotron-super-49b-v1');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/super 49b/i, { timeout: 10000 });
+});
+
+test('PRC0210-PW-M: [F01] Multiple keys on same provider (NVIDIA Key vs NVIDIA Secondary Key) persist distinct activeKeyId', async ({ page }) => {
+  const srv = await setupPrc0210Backend(page, {
+    initialActiveKeyId: 'key-nv-10',
+    initialModel: 'nvidia/llama-3.1-nemotron-70b-instruct',
+  });
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA Secondary Key');
+  await expect.poll(() => srv.getPrefs().activeKeyId, { timeout: 5000 }).toBe('key-nv-10b');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible({ timeout: 10000 });
+  expect(srv.getPrefs().activeKeyId).toBe('key-nv-10b');
+});
+
+test('PRC0210-PW-N: [F02] Preference-only change emits zero keepalive PUT on pagehide', async ({ page }) => {
+  const srv = await setupPrc0210Backend(page, {
+    initialActiveKeyId: 'key-nv-10',
+    initialModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'nemotron-70b-instruct');
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/llama-3.1-nemotron-70b-instruct');
+  expect(srv.putLog.filter((p) => p.body.keepalive === true)).toHaveLength(0);
+});
+
+test('PRC0210-PW-O: [F01] Server-hydrated currentModel survives initial hydration when scoped localStorage is stale and read-only', async ({ page }) => {
+  await page.addInitScript(() => {
+    const staleKey = 'devgenie_model_pref:usr-prc0210-main:nvidia:key-nv-10';
+    const origGet = Storage.prototype.getItem;
+    const origSet = Storage.prototype.setItem;
+    Storage.prototype.getItem = function (k: string) {
+      if (k === staleKey) return 'nvidia/llama-3.3-nemotron-super-49b-v1';
+      return origGet.call(this, k);
+    };
+    Storage.prototype.setItem = function (k: string, v: string) {
+      if (k === staleKey) {
+        throw new Error('QuotaExceededError: blocked for PRC0210-PW-O');
+      }
+      return origSet.call(this, k, v);
+    };
+  });
+  await setupPrc0210Backend(page, {
+    initialActiveKeyId: 'key-nv-10',
+    initialModel: 'nvidia/llama-3.1-nemotron-70b-instruct',
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/70b/i, { timeout: 10000 });
+});
+

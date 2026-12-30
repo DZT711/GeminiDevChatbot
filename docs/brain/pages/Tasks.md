@@ -396,4 +396,14 @@ type:: [[type/task]]
 - [x] Fresh local checks: `test:prc02-reliability` **`158/158 PASS`**, `typecheck`/`lint`/`vite build` `PASS`, isolated `verify:ci` **`49/49 PASS`** (`api/index.js` untouched), `PRC029-PW01..PW08` `--repeat-each=3` **`24/24 PASS`**, full mocked PW **`97/99 PASS`** (`PRC027-PW05` passed `5.8s` on rerun; pre-existing `PRC02-PW03:569` race untouched), PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
 - [ ] **Owner decisions & gates**: Independent source review of `PRC-02.9`, exact-commit hosted CI (incl. real PG), `ENG-02B` reverse GitHub round-trip & genuine workspace recreation, `PROD-05` server-side preference OCC, `A05` durable fencing strategy, pre-existing `PRC02-PW03:569` test race, production requalification & owner acceptance (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).
 
+---
+
+## Bounded Maintenance: `PRC-02.10` Provider/Model Preference Persistence & Stale Revision Investigation — 2026-12-29
+
+- [x] `PRC-02.10-F01` (`LOCALLY_VERIFIED` client fix + out-of-scope finding): Fixed `useModelSettings.ts` (`wasStateLoadedRef` + `isHydrationTransition`) preserving authoritative server-hydrated `liveCurrentModel` when `localStorage` is stale/blocked (`PRC0210-P01`, `PRC0210-PW-O` RED→GREEN). Documented out-of-scope `ModelController.ts:107` / `modelSelectionPolicy.ts:165–167` NVIDIA/catalog prefix mismatch (`PRC0210-P10`).
+- [x] `PRC-02.10-F02` (`LOCALLY_VERIFIED` client diagnostics; `PROD-05` server root cause `OPEN`): Confirmed primary production cause (`UserController.ts:62` process-local `userStateRevisions` `Map` cold-vs-warm HTTP `200 staleIgnored: true`). Fixed silent drop in `useChatSessions.ts` `dispatchAutoSync` with sanitized `console.warn` matching `flushUserState:2692` and finite-revision guard (`PRC0210-R03/R04`, `PRC0210-PW-H/J` RED→GREEN); preserved non-blind-retry (`SYNC03`, `PRC026-Q01/Q04/Q06/Q07/Q10`).
+- [x] `PRC-02.10-F03` (`LOCALLY_VERIFIED`): Added `PRC0210-P01..P16`, `R01..R16`, `K01..K06`, and `PRC0210-PW-A..O` (flat `/api/auth/me`). Verified: `test:prc02-reliability` **`196/196 PASS`**, `typecheck`/`lint`/`vite build` + 16 suites + `verify-ci-coverage.mjs` **`PASS`**, isolated `verify:ci` **`PASS`** (`api/index.js` untouched), `PRC0210-PW-A..O` `--repeat-each=3` **`45/45 PASS`**, full mocked PW **`114/114 PASS`** (`58/58` + `56/56`), PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
+- [ ] **Owner decisions & gates**: Independent source review of `PRC-02.10`, exact-commit hosted CI (incl. real PG), `PROD-05` architectural fix (durable `users.state_revision` + `user_preferences.updated_at` OCC), follow-up authorization for `ModelController.ts:107` / `modelSelectionPolicy.ts:165–167` compatibility fix, `A05` durable fencing strategy, `ENG-02B` reverse GitHub round-trip & workspace recreation, production requalification & owner acceptance (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).
+
+
 

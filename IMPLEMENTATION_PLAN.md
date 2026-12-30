@@ -1291,3 +1291,17 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
   - `F03` (**`LOCALLY_VERIFIED`**): Added genuine mounted-browser reload-during-pending-PUT tests `PRC029-PW01`–`PW03` (no `route.abort()` or synthetic `pagehide`) + RED-before-GREEN proof on `PW04`–`PW06`.
 - **Fresh Local Verification**: `test:prc02-reliability` **`158/158 PASS`**, `typecheck`/`lint`/`vite build` **`PASS`**, isolated `/tmp/prc029-ci-verify` `verify:ci` **`49/49 PASS`** (`api/index.js` untouched), `PRC029-PW*` `--repeat-each=3` **`24/24 PASS`**, full mocked PW **`97/99 PASS`** (`PRC027-PW05` `5.8s` rerun PASS; pre-existing `PRC02-PW03:569` race documented), PG discovery `28 tests in 3 files` (**`BLOCKED_ENVIRONMENT`**), `NOTION_SYNC_SKIPPED`.
 - **Status**: **`IMPLEMENTED LOCALLY — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
+
+---
+
+## 52. Bounded Maintenance: `PRC-02.10` Provider/Model Preference Persistence & Stale Revision Investigation (2026-12-29)
+
+- **Classification**: **Bounded Maintenance / Evidence-Driven Client Correction & Read-Only Server Investigation** (does **not** advance product milestones, does **not** alter `R7-05`, schema, JSONB fencing, or server contracts; **`PRC-02`, `PROD-05`, and `A05` remain `OPEN`**).
+- **Baseline (`OWNER_SUPPLIED_INDEPENDENT_REVIEWER_EVIDENCE` — Baseline Only)**: `0f1f865f844f3f29c9925aca44a0c3d03b56b966` (`main`), Vercel deployment `dpl_2Sh6zUamJA6Sr8qV9oyAqFMGUWKy` (`READY`); `ENG-02B` `e68c970e85f9dc77d1f5ff826b5970108fa2c9c9` / CI `#50` (`52492804052` `SUCCESS`).
+- **Authorized Workstreams**:
+  - `PRC-02.10-F01` (**`LOCALLY_VERIFIED`** client fix + out-of-scope finding): Added `wasStateLoadedRef` + `isHydrationTransition` in `src/client/hooks/useModelSettings.ts` preserving authoritative server-hydrated `liveCurrentModel` when scoped `localStorage` is stale/blocked (`PRC0210-P01`, `PRC0210-PW-O` RED→GREEN). Documented out-of-scope `ModelController.ts:107` / `modelSelectionPolicy.ts:165–167` compatibility mismatch (`PRC0210-P10`).
+  - `PRC-02.10-F02` (**`LOCALLY_VERIFIED`** client diagnostics; server `PROD-05` remains **`OPEN`**): Confirmed primary production root cause (`UserController.ts:62` process-local `userStateRevisions` `Map` cold-vs-warm HTTP `200 staleIgnored: true`). Fixed silent drop in `useChatSessions.ts` `dispatchAutoSync` with sanitized `console.warn` matching `flushUserState:2692` and finite-revision guard (`PRC0210-R03/R04`, `PRC0210-PW-H/J` RED→GREEN); preserved non-blind-retry (`SYNC03`, `PRC026-Q01/Q04/Q06/Q07/Q10`).
+  - `PRC-02.10-F03` (**`LOCALLY_VERIFIED`**): Added `PRC0210-P01..P16`, `R01..R16`, `K01..K06`, and `PRC0210-PW-A..O` (flat `/api/auth/me`).
+- **Fresh Local Verification**: `test:prc02-reliability` **`196/196 PASS`**, `typecheck`/`lint`/`vite build` + 16 unit/security/regression suites + `verify-ci-coverage.mjs` **`PASS`**, isolated `/tmp/prc0210-ci-verify` `verify:ci` **`PASS`** (`api/index.js` untouched), `PRC0210-PW-A..O` `--repeat-each=3` **`45/45 PASS`**, full mocked PW **`114/114 PASS`** (`58/58` + `56/56`, `--workers=1 --retries=0`), PG discovery `28 tests in 3 files` (**`BLOCKED_ENVIRONMENT`**), `NOTION_SYNC_SKIPPED`.
+- **Status**: **`IMPLEMENTED LOCALLY — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
+
