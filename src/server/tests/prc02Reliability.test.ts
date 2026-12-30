@@ -44,6 +44,7 @@ import {
   isSuccessfulCompletedTerminalReplacement,
   selectValidatedSupersededIds,
 } from '../../shared/persistenceDiagnostics.js';
+import * as coordMod from '../../client/services/chatGenerationCoordinator.js';
 import {
   ChatGenerationCoordinator,
   MAX_KEEPALIVE_PAYLOAD_BYTES,
@@ -56,6 +57,7 @@ import {
   resolveKeepaliveFlushPlan,
   shouldDispatchPreferenceSyncImmediately,
 } from '../../client/services/chatGenerationCoordinator.js';
+import { SUPPORTED_SERVER_PROVIDERS } from '../services/llmService.js';
 import { IncrementalSessionSyncTracker } from '../../client/services/incrementalSyncTracker.js';
 import {
   buildModelPreferenceStorageKey,
@@ -5173,7 +5175,7 @@ async function run() {
     );
   });
 
-  await check('PRC0211-C13', '[F03] DeepSeek key permits explicitly authorized deepseek-ai/deepseek-r1 while rejecting unrelated meta/* model', () => {
+  await check('PRC0211-C13', '[F03][CONTAINED] DeepSeek unsupported provider no longer receives substring catalog-mismatch exception (PRC-02.12-F03)', () => {
     assert.equal(
       isModelCompatibleWithProvider(
         'deepseek-ai/deepseek-r1',
@@ -5181,7 +5183,7 @@ async function run() {
         ['deepseek-ai/deepseek-r1'],
         [{ id: 'deepseek-ai/deepseek-r1', provider: 'deepseek-ai' }],
       ),
-      true,
+      false,
     );
     assert.equal(
       isModelCompatibleWithProvider(
@@ -5194,7 +5196,7 @@ async function run() {
     );
   });
 
-  await check('PRC0211-C14', '[F03] Anthropic key permits explicitly authorized claude-* model while rejecting unrelated meta/* model', () => {
+  await check('PRC0211-C14', '[F03][CONTAINED] Anthropic unsupported provider no longer receives substring catalog-mismatch exception (PRC-02.12-F03)', () => {
     assert.equal(
       isModelCompatibleWithProvider(
         'us-east/claude-3-5-sonnet',
@@ -5202,7 +5204,7 @@ async function run() {
         ['us-east/claude-3-5-sonnet'],
         [{ id: 'us-east/claude-3-5-sonnet', provider: 'us-east' }],
       ),
-      true,
+      false,
     );
     assert.equal(
       isModelCompatibleWithProvider(
@@ -5250,7 +5252,7 @@ async function run() {
     );
   });
 
-  await check('PRC0211-C18', '[F03] Other multi-publisher hosts (together, groq, cerebras, huggingface, github, custom) allow explicitly authorized namespaced models', () => {
+  await check('PRC0211-C18', '[F03][CONTAINED] Unsupported multi-publisher hosts (together, groq, cerebras, huggingface, github, custom) fail closed on catalog mismatch (PRC-02.12-F03)', () => {
     for (const host of ['together', 'groq', 'cerebras', 'huggingface', 'github', 'custom']) {
       assert.equal(
         isModelCompatibleWithProvider(
@@ -5259,8 +5261,8 @@ async function run() {
           ['meta-llama/llama-3.3-70b-instruct'],
           [{ id: 'meta-llama/llama-3.3-70b-instruct', provider: 'meta-llama' }],
         ),
-        true,
-        `Expected ${host} to allow authorized namespaced model`,
+        false,
+        `Expected unsupported host ${host} to fail closed on mismatched catalog provider`,
       );
     }
   });
@@ -5391,11 +5393,398 @@ async function run() {
     assert.equal(isModelOnlyPreferenceChange(base, { ...base, enabledModels: ['recursive/flint-latest:free', 'other'], currentModel: 'nvidia/a' }), false);
   });
 
-  await check('PRC0211-P05', '[F01] useChatSessions retains PRC-02.11 0ms fast path, 50ms key coalesce, SYNC01 exact 2 occurrences, and zero apiKeys dep', () => {
-    assert.ok(useChatSrc.includes('isModelOnlyPreferenceChange(lastDispatchedPrefsSnapshotRef.current, prefsSnapshot)'));
+  await check('PRC0211-P05', '[F01/F02] useChatSessions gates 0ms fast path with explicit intent, keeps 50ms key coalesce, and retains SYNC01 exact 2 occurrences', () => {
+    assert.ok(useChatSrc.includes('shouldDispatchModelSyncImmediately('));
+    assert.ok(useChatSrc.includes('hasMatchingExplicitIntent'));
     assert.ok(useChatSrc.includes('}, 50);'));
     const sync01Count = useChatSrc.split('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);').length - 1;
     assert.equal(sync01Count, 2);
+  });
+
+  // =========================================================================
+  // PRC-02.12 — Compatibility Containment (C01..C24) & Explicit User Intent (I01..I18)
+  // =========================================================================
+
+  await check('PRC0212-C01', '[F03] NVIDIA permits explicitly authorized qwen/qwen4-35b-a3b with publisher-prefix catalog entry', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('qwen/qwen4-35b-a3b', 'nvidia', ['qwen/qwen4-35b-a3b'], [{ id: 'qwen/qwen4-35b-a3b', provider: 'qwen' }]),
+      true,
+    );
+  });
+
+  await check('PRC0212-C02', '[F03] NVIDIA permits explicitly authorized meta/llama-3.1-70b-instruct with catalog provider=meta', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'nvidia', ['meta/llama-3.1-70b-instruct'], [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }]),
+      true,
+    );
+  });
+
+  await check('PRC0212-C03', '[F03] NVIDIA permits explicitly authorized mistralai/mistral-large-2 with catalog provider=mistralai', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('mistralai/mistral-large-2', 'nvidia', ['mistralai/mistral-large-2'], [{ id: 'mistralai/mistral-large-2', provider: 'mistralai' }]),
+      true,
+    );
+  });
+
+  await check('PRC0212-C04', '[F03] NVIDIA rejects non-allowlisted meta/llama-3.1-70b-instruct', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'nvidia', ['nvidia/nemotron-3.5-lightning-30b-a3b'], [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }]),
+      false,
+    );
+  });
+
+  await check('PRC0212-C05', '[F03] Deny-wins OFF:meta/llama-3.1-70b-instruct rejects even with enabled duplicate', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'nvidia', ['meta/llama-3.1-70b-instruct', 'OFF:meta/llama-3.1-70b-instruct'], [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }]),
+      false,
+    );
+  });
+
+  await check('PRC0212-C06', '[F03] NVIDIA rejects when allowedKeyModels is empty array []', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'nvidia', [], [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }]),
+      false,
+    );
+  });
+
+  await check('PRC0212-C07', '[F03] NVIDIA rejects when allowedKeyModels is undefined and catalog provider mismatches', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'nvidia', undefined, [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }]),
+      false,
+    );
+  });
+
+  await check('PRC0212-C08', '[F03] Delayed catalog conflict does not evict authorized deepseek-ai/deepseek-r1 on NVIDIA', () => {
+    const key = { id: 'k-nv', provider: 'nvidia', models: ['deepseek-ai/deepseek-r1', 'nvidia/nemotron-3.5-lightning-30b-a3b'] };
+    const before = pickBestModelForContext({ preferredModel: 'deepseek-ai/deepseek-r1', provider: 'nvidia', activeKey: key, modelCatalog: [] });
+    const after = pickBestModelForContext({ preferredModel: 'deepseek-ai/deepseek-r1', provider: 'nvidia', activeKey: key, modelCatalog: [{ id: 'deepseek-ai/deepseek-r1', provider: 'deepseek-ai' }] });
+    assert.equal(before, 'deepseek-ai/deepseek-r1');
+    assert.equal(after, 'deepseek-ai/deepseek-r1');
+  });
+
+  await check('PRC0212-C09', '[F03] Cross-provider same model is permitted on nvidia and rejected on google and openai', () => {
+    const cat = [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }];
+    const allow = ['meta/llama-3.1-70b-instruct'];
+    assert.equal(isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'nvidia', allow, cat), true);
+    assert.equal(isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'google', allow, cat), false);
+    assert.equal(isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'openai', allow, cat), false);
+  });
+
+  await check('PRC0212-C10', '[F03] OpenRouter permits authorized :free namespaced model recursive/flint-v1.1:free', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('recursive/flint-v1.1:free', 'openrouter', ['recursive/flint-v1.1:free'], [{ id: 'recursive/flint-v1.1:free', provider: 'recursive' }]),
+      true,
+    );
+  });
+
+  await check('PRC0212-C11', '[F03] OpenRouter enforces explicit allowlist when restricted', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('qwen/qwen4-35b-a3b', 'openrouter', ['recursive/flint-v1.1:free'], [{ id: 'qwen/qwen4-35b-a3b', provider: 'qwen' }]),
+      false,
+    );
+  });
+
+  await check('PRC0212-C12', '[F03] OpenRouter preserves pre-existing undefined namespace behavior while [] fails closed (OPENROUTER_POLICY_DECISION_REQUIRED)', () => {
+    assert.equal(isModelCompatibleWithProvider('recursive/flint-v1.1:free', 'openrouter', undefined, []), true);
+    assert.equal(isModelCompatibleWithProvider('recursive/flint-v1.1:free', 'openrouter', [], []), false);
+  });
+
+  await check('PRC0212-C13', '[F03] Google rejects foreign namespaced and proprietary non-Google IDs even if listed', () => {
+    for (const id of ['meta/llama-3.1-70b-instruct', 'gpt-4o', 'claude-3-5-sonnet']) {
+      assert.equal(isModelCompatibleWithProvider(id, 'google', [id], [{ id, provider: 'foreign' }]), false);
+    }
+  });
+
+  await check('PRC0212-C14', '[F03] OpenAI rejects foreign publisher-prefix catalog entry and gemini-3.8-flash', () => {
+    assert.equal(isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'openai', ['meta/llama-3.1-70b-instruct'], [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }]), false);
+    assert.equal(isModelCompatibleWithProvider('gemini-3.8-flash', 'openai', ['gemini-3.8-flash'], []), false);
+  });
+
+  await check('PRC0212-C15', '[F03] Unknown provider rejects mismatched publisher-prefix catalog entry even when listed', () => {
+    assert.equal(isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'ollama', ['meta/llama-3.1-70b-instruct'], [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }]), false);
+    assert.equal(isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'unknown', ['meta/llama-3.1-70b-instruct'], [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }]), false);
+  });
+
+  await check('PRC0212-C16', '[F03] custom provider rejects mismatched publisher-prefix catalog entry (contained)', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('meta-llama/llama-3.3-70b-instruct', 'custom', ['meta-llama/llama-3.3-70b-instruct'], [{ id: 'meta-llama/llama-3.3-70b-instruct', provider: 'meta-llama' }]),
+      false,
+    );
+  });
+
+  await check('PRC0212-C17', '[F03] Unsupported providers together, groq, cerebras reject mismatched publisher-prefix catalog entries (contained)', () => {
+    for (const host of ['together', 'groq', 'cerebras']) {
+      assert.equal(
+        isModelCompatibleWithProvider('meta-llama/llama-3.3-70b-instruct', host, ['meta-llama/llama-3.3-70b-instruct'], [{ id: 'meta-llama/llama-3.3-70b-instruct', provider: 'meta-llama' }]),
+        false,
+        `Unsupported provider ${host} must not receive multi-publisher exception`,
+      );
+    }
+  });
+
+  await check('PRC0212-C18', '[F03] Unsupported providers huggingface, github, mistral, perplexity reject mismatched publisher-prefix catalog entries (contained)', () => {
+    for (const host of ['huggingface', 'github', 'mistral', 'perplexity']) {
+      assert.equal(
+        isModelCompatibleWithProvider('meta-llama/llama-3.3-70b-instruct', host, ['meta-llama/llama-3.3-70b-instruct'], [{ id: 'meta-llama/llama-3.3-70b-instruct', provider: 'meta-llama' }]),
+        false,
+        `Unsupported provider ${host} must not receive multi-publisher exception`,
+      );
+    }
+  });
+
+  await check('PRC0212-C19', '[F03] DeepSeek substring false positive rejected on catalog provider mismatch (contained)', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('evil/not-real-deepseek-clone', 'deepseek', ['evil/not-real-deepseek-clone'], [{ id: 'evil/not-real-deepseek-clone', provider: 'evil' }]),
+      false,
+    );
+    assert.equal(
+      isModelCompatibleWithProvider('deepseek-ai/deepseek-r1', 'deepseek', ['deepseek-ai/deepseek-r1'], [{ id: 'deepseek-ai/deepseek-r1', provider: 'deepseek-ai' }]),
+      false,
+    );
+  });
+
+  await check('PRC0212-C20', '[F03] Anthropic substring false positive rejected on catalog provider mismatch (contained)', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('evil/fake-claude-proxy', 'anthropic', ['evil/fake-claude-proxy'], [{ id: 'evil/fake-claude-proxy', provider: 'evil' }]),
+      false,
+    );
+    assert.equal(
+      isModelCompatibleWithProvider('us-east/claude-3-5-sonnet', 'anthropic', ['us-east/claude-3-5-sonnet'], [{ id: 'us-east/claude-3-5-sonnet', provider: 'us-east' }]),
+      false,
+    );
+  });
+
+  await check('PRC0212-C21', '[F03] Malformed namespace IDs fail closed on mismatched catalog provider', () => {
+    const malformed = [
+      'foo//bar',
+      'foo/ bar',
+      'http://evil.com/model',
+      'foo/\nbar',
+      'foo/bar/',
+      'foo\t/bar',
+      'foo/../bar',
+      'foo/./bar',
+      'foo/bar?x=1',
+      'foo/bar#frag',
+      'foo\\bar/baz',
+      '/leading',
+      'trailing/',
+    ];
+    for (const id of malformed) {
+      assert.equal(
+        isModelCompatibleWithProvider(id, 'nvidia', [id], [{ id, provider: 'foreign' }]),
+        false,
+        `Malformed namespace ID ${JSON.stringify(id)} must fail closed`,
+      );
+    }
+  });
+
+  await check('PRC0212-C22', '[F03] Disabled OFF: model fails closed across compatibility, filter, and picker helpers', () => {
+    const allow = ['meta/llama-3.1-70b-instruct', 'off:meta/llama-3.1-70b-instruct', 'nvidia/nemotron-3.5-lightning-30b-a3b'];
+    const cat = [
+      { id: 'meta/llama-3.1-70b-instruct', provider: 'meta' },
+      { id: 'nvidia/nemotron-3.5-lightning-30b-a3b', provider: 'nvidia' },
+    ];
+    assert.equal(isModelCompatibleWithProvider('meta/llama-3.1-70b-instruct', 'nvidia', allow, cat), false);
+    assert.deepEqual(
+      filterModelsForProviderContext({ provider: 'nvidia', activeKey: { id: 'k', provider: 'nvidia', models: allow }, modelCatalog: cat }).map((m) => m.id),
+      ['nvidia/nemotron-3.5-lightning-30b-a3b'],
+    );
+    assert.equal(
+      pickBestModelForContext({ preferredModel: 'meta/llama-3.1-70b-instruct', provider: 'nvidia', activeKey: { id: 'k', provider: 'nvidia', models: allow }, modelCatalog: cat }),
+      'nvidia/nemotron-3.5-lightning-30b-a3b',
+    );
+  });
+
+  await check('PRC0212-C23', '[F03] Valid unusual namespaced IDs with nested segments and :free/:beta suffixes remain accepted on nvidia', () => {
+    const valid = [
+      'recursive/flint-v1.1:free',
+      'org/sub-team/model_v2.0:beta',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'qwen/qwen4-35b-a3b',
+    ];
+    const cat = valid.map((id) => ({ id, provider: id.split('/')[0] }));
+    for (const id of valid) {
+      assert.equal(isModelCompatibleWithProvider(id, 'nvidia', valid, cat), true, `Valid ID ${id} should remain accepted on nvidia`);
+    }
+  });
+
+  await check('PRC0212-C24', '[F03] Server provider allowlist and credential/routing invariance remain intact', () => {
+    assert.deepEqual([...SUPPORTED_SERVER_PROVIDERS], ['google', 'openai', 'openrouter', 'nvidia']);
+  });
+
+  // --- PRC-02.12-F02: Explicit User Intent Tracker (I01..I18) ---
+  const getIntentFactory = () => (coordMod as any).createExplicitModelIntentTracker as (() => any) | undefined;
+  const getDelayFn = () => (coordMod as any).shouldDispatchModelSyncImmediately as ((input: any) => boolean) | undefined;
+
+  await check('PRC0212-I01', '[F02] Manual selection triggers 0ms immediate path while automatic fallback with identical snapshot diff takes 50ms window', () => {
+    const factory = getIntentFactory();
+    const shouldImmediate = getDelayFn();
+    assert.equal(typeof factory, 'function', 'createExplicitModelIntentTracker must be exported');
+    assert.equal(typeof shouldImmediate, 'function', 'shouldDispatchModelSyncImmediately must be exported');
+    const prev = { activeKeyId: 'k-nv', currentModel: 'nvidia/a', theme: 'dark', showSkillSuggestions: true, enabledModels: ['nvidia/a', 'nvidia/b'] };
+    const next = { ...prev, currentModel: 'nvidia/b' };
+    const tracker = factory!();
+    assert.equal(shouldImmediate!({ prev, next, hasMatchingExplicitIntent: tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }) }), false);
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 });
+    assert.equal(shouldImmediate!({ prev, next, hasMatchingExplicitIntent: tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }) }), true);
+  });
+
+  await check('PRC0212-I02', '[F02] Hydration transition without explicit intent takes non-manual path', () => {
+    const factory = getIntentFactory();
+    const shouldImmediate = getDelayFn();
+    assert.equal(typeof factory, 'function');
+    assert.equal(typeof shouldImmediate, 'function');
+    const tracker = factory!();
+    const prev = { activeKeyId: 'k-nv', currentModel: 'nvidia/a', theme: 'dark', showSkillSuggestions: true, enabledModels: [] };
+    const next = { ...prev, currentModel: 'nvidia/b' };
+    assert.equal(shouldImmediate!({ prev, next, hasMatchingExplicitIntent: tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }) }), false);
+  });
+
+  await check('PRC0212-I03', '[F02] Delayed catalog reconciliation without explicit intent takes non-manual path', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/reconciled', epoch: 1 }), false);
+  });
+
+  await check('PRC0212-I04', '[F02] Key switch keeps atomic pairing (50ms coalesce) even if an explicit intent existed for old key', () => {
+    const factory = getIntentFactory();
+    const shouldImmediate = getDelayFn();
+    assert.equal(typeof factory, 'function');
+    assert.equal(typeof shouldImmediate, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-or', modelId: 'nvidia/b', epoch: 1 });
+    const prev = { activeKeyId: 'k-or', currentModel: 'or/a', theme: 'dark', showSkillSuggestions: true, enabledModels: [] };
+    const next = { ...prev, activeKeyId: 'k-nv', currentModel: 'nvidia/b' };
+    assert.equal(shouldImmediate!({ prev, next, hasMatchingExplicitIntent: tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }) }), false);
+  });
+
+  await check('PRC0212-I05', '[F02] Key switch immediately followed by manual choice still preserves 50ms atomic coalesce when activeKeyId differs from lastDispatched', () => {
+    const factory = getIntentFactory();
+    const shouldImmediate = getDelayFn();
+    assert.equal(typeof factory, 'function');
+    assert.equal(typeof shouldImmediate, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/nano', epoch: 1 });
+    const lastDispatched = { activeKeyId: 'k-or', currentModel: 'or/flint', theme: 'dark', showSkillSuggestions: true, enabledModels: [] };
+    const next = { ...lastDispatched, activeKeyId: 'k-nv', currentModel: 'nvidia/nano' };
+    assert.equal(shouldImmediate!({ prev: lastDispatched, next, hasMatchingExplicitIntent: tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/nano', epoch: 1 }) }), false);
+  });
+
+  await check('PRC0212-I06', '[F02] Same model ID on different keys does not share explicit intent', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv-1', modelId: 'meta/llama-3.1-70b-instruct', epoch: 1 });
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv-2', modelId: 'meta/llama-3.1-70b-instruct', epoch: 1 }), false);
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-or-1', modelId: 'meta/llama-3.1-70b-instruct', epoch: 1 }), false);
+  });
+
+  await check('PRC0212-I07', '[F02] Same provider with different key IDs strictly isolates explicit intent', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv-a', modelId: 'nvidia/b', epoch: 1 });
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv-a', modelId: 'nvidia/b', epoch: 1 }), true);
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv-b', modelId: 'nvidia/b', epoch: 1 }), false);
+  });
+
+  await check('PRC0212-I08', '[F02] Account switch / clear invalidates any pending explicit intent', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 });
+    assert.equal(tracker.matches({ userId: 'u2', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), false);
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 2 }), false);
+    tracker.clear();
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), false);
+  });
+
+  await check('PRC0212-I09', '[F02] Unmount cleanup clears explicit intent so remount never inherits stale intent', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 });
+    tracker.clear();
+    assert.equal(tracker.getCurrent(), null);
+    assert.ok(useChatSrc.includes('explicitModelIntentRef.current.clear()'), 'useChatSessions must clear intent on account reset / unmount');
+  });
+
+  await check('PRC0212-I10', '[F02] Rapid A->B->C explicit selections supersede cleanly and retain only C', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 });
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/c', epoch: 1 });
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), false);
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/c', epoch: 1 }), true);
+  });
+
+  await check('PRC0212-I11', '[F02] Older dispatch consume cannot clear a newer explicit intent', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    const tB = tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 });
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/c', epoch: 1 });
+    assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), false);
+    assert.ok(tB && typeof tB.seq === 'number');
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/c', epoch: 1 }), true);
+  });
+
+  await check('PRC0212-I12', '[F02] Consumed or rejected dispatch leaves no dangling intent to leak onto future unrelated changes', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 });
+    assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), true);
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), false);
+    assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), false);
+  });
+
+  await check('PRC0212-I13', '[F02] StrictMode repeated read before consume preserves matching explicit intent until dispatch consumes it', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 });
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), true);
+    assert.equal(tracker.matches({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), true);
+    assert.equal(tracker.consumeMatching({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'nvidia/b', epoch: 1 }), true);
+  });
+
+  await check('PRC0212-I14', '[F02] Empty, whitespace, or OFF:-disabled model IDs cannot create explicit intent', () => {
+    const factory = getIntentFactory();
+    assert.equal(typeof factory, 'function');
+    const tracker = factory!();
+    assert.equal(tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: '', epoch: 1 }), null);
+    assert.equal(tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: '   ', epoch: 1 }), null);
+    assert.equal(tracker.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'OFF:nvidia/b', epoch: 1 }), null);
+    assert.equal(tracker.getCurrent(), null);
+  });
+
+  await check('PRC0212-I15', '[F02] DevEngine routes explicit UI selection through handleExplicitModelSelect while keeping automatic callers raw', () => {
+    assert.ok(devEngineSrc.includes('handleExplicitModelSelect'), 'DevEngine must wire handleExplicitModelSelect for UI clicks');
+    assert.ok(useModelSrc.includes('setCurrentModel(nextModel);'), 'useModelSettings automatic effect must keep raw setCurrentModel');
+    assert.equal(useModelSrc.includes('handleExplicitModelSelect'), false);
+  });
+
+  await check('PRC0212-I16', '[F02] Model-only snapshot diff without explicit event falls back to 50ms path (not 0ms)', () => {
+    const shouldImmediate = getDelayFn();
+    assert.equal(typeof shouldImmediate, 'function');
+    const prev = { activeKeyId: 'k-nv', currentModel: 'nvidia/a', theme: 'dark', showSkillSuggestions: true, enabledModels: [] };
+    const next = { ...prev, currentModel: 'nvidia/b' };
+    assert.equal(shouldImmediate!({ prev, next, hasMatchingExplicitIntent: false }), false);
+  });
+
+  await check('PRC0212-I17', '[F02] Exact production DevEngine wiring preserves ChatWindow byte-for-byte protection and validates explicit skill switch compatibility', () => {
+    const chatWinSrc = fs.readFileSync(path.resolve('src/client/components/ChatWindow.tsx'), 'utf8');
+    assert.ok(chatWinSrc.includes('onClick={() => setCurrentModel(skill.model!)}'));
+    assert.ok(devEngineSrc.includes('isModelCompatibleWithProvider'), 'DevEngine explicit selector must check provider compatibility before recording intent');
+  });
+
+  await check('PRC0212-I18', '[F02] useChatSessions gates 0ms fast path on BOTH isModelOnlyPreferenceChange AND matching explicit intent', () => {
+    assert.ok(useChatSrc.includes('shouldDispatchModelSyncImmediately('), 'useChatSessions must use shouldDispatchModelSyncImmediately');
+    assert.ok(useChatSrc.includes('explicitModelIntentRef.current.consumeMatching('), 'useChatSessions must consume matching explicit intent during dispatch');
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

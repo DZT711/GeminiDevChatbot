@@ -54,24 +54,24 @@ const NON_GOOGLE_EXPLICIT_IDS = new Set([
   'claude-3-haiku',
 ]);
 
-// Hosts whose catalog endpoints serve third-party open-weights models whose ID prefix
-// (e.g. `meta/llama-3.1-70b-instruct` -> `provider: "meta"` in ModelController.ts:107)
-// identifies the model publisher rather than the inference host.
+// PRC-02.12-F03: Restrict multi-publisher catalog mismatch exception strictly to
+// server-supported providers with independently demonstrated publisher-prefix catalogs.
+// Unsupported hosts (together, groq, cerebras, huggingface, github, custom, mistral,
+// perplexity) fail closed until server adapters and runtime evidence exist.
 const MULTI_PUBLISHER_CATALOG_PROVIDERS = new Set([
   'nvidia',
-  'together',
-  'groq',
-  'cerebras',
-  'huggingface',
-  'github',
-  'custom',
-  'mistral',
-  'perplexity',
 ]);
 
+const NAMESPACE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
+
 function isNamespacedThirdPartyModel(cleanId: string): boolean {
-  const slash = cleanId.indexOf('/');
-  return slash > 0 && slash < cleanId.length - 1;
+  if (!cleanId) return false;
+  if (/\s|[\u0000-\u001f\u007f]/.test(cleanId)) return false;
+  if (cleanId.includes('://') || cleanId.includes('\\') || /[?#]/.test(cleanId)) return false;
+  if (cleanId.startsWith('/') || cleanId.endsWith('/') || cleanId.includes('//')) return false;
+  const segments = cleanId.split('/');
+  if (segments.length < 2) return false;
+  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..' && NAMESPACE_SEGMENT_RE.test(seg));
 }
 
 function isProprietaryGoogleModelId(lowerId: string): boolean {
@@ -201,20 +201,16 @@ export function isModelCompatibleWithProvider(
     if (catalogProvider === normProvider) {
       return true;
     }
-    // PRC-02.11-F03: ModelController.ts derives `provider` from the model ID prefix
-    // (publisher namespace, e.g. `meta`, `deepseek-ai`, `google` for `google/gemma-*`).
-    // Permit publisher-prefix mismatch ONLY when explicitly authorized by the active key
-    // allowlist (after deny-wins filtering), properly namespaced, non-proprietary-Google,
-    // and hosted on a multi-publisher inference provider or matching model family.
+    // PRC-02.11-F03 / PRC-02.12-F03: ModelController.ts derives `provider` from the model
+    // ID prefix (publisher namespace). Permit publisher-prefix mismatch ONLY when explicitly
+    // authorized by the active key allowlist (after deny-wins filtering), strictly validated
+    // as a well-formed namespaced ID, non-proprietary-Google, and hosted on a server-supported
+    // multi-publisher provider (`nvidia`).
     if (
       isExplicitlyAuthorizedByActiveKey &&
       isNamespacedThirdPartyModel(clean) &&
       !isProprietaryGoogleModelId(lower) &&
-      (
-        MULTI_PUBLISHER_CATALOG_PROVIDERS.has(normProvider) ||
-        (normProvider === 'deepseek' && lower.includes('deepseek')) ||
-        (normProvider === 'anthropic' && lower.includes('claude'))
-      )
+      MULTI_PUBLISHER_CATALOG_PROVIDERS.has(normProvider)
     ) {
       return true;
     }

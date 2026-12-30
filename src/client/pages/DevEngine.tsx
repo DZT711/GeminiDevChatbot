@@ -19,7 +19,13 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from "react"
 import { TransparencyDashboard } from "../components/TransparencyDashboard";
 import { transparencyLogger } from "../utils/transparencyLogger";
 import { findSkillSuggestions } from "../utils/skillMatcher";
-import { deriveActiveModelDisplayState } from "../services/modelSelectionPolicy";
+import {
+  deriveActiveModelDisplayState,
+  isModelCompatibleWithProvider,
+  normalizeProviderName,
+} from "../services/modelSelectionPolicy";
+import { createExplicitModelIntentTracker } from "../services/chatGenerationCoordinator";
+import { getSharedSessionSyncTracker } from "../services/incrementalSyncTracker";
 import {
   Send,
   RotateCcw,
@@ -745,6 +751,26 @@ export default function DevEngine() {
 
   const activeKey = apiKeys.find((k) => k.id === activeKeyId);
   const activeApiKey = activeKey?.key || "";
+  const explicitModelIntentRef = useRef(createExplicitModelIntentTracker());
+  // PRC-02.12-F02: Record explicit user intent ONLY for manual UI selection callbacks
+  // (ModelSelector, ChatWindow skill button, ModelsView Set Primary) without touching
+  // protected ChatWindow.tsx or automatic callers (useModelSettings, onModelSwitch, hydration).
+  const handleExplicitModelSelect = useCallback((nextModel: string) => {
+    const clean = typeof nextModel === "string" ? nextModel.trim() : "";
+    if (clean) {
+      const activeProvider = activeKey ? normalizeProviderName(activeKey.provider) : "google";
+      const keyModels = Array.isArray(activeKey?.models) ? activeKey.models : undefined;
+      if (isModelCompatibleWithProvider(clean, activeProvider, keyModels, modelCatalog)) {
+        explicitModelIntentRef.current.record({
+          userId: user?.id ?? null,
+          activeKeyId: activeKeyId || "",
+          modelId: clean,
+          epoch: getSharedSessionSyncTracker().getCurrentEpoch(),
+        });
+      }
+    }
+    setCurrentModel(nextModel);
+  }, [activeKey, activeKeyId, modelCatalog, user?.id, setCurrentModel]);
   const currentSession = sessions.find((s) => s.id === currentSessionId);
 
   // Update Page Title based on current session
@@ -1291,7 +1317,7 @@ export default function DevEngine() {
     selectedCommandIndex, setSelectedCommandIndex, uploadedFileName,
     handleStopGeneration: handleStop, autoScroll, setAutoScroll, isAutoCompact, setIsAutoCompact,
     isSidebarCollapsed, createNewSession, activeKey, activeApiKey,
-    isModelSelectorOpen, setIsModelSelectorOpen, currentModel, setCurrentModel, ModelId,
+    isModelSelectorOpen, setIsModelSelectorOpen, currentModel, setCurrentModel: handleExplicitModelSelect, ModelId,
     modelSearch, setModelSearch, activeKeyId, apiKeys, globalEnabledModels, modelQueueManager, modelCatalog, isLoadingModels,
     setSettingsTab, setShowSettings, removeAttachment, handlePaste, showCommands,
     filteredCommands, executeCommand, handleEnhancePrompt,
@@ -1311,7 +1337,7 @@ export default function DevEngine() {
     globalModelCatalog, setGlobalModelCatalog, modelCatalog, setModelCatalog, isLoadingModels, refreshModels, newModelName, setNewModelName,
     newModelId, setNewModelId, newModelContext, setNewModelContext, newModelTools, setNewModelTools,
     modelSearch, setModelSearch, catalogSearch, setCatalogSearch, catalogFilter, setCatalogFilter,
-    catalogPage, setCatalogPage, currentModel, setCurrentModel, metrics, setMetrics, managingKeyId, setManagingKeyId,
+    catalogPage, setCatalogPage, currentModel, setCurrentModel: handleExplicitModelSelect, metrics, setMetrics, managingKeyId, setManagingKeyId,
     newKeyName, setNewKeyName, newKeyVal, setNewKeyVal, newKeyBaseUrl, setNewKeyBaseUrl, newKeyExpectedPrefix, setNewKeyExpectedPrefix,
     newKeyProvider, setNewKeyProvider, isAddingKey, setIsAddingKey, visibleKeyIds, setVisibleKeyIds, handleSaveKey: rawHandleSaveKey, handleDeleteKey: rawHandleDeleteKey,
     activeSkillIds, setActiveSkillIds, isEditingSkill, setIsEditingSkill, isCreatingSkill, setIsCreatingSkill, newSkillName, setNewSkillName,
@@ -1358,7 +1384,7 @@ export default function DevEngine() {
     setTheme, setCurrentModel, modelQueueManager, setActiveKeyId,
     setShowSkillSuggestions, setGlobalEnabledModels, setSessions,
     setModelCatalog, theme, showCommands, filteredCommands,
-    syncUserStateRef,
+    syncUserStateRef, explicitModelIntentRef,
   });
 
   if (!isStateLoaded) {

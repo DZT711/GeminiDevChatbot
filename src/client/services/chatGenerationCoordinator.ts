@@ -603,6 +603,113 @@ export function isModelOnlyPreferenceChange(
   return true;
 }
 
+export interface ExplicitModelIntentRecord {
+  readonly userId: string;
+  readonly activeKeyId: string;
+  readonly modelId: string;
+  readonly epoch: number;
+  readonly seq: number;
+}
+
+export interface ExplicitModelIntentQuery {
+  userId?: string | null;
+  activeKeyId?: string | null;
+  modelId?: string | null;
+  epoch: number;
+}
+
+export interface ExplicitModelIntentTracker {
+  record(input: ExplicitModelIntentQuery): ExplicitModelIntentRecord | null;
+  matches(query: ExplicitModelIntentQuery): boolean;
+  consumeMatching(query: ExplicitModelIntentQuery): boolean;
+  clear(): void;
+  getCurrent(): ExplicitModelIntentRecord | null;
+}
+
+function normalizeIntentUserId(userId?: string | null): string {
+  return typeof userId === 'string' && userId.trim() ? userId.trim() : 'anon';
+}
+
+function normalizeIntentKeyId(activeKeyId?: string | null): string {
+  return typeof activeKeyId === 'string' ? activeKeyId.trim() : '';
+}
+
+function normalizeIntentModelId(modelId?: string | null): string {
+  const clean = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!clean || /^OFF:/i.test(clean)) return '';
+  return clean;
+}
+
+/**
+ * PRC-02.12-F02: Bounded, ephemeral in-memory tracker identifying explicit user
+ * model selections strictly scoped by `(userId, activeKeyId, exact modelId, epoch)`.
+ * Never persists to browser storage, never alters server payloads, and clears cleanly
+ * on account switch, unmount, supersede, or matching dispatch consume.
+ */
+export function createExplicitModelIntentTracker(): ExplicitModelIntentTracker {
+  let seqCounter = 0;
+  let current: ExplicitModelIntentRecord | null = null;
+
+  const isMatch = (rec: ExplicitModelIntentRecord | null, query: ExplicitModelIntentQuery): boolean => {
+    if (!rec) return false;
+    const modelId = normalizeIntentModelId(query.modelId);
+    if (!modelId) return false;
+    return (
+      rec.epoch === query.epoch &&
+      rec.userId === normalizeIntentUserId(query.userId) &&
+      rec.activeKeyId === normalizeIntentKeyId(query.activeKeyId) &&
+      rec.modelId === modelId
+    );
+  };
+
+  return {
+    record(input: ExplicitModelIntentQuery): ExplicitModelIntentRecord | null {
+      const modelId = normalizeIntentModelId(input.modelId);
+      if (!modelId) return null;
+      const rec: ExplicitModelIntentRecord = Object.freeze({
+        userId: normalizeIntentUserId(input.userId),
+        activeKeyId: normalizeIntentKeyId(input.activeKeyId),
+        modelId,
+        epoch: input.epoch,
+        seq: ++seqCounter,
+      });
+      current = rec;
+      return rec;
+    },
+    matches(query: ExplicitModelIntentQuery): boolean {
+      return isMatch(current, query);
+    },
+    consumeMatching(query: ExplicitModelIntentQuery): boolean {
+      if (!isMatch(current, query)) return false;
+      current = null;
+      return true;
+    },
+    clear(): void {
+      current = null;
+    },
+    getCurrent(): ExplicitModelIntentRecord | null {
+      return current;
+    },
+  };
+}
+
+/**
+ * PRC-02.12-F02: Triggers the 0ms immediate dispatch path ONLY when the preference
+ * diff is model-only AND backed by a matching explicit user selection intent.
+ * Non-manual model changes (fallback, hydration, catalog reconciliation) and key
+ * switches retain the 50ms window.
+ */
+export function shouldDispatchModelSyncImmediately(input: {
+  prev: PreferenceSnapshotForDispatch | null | undefined;
+  next: PreferenceSnapshotForDispatch | null | undefined;
+  hasMatchingExplicitIntent: boolean;
+}): boolean {
+  return (
+    input.hasMatchingExplicitIntent === true &&
+    isModelOnlyPreferenceChange(input.prev, input.next)
+  );
+}
+
 export interface KeepaliveFlushPlanInput {
   isStateLoaded: boolean;
   hasToken: boolean;

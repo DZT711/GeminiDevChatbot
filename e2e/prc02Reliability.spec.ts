@@ -4519,20 +4519,20 @@ async function setupPrc0211Backend(
   };
 }
 
-test('PRC0211-PW01: [F01] Genuine immediate pre-dispatch reload (zero ACK wait, PUT held/blocked) reverts honestly to last server-committed model', async ({ page }) => {
+test('PRC0211-PW01: [F01][RECLASSIFIED] Received HTTP 503 rejection (not pre-dispatch) reverts honestly to last server-committed model', async ({ page }) => {
   const srv = await setupPrc0211Backend(page, {
     initialActiveKeyId: 'key-nv-11',
     initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
     txControl: async ({ body }) => {
       if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
-        return { status: 503, body: { error: 'pre_commit_abort' }, skipDefaultCommit: true };
+        return { status: 503, body: { error: 'pre_commit_abort' } };
       }
       return null;
     },
   });
   await gotoWorkspaceReady(page);
   await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
-  // Reload immediately right after clicking option without waiting for PUT receipt or ACK
+  // Historically labeled "pre-dispatch"; honestly verifies received-and-rejected HTTP 503 rollback.
   await page.locator('#model-selector-container').click();
   const opt = page.locator('div.relative:has(> #model-selector-container)').getByRole('button', { name: /nemotron-3-nano-omni/i }).first();
   await expect(opt).toBeVisible();
@@ -4972,5 +4972,366 @@ test('PRC0211-PW20: [F01] Initial hydration with stale & read-only scoped localS
   });
   await gotoWorkspaceReady(page);
   await expect(page.locator('#model-selector-container')).toContainText(/llama 3\.1 70b/i, { timeout: 10000 });
+});
+
+// =============================================================================
+// PRC-02.12 — Lifecycle Boundaries (D0-D11), Honest Pre-Dispatch Qualification,
+// OpenRouter/NVIDIA Switches & Mixed Keepalive Isolation (R01..R12)
+// =============================================================================
+
+const PRC0212_KEYS = [
+  {
+    id: 'key-or-12',
+    name: 'OpenRouter Key',
+    provider: 'openrouter',
+    key: 'sk-or-synthetic-prc0212-1111',
+    models: ['qwen/qwen4-35b-a3b', 'recursive/flint-v1.1:free'],
+  },
+  {
+    id: 'key-nv-12',
+    name: 'NVIDIA Key',
+    provider: 'nvidia',
+    key: 'nvapi-synthetic-prc0212-2222',
+    models: [
+      'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'nvidia/llama-3.3-nemotron-super-49b-v1',
+      'meta/llama-3.1-70b-instruct',
+    ],
+  },
+];
+
+const PRC0212_CATALOG = [
+  { id: 'qwen/qwen4-35b-a3b', name: 'Qwen4 35B A3B', provider: 'qwen' },
+  { id: 'recursive/flint-v1.1:free', name: 'Flint v1.1 Free', provider: 'recursive' },
+  { id: 'nvidia/nemotron-3.5-lightning-30b-a3b', name: 'Nemotron 3.5 Lightning', provider: 'nvidia' },
+  { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', name: 'Nemotron Nano Omni', provider: 'nvidia' },
+  { id: 'nvidia/llama-3.3-nemotron-super-49b-v1', name: 'Nemotron Super 49B', provider: 'nvidia' },
+  { id: 'meta/llama-3.1-70b-instruct', name: 'Meta Llama 3.1 70B', provider: 'meta' },
+];
+
+test('PRC0212-R01: [F01] Immediate reload with normally accepting fixture reconciles UI honestly to server-committed model', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+  await page.locator('#model-selector-container').click();
+  const opt = page.locator('div.relative:has(> #model-selector-container)').getByRole('button', { name: /nemotron-3-nano-omni/i }).first();
+  await expect(opt).toBeVisible();
+  await opt.click();
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible({ timeout: 10000 });
+  const expectedPattern =
+    srv.getPrefs().currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'
+      ? /nano omni/i
+      : /lightning/i;
+  await expect(page.locator('#model-selector-container')).toContainText(expectedPattern, { timeout: 10000 });
+});
+
+test('PRC0212-R02: [F01] Deterministic pre-dispatch block (PUT never reaches server handler) reverts honestly to previous committed model', async ({ page }) => {
+  let blockedClientSide = 0;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'PUT') {
+      const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
+        blockedClientSide += 1;
+        await route.abort('failed');
+        return;
+      }
+    }
+    await route.fallback();
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  await expect.poll(() => blockedClientSide, { timeout: 5000 }).toBe(1);
+  // Pre-dispatch: server handler recorded zero matching transactions
+  expect(
+    srv.txLog.filter((tx) => tx.body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'),
+  ).toHaveLength(0);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+  expect(srv.getPrefs().currentModel).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
+});
+
+test('PRC0212-R03: [F01] Request received by server with commit withheld yields previous committed model on reload', async ({ page }) => {
+  const commitGate = createDeferredBarrier();
+  let received = false;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' && !received) {
+        received = true;
+        await commitGate.promise;
+        return { status: 503, body: { error: 'commit_withheld_closed' } };
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    await expect.poll(() => received, { timeout: 5000 }).toBe(true);
+    const tx = srv.txLog.find((t) => t.body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+    expect(tx?.committedAt).toBeNull();
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+  } finally {
+    commitGate.resolve();
+  }
+});
+
+test('PRC0212-R04: [F01] Explicit HTTP 503 rejection is classified as received-and-rejected (distinct from pre-dispatch)', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
+        return { status: 503, body: { error: 'explicit_503_reject' } };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  await expect.poll(
+    () => srv.txLog.some((t) => t.body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' && t.status === 503),
+    { timeout: 5000 },
+  ).toBe(true);
+  const tx = srv.txLog.find((t) => t.body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+  expect(tx?.committedAt).toBeNull();
+  expect(tx?.deliveredAt).not.toBeNull();
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+});
+
+test('PRC0212-R05: [F01] HTTP 200 staleIgnored logs sanitized warning, performs zero blind retry, and preserves server model on reload', async ({ page }) => {
+  let staleCount = 0;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    initialRevision: 0,
+    txControl: async ({ body }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
+        staleCount += 1;
+        return {
+          status: 200,
+          body: {
+            success: false,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: false,
+            revision: 12,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  await expect.poll(() => staleCount, { timeout: 5000 }).toBe(1);
+  await expect.poll(() => srv.warnLog.some((w) => w.includes('State sync ignored as stale by server; server revision:') && w.includes('12')), { timeout: 3000 }).toBe(true);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+  expect(staleCount).toBe(1);
+});
+
+test('PRC0212-R06: [F01] Commit completed with ACK withheld preserves new model on reload', async ({ page }) => {
+  const ackGate = createDeferredBarrier();
+  let committed = false;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body, commit, getRevision }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' && !committed) {
+        commit();
+        committed = true;
+        await ackGate.promise;
+        return { status: 502, body: { error: 'ack_withheld_after_commit', revision: getRevision() } };
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    await expect.poll(() => committed, { timeout: 5000 }).toBe(true);
+    const tx = srv.txLog.find((t) => t.body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+    expect(tx?.committedAt).not.toBeNull();
+    expect(tx?.deliveredAt).toBeNull();
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+  } finally {
+    ackGate.resolve();
+  }
+});
+
+test('PRC0212-R07: [F01] HTTP 200 response delivered records deliveredAt and preserves new model on reload', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  await expect.poll(
+    () => srv.txLog.some((t) => t.body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' && t.deliveredAt !== null && t.status === 200),
+    { timeout: 5000 },
+  ).toBe(true);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+});
+
+test('PRC0212-R08: [F01] Client-confirmed ACK persists new model across two consecutive reloads', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  const ackPromise = page.waitForResponse((res) => res.url().includes('/api/user/state') && res.request().method() === 'PUT' && res.status() === 200);
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  const ackResp = await ackPromise;
+  const ackJson = await ackResp.json();
+  expect(ackJson.acceptedWrite).toBe(true);
+  expect(srv.getPrefs().currentModel).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+});
+
+test('PRC0212-R09: [F01] Out-of-order ACK gate converges cleanly to latest explicitly selected model', async ({ page }) => {
+  const firstAckGate = createDeferredBarrier();
+  let firstHeld = false;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body, commit }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' && !firstHeld) {
+        firstHeld = true;
+        commit();
+        await firstAckGate.promise;
+        return null;
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    await expect.poll(() => firstHeld, { timeout: 5000 }).toBe(true);
+    await selectHeaderModel(page, 'nemotron-super-49b');
+    firstAckGate.resolve();
+    await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/llama-3.3-nemotron-super-49b-v1');
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/super 49b/i, { timeout: 10000 });
+  } finally {
+    firstAckGate.resolve();
+  }
+});
+
+test('PRC0212-R10: [F01][F02] OpenRouter qwen/qwen4-35b-a3b -> recursive/flint-v1.1:free explicit switch commits and survives two reloads', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/qwen4/i, { timeout: 10000 });
+  const ackPromise = page.waitForResponse((res) => res.url().includes('/api/user/state') && res.request().method() === 'PUT' && res.status() === 200);
+  await selectHeaderModel(page, 'flint-v1.1:free');
+  const ackResp = await ackPromise;
+  const ackJson = await ackResp.json();
+  expect(ackJson.acceptedWrite).toBe(true);
+  const putTx = srv.txLog.find((tx) => tx.body.preferences?.currentModel === 'recursive/flint-v1.1:free');
+  expect(putTx?.body.operationType).toBe('preference_update');
+  expect(putTx?.body.preferences?.activeKeyId).toBe('key-or-12');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/flint/i, { timeout: 10000 });
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/flint/i, { timeout: 10000 });
+});
+
+test('PRC0212-R11: [F01][F02] NVIDIA lightning -> nano-omni explicit switch commits and survives two reloads', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await expect(page.locator('#model-selector-container')).toContainText(/lightning/i, { timeout: 10000 });
+  const ackPromise = page.waitForResponse((res) => res.url().includes('/api/user/state') && res.request().method() === 'PUT' && res.status() === 200);
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  const ackResp = await ackPromise;
+  const ackJson = await ackResp.json();
+  expect(ackJson.acceptedWrite).toBe(true);
+  expect(srv.getPrefs().currentModel).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+});
+
+test('PRC0212-R12: [F01][R7-02] Mixed dirty session + model change keeps keepalive strictly session-only (zero preferences leakage)', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  const composer = await gotoWorkspaceReady(page);
+  await composer.fill('PRC0212_MIXED_KEEPALIVE_TEST');
+  await page.locator('#model-selector-container').click();
+  const opt = page.locator('div.relative:has(> #model-selector-container)').getByRole('button', { name: /nemotron-3-nano-omni/i }).first();
+  await expect(opt).toBeVisible();
+  await opt.evaluate((optBtn) => {
+    (optBtn as HTMLButtonElement).click();
+    const ta = document.querySelector('textarea[placeholder*="Type a prompt"]') as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.focus();
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    }
+    window.dispatchEvent(new Event('pagehide'));
+  });
+  await expect.poll(
+    () => srv.txLog.some((tx) => tx.body.keepalive === true || Array.isArray(tx.body.sessions)),
+    { timeout: 5000 },
+  ).toBe(true);
+  for (const ka of srv.txLog.filter((tx) => tx.body.keepalive === true)) {
+    expect(ka.body.preferences).toBeUndefined();
+    expect(ka.body.customSkills).toBeUndefined();
+    expect(ka.body.apiKeys).toBeUndefined();
+  }
 });
 

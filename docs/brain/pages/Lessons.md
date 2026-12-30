@@ -164,6 +164,22 @@ type:: [[type/lesson]]
     - **Mistake**: `fetchUserAndState` awaits `/api/models/info` before rendering `#model-selector-container`, so blocking `/api/models/info` before mount stalls hydration; running >120 Playwright specs in a single `--shard=1/2` invocation hit the container's 6-minute `exec-stream` timeout.
     - **Prevention Rule**: To test post-render catalog arrival deterministically, return `[]` on initial `/api/models/info` and gate `/api/models/refresh`; execute full mocked Playwright in 3 sequential shards (`--shard=1/3`, `2/3`, `3/3`, `--workers=1 --retries=0`).
     - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC0211-PW09`).
+  - **Never Conflate Received HTTP Rejection with Pre-Dispatch Failure** (`2026-12-30`, `[Locally Verified — PRC-02.12; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `PRC0211-PW01` returned HTTP `503` from `txControl` (and set an unused `skipDefaultCommit: true` flag) while labeling the test pre-dispatch, conflating received-and-rejected writes with unsent requests.
+    - **Prevention Rule**: Separate lifecycle gates explicitly (`D0–D11`: pre-dispatch abort before handler entry, received-not-committed, received-HTTP-503-rejected, `staleIgnored`, committed-response-withheld, response-delivered, client-ACK) and assert request counter evidence inside the server route handler.
+    - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC0211-PW01` reclassified, `PRC0212-R01..R12`).
+  - **Never Treat a Snapshot Diff as Proof of Explicit User Intent** (`2026-12-30`, `[Locally Verified — PRC-02.12; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `isModelOnlyPreferenceChange(lastDispatched, next)` returned `true` for automatic fallbacks, hydration, and catalog reconciliations whenever `activeKeyId`/`theme`/`showSkillSuggestions`/`enabledModels` stayed unchanged, sending non-user updates down the `0ms` manual fast path.
+    - **Prevention Rule**: Record explicit UI selection intents in a scoped `(userId, activeKeyId, exactModel, epoch)` tracker inside user event handlers (`DevEngine.tsx` wrapper keeping `ChatWindow.tsx` untouched), clear on account reset and unmount, keep automatic callers raw, and gate `0ms` dispatch on BOTH the snapshot diff AND matching explicit intent.
+    - **Guard**: `src/client/services/chatGenerationCoordinator.ts`, `src/client/pages/DevEngine.tsx`, `src/client/hooks/useChatSessions.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC0212-I01..I18`, `PRC0211-P05`).
+  - **Restrict Multi-Publisher Catalog Exceptions Strictly to Server-Supported Providers** (`2026-12-30`, `[Locally Verified — PRC-02.12; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `PRC-02.11` added 8 unsupported hosts (`together`, `groq`, `cerebras`, `huggingface`, `github`, `custom`, `mistral`, `perplexity`) plus `deepseek`/`anthropic` substring checks and a permissive `slash > 0 && slash < len - 1` namespace check.
+    - **Prevention Rule**: Align multi-publisher catalog-mismatch exceptions strictly with `SUPPORTED_SERVER_PROVIDERS` (`nvidia` only), validate namespace segments with an explicit character/segment regex (no whitespace, control chars, `://`, `\`, `?`, `#`, `.`, `..`, or empty segments), and document any pre-existing OpenRouter `undefined` allowlist behavior for owner policy decision (`OPENROUTER_POLICY_DECISION_REQUIRED`).
+    - **Guard**: `src/client/services/modelSelectionPolicy.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC0212-C01..C24`, `PRC0211-C13/C14/C18`).
+  - **Serialize Heavy Typecheck, Build, and Playwright Commands in Low-CPU Containers** (`2026-12-30`, `[Locally Verified — PRC-02.12; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: Running `tsc --noEmit` twice alongside `vite build` and `tsx` in parallel starved the container and caused `RPC::DEADLINE_EXCEEDED` timeouts; running Playwright before `vite build` timed out `vite preview` on port `4173`.
+    - **Prevention Rule**: Build `dist/` alone before Playwright, execute `tsc --noEmit` / `vite build` / isolated `verify:ci` sequentially, and run light unit/regression suites in small batches.
+    - **Guard**: Operational workflow (`PRC-02.12` verification pass).
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

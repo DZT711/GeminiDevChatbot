@@ -28,13 +28,16 @@ import {
   resolveKeepaliveFlushPlan,
   classifyKeepaliveResponse,
   createKeepaliveDeduplicationTracker,
+  createExplicitModelIntentTracker,
   isModelOnlyPreferenceChange,
+  shouldDispatchModelSyncImmediately,
   shouldDispatchPreferenceSyncImmediately,
   buildSafeRecoveryRecord,
   createSerializedStateSyncQueue,
   deduplicateSessionMessages,
   mergeMessagesIntoSessionList,
   resolveStopSessionId,
+  type ExplicitModelIntentTracker,
   type PreferenceSnapshotForDispatch,
   type StateSyncResponse,
 } from "@/services/chatGenerationCoordinator";
@@ -2534,8 +2537,11 @@ export function useDevEngineEffects(options: any) {
     setTheme, setCurrentModel, modelQueueManager, setActiveKeyId,
     setShowSkillSuggestions, setGlobalEnabledModels, setSessions,
     setModelCatalog, theme, showCommands, filteredCommands,
-    syncUserStateRef,
+    syncUserStateRef, explicitModelIntentRef: providedExplicitModelIntentRef,
   } = options;
+
+  const fallbackExplicitModelIntentRef = React.useRef<ExplicitModelIntentTracker>(createExplicitModelIntentTracker());
+  const explicitModelIntentRef = providedExplicitModelIntentRef ?? fallbackExplicitModelIntentRef;
 
   const latestSyncPayloadRef = React.useRef({
     theme,
@@ -3113,6 +3119,7 @@ useEffect(() => {
       lastKeepaliveRevisionRef.current = -1;
       lastDispatchedPrefsSnapshotRef.current = null;
       keepaliveDedupRef.current.reset();
+      explicitModelIntentRef.current.clear();
     }
     if (!isStateLoaded) return;
     const token = storageService.getItem("session");
@@ -3171,6 +3178,12 @@ useEffect(() => {
       const batch = tracker.beginDispatch(liveDiff, livePrefsHash, liveSkillsHash);
       if (liveDiff.prefsDirty) {
         lastDispatchedPrefsSnapshotRef.current = livePrefsSnapshot;
+        explicitModelIntentRef.current.consumeMatching({
+          userId: user?.id ?? null,
+          activeKeyId: livePrefsSnapshot.activeKeyId,
+          modelId: livePrefsSnapshot.currentModel,
+          epoch: scheduledEpoch,
+        });
       }
       const myRevision = ++pendingSyncRevisionRef.current;
       const opType: PersistenceOperationType = liveDiff.dirtySessions.length > 0
@@ -3303,12 +3316,24 @@ useEffect(() => {
       }
     };
 
-    // PRC-02.8-F01 / PRC-02.11-F01: Dispatch preference-only updates promptly.
-    // Explicit model-only switches on the same key/theme/enabledModels dispatch immediately (0ms)
-    // to shrink the pre-commit reload loss window; chained preference changes (e.g., activeKeyId
-    // -> currentModel in useModelSettings) retain the 50ms coalesce window for atomic PUT delivery.
+    // PRC-02.8-F01 / PRC-02.11-F01 / PRC-02.12-F02: Dispatch preference-only updates promptly.
+    // Explicit user-initiated model-only switches on the same key/theme/enabledModels dispatch
+    // immediately (0ms); automatic model changes (fallback, hydration, catalog reconciliation)
+    // and chained key->model switches retain the 50ms coalesce window.
     if (shouldDispatchPreferenceSyncImmediately(diff)) {
-      if (isModelOnlyPreferenceChange(lastDispatchedPrefsSnapshotRef.current, prefsSnapshot)) {
+      const hasMatchingExplicitIntent = explicitModelIntentRef.current.matches({
+        userId: activeUserId,
+        activeKeyId,
+        modelId: currentModel,
+        epoch: scheduledEpoch,
+      });
+      if (
+        shouldDispatchModelSyncImmediately({
+          prev: lastDispatchedPrefsSnapshotRef.current,
+          next: prefsSnapshot,
+          hasMatchingExplicitIntent,
+        })
+      ) {
         void dispatchAutoSync(false);
         return;
       }
@@ -3432,6 +3457,7 @@ useEffect(() => {
       // so a previous account's queued write or late callback can never affect a new account.
       keepaliveDedupRef.current.reset();
       syncQueueRef.current.resetForAccountSwitch();
+      explicitModelIntentRef.current.clear();
     };
   }, []);
 

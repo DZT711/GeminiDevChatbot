@@ -1318,3 +1318,77 @@ This design blueprint captures the target durable architecture for `P01-B-01` so
 - **Fresh Local Verification**: RED (`8` F03 unit + `8` PW) → GREEN: `test:prc02-reliability` **`221/221 PASS`**, `typecheck`/`lint`/`vite build` **`PASS`**, isolated `/tmp/prc0211-ci-verify` `verify:ci` + `verify-ci-coverage.mjs` **`PASS`** (`api/index.js` untouched), `PRC0211-PW01..PW20` `--repeat-each=3` **`60/60 PASS`**, `r75Corrections.spec.ts` **`4/4 PASS`**, full mocked PW 3 sequential shards **`134/134 PASS`** (`47 + 74 + 13`, `--workers=1 --retries=0`), PG discovery `28 tests in 3 files` (**`BLOCKED_ENVIRONMENT`**), `NOTION_SYNC_SKIPPED`.
 - **Status**: **`IMPLEMENTED LOCALLY — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
 
+---
+
+## 54. Bounded Maintenance: `PRC-02.12` Explicit Model Selection, Dispatch Qualification, Compatibility Containment & Read-Only Pending Preference Assessment (`PRC-02.12-A01`) (2026-12-30)
+
+- **Classification**: **Bounded Maintenance / Corrective Patch + Read-Only Architectural Assessment** (does **not** advance product milestones, does **not** alter `R7-05`, `R7-02`, DB schema, server runtime, JSONB fencing, or browser storage; **NO new ADR**; **`PRC-02`, `PROD-05`, and `A05` remain `OPEN`**).
+- **Baseline (`OWNER_SUPPLIED_INDEPENDENT_REVIEWER_EVIDENCE` — Baseline Only)**: `42fabbc2ad0c7a22a536e02a467256e98afc8cf6` (`main`), CI `#53` run `52719119070` (`SUCCESS`, verify `163160139923`, PG `163160139345`), Vercel `dpl_Bdm2PvqStmxHBt1wEP3r4zwXJToJ` (`READY`). Reviewer-supplied prod observations noted OpenRouter `qwen/qwen4-35b-a3b -> recursive/flint-v1.1:free` ~468 ms rapid-reload failure (2nd reload failed, waited reload passed) without sufficient correlation to prove a single cause.
+- **Authorized Workstreams Implemented Locally**:
+  - `PRC-02.12-F01` (**`PARTIALLY_MITIGATED — CONTRACT_BOUNDARY_REMAINS`**): Reclassified `PRC0211-PW01` honestly as received HTTP `503` rejection (removed unused `skipDefaultCommit: true`) and qualified lifecycle boundaries `D0–D11` via `PRC0212-R01..R12` (`--repeat-each=3` **`36/36 PASS`**). No preventable client mutation-loss bug found inside `dispatchAutoSync` / `syncQueue` / `tracker`; pre-commit reload loss remains an architectural boundary assessed read-only below.
+  - `PRC-02.12-F02` (**`LOCALLY_VERIFIED`**): Added `ExplicitModelIntentRecord`, `ExplicitModelIntentQuery`, `ExplicitModelIntentTracker`, `createExplicitModelIntentTracker()`, and `shouldDispatchModelSyncImmediately()` in `chatGenerationCoordinator.ts`; wired `handleExplicitModelSelect` in `DevEngine.tsx` (passing to `ModelSelector`, `ChatWindow` skill button, and `ModelsView` Set Primary; **`ChatWindow.tsx` & `ModelsView.tsx` byte-for-byte untouched**); kept automatic callers (`useModelSettings`, `useChatSessions`) raw; cleared intent on account reset and unmount; gated `0ms` dispatch in `useChatSessions.ts` on BOTH `isModelOnlyPreferenceChange` AND matching `(userId, activeKeyId, exactModel, epoch)` intent (`PRC0212-I01..I18`, `PRC0211-P05` updated).
+  - `PRC-02.12-F03` (**`LOCALLY_VERIFIED`**): Restricted `MULTI_PUBLISHER_CATALOG_PROVIDERS` strictly to `new Set(['nvidia'])` (matching `SUPPORTED_SERVER_PROVIDERS`), removed `deepseek`/`anthropic` substring exceptions, and hardened `isNamespacedThirdPartyModel()` with `NAMESPACE_SEGMENT_RE` (`PRC0212-C01..C24`, `PRC0211-C13/C14/C18` updated). Pre-existing OpenRouter `undefined` allowlist behavior preserved and flagged **`OPENROUTER_POLICY_DECISION_REQUIRED`**.
+- **Fresh Local Verification**: RED (`239 passed, 24 failed`: `C16..C21` + `I01..I18`) → GREEN: `test:prc02-reliability` **`263/263 PASS`**, `typecheck`/`lint`/`vite build` **`PASS`**, 16+ unit/security/regression suites + `verify-ci-coverage.mjs` **`PASS`**, isolated `/tmp/prc0212-ci-verify` `verify:ci` **`PASS`** (`api/index.js` untouched), `PRC0212-R01..R12` `--repeat-each=3` **`36/36 PASS`**, `prc02Reliability.spec.ts` + `r75Corrections.spec.ts` **`79/79 PASS`**, remaining 7 mocked PW specs **`35/35 + 32/32`** (**`146/146 PASS`** total across all 9 files, `--workers=1 --retries=0`), DB PW discovery `28 tests in 3 files` (**`BLOCKED_ENVIRONMENT`**), `NOTION_SYNC_SKIPPED`.
+
+### 54.1 `PRC-02.12-A01` — Pending Preference Recovery Assessment (`PROPOSED — READ_ONLY_ASSESSMENT — PENDING_OWNER_APPROVAL`)
+
+> **NO IMPLEMENTATION AUTHORIZED.** Zero new storage keys, `sendBeacon`, sync XHR, unload delays, IndexedDB, cookies, service workers, or server OCC changes were added in `PRC-02.12`.
+
+#### Evaluated Options (`A–H`) & Comparison Criteria Matrix
+
+| Option | Summary | Closes Pre-Commit Reload Loss? | Cross-Tab / Multi-Device | Security / XSS Surface | `R7-02` Impact | Server/DB Changes | Complexity | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| **A. Status Quo (`0ms` explicit-intent PUT)** | Keep server-authoritative hydration + current `0ms` explicit PUT | **No** (loses uncommitted switches) | Server only (non-OCC) | Lowest (no client pending record) | None | None | Very Low | Baseline |
+| **B. Scoped `sessionStorage` pending intent** | Tab-scoped minimal pending `(userId, activeKeyId, model, ts, baseRev)` cleared on ACK/conflict/logout | **Yes (same-tab reload)** | Single tab only | Low (same-origin XSS readable; no secrets) | None | None (optional OCC later) | Low–Medium | Strongest minimal client step |
+| **C. Scoped `localStorage` pending intent** | Origin-scoped pending record across reload/tab close | Yes (same browser profile) | Leaks across tabs without tabId + locking | Low–Medium (persists until cleared) | None | Needs cross-tab conflict rules | Medium | Risky without OCC |
+| **D. `fetch(..., { keepalive: true })` pref flush** | Extend `pagehide`/`beforeunload` keepalive to preferences | Partial (browser size/termination limits) | Server-authoritative if committed | Low | **Conflicts with `R7-02` session-only boundary** | Should have OCC | Medium | Requires explicit `R7-02` change |
+| **E. `navigator.sendBeacon` preference flush** | Fire-and-forget beacon on unload | Partial (no Bearer auth header support!) | Server-authoritative if committed | **Poor** (forces cookie/query auth or unauth) | Conflicts with `R7-02` | Auth change required | High | **Reject** |
+| **F. Durable Server Revision + Prefs OCC (`PROD-05`)** | `users.state_revision` DB column + `user_preferences.updated_at`/version OCC | **No** (alone, pre-dispatch still lost) | **Strong** (eliminates cold/warm `Map` drift) | Lowest | None | **Yes (migration + controller)** | Medium–High | **Required foundation** |
+| **G. Hybrid (`F` + `B` — Server OCC + `sessionStorage` pending)** | Durable server revision/OCC + minimal same-tab pending marker replayed on reload | **Yes (same-tab reload)** + safe multi-tab convergence | **Strong** | Low (no credentials, bounded TTL, logout purge) | None | Yes (for `F`) | Medium | **Recommended long-term** |
+| **H. IndexedDB / Service Worker outbox** | Durable browser DB/SW retry queue | Yes (even offline) | High conflict complexity | Higher (persistent origin state, logout wipe burden) | None | Yes (OCC mandatory) | High | Overkill for 1 preference field |
+
+#### Lifecycle States & Explicit Conflict Scenarios (`A01–A18`)
+
+- **Lifecycle States**: `idle` → `pending_local` (explicit user action recorded) → `in_flight` (PUT sent, `attemptId` assigned) → `server_committed_unacked` | `server_accepted_acked` (marker cleared) | `rejected_fatal` (400/401/403/incompatible → cleared) | `stale_conflict` (server newer/different → reconcile, never blind overwrite) | `expired_ttl` (bounded TTL, cleared).
+- **Conflict Scenarios (`A01–A18`)**:
+  - `A01`: Same-tab reload during `pending_local` → Option B/G replays safely against base revision.
+  - `A02`: Same-tab reload during `in_flight` uncommitted → server returns old rev; B/G re-applies pending once if still authorized.
+  - `A03`: Same-tab reload after server commit before ACK → server already matches pending; marker clears cleanly (no redundant PUT).
+  - `A04`: Same-tab reload after ACK → no marker exists.
+  - `A05`: Second device/tab changed model while Tab 1 pending → Option F/G detects revision bump and refuses blind overwrite (`stale_conflict`).
+  - `A06`: Logout before ACK → marker MUST be purged synchronously on logout.
+  - `A07`: Account switch A → B → strict `userId` scoping prevents Account A replay into Account B.
+  - `A08`: Active key deleted/revoked before reload replay → fail-closed compatibility check discards marker.
+  - `A09`: Model removed from key allowlist / marked `OFF:` → fail-closed compatibility check discards marker.
+  - `A10`: Same provider, different `activeKeyId` → `activeKeyId` mismatch discards/isolates marker.
+  - `A11`: Cross-provider switch `activeKeyId` + `currentModel` → atomic pair required; partial model-only replay forbidden.
+  - `A12`: Browser storage disabled / quota error → degrade gracefully to Option A (never crash or block UI).
+  - `A13`: Corrupted/tampered JSON in storage → strict schema/type/length validation discards silently.
+  - `A14`: XSS attempting to poison pending model ID → allowlist + `isModelCompatibleWithProvider` + `NAMESPACE_SEGMENT_RE` blocks arbitrary strings/URLs.
+  - `A15`: Stale pending record older than TTL (e.g. >5 min) → expire and trust server hydration.
+  - `A16`: Cold serverless instance returning `revision: 0` → without Option F, client cannot distinguish fresh DB from cold `Map`; Option F fixes this permanently.
+  - `A17`: Repeated reload loop while server returns HTTP `503` → bounded retry cap (e.g. 1 attempt per load + clear on fatal error) prevents retry storms.
+  - `A18`: Rapid A → B → C before reload → single latest-slot overwrite keeps only C (never replays stale A or B).
+
+#### Security, XSS & Data Minimization
+- **Never store**: bearer tokens, API keys, prompts, chat messages, emails, or arbitrary free-text metadata.
+- **Minimal schema (if later authorized)**: `{ v: 1, userId, activeKeyId, provider, currentModel, baseRevision, createdAt, epoch }` (~200 bytes max).
+- **Mandatory guards**: strict runtime validation, `isModelCompatibleWithProvider` re-check against authoritative server key allowlist on replay, synchronous clear on logout/account switch/expiry/ACK, and `sessionStorage` isolation (no cross-tab leakage).
+
+#### 14 Explicit Architecture Conclusions
+1. Pure client-side timing tweaks (`0ms` fast path) cannot eliminate pre-commit reload loss over the network.
+2. `PRC-02.12-F01` confirmed zero client mutation-loss bug inside `dispatchAutoSync`, `syncQueue`, or `tracker`.
+3. `PRC-02.12-F02` explicit-intent gating prevents automatic fallbacks/hydration/catalog refreshes from masquerading as manual user choices.
+4. `PRC-02.12-F03` contained unsupported multi-publisher exceptions while preserving `OPENROUTER_POLICY_DECISION_REQUIRED`.
+5. `navigator.sendBeacon` (Option E) is rejected due to lack of Bearer `Authorization` header support.
+6. Keepalive preference flushing (Option D) requires an explicit owner amendment to `R7-02` and still cannot guarantee 100% delivery on hard reload/kill.
+7. `localStorage` (Option C) introduces multi-tab overwrite hazards unless paired with cross-tab coordination and server OCC.
+8. IndexedDB / Service Worker outbox (Option H) is disproportionate complexity for a single preference tuple.
+9. Durable server revision + preference OCC (Option F / `PROD-05`) is the highest-value backend prerequisite to eliminate process-local `userStateRevisions` `Map` divergence.
+10. Scoped `sessionStorage` pending intent (Option B) is the lowest-risk client mechanism to close same-tab rapid-reload loss if owner authorizes browser pending state.
+11. The recommended long-term design is **Option G (Option F + Option B)** implemented behind strict owner approval and tests for `A01–A18`.
+12. `sessionStorage` pending state must remain strictly non-sensitive, validated fail-closed on replay, TTL-bounded, and purged on logout/account change/ACK.
+13. No change should alter `R7-02` dirty-session-only keepalive isolation or `R7-05` without separate explicit authorization.
+14. **Decision status**: `PROPOSED — READ_ONLY_ASSESSMENT — PENDING_OWNER_APPROVAL` (no ADR created; no implementation performed).
+
+- **Status**: **`IMPLEMENTED LOCALLY (F01–F03) + READ-ONLY ASSESSMENT (A01) — PRC-02, PROD-05, AND A05 REMAIN OPEN PENDING INDEPENDENT REVIEW, EXACT-COMMIT HOSTED CI (INCL. REAL PG), OWNER DECISIONS, PRODUCTION REQUALIFICATION AND OWNER ACCEPTANCE`**.
