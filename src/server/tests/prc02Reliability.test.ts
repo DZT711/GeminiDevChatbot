@@ -52,12 +52,15 @@ import {
   createKeepaliveDeduplicationTracker,
   classifyKeepaliveResponse,
   fingerprintKeepaliveToken,
+  isModelOnlyPreferenceChange,
   resolveKeepaliveFlushPlan,
   shouldDispatchPreferenceSyncImmediately,
 } from '../../client/services/chatGenerationCoordinator.js';
 import { IncrementalSessionSyncTracker } from '../../client/services/incrementalSyncTracker.js';
 import {
   buildModelPreferenceStorageKey,
+  deriveActiveModelDisplayState,
+  filterModelsForProviderContext,
   isModelCompatibleWithProvider,
   pickBestModelForContext,
   readScopedModelPreference,
@@ -4685,16 +4688,16 @@ async function run() {
     assert.ok(hydrationSlice.includes('isStaleHydration()'));
   });
 
-  await check('PRC0210-P10', '[F01] CHARACTERIZATION_ONLY: Out-of-scope mismatch — ModelController prefix-provider (meta) causes modelSelectionPolicy to reject valid NVIDIA-key model once catalog loads', () => {
+  await check('PRC0210-P10', '[F01/PRC-02.11-F03] Post-F03 fix: ModelController prefix-provider (meta) stays compatible for explicitly authorized NVIDIA-key model once catalog loads (pre-fix returned false)', () => {
     assert.ok(modelCtrlSrc.includes("const provider = m.id.split('/')[0] || 'unknown';"), 'Characterizes ModelController provider derivation from model ID prefix');
-    assert.ok(modelPolicySrc.includes('if (catalogMatch?.provider)'), 'Characterizes strict catalogMatch.provider branch');
+    assert.ok(modelPolicySrc.includes('if (catalogMatch?.provider)'), 'Characterizes catalogMatch.provider branch');
     const compatWithCatalog = isModelCompatibleWithProvider(
       'meta/llama-3.1-70b-instruct',
       'nvidia',
       ['meta/llama-3.1-70b-instruct'],
       [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
     );
-    assert.equal(compatWithCatalog, false, 'CHARACTERIZATION: documents real out-of-scope incompatibility when catalog reports provider=meta');
+    assert.equal(compatWithCatalog, true, 'PRC-02.11-F03 fixed: explicitly authorized publisher-prefix model stays compatible on nvidia');
   });
 
   await check('PRC0210-P11', '[F01] Before catalog loads, meta/llama-3.1-70b-instruct is allowed on an nvidia key', () => {
@@ -5006,6 +5009,393 @@ async function run() {
     kd.reset();
     assert.equal(kd.markAccepted(hOld!), false);
     assert.equal(kd.getSuppressedBody(2, 'tok-b'), null);
+  });
+
+  // =========================================================================
+  // PRC-02.11 — Catalog Compatibility (F03) & Rapid Reload Durability (F01)
+  // Real production helper tests (zero local duplicate policy logic).
+  // =========================================================================
+
+  await check('PRC0211-C01', '[F03] NVIDIA key explicitly authorizing meta/llama-3.1-70b-instruct stays compatible when catalog sets publisher prefix provider=meta', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'nvidia',
+        ['meta/llama-3.1-70b-instruct'],
+        [{ id: 'meta/llama-3.1-70b-instruct', name: 'Llama 3.1 70B Instruct', provider: 'meta' }],
+      ),
+      true,
+    );
+  });
+
+  await check('PRC0211-C02', '[F03] NVIDIA key explicitly authorizing meta-llama/*, deepseek-ai/*, mistralai/* stays compatible with publisher-prefix catalog entries', () => {
+    const allowed = [
+      'meta-llama/llama-3.3-70b-instruct',
+      'deepseek-ai/deepseek-r1',
+      'mistralai/mistral-large-2',
+    ];
+    const catalog = [
+      { id: 'meta-llama/llama-3.3-70b-instruct', provider: 'meta-llama' },
+      { id: 'deepseek-ai/deepseek-r1', provider: 'deepseek-ai' },
+      { id: 'mistralai/mistral-large-2', provider: 'mistralai' },
+    ];
+    for (const id of allowed) {
+      assert.equal(isModelCompatibleWithProvider(id, 'nvidia', allowed, catalog), true, `Expected ${id} compatible on nvidia`);
+    }
+  });
+
+  await check('PRC0211-C03', '[F03] NVIDIA key explicitly authorizing google/gemma-2-9b-it stays compatible (open-weights namespaced model, non-proprietary)', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'google/gemma-2-9b-it',
+        'nvidia',
+        ['google/gemma-2-9b-it'],
+        [{ id: 'google/gemma-2-9b-it', name: 'Gemma 2 9B', provider: 'google' }],
+      ),
+      true,
+    );
+  });
+
+  await check('PRC0211-C04', '[F03] NVIDIA key rejects proprietary Google models (gemini-*, google/gemini-*, google/veo-*, google/imagen-*) even if listed', () => {
+    const listed = ['gemini-3.8-flash', 'google/gemini-2.5-flash', 'google/veo-3', 'google/imagen-3', 'models/gemini-2.5-pro'];
+    const catalog = listed.map((id) => ({ id, provider: 'google' }));
+    for (const id of listed) {
+      assert.equal(isModelCompatibleWithProvider(id, 'nvidia', listed, catalog), false, `Expected proprietary Google model ${id} rejected on nvidia`);
+    }
+  });
+
+  await check('PRC0211-C05', '[F03] NVIDIA key rejects catalog-mismatched model when NOT in active key allowlist', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'nvidia',
+        ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C06', '[F03] NVIDIA key fails closed when allowedKeyModels is undefined and catalog reports foreign publisher prefix', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'nvidia',
+        undefined,
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C07', '[F03] NVIDIA key fails closed when allowedKeyModels is empty array []', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'nvidia',
+        [],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C08', '[F03] Deny-wins OFF: rule overrides enabled duplicate for publisher-prefix model on NVIDIA key', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'nvidia',
+        ['meta/llama-3.1-70b-instruct', 'OFF:meta/llama-3.1-70b-instruct'],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C09', '[F03] Case-insensitive deny-wins (off:) overrides uppercase enabled duplicate', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'META/LLAMA-3.1-70B-INSTRUCT',
+        'nvidia',
+        ['META/LLAMA-3.1-70B-INSTRUCT', 'off:meta/llama-3.1-70b-instruct'],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C10', '[F03] Google provider isolation stays strict: rejects foreign publisher-prefix models even when listed in key allowlist', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'google',
+        ['meta/llama-3.1-70b-instruct'],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'gemini-3.8-flash',
+        'google',
+        ['gemini-3.8-flash'],
+        [{ id: 'gemini-3.8-flash', provider: 'google' }],
+      ),
+      true,
+    );
+  });
+
+  await check('PRC0211-C11', '[F03] OpenRouter isolation stays intact: allows namespaced models and rejects bare gemini-3.8-flash not in allowlist', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta-llama/llama-3.3-70b-instruct:free',
+        'openrouter',
+        ['meta-llama/llama-3.3-70b-instruct:free'],
+        [{ id: 'meta-llama/llama-3.3-70b-instruct:free', provider: 'meta-llama' }],
+      ),
+      true,
+    );
+    assert.equal(
+      isModelCompatibleWithProvider('gemini-3.8-flash', 'openrouter', ['recursive/flint-latest:free'], []),
+      false,
+    );
+  });
+
+  await check('PRC0211-C12', '[F03] OpenAI key fails closed on foreign publisher-prefix catalog entry even when listed', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'openai',
+        ['meta/llama-3.1-70b-instruct'],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C13', '[F03] DeepSeek key permits explicitly authorized deepseek-ai/deepseek-r1 while rejecting unrelated meta/* model', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'deepseek-ai/deepseek-r1',
+        'deepseek',
+        ['deepseek-ai/deepseek-r1'],
+        [{ id: 'deepseek-ai/deepseek-r1', provider: 'deepseek-ai' }],
+      ),
+      true,
+    );
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'deepseek',
+        ['meta/llama-3.1-70b-instruct'],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C14', '[F03] Anthropic key permits explicitly authorized claude-* model while rejecting unrelated meta/* model', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'us-east/claude-3-5-sonnet',
+        'anthropic',
+        ['us-east/claude-3-5-sonnet'],
+        [{ id: 'us-east/claude-3-5-sonnet', provider: 'us-east' }],
+      ),
+      true,
+    );
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'anthropic',
+        ['meta/llama-3.1-70b-instruct'],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C15', '[F03] Non-multi-publisher provider (ollama/unknown) rejects mismatched publisher-prefix catalog entry', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'meta/llama-3.1-70b-instruct',
+        'ollama',
+        ['meta/llama-3.1-70b-instruct'],
+        [{ id: 'meta/llama-3.1-70b-instruct', provider: 'meta' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C16', '[F03] Non-namespaced bare model with mismatched catalog provider fails closed even on NVIDIA key', () => {
+    assert.equal(
+      isModelCompatibleWithProvider(
+        'gpt-4o',
+        'nvidia',
+        ['gpt-4o'],
+        [{ id: 'gpt-4o', provider: 'openai' }],
+      ),
+      false,
+    );
+  });
+
+  await check('PRC0211-C17', '[F03] Malformed leading/trailing slash IDs fail closed on mismatched catalog provider', () => {
+    assert.equal(
+      isModelCompatibleWithProvider('/leading', 'nvidia', ['/leading'], [{ id: '/leading', provider: 'meta' }]),
+      false,
+    );
+    assert.equal(
+      isModelCompatibleWithProvider('trailing/', 'nvidia', ['trailing/'], [{ id: 'trailing/', provider: 'meta' }]),
+      false,
+    );
+  });
+
+  await check('PRC0211-C18', '[F03] Other multi-publisher hosts (together, groq, cerebras, huggingface, github, custom) allow explicitly authorized namespaced models', () => {
+    for (const host of ['together', 'groq', 'cerebras', 'huggingface', 'github', 'custom']) {
+      assert.equal(
+        isModelCompatibleWithProvider(
+          'meta-llama/llama-3.3-70b-instruct',
+          host,
+          ['meta-llama/llama-3.3-70b-instruct'],
+          [{ id: 'meta-llama/llama-3.3-70b-instruct', provider: 'meta-llama' }],
+        ),
+        true,
+        `Expected ${host} to allow authorized namespaced model`,
+      );
+    }
+  });
+
+  await check('PRC0211-C19', '[F03] filterModelsForProviderContext retains authorized publisher-prefix models and preserves catalog metadata (name, contextLength, pricing)', () => {
+    const filtered = filterModelsForProviderContext({
+      provider: 'nvidia',
+      activeKey: {
+        id: 'k-nv',
+        provider: 'nvidia',
+        models: [
+          'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+          'meta/llama-3.1-70b-instruct',
+          'OFF:deepseek-ai/deepseek-r1',
+          'deepseek-ai/deepseek-r1',
+        ],
+      },
+      modelCatalog: [
+        { id: 'meta/llama-3.1-70b-instruct', name: 'Meta Llama 3.1 70B', provider: 'meta', contextLength: 131072 },
+        { id: 'deepseek-ai/deepseek-r1', name: 'DeepSeek R1', provider: 'deepseek-ai', contextLength: 65536 },
+      ],
+    });
+    assert.deepEqual(
+      filtered.map((m) => m.id),
+      ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'meta/llama-3.1-70b-instruct'],
+    );
+    const metaEntry = filtered.find((m) => m.id === 'meta/llama-3.1-70b-instruct');
+    assert.equal(metaEntry?.name, 'Meta Llama 3.1 70B');
+    assert.equal(metaEntry?.contextLength, 131072);
+  });
+
+  await check('PRC0211-C20', '[F03] pickBestModelForContext and deriveActiveModelDisplayState retain selected meta/llama-3.1-70b-instruct before AND after catalog load', () => {
+    const key = {
+      id: 'k-nv',
+      provider: 'nvidia',
+      models: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'meta/llama-3.1-70b-instruct'],
+    };
+    const beforeCatalog = pickBestModelForContext({
+      preferredModel: 'meta/llama-3.1-70b-instruct',
+      provider: 'nvidia',
+      activeKey: key,
+      modelCatalog: [],
+    });
+    const catalog = [{ id: 'meta/llama-3.1-70b-instruct', name: 'Llama 3.1 70B', provider: 'meta', contextLength: 131072 }];
+    const afterCatalog = pickBestModelForContext({
+      preferredModel: 'meta/llama-3.1-70b-instruct',
+      provider: 'nvidia',
+      activeKey: key,
+      modelCatalog: catalog,
+    });
+    assert.equal(beforeCatalog, 'meta/llama-3.1-70b-instruct');
+    assert.equal(afterCatalog, 'meta/llama-3.1-70b-instruct');
+    const display = deriveActiveModelDisplayState({ selectedModelId: afterCatalog, modelCatalog: catalog });
+    assert.equal(display.displayName, 'Llama 3.1 70B');
+    assert.equal(display.formattedContext, '131K');
+  });
+
+  await check('PRC0211-P01', '[F01] Exact production tracker: rapid lightning->nano-omni switch before ACK keeps nano-omni dirty and rejects stale overwrite', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline(
+      [],
+      tracker.hashSnapshot({ activeKeyId: 'k-nv', currentModel: 'nvidia/nemotron-3.5-lightning-30b-a3b', theme: 'dark', showSkillSuggestions: true, enabledModels: [] }),
+      'sk',
+      'u1',
+    );
+    const nextHash = tracker.hashSnapshot({ activeKeyId: 'k-nv', currentModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', theme: 'dark', showSkillSuggestions: true, enabledModels: [] });
+    const diff = tracker.computeDiff([], nextHash, 'sk');
+    assert.equal(diff.prefsDirty, true);
+    assert.equal(shouldDispatchPreferenceSyncImmediately(diff), true);
+    const batch = tracker.beginDispatch(diff, nextHash, 'sk');
+    tracker.acknowledge(batch, { accepted: false });
+    assert.equal(tracker.computeDiff([], nextHash, 'sk').prefsDirty, true);
+  });
+
+  await check('PRC0211-P02', '[F01] Exact production queue: model-only PUT committed on server after response drop advances server revision cleanly', async () => {
+    let serverModel = 'nvidia/nemotron-3.5-lightning-30b-a3b';
+    let serverRev = 3;
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; preferences?: { currentModel: string } }) => {
+      if (payload.preferences?.currentModel) {
+        serverModel = payload.preferences.currentModel;
+        serverRev = Math.max(serverRev, payload.clientRevision);
+      }
+      throw new Error('network_drop_after_commit');
+    }, 3);
+    const res = await queue.enqueue({
+      clientRevision: 4,
+      preferences: { currentModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' },
+    });
+    assert.equal(res.accepted, false);
+    assert.equal(serverModel, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+    assert.equal(serverRev, 4);
+    assert.equal(queue.getSyncedRevision(), 3);
+  });
+
+  await check('PRC0211-P03', '[F01] isModelOnlyPreferenceChange returns true ONLY for explicit non-empty model switch on unchanged key/theme/suggestions/enabledModels', () => {
+    const base = {
+      activeKeyId: 'k-nv',
+      currentModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      theme: 'dark',
+      showSkillSuggestions: true,
+      enabledModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+    };
+    assert.equal(
+      isModelOnlyPreferenceChange(base, { ...base, currentModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' }),
+      true,
+    );
+    assert.equal(isModelOnlyPreferenceChange(base, base), false);
+    assert.equal(isModelOnlyPreferenceChange(null, base), false);
+    assert.equal(isModelOnlyPreferenceChange({ ...base, currentModel: '' }, base), false);
+    assert.equal(isModelOnlyPreferenceChange(base, { ...base, currentModel: '' }), false);
+  });
+
+  await check('PRC0211-P04', '[F01] isModelOnlyPreferenceChange returns false whenever activeKeyId, theme, showSkillSuggestions, or enabledModels changed (keeps 50ms atomic coalesce)', () => {
+    const base = {
+      activeKeyId: 'k-or',
+      currentModel: 'recursive/flint-latest:free',
+      theme: 'dark',
+      showSkillSuggestions: true,
+      enabledModels: ['recursive/flint-latest:free'],
+    };
+    // Key switch + chained model switch must stay on 50ms atomic coalesce path
+    assert.equal(
+      isModelOnlyPreferenceChange(base, { ...base, activeKeyId: 'k-nv', currentModel: 'nvidia/nemotron-3.5-lightning-30b-a3b' }),
+      false,
+    );
+    assert.equal(isModelOnlyPreferenceChange(base, { ...base, theme: 'light', currentModel: 'nvidia/a' }), false);
+    assert.equal(isModelOnlyPreferenceChange(base, { ...base, showSkillSuggestions: false, currentModel: 'nvidia/a' }), false);
+    assert.equal(isModelOnlyPreferenceChange(base, { ...base, enabledModels: ['recursive/flint-latest:free', 'other'], currentModel: 'nvidia/a' }), false);
+  });
+
+  await check('PRC0211-P05', '[F01] useChatSessions retains PRC-02.11 0ms fast path, 50ms key coalesce, SYNC01 exact 2 occurrences, and zero apiKeys dep', () => {
+    assert.ok(useChatSrc.includes('isModelOnlyPreferenceChange(lastDispatchedPrefsSnapshotRef.current, prefsSnapshot)'));
+    assert.ok(useChatSrc.includes('}, 50);'));
+    const sync01Count = useChatSrc.split('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);').length - 1;
+    assert.equal(sync01Count, 2);
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

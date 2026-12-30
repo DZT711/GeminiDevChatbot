@@ -54,6 +54,38 @@ const NON_GOOGLE_EXPLICIT_IDS = new Set([
   'claude-3-haiku',
 ]);
 
+// Hosts whose catalog endpoints serve third-party open-weights models whose ID prefix
+// (e.g. `meta/llama-3.1-70b-instruct` -> `provider: "meta"` in ModelController.ts:107)
+// identifies the model publisher rather than the inference host.
+const MULTI_PUBLISHER_CATALOG_PROVIDERS = new Set([
+  'nvidia',
+  'together',
+  'groq',
+  'cerebras',
+  'huggingface',
+  'github',
+  'custom',
+  'mistral',
+  'perplexity',
+]);
+
+function isNamespacedThirdPartyModel(cleanId: string): boolean {
+  const slash = cleanId.indexOf('/');
+  return slash > 0 && slash < cleanId.length - 1;
+}
+
+function isProprietaryGoogleModelId(lowerId: string): boolean {
+  return (
+    lowerId.startsWith('gemini') ||
+    lowerId.startsWith('veo-') ||
+    lowerId.startsWith('imagen-') ||
+    lowerId.startsWith('models/') ||
+    lowerId.startsWith('google/gemini') ||
+    lowerId.startsWith('google/veo-') ||
+    lowerId.startsWith('google/imagen-')
+  );
+}
+
 export function normalizeProviderName(provider?: string | null): string {
   const clean = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
   return clean || 'google';
@@ -114,6 +146,7 @@ export function isModelCompatibleWithProvider(
       }
     }
   }
+  let isExplicitlyAuthorizedByActiveKey = false;
   if (Array.isArray(allowedKeyModels)) {
     const enabledCanonicalSet = new Set(
       enabledKeyModels
@@ -123,6 +156,7 @@ export function isModelCompatibleWithProvider(
     if (!enabledCanonicalSet.has(canonical)) {
       return false;
     }
+    isExplicitlyAuthorizedByActiveKey = true;
   }
   const filteredEnabled = enabledKeyModels.filter(
     (m) => !disabledSet.has(normalizeModelIdForComparison(m).replace(/^models\//i, '').toLowerCase()),
@@ -163,7 +197,28 @@ export function isModelCompatibleWithProvider(
   }
 
   if (catalogMatch?.provider) {
-    return normalizeProviderName(catalogMatch.provider) === normProvider;
+    const catalogProvider = normalizeProviderName(catalogMatch.provider);
+    if (catalogProvider === normProvider) {
+      return true;
+    }
+    // PRC-02.11-F03: ModelController.ts derives `provider` from the model ID prefix
+    // (publisher namespace, e.g. `meta`, `deepseek-ai`, `google` for `google/gemma-*`).
+    // Permit publisher-prefix mismatch ONLY when explicitly authorized by the active key
+    // allowlist (after deny-wins filtering), properly namespaced, non-proprietary-Google,
+    // and hosted on a multi-publisher inference provider or matching model family.
+    if (
+      isExplicitlyAuthorizedByActiveKey &&
+      isNamespacedThirdPartyModel(clean) &&
+      !isProprietaryGoogleModelId(lower) &&
+      (
+        MULTI_PUBLISHER_CATALOG_PROVIDERS.has(normProvider) ||
+        (normProvider === 'deepseek' && lower.includes('deepseek')) ||
+        (normProvider === 'anthropic' && lower.includes('claude'))
+      )
+    ) {
+      return true;
+    }
+    return false;
   }
 
   if (normProvider === 'openai') {

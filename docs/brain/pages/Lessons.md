@@ -152,6 +152,18 @@ type:: [[type/lesson]]
     - **Mistake**: Copying `{ user: ... }` from older specs diverged from real `AuthController.ts:163` flat `{ id, email, name, role }`, and guessing `devengine_model_pref` missed the actual `devgenie_model_pref` constant in `modelSelectionPolicy.ts:43`.
     - **Prevention Rule**: Always verify mock response envelopes and storage key constants directly in source (`AuthController.ts:163`, `modelSelectionPolicy.ts:43`) before authoring E2E assertions.
     - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC0210-PW-A`–`O`).
+  - **Distinguish Publisher-Prefix Catalog `provider` from Active Inference Host** (`2026-12-30`, `[Locally Verified — PRC-02.11; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `ModelController.ts:107` assigns `provider = m.id.split('/')[0]` (publisher namespace such as `meta`, `deepseek-ai`, `google` for `google/gemma-*`), while `modelSelectionPolicy.ts:165–167` enforced strict equality against the active inference host (`nvidia`), silently evicting explicitly authorized models once `/api/models/info` loaded.
+    - **Prevention Rule**: Allow publisher-prefix catalog mismatch ONLY when the model is explicitly authorized in `Array.isArray(allowedKeyModels)` (post deny-wins `OFF:`), properly namespaced, non-proprietary-Google, and hosted on an explicit multi-publisher provider (or matching `deepseek`/`anthropic` family). Never weaken `google`, `openrouter`, `undefined`, or `[]` fail-closed isolation.
+    - **Guard**: `src/client/services/modelSelectionPolicy.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC0211-C01`–`C20`), `e2e/prc02Reliability.spec.ts` (`PRC0211-PW07`–`PW11`, `PW19`).
+  - **Compare Model-Only Fast Path Against Last-Dispatched Prefs Snapshot, Not Prior Render** (`2026-12-30`, `[Locally Verified — PRC-02.11; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: Updating a `prevPrefsSnapshotRef` on every render would misclassify the second effect of a chained `activeKeyId -> currentModel` key switch as a model-only change and break atomic single-PUT coalescing (`R75-PW04`).
+    - **Prevention Rule**: Track `lastDispatchedPrefsSnapshotRef` updated strictly at `seedBaseline`, account reset, and `beginDispatch` when `prefsDirty` is true; dispatch at `0ms` only when `isModelOnlyPreferenceChange(lastDispatched, next)` holds, keeping `50ms` coalescing for all key/theme/suggestion/allowlist changes.
+    - **Guard**: `src/client/services/chatGenerationCoordinator.ts`, `src/client/hooks/useChatSessions.ts`, `src/server/tests/prc02Reliability.test.ts` (`PRC0211-P03`–`P05`), `e2e/r75Corrections.spec.ts` (`R75-PW04`).
+  - **Avoid Holding Initial `/api/models/info` Indefinitely & Shard Large Playwright Suites** (`2026-12-30`, `[Locally Verified — PRC-02.11; NOTION_SYNC_SKIPPED]`)
+    - **Mistake**: `fetchUserAndState` awaits `/api/models/info` before rendering `#model-selector-container`, so blocking `/api/models/info` before mount stalls hydration; running >120 Playwright specs in a single `--shard=1/2` invocation hit the container's 6-minute `exec-stream` timeout.
+    - **Prevention Rule**: To test post-render catalog arrival deterministically, return `[]` on initial `/api/models/info` and gate `/api/models/refresh`; execute full mocked Playwright in 3 sequential shards (`--shard=1/3`, `2/3`, `3/3`, `--workers=1 --retries=0`).
+    - **Guard**: `e2e/prc02Reliability.spec.ts` (`PRC0211-PW09`).
 
 - ## General Operational Rules
   - 1. **Check Build After Any Edit**: Always verify `npm run lint` (`tsc --noEmit`) and `npm run build` pass before completing a task.

@@ -568,6 +568,41 @@ export function shouldDispatchPreferenceSyncImmediately(diff: {
   );
 }
 
+export interface PreferenceSnapshotForDispatch {
+  theme?: string;
+  currentModel?: string;
+  activeKeyId?: string;
+  showSkillSuggestions?: boolean;
+  enabledModels?: readonly string[];
+}
+
+/**
+ * PRC-02.11-F01: Returns true ONLY when the sole preference change since the last
+ * baseline/dispatched snapshot is an explicit non-empty `currentModel` switch on the
+ * exact same `activeKeyId`, `theme`, `showSkillSuggestions`, and `enabledModels`.
+ * Ensures provider/key switches keep the 50ms coalesce window so chained
+ * `activeKeyId -> currentModel` effects still commit atomically in one PUT.
+ */
+export function isModelOnlyPreferenceChange(
+  prev: PreferenceSnapshotForDispatch | null | undefined,
+  next: PreferenceSnapshotForDispatch | null | undefined,
+): boolean {
+  if (!prev || !next) return false;
+  const prevModel = typeof prev.currentModel === 'string' ? prev.currentModel.trim() : '';
+  const nextModel = typeof next.currentModel === 'string' ? next.currentModel.trim() : '';
+  if (!prevModel || !nextModel || prevModel === nextModel) return false;
+  if ((prev.activeKeyId ?? '') !== (next.activeKeyId ?? '')) return false;
+  if ((prev.theme ?? '') !== (next.theme ?? '')) return false;
+  if (Boolean(prev.showSkillSuggestions) !== Boolean(next.showSkillSuggestions)) return false;
+  const prevEnabled = Array.isArray(prev.enabledModels) ? prev.enabledModels : [];
+  const nextEnabled = Array.isArray(next.enabledModels) ? next.enabledModels : [];
+  if (prevEnabled.length !== nextEnabled.length) return false;
+  for (let i = 0; i < prevEnabled.length; i++) {
+    if (prevEnabled[i] !== nextEnabled[i]) return false;
+  }
+  return true;
+}
+
 export interface KeepaliveFlushPlanInput {
   isStateLoaded: boolean;
   hasToken: boolean;

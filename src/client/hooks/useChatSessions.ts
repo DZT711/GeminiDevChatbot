@@ -28,12 +28,14 @@ import {
   resolveKeepaliveFlushPlan,
   classifyKeepaliveResponse,
   createKeepaliveDeduplicationTracker,
+  isModelOnlyPreferenceChange,
   shouldDispatchPreferenceSyncImmediately,
   buildSafeRecoveryRecord,
   createSerializedStateSyncQueue,
   deduplicateSessionMessages,
   mergeMessagesIntoSessionList,
   resolveStopSessionId,
+  type PreferenceSnapshotForDispatch,
   type StateSyncResponse,
 } from "@/services/chatGenerationCoordinator";
 import {
@@ -2574,6 +2576,7 @@ export function useDevEngineEffects(options: any) {
   ]);
 
   const lastKeepaliveRevisionRef = React.useRef(-1);
+  const lastDispatchedPrefsSnapshotRef = React.useRef<PreferenceSnapshotForDispatch | null>(null);
   const keepaliveDedupRef = React.useRef(createKeepaliveDeduplicationTracker());
   const syncTrackerRef = React.useRef(getSharedSessionSyncTracker());
   const syncQueueRef = React.useRef(
@@ -3108,6 +3111,7 @@ useEffect(() => {
       pendingSyncRevisionRef.current = 0;
       syncedRevisionRef.current = 0;
       lastKeepaliveRevisionRef.current = -1;
+      lastDispatchedPrefsSnapshotRef.current = null;
       keepaliveDedupRef.current.reset();
     }
     if (!isStateLoaded) return;
@@ -3128,6 +3132,7 @@ useEffect(() => {
     // If local mutations occurred BEFORE hydration completed, fall through immediately to dispatch them (R6-02).
     if (!tracker.isSeeded()) {
       tracker.seedBaseline(sessions || [], prefsHash, skillsHash, activeUserId);
+      lastDispatchedPrefsSnapshotRef.current = prefsSnapshot;
       if (!tracker.hasAnyPendingLocalMutations()) {
         return;
       }
@@ -3164,6 +3169,9 @@ useEffect(() => {
         return;
       }
       const batch = tracker.beginDispatch(liveDiff, livePrefsHash, liveSkillsHash);
+      if (liveDiff.prefsDirty) {
+        lastDispatchedPrefsSnapshotRef.current = livePrefsSnapshot;
+      }
       const myRevision = ++pendingSyncRevisionRef.current;
       const opType: PersistenceOperationType = liveDiff.dirtySessions.length > 0
         ? 'autosave'
@@ -3295,10 +3303,15 @@ useEffect(() => {
       }
     };
 
-    // PRC-02.8-F01: Dispatch preference-only updates promptly (50ms coalesce vs 300ms session debounce)
-    // so rapid user toggles respond quickly while chained preference effects (e.g., activeKeyId ->
-    // currentModel in useModelSettings) settle into one atomic PUT without sending a torn snapshot.
+    // PRC-02.8-F01 / PRC-02.11-F01: Dispatch preference-only updates promptly.
+    // Explicit model-only switches on the same key/theme/enabledModels dispatch immediately (0ms)
+    // to shrink the pre-commit reload loss window; chained preference changes (e.g., activeKeyId
+    // -> currentModel in useModelSettings) retain the 50ms coalesce window for atomic PUT delivery.
     if (shouldDispatchPreferenceSyncImmediately(diff)) {
+      if (isModelOnlyPreferenceChange(lastDispatchedPrefsSnapshotRef.current, prefsSnapshot)) {
+        void dispatchAutoSync(false);
+        return;
+      }
       const prefTimer = setTimeout(() => {
         void dispatchAutoSync(false);
       }, 50);
