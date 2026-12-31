@@ -234,6 +234,23 @@ export class IncrementalSessionSyncTracker {
     return false;
   }
 
+  /**
+   * Returns true strictly when the highest-token active `prefsDirty` batch in the
+   * current epoch already carries `prefsHash`. Prevents stale timers from dispatching
+   * duplicate identical preference PUTs behind an in-flight reconcile/queued batch
+   * without letting an older superseded batch (e.g. A1 behind B) suppress A2.
+   */
+  public hasLatestInFlightPrefsMatching(prefsHash: string): boolean {
+    let latest: DispatchedSyncBatch | null = null;
+    for (const batch of this.inFlightBatches.values()) {
+      if (batch.epoch !== this.epoch || !batch.prefsDirty) continue;
+      if (!latest || batch.token > latest.token) {
+        latest = batch;
+      }
+    }
+    return latest !== null && latest.prefsHash === prefsHash;
+  }
+
   public getPrefsSyncState(currentPrefsHash?: string): PrefsSyncStateSnapshot {
     const targetHash = currentPrefsHash !== undefined ? currentPrefsHash : this.latestDesiredPrefsHash;
     let pendingPrefWrites = 0;

@@ -3285,7 +3285,15 @@ useEffect(() => {
       };
       const livePrefsHash = tracker.hashSnapshot(livePrefsSnapshot);
       const liveSkillsHash = tracker.hashSnapshot(snap.customSkills || []);
-      const liveDiff = tracker.computeDiff(snap.sessions || [], livePrefsHash, liveSkillsHash);
+      const rawLiveDiff = tracker.computeDiff(snap.sessions || [], livePrefsHash, liveSkillsHash);
+      const liveDiff =
+        rawLiveDiff.prefsDirty && tracker.hasLatestInFlightPrefsMatching(livePrefsHash)
+          ? {
+              ...rawLiveDiff,
+              prefsDirty: false,
+              hasChanges: rawLiveDiff.skillsDirty || rawLiveDiff.dirtySessions.length > 0,
+            }
+          : rawLiveDiff;
       if (!liveDiff.hasChanges) {
         if (scheduledIntentSeq !== undefined) {
           explicitModelIntentRef.current.consumeMatching({
@@ -3372,7 +3380,7 @@ useEffect(() => {
             showSkillSuggestions: postSnap.showSkillSuggestions,
             enabledModels: postSnap.globalEnabledModels,
           });
-          if (postPrefsHash !== batch.prefsHash && tracker.needsPrefsReconcile(postPrefsHash) && !tracker.hasInFlightPrefsMatching(postPrefsHash)) {
+          if (postPrefsHash !== batch.prefsHash && tracker.needsPrefsReconcile(postPrefsHash) && !tracker.hasLatestInFlightPrefsMatching(postPrefsHash)) {
             void dispatchAutoSync(true);
           }
         }

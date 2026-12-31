@@ -7238,6 +7238,226 @@ async function run() {
     assert.equal(pw05Body.includes('retries:'), false);
   });
 
+  // =========================================================================
+  // PREF-01A.3: Latest-In-Flight Preference Dispatch Ownership (12 cases)
+  // =========================================================================
+  const hasLatestOwner = (tracker: IncrementalSessionSyncTracker, hash: string): boolean => {
+    const fn = (tracker as any).hasLatestInFlightPrefsMatching;
+    return typeof fn === 'function' ? Boolean(fn.call(tracker, hash)) : false;
+  };
+
+  await check('PREF01A3-01', '[Case A / CI #57] Reconcile B in flight + stale prefTimer for B must NOT emit duplicate B', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'midnight', 'k0', 'u1');
+    const bGate = createDeferred<void>();
+    const sent: Array<{ theme: string; clientRevision: number }> = [];
+    const queue = createSerializedStateSyncQueue<{ theme: string; clientRevision: number }>(
+      async (p) => {
+        sent.push(p);
+        if (p.theme === 'midnight' && sent.length === 2) {
+          await bGate.promise;
+        }
+        return { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: true, revision: p.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+      1,
+    );
+    let rev = 1;
+    const simulateDispatch = async (theme: string, isReconcile: boolean) => {
+      const diff = tracker.computeDiff([], theme, 'k0');
+      const redundantPrefs = diff.prefsDirty && hasLatestOwner(tracker, theme);
+      const effectivePrefsDirty = redundantPrefs ? false : diff.prefsDirty;
+      if (!effectivePrefsDirty && !diff.skillsDirty && diff.dirtySessions.length === 0) return null;
+      if (isReconcile && !effectivePrefsDirty) return null;
+      const effectiveDiff = { ...diff, prefsDirty: effectivePrefsDirty, hasChanges: effectivePrefsDirty || diff.skillsDirty || diff.dirtySessions.length > 0 };
+      const batch = tracker.beginDispatch(effectiveDiff, theme, 'k0');
+      const myRev = ++rev;
+      const res = await (queue.enqueue as any)({ theme, clientRevision: myRev }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: effectivePrefsDirty, skillsDirty: false } });
+      tracker.acknowledge(batch, { accepted: res.accepted && res.ackOutcome !== 'NO_OP', ackPreferences: res.prefsAck === 'confirmed' });
+      return res;
+    };
+
+    // A1 ('light') commits before B's 50ms prefTimer fires
+    await simulateDispatch('light', false);
+    assert.equal(tracker.getPrefsSyncState('light').lastSyncedPrefsHash, 'light');
+
+    // Post-ACK reconcile dispatches B ('midnight') and holds at bGate
+    const reconcilePromise = simulateDispatch('midnight', true);
+    await Promise.resolve();
+    assert.equal(sent.map((s) => s.theme).join(','), 'light,midnight');
+
+    // Stale B 50ms prefTimer fires while reconcile B is STILL in flight
+    const dupResult = await simulateDispatch('midnight', false);
+    assert.equal(dupResult, null, 'Stale prefTimer for B must be suppressed while latest in-flight batch is already B');
+
+    // Release B, then dispatch A2 ('light')
+    bGate.resolve();
+    await reconcilePromise;
+    await simulateDispatch('light', false);
+
+    assert.deepEqual(sent.map((s) => s.theme), ['light', 'midnight', 'light']);
+    assert.ok(sent[2].clientRevision > sent[1].clientRevision);
+  });
+
+  await check('PREF01A3-02', '[Case B] Older in-flight A1 behind newer in-flight B must NOT suppress A2', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'midnight', 'k0', 'u1');
+    const b1 = tracker.beginDispatch(tracker.computeDiff([], 'light', 'k0'), 'light', 'k0');
+    const b2 = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    assert.ok(b2.token > b1.token);
+    // Broad hasInFlightPrefsMatching wrongly returns true because of stale b1
+    assert.equal(tracker.hasInFlightPrefsMatching('light'), true);
+    // Latest-owner check MUST return false because newest active batch is b2 ('midnight')
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function', 'tracker must expose hasLatestInFlightPrefsMatching');
+    assert.equal(hasLatestOwner(tracker, 'light'), false);
+    assert.equal(hasLatestOwner(tracker, 'midnight'), true);
+  });
+
+  await check('PREF01A3-03', '[Case C] Queued (not-yet-fetched) B still owns latest intent and suppresses duplicate B', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'midnight', 'k0', 'u1');
+    const b1 = tracker.beginDispatch(tracker.computeDiff([], 'light', 'k0'), 'light', 'k0');
+    const b2 = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    assert.ok(b2.token > b1.token);
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function');
+    assert.equal(hasLatestOwner(tracker, 'midnight'), true);
+    tracker.acknowledge(b1, { accepted: true, ackPreferences: true });
+    assert.equal(hasLatestOwner(tracker, 'midnight'), true);
+  });
+
+  await check('PREF01A3-04', '[Case D] Distinct C after in-flight B is NOT suppressed', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'midnight', 'k0', 'u1');
+    tracker.beginDispatch(tracker.computeDiff([], 'light', 'k0'), 'light', 'k0');
+    tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function');
+    assert.equal(hasLatestOwner(tracker, 'cyberpunk'), false);
+  });
+
+  await check('PREF01A3-05', '[Case E] Late A1 ACK after B committed cannot regress baseline or re-enable duplicate B', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'midnight', 'k0', 'u1');
+    const bA1 = tracker.beginDispatch(tracker.computeDiff([], 'light', 'k0'), 'light', 'k0');
+    const bB = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    tracker.acknowledge(bB, { accepted: true, ackPreferences: true });
+    const lateAck = tracker.acknowledge(bA1, { accepted: true, ackPreferences: true });
+    assert.equal(lateAck.ignoredPrefsStale, true);
+    assert.equal(tracker.getPrefsSyncState('midnight').lastSyncedPrefsHash, 'midnight');
+    assert.equal(tracker.needsPrefsReconcile('midnight'), false);
+    assert.equal(hasLatestOwner(tracker, 'midnight'), false);
+  });
+
+  await check('PREF01A3-06', '[Case F] Non-prefs-dirty batch with higher token does not mask latest active prefsDirty owner', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'light', 'k0', 'u1');
+    tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    // Session-only rescue batch dispatched with higher token and prefsDirty: false
+    const sessionOnlyDiff = {
+      prefsDirty: false,
+      skillsDirty: false,
+      dirtySessions: [{ id: 's-1', title: 'S1', updatedAt: 1, messages: [] }],
+      currentSessionFingerprints: new Map([['s-1', 'fp-1']]),
+      hasChanges: true,
+    };
+    tracker.beginDispatch(sessionOnlyDiff, 'midnight', 'k0');
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function');
+    assert.equal(hasLatestOwner(tracker, 'midnight'), true, 'Higher-token session-only batch must NOT hide active prefsDirty owner');
+    assert.equal(hasLatestOwner(tracker, 'light'), false);
+  });
+
+  await check('PREF01A3-07', '[Case G] Distinct sequential changes A1 -> B -> C -> A2 remain unsuppressed', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'midnight', 'k0', 'u1');
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function');
+    const seq = ['light', 'midnight', 'cyberpunk', 'light'];
+    const dispatched: string[] = [];
+    for (const h of seq) {
+      const diff = tracker.computeDiff([], h, 'k0');
+      if (diff.prefsDirty && !hasLatestOwner(tracker, h)) {
+        dispatched.push(h);
+        const batch = tracker.beginDispatch(diff, h, 'k0');
+        tracker.acknowledge(batch, { accepted: true, ackPreferences: true });
+      }
+    }
+    assert.deepEqual(dispatched, seq);
+  });
+
+  await check('PREF01A3-08', '[Case H] Failed/staleIgnored/AMBIGUOUS B releases latest owner with no blind retry and leaves B dirty', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'light', 'k0', 'u1');
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function');
+    const b = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    assert.equal(hasLatestOwner(tracker, 'midnight'), true);
+    tracker.acknowledge(b, { accepted: false });
+    assert.equal(hasLatestOwner(tracker, 'midnight'), false);
+    assert.equal(tracker.getPrefsSyncState('midnight').lastSyncedPrefsHash, 'light');
+    assert.equal(tracker.needsPrefsReconcile('midnight'), true);
+    assert.equal(tracker.computeDiff([], 'midnight', 'k0').prefsDirty, true);
+  });
+
+  await check('PREF01A3-09', '[Case I] Same theme with different preference field produces distinct hash and is NOT suppressed', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const base = { theme: 'light', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] };
+    const h1 = tracker.hashSnapshot(base);
+    const h2 = tracker.hashSnapshot({ ...base, showSkillSuggestions: false });
+    const h3 = tracker.hashSnapshot({ ...base, currentModel: 'm2' });
+    const h4 = tracker.hashSnapshot({ ...base, activeKeyId: 'k2' });
+    const h5 = tracker.hashSnapshot({ ...base, enabledModels: ['m1', 'm2'] });
+    tracker.seedBaseline([], tracker.hashSnapshot({ ...base, theme: 'midnight' }), 'k0', 'u1');
+    tracker.beginDispatch(tracker.computeDiff([], h1, 'k0'), h1, 'k0');
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function');
+    assert.equal(hasLatestOwner(tracker, h1), true);
+    assert.equal(hasLatestOwner(tracker, h2), false);
+    assert.equal(hasLatestOwner(tracker, h3), false);
+    assert.equal(hasLatestOwner(tracker, h4), false);
+    assert.equal(hasLatestOwner(tracker, h5), false);
+  });
+
+  await check('PREF01A3-10', '[Case J] Mixed batch drops ONLY redundant prefsDirty while preserving dirtySessions and skillsDirty', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const s1 = { id: 's-mixed', title: 'Mixed', updatedAt: 1, messages: [{ id: 'm1', role: 'user', content: 'hi' }] };
+    const k0 = tracker.hashSnapshot([]);
+    const k1 = tracker.hashSnapshot([{ id: 'sk-1', name: 'Skill 1' }]);
+    tracker.seedBaseline([], 'light', k0, 'u1');
+    tracker.beginDispatch(tracker.computeDiff([], 'midnight', k0), 'midnight', k0);
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function');
+    const liveDiff = tracker.computeDiff([s1], 'midnight', k1);
+    assert.equal(liveDiff.prefsDirty, true);
+    assert.equal(liveDiff.skillsDirty, true);
+    assert.equal(liveDiff.dirtySessions.length, 1);
+    const redundantPrefs = liveDiff.prefsDirty && hasLatestOwner(tracker, 'midnight');
+    assert.equal(redundantPrefs, true);
+    const effectiveDiff = redundantPrefs
+      ? { ...liveDiff, prefsDirty: false, hasChanges: liveDiff.skillsDirty || liveDiff.dirtySessions.length > 0 }
+      : liveDiff;
+    assert.equal(effectiveDiff.prefsDirty, false);
+    assert.equal(effectiveDiff.skillsDirty, true);
+    assert.equal(effectiveDiff.dirtySessions.length, 1);
+    assert.equal(effectiveDiff.hasChanges, true);
+  });
+
+  await check('PREF01A3-11', '[Case K] Account switch resets epoch and isolates identical prefsHash across accounts', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'light', 'k0', 'usr-1');
+    tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    assert.equal(typeof (tracker as any).hasLatestInFlightPrefsMatching, 'function');
+    assert.equal(hasLatestOwner(tracker, 'midnight'), true);
+    tracker.reset('usr-2');
+    tracker.seedBaseline([], 'light', 'k0', 'usr-2');
+    assert.equal(hasLatestOwner(tracker, 'midnight'), false);
+  });
+
+  await check('PREF01A3-12', '[Guard] useChatSessions uses hasLatestInFlightPrefsMatching at dispatch and reconcile without weakening invariants', () => {
+    const hookSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/client/hooks/useChatSessions.ts'), 'utf-8');
+    const specSrc = fs.readFileSync(path.resolve(process.cwd(), 'e2e/prc02Reliability.spec.ts'), 'utf-8');
+    assert.equal(hookSrc.includes('hasLatestInFlightPrefsMatching(livePrefsHash)'), true, 'dispatchAutoSync must check hasLatestInFlightPrefsMatching(livePrefsHash)');
+    assert.equal(hookSrc.includes('hasLatestInFlightPrefsMatching(postPrefsHash)'), true, 'post-ACK reconcile must check hasLatestInFlightPrefsMatching(postPrefsHash)');
+    assert.equal(hookSrc.includes('needsPrefsReconcile(postPrefsHash)'), true, 'PREF07 invariant must remain intact');
+    const sync01Matches = (hookSrc.match(/if \(typeof result\.revision === 'number' && Number\.isFinite\(result\.revision\)\) \{\s*const serverSyncedRev = syncQueueRef\.current\.getSyncedRevision\(\);/g) || []).length;
+    assert.equal(sync01Matches, 2, 'SYNC01 lockstep must stay exactly 2 occurrences');
+    assert.equal(specSrc.includes("expect(txLog.map((t) => t.theme)).toEqual(['light', 'midnight', 'light'])"), true, 'PREF01A2-PW01 strict txLog equality must stay unrelaxed');
+    assert.equal(specSrc.includes('expect(txLog[2].clientRevision).toBeGreaterThan(txLog[1].clientRevision)'), true, 'PREF01A2-PW01 revision monotonicity must stay unrelaxed');
+  });
+
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);
   if (failed > 0) process.exit(1);
 }
