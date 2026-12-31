@@ -6988,6 +6988,256 @@ async function run() {
     assert.equal(syncTracker.getPrefsSyncState('p-lightning').lastSyncedPrefsHash, 'p-lightning');
   });
 
+  // =========================================================================
+  // PREF-01A.2: Preference Convergence & Premature-Observation Guards (10 cases)
+  // =========================================================================
+  type EvalTx = {
+    ordinal: number;
+    theme: string;
+    clientRevision: number;
+    committedAt: number | null;
+    deliveredAt: number | null;
+    acceptedWrite: boolean;
+    staleIgnored: boolean;
+  };
+  const evalThemeConvergence = (p: {
+    expectedFinalTheme: string;
+    a1Ordinal: number;
+    intermediateTheme: string;
+    txLog: EvalTx[];
+    fetches: Array<{ seq: number; theme: string; clientRevision: number }>;
+    inFlightCount: number;
+    pendingFetchCount: number;
+    serverTheme: string;
+  }) => {
+    if (p.inFlightCount > 0 || p.pendingFetchCount > 0) return { settled: false, ok: false, mode: 'pending' as const };
+    if (p.fetches.length !== p.txLog.length) return { settled: false, ok: false, mode: 'pending' as const };
+    if (p.txLog.some((t) => t.deliveredAt === null)) return { settled: false, ok: false, mode: 'pending' as const };
+    if (p.txLog.length === 0 || p.fetches.length === 0) return { settled: false, ok: false, mode: 'pending' as const };
+    const lastTx = p.txLog[p.txLog.length - 1];
+    const lastFetch = p.fetches[p.fetches.length - 1];
+    if (p.serverTheme !== p.expectedFinalTheme || lastTx.theme !== p.expectedFinalTheme || lastFetch.theme !== p.expectedFinalTheme) {
+      return { settled: false, ok: false, mode: 'pending' as const };
+    }
+    const b = [...p.txLog].reverse().find((t) => t.ordinal > p.a1Ordinal && t.theme === p.intermediateTheme);
+    if (b) {
+      const a2 = p.txLog.find(
+        (t) =>
+          t.ordinal > b.ordinal &&
+          t.theme === p.expectedFinalTheme &&
+          t.committedAt !== null &&
+          t.deliveredAt !== null &&
+          t.acceptedWrite &&
+          !t.staleIgnored &&
+          t.clientRevision > b.clientRevision,
+      );
+      return a2
+        ? { settled: true, ok: true, mode: 'post_b_a2_committed' as const }
+        : { settled: true, ok: false, mode: 'failed' as const };
+    }
+    return { settled: true, ok: true, mode: 'coalesced_no_b_commit' as const };
+  };
+
+  await check('PREF01A2-01', '[F01] Negative control: premature mid-flight read returns B while strict oracle reports unsettled', () => {
+    const txLog: EvalTx[] = [
+      { ordinal: 1, theme: 'light', clientRevision: 2, committedAt: 10, deliveredAt: 12, acceptedWrite: true, staleIgnored: false },
+      { ordinal: 2, theme: 'midnight', clientRevision: 3, committedAt: null, deliveredAt: null, acceptedWrite: false, staleIgnored: false },
+    ];
+    const fetches = [
+      { seq: 1, theme: 'light', clientRevision: 2 },
+      { seq: 2, theme: 'midnight', clientRevision: 3 },
+    ];
+    assert.equal(fetches[fetches.length - 1].theme, 'midnight');
+    const verdict = evalThemeConvergence({
+      expectedFinalTheme: 'light',
+      a1Ordinal: 1,
+      intermediateTheme: 'midnight',
+      txLog,
+      fetches,
+      inFlightCount: 1,
+      pendingFetchCount: 1,
+      serverTheme: 'light',
+    });
+    assert.equal(verdict.settled, false);
+    assert.equal(verdict.mode, 'pending');
+  });
+
+  await check('PREF01A2-02', '[F01] Negative control: dropped post-B A2 after committed B fails strict oracle', () => {
+    const txLog: EvalTx[] = [
+      { ordinal: 1, theme: 'light', clientRevision: 2, committedAt: 10, deliveredAt: 12, acceptedWrite: true, staleIgnored: false },
+      { ordinal: 2, theme: 'midnight', clientRevision: 3, committedAt: 20, deliveredAt: 22, acceptedWrite: true, staleIgnored: false },
+    ];
+    const fetches = [
+      { seq: 1, theme: 'light', clientRevision: 2 },
+      { seq: 2, theme: 'midnight', clientRevision: 3 },
+    ];
+    const verdict = evalThemeConvergence({
+      expectedFinalTheme: 'light',
+      a1Ordinal: 1,
+      intermediateTheme: 'midnight',
+      txLog,
+      fetches,
+      inFlightCount: 0,
+      pendingFetchCount: 0,
+      serverTheme: 'midnight',
+    });
+    assert.equal(verdict.ok, false);
+  });
+
+  await check('PREF01A2-03', '[Case A] Serialized A1 -> B -> A2 commits post-B A2 with strictly higher revision', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'midnight', 'k0', 'u1');
+    const sent: Array<{ theme: string; clientRevision: number }> = [];
+    const queue = createSerializedStateSyncQueue<{ theme: string; clientRevision: number }>(
+      async (p) => {
+        sent.push(p);
+        return { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: true, revision: p.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+      1,
+    );
+    const b1 = tracker.beginDispatch(tracker.computeDiff([], 'light', 'k0'), 'light', 'k0');
+    const r1 = await (queue.enqueue as any)({ theme: 'light', clientRevision: 2 }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: true } });
+    tracker.acknowledge(b1, { accepted: true, ackPreferences: r1.prefsAck === 'confirmed' });
+
+    const b2 = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    const r2 = await (queue.enqueue as any)({ theme: 'midnight', clientRevision: 3 }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: true } });
+    tracker.acknowledge(b2, { accepted: true, ackPreferences: r2.prefsAck === 'confirmed' });
+
+    const diff3 = tracker.computeDiff([], 'light', 'k0');
+    assert.equal(diff3.prefsDirty, true, 'After B commits midnight, A2 light must be dirty');
+    const b3 = tracker.beginDispatch(diff3, 'light', 'k0');
+    const r3 = await (queue.enqueue as any)({ theme: 'light', clientRevision: 4 }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: true } });
+    tracker.acknowledge(b3, { accepted: true, ackPreferences: r3.prefsAck === 'confirmed' });
+
+    assert.deepEqual(sent.map((s) => s.theme), ['light', 'midnight', 'light']);
+    assert.equal(sent[2].clientRevision > sent[1].clientRevision, true);
+    assert.equal(tracker.getPrefsSyncState('light').lastSyncedPrefsHash, 'light');
+  });
+
+  await check('PREF01A2-04', '[Case B] Queued B superseded by A2 before dispatch is skipped as NO_OP without corrupting tracker', async () => {
+    const a1Started = createDeferred<void>();
+    const a1Gate = createDeferred<void>();
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'midnight', 'k0', 'u1');
+    const dispatched: string[] = [];
+    const queue = createSerializedStateSyncQueue<{ theme: string; clientRevision: number }>(
+      async (p) => {
+        dispatched.push(p.theme);
+        if (p.clientRevision === 2) {
+          a1Started.resolve();
+          await a1Gate.promise;
+        }
+        return { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: true, revision: p.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+      1,
+    );
+    const b1 = tracker.beginDispatch(tracker.computeDiff([], 'light', 'k0'), 'light', 'k0');
+    const p1 = (queue.enqueue as any)({ theme: 'light', clientRevision: 2 }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: true } });
+    await a1Started.promise;
+
+    const b2 = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    const p2 = (queue.enqueue as any)({ theme: 'midnight', clientRevision: 3 }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: true } });
+
+    const b3 = tracker.beginDispatch(tracker.computeDiff([], 'light', 'k0'), 'light', 'k0');
+    const p3 = (queue.enqueue as any)({ theme: 'light', clientRevision: 4 }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: true } });
+
+    a1Gate.resolve();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    tracker.acknowledge(b1, { accepted: r1.accepted, ackPreferences: r1.prefsAck === 'confirmed' });
+    tracker.acknowledge(b2, { accepted: r2.accepted && r2.ackOutcome !== 'NO_OP', ackPreferences: r2.prefsAck === 'confirmed' });
+    tracker.acknowledge(b3, { accepted: r3.accepted, ackPreferences: r3.prefsAck === 'confirmed' });
+
+    assert.equal(r2.ackOutcome, 'NO_OP');
+    assert.deepEqual(dispatched, ['light', 'light']);
+    assert.equal(tracker.getPrefsSyncState('light').lastSyncedPrefsHash, 'light');
+    assert.equal(tracker.getPrefsSyncState('light').pendingPrefWrites, 0);
+  });
+
+  await check('PREF01A2-05', '[Case B2] In-flight B triggers conflict dirty bit for A2 even when A2 equals lastSyncedPrefsHash', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'light', 'k0', 'u1');
+    const bBatch = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    const diffA2 = tracker.computeDiff([], 'light', 'k0');
+    assert.equal(diffA2.prefsDirty, true, 'Must stay dirty while conflicting B is in flight');
+    assert.equal(tracker.hasInFlightPrefsConflict('light'), true);
+    tracker.acknowledge(bBatch, { accepted: true, ackPreferences: true });
+    assert.equal(tracker.needsPrefsReconcile('light'), true);
+  });
+
+  await check('PREF01A2-06', '[Case C] Rejected intermediate B keeps prior baseline intact and allows A2 settlement', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'light', 'k0', 'u1');
+    const bBatch = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    tracker.acknowledge(bBatch, { accepted: false });
+    assert.equal(tracker.getPrefsSyncState('light').lastSyncedPrefsHash, 'light');
+    assert.equal(tracker.computeDiff([], 'light', 'k0').prefsDirty, false);
+  });
+
+  await check('PREF01A2-07', '[Case D] staleIgnored intermediate B does not advance syncedRevision or baseline', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'light', 'k0', 'u1');
+    const queue = createSerializedStateSyncQueue<{ theme: string; clientRevision: number }>(
+      async () => ({ success: false, acceptedWrite: false, staleIgnored: true, noOp: true, partial: false, revision: 12, appliedSessionIds: [], staleSessionIds: [] }),
+      2,
+    );
+    const bBatch = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    const res = await (queue.enqueue as any)({ theme: 'midnight', clientRevision: 3 }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: true } });
+    tracker.acknowledge(bBatch, { accepted: false });
+    assert.equal(res.ackOutcome, 'STALE_IGNORED');
+    assert.equal(queue.getSyncedRevision(), 2);
+    assert.equal(tracker.getPrefsSyncState('light').lastSyncedPrefsHash, 'light');
+  });
+
+  await check('PREF01A2-08', '[Case F] Account epoch reset discards late ACK from previous account cleanly', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'light', 'k0', 'usr-a');
+    const batchA = tracker.beginDispatch(tracker.computeDiff([], 'midnight', 'k0'), 'midnight', 'k0');
+    tracker.reset('usr-b');
+    tracker.seedBaseline([], 'cyberpunk', 'k0', 'usr-b');
+    const lateAck = tracker.acknowledge(batchA, { accepted: true, ackPreferences: true });
+    assert.equal(lateAck.applied, false);
+    assert.equal(lateAck.reason, 'wrong_account');
+    assert.equal(tracker.getPrefsSyncState('cyberpunk').lastSyncedPrefsHash, 'cyberpunk');
+  });
+
+  await check('PREF01A2-09', '[Case I] Rapid 5-step alternating preference sequence stays bounded with monotonic revisions', async () => {
+    const gate = createDeferred<void>();
+    const sent: Array<{ theme: string; clientRevision: number }> = [];
+    const queue = createSerializedStateSyncQueue<{ theme: string; clientRevision: number }>(
+      async (p) => {
+        sent.push(p);
+        if (p.clientRevision === 2) await gate.promise;
+        return { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: true, revision: p.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+      1,
+    );
+    const promises = ['light', 'midnight', 'light', 'midnight', 'light'].map((theme, idx) =>
+      (queue.enqueue as any)({ theme, clientRevision: idx + 2 }, { targetSessionIds: [], coalesceKey: 'immediate-preference-sync', submittedDomains: { prefsDirty: true } }),
+    );
+    gate.resolve();
+    await Promise.all(promises);
+    assert.ok(sent.length <= 2, `Expected coalesced bounded dispatch (<=2), got ${sent.length}`);
+    assert.equal(sent[sent.length - 1].theme, 'light');
+    for (let i = 1; i < sent.length; i++) {
+      assert.ok(sent[i].clientRevision > sent[i - 1].clientRevision);
+    }
+  });
+
+  await check('PREF01A2-10', '[Guard] PRC028-PW05 uses settlement-aware convergence oracle with zero sleeps or skipped tests', () => {
+    const specSrc = fs.readFileSync(path.resolve(process.cwd(), 'e2e/prc02Reliability.spec.ts'), 'utf-8');
+    const pw05Start = specSrc.indexOf("test('PRC028-PW05:");
+    const pw05End = specSrc.indexOf("test('PRC028-PW06:");
+    assert.ok(pw05Start > 0 && pw05End > pw05Start);
+    const pw05Body = specSrc.slice(pw05Start, pw05End);
+    assert.ok(pw05Body.includes('evaluatePrc028ThemeConvergenceOracle'), 'PRC028-PW05 must use strict convergence oracle');
+    assert.ok(pw05Body.includes('pendingFetchCount'), 'PRC028-PW05 must wait for client pendingFetchCount === 0');
+    assert.ok(pw05Body.includes('inFlightCount'), 'PRC028-PW05 must wait for server inFlightCount === 0');
+    assert.equal(pw05Body.includes('waitForTimeout'), false, 'PRC028-PW05 must not use waitForTimeout');
+    assert.equal(pw05Body.includes('test.skip'), false);
+    assert.equal(pw05Body.includes('test.fixme'), false);
+    assert.equal(pw05Body.includes('retries:'), false);
+  });
+
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);
   if (failed > 0) process.exit(1);
 }

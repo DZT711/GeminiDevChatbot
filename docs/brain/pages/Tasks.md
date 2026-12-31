@@ -446,3 +446,13 @@ type:: [[type/task]]
 - [x] Fresh local checks: RED (`311 passed, 44 failed`) → GREEN: `test:prc02-reliability` **`355/355 PASS`**, `test:batch-a-r2` **`17/17 PASS`**, `typecheck`/`lint`/`vite build` **`PASS`**, isolated `/tmp/pref01a1-ci-verify` `verify:ci` **`PASS`** (`api/index.js` untouched), targeted repeated PW `--repeat-each=3` **`216/216 PASS`**, full mocked PW **`170/170 PASS`** (`58 + 28 + 47 + 24 + 13`, `--workers=1 --retries=0`), PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
 - [ ] **Owner decisions & gates**: Independent review & exact-commit hosted CI (incl. real PG) for `PREF-01A.1`; `PREF-01B/C/D` remain **`HOLD / NOT AUTHORIZED`**; `OPENROUTER_POLICY_DECISION_REQUIRED`; `PROD-05`; `A05`; production requalification & owner acceptance (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).
 
+---
+
+## `PREF-01A.2` — CI `#56` Corrective Iteration (`2026-12-31`, Tests-Only, `RUNTIME_FILES_CHANGED = 0`)
+
+- [x] `PREF-01A.2-F01` (`LOCALLY_VERIFIED`): Reproduced CI `#56` (`52956245902` / `163957847166`) `PRC028-PW05` naturally (`3/20` FAIL, `trace.zip` proved `1.2–3.3 ms` mid-flight read before `PUT #2` ended / `PUT #3` started); hardened `PRC028-PW05` with `pendingFetchCount`, `txLog`, `inFlightCount`, and `evaluatePrc028ThemeConvergenceOracle` (`20/20 PASS`).
+- [x] `PREF-01A.2-F02` (`LOCALLY_VERIFIED`): Audited directly related A1/B/A2 convergence assertions; hardened `PREF01A-PW11` (post-`A1` delivery settlement); classified read-only `R75-PW04` and remaining convergence tests `CORRECT_AS_IS`.
+- [x] `PREF-01A.2-F03` (`LOCALLY_VERIFIED`): Added `PREF01A2-PW01..PW08` and `PREF01A2-01..10`; `RUNTIME_GATE: NOT_ELIGIBLE` (`RUNTIME_FILES_CHANGED = 0`).
+- [x] Fresh local checks: `typecheck`/`lint` **`PASS`**, `test:prc02-reliability` **`365/365 PASS`**, `PRC028-PW05` `--repeat-each=20` **`20/20 PASS`**, related repeat-3 **`69/69 PASS`** (`33 + 36`), full mocked PW **`178/178 PASS`** (`35 + 36 + 28 + 47 + 32`, `--workers=1 --retries=0`), `verify-ci-coverage.mjs` **`PASS`**, isolated `/tmp/pref01a2-ci-verify` `verify:ci` **`PASS`** (`api/index.js` untouched), PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
+- [ ] **Owner decisions & gates**: Independent review & new exact-commit hosted CI (incl. real PG) required before CI `#56` is considered repaired; `PREF-01A` / `PREF-01A.1` / `PREF-01A.2` pending acceptance; `PREF-01B/C/D` remain **`HOLD / NOT AUTHORIZED`**; `OPENROUTER_POLICY_DECISION_REQUIRED`; `PROD-05`; `A05`; production requalification & owner acceptance (`PRC-02` remains `OPEN`; `NOTION_SYNC_SKIPPED`).
+

@@ -2129,11 +2129,13 @@ async function attachPrc028TimingObserver(page: Page) {
   await page.addInitScript(() => {
     const win = window as any;
     win.__prc028Fetches = [];
+    win.__prc028PendingFetchCount = 0;
     let seq = 0;
     const prevFetch = window.fetch.bind(window);
     window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (urlStr.includes('/api/user/state') && !urlStr.includes('/api/user/state/stream')) {
+      const isStateReq = urlStr.includes('/api/user/state') && !urlStr.includes('/api/user/state/stream');
+      if (isStateReq) {
         let parsed: Record<string, any> | null = null;
         try {
           parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
@@ -2148,10 +2150,107 @@ async function attachPrc028TimingObserver(page: Page) {
           keepalive: Boolean(init?.keepalive),
           body: parsed,
         });
+        win.__prc028PendingFetchCount += 1;
       }
-      return prevFetch(input as any, init);
+      try {
+        return await prevFetch(input as any, init);
+      } finally {
+        if (isStateReq) {
+          win.__prc028PendingFetchCount = Math.max(0, win.__prc028PendingFetchCount - 1);
+        }
+      }
     };
   });
+}
+
+type Prc028ThemeTxRecord = {
+  ordinal: number;
+  phase: 'received' | 'committed' | 'delivered';
+  theme: string;
+  clientRevision: number;
+  receivedAt: number;
+  committedAt: number | null;
+  releasedAt: number | null;
+  deliveredAt: number | null;
+  status: number | null;
+  acceptedWrite: boolean;
+  staleIgnored: boolean;
+  finalCommittedTheme: string;
+};
+
+type Prc028FetchSummary = {
+  seq: number;
+  theme: string;
+  clientRevision: number;
+};
+
+function evaluatePrc028ThemeConvergenceOracle(params: {
+  expectedFinalTheme: string;
+  a1Ordinal: number;
+  intermediateTheme: string;
+  txLog: Prc028ThemeTxRecord[];
+  fetches: Prc028FetchSummary[];
+  inFlightCount: number;
+  pendingFetchCount: number;
+  serverTheme: string;
+}): {
+  settled: boolean;
+  ok: boolean;
+  mode: 'pending' | 'post_b_a2_committed' | 'coalesced_no_b_commit' | 'failed';
+  reason: string;
+} {
+  const {
+    expectedFinalTheme,
+    a1Ordinal,
+    intermediateTheme,
+    txLog,
+    fetches,
+    inFlightCount,
+    pendingFetchCount,
+    serverTheme,
+  } = params;
+  if (inFlightCount > 0 || pendingFetchCount > 0) {
+    return { settled: false, ok: false, mode: 'pending', reason: `in_flight(server=${inFlightCount},client=${pendingFetchCount})` };
+  }
+  if (fetches.length !== txLog.length) {
+    return { settled: false, ok: false, mode: 'pending', reason: `fetch_tx_mismatch(fetches=${fetches.length},tx=${txLog.length})` };
+  }
+  if (txLog.some((t) => t.deliveredAt === null)) {
+    return { settled: false, ok: false, mode: 'pending', reason: 'undelivered_tx_remaining' };
+  }
+  if (txLog.length === 0 || fetches.length === 0) {
+    return { settled: false, ok: false, mode: 'pending', reason: 'no_theme_tx' };
+  }
+  const lastTx = txLog[txLog.length - 1];
+  const lastFetch = fetches[fetches.length - 1];
+  if (serverTheme !== expectedFinalTheme || lastTx.theme !== expectedFinalTheme || lastFetch.theme !== expectedFinalTheme) {
+    return {
+      settled: false,
+      ok: false,
+      mode: 'pending',
+      reason: `awaiting_final_convergence(server=${serverTheme},lastTx=${lastTx.theme},lastFetch=${lastFetch.theme})`,
+    };
+  }
+  const intermediateB = [...txLog]
+    .reverse()
+    .find((t) => t.ordinal > a1Ordinal && t.theme === intermediateTheme);
+  if (intermediateB) {
+    const postBA2 = txLog.find(
+      (t) =>
+        t.ordinal > intermediateB.ordinal &&
+        t.theme === expectedFinalTheme &&
+        t.committedAt !== null &&
+        t.deliveredAt !== null &&
+        t.acceptedWrite &&
+        !t.staleIgnored &&
+        t.clientRevision > intermediateB.clientRevision,
+    );
+    if (!postBA2) {
+      return { settled: true, ok: false, mode: 'failed', reason: 'missing_post_b_a2_commit' };
+    }
+    return { settled: true, ok: true, mode: 'post_b_a2_committed', reason: 'post_b_a2_committed_and_settled' };
+  }
+  return { settled: true, ok: true, mode: 'coalesced_no_b_commit', reason: 'coalesced_without_intermediate_commit' };
 }
 
 function makeCleanHistorySessions() {
@@ -2575,6 +2674,9 @@ test('PRC028-PW05: [F01] Rapid successive preference clicks (midnight -> Lab Lig
   let serverTheme = 'midnight';
   let serverRevision = 1;
   let heldOnce = false;
+  let inFlightCount = 0;
+  let ordinalSeq = 0;
+  const txLog: Prc028ThemeTxRecord[] = [];
   let releaseFirst!: () => void;
   const firstGate = new Promise<void>((res) => { releaseFirst = res; });
 
@@ -2600,18 +2702,39 @@ test('PRC028-PW05: [F01] Rapid successive preference clicks (midnight -> Lab Lig
       });
     }
     const body = (req.postDataJSON() ?? {}) as Record<string, any>;
-    if (!body.keepalive && body.preferences?.theme) {
-      if (!heldOnce) {
-        heldOnce = true;
-        await firstGate;
-      }
-      serverTheme = body.preferences.theme;
+    const isThemePut = !body.keepalive && Boolean(body.preferences?.theme);
+    let tx: Prc028ThemeTxRecord | null = null;
+    if (isThemePut) {
+      inFlightCount += 1;
+      tx = {
+        ordinal: ++ordinalSeq,
+        phase: 'received',
+        theme: String(body.preferences.theme),
+        clientRevision: Number(body.clientRevision || 0),
+        receivedAt: Date.now(),
+        committedAt: null,
+        releasedAt: null,
+        deliveredAt: null,
+        status: null,
+        acceptedWrite: false,
+        staleIgnored: false,
+        finalCommittedTheme: serverTheme,
+      };
+      txLog.push(tx);
     }
-    serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
+    try {
+      if (isThemePut) {
+        if (!heldOnce) {
+          heldOnce = true;
+          await firstGate;
+        }
+        serverTheme = String(body.preferences.theme);
+        tx!.committedAt = Date.now();
+        tx!.phase = 'committed';
+        tx!.finalCommittedTheme = serverTheme;
+      }
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+      const payload = {
         success: true,
         acceptedWrite: true,
         staleIgnored: false,
@@ -2620,32 +2743,115 @@ test('PRC028-PW05: [F01] Rapid successive preference clicks (midnight -> Lab Lig
         revision: serverRevision,
         appliedSessionIds: [],
         staleSessionIds: [],
-      }),
-    });
+      };
+      if (tx) tx.releasedAt = Date.now();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(payload),
+      });
+      if (tx) {
+        tx.deliveredAt = Date.now();
+        tx.status = 200;
+        tx.acceptedWrite = true;
+        tx.phase = 'delivered';
+      }
+    } finally {
+      if (isThemePut) {
+        inFlightCount = Math.max(0, inFlightCount - 1);
+      }
+    }
   });
 
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await gotoWorkspaceReady(page);
-  await openSettingsThemeTab(page);
+  const readClientPrefState = () =>
+    page.evaluate(() => ({
+      fetches: ((window as any).__prc028Fetches || [])
+        .filter((f: any) => f.method === 'PUT' && !f.keepalive && f.body?.preferences?.theme)
+        .map((f: any) => ({
+          seq: Number(f.seq),
+          theme: String(f.body.preferences.theme),
+          clientRevision: Number(f.body.clientRevision || 0),
+        })),
+      pendingFetchCount: Number((window as any).__prc028PendingFetchCount || 0),
+    }));
 
-  await page.getByRole('button', { name: /Lab Light/i }).click();
-  await expect.poll(() => heldOnce, { timeout: 5000 }).toBe(true);
-  await page.getByRole('button', { name: /midnight/i }).click();
-  await page.getByRole('button', { name: /Lab Light/i }).click();
+  try {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
 
-  releaseFirst();
-  await expect.poll(() => serverTheme, { timeout: 5000 }).toBe('light');
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+    await expect.poll(() => heldOnce, { timeout: 5000 }).toBe(true);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await page.getByRole('button', { name: /Lab Light/i }).click();
 
-  // Verify subsequent normal PUTs never restored midnight after convergence
-  const finalPrefPuts = await page.evaluate(() =>
-    ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && !f.keepalive && f.body?.preferences?.theme),
-  );
-  expect(finalPrefPuts[finalPrefPuts.length - 1].body.preferences.theme).toBe('light');
+    releaseFirst();
 
-  await page.reload();
-  await expect(page.locator('#model-selector-container')).toBeVisible();
-  await openSettingsThemeTab(page);
-  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+    // Wait for A1 commit & delivery explicitly before checking overall queue convergence.
+    await expect.poll(() => txLog.some((t) => t.ordinal === 1 && t.deliveredAt !== null), { timeout: 5000 }).toBe(true);
+    const a1Tx = txLog[0];
+    expect(a1Tx.theme).toBe('light');
+
+    // Wait for full transport + server settlement (never assert mid-flight on A1's serverTheme).
+    let lastDiag = '';
+    await expect.poll(
+      async () => {
+        const client = await readClientPrefState();
+        const verdict = evaluatePrc028ThemeConvergenceOracle({
+          expectedFinalTheme: 'light',
+          a1Ordinal: a1Tx.ordinal,
+          intermediateTheme: 'midnight',
+          txLog,
+          fetches: client.fetches,
+          inFlightCount,
+          pendingFetchCount: client.pendingFetchCount,
+          serverTheme,
+        });
+        lastDiag = JSON.stringify({ verdict, serverTheme, inFlightCount, client, txLog });
+        return verdict.settled && verdict.ok;
+      },
+      { timeout: 5000, message: `PRC028-PW05 did not converge cleanly: ${lastDiag}` },
+    ).toBe(true);
+
+    const postSettleClient = await readClientPrefState();
+    const postSettleOracle = evaluatePrc028ThemeConvergenceOracle({
+      expectedFinalTheme: 'light',
+      a1Ordinal: a1Tx.ordinal,
+      intermediateTheme: 'midnight',
+      txLog,
+      fetches: postSettleClient.fetches,
+      inFlightCount,
+      pendingFetchCount: postSettleClient.pendingFetchCount,
+      serverTheme,
+    });
+    expect(postSettleOracle.ok, `Convergence oracle failed: ${JSON.stringify({ postSettleOracle, txLog, postSettleClient })}`).toBe(true);
+    expect(postSettleClient.fetches[postSettleClient.fetches.length - 1].theme).toBe('light');
+    expect(txLog[txLog.length - 1].theme).toBe('light');
+    expect(serverTheme).toBe('light');
+    expect(txLog.length).toBeLessThanOrEqual(4);
+
+    // Reload and verify persisted server-backed hydration + confirm no late midnight PUT arrived.
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toBeVisible();
+    await openSettingsThemeTab(page);
+    await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+
+    expect(serverTheme).toBe('light');
+    expect(txLog[txLog.length - 1].theme).toBe('light');
+    const postReloadCheck = evaluatePrc028ThemeConvergenceOracle({
+      expectedFinalTheme: 'light',
+      a1Ordinal: a1Tx.ordinal,
+      intermediateTheme: 'midnight',
+      txLog,
+      fetches: txLog.map((t) => ({ seq: t.ordinal, theme: t.theme, clientRevision: t.clientRevision })),
+      inFlightCount,
+      pendingFetchCount: 0,
+      serverTheme,
+    });
+    expect(postReloadCheck.ok, `Post-reload convergence regressed: ${JSON.stringify({ postReloadCheck, txLog })}`).toBe(true);
+  } finally {
+    releaseFirst();
+  }
 });
 
 test('PRC028-PW06: [F01/F02] Separates synthetic pagehide, unacknowledged abort-on-reload, and acknowledged server-backed hydration', async ({ page }) => {
@@ -5742,10 +5948,22 @@ test('PREF01A-PW11: [F02][R01] A1 -> distinct committed B -> A2 with delayed A1 
     ).toBe(true);
     // Assert honestly what happened to any post-A1 queued A2 PUTs:
     // Because A1 was queued before B committed at rev 10, any post-B A2 dispatched under
-    // the pre-stale clientRevision MUST NOT falsely claim to have overwritten B if rejected.
-    await expect.poll(() => srv.txLog.filter((t) => t.seq > a1Seq).length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+    // Wait for all post-A1 queued preference transactions to settle before inspecting lastTx
+    // (avoids premature read while an intermediate B request is still in flight).
+    await expect.poll(
+      () => {
+        const post = srv.txLog.filter((t) => t.seq > a1Seq);
+        return (
+          post.length >= 1 &&
+          post.every((t) => t.deliveredAt !== null) &&
+          post[post.length - 1].body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'
+        );
+      },
+      { timeout: 5000 },
+    ).toBe(true);
     const postA1Txs = srv.txLog.filter((t) => t.seq > a1Seq);
     const lastTx = postA1Txs[postA1Txs.length - 1];
+    expect(lastTx.deliveredAt).not.toBeNull();
     expect(lastTx.body.preferences?.currentModel).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
     // Reload reconciles strictly to server-authoritative state (honest oracle — no false positive).
     const serverModelAfterQueue = srv.getPrefs().currentModel;
@@ -6209,4 +6427,875 @@ test('PREF01A1-PW12: [R03] Explicit preference fast-path sends zero sessions, em
   expect(prefPutCount).toBe(1);
   await page.reload();
   await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+});
+
+// ===========================================================================
+// PREF-01A.2: Deterministic Preference Convergence & Negative-Control Matrix
+// ===========================================================================
+
+test('PREF01A2-PW01: [F01/F03] Negative control deterministically reproduces premature-observation failure while strict oracle waits and passes', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  const a1Gate = createDeferredBarrier();
+  const bGate = createDeferredBarrier();
+  let serverTheme = 'midnight';
+  let serverRevision = 1;
+  let a1Held = false;
+  let bHeld = false;
+  let inFlightCount = 0;
+  let ordinalSeq = 0;
+  const txLog: Prc028ThemeTxRecord[] = [];
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    const isThemePut = !body.keepalive && Boolean(body.preferences?.theme);
+    let tx: Prc028ThemeTxRecord | null = null;
+    if (isThemePut) {
+      inFlightCount += 1;
+      tx = {
+        ordinal: ++ordinalSeq,
+        phase: 'received',
+        theme: String(body.preferences.theme),
+        clientRevision: Number(body.clientRevision || 0),
+        receivedAt: Date.now(),
+        committedAt: null,
+        releasedAt: null,
+        deliveredAt: null,
+        status: null,
+        acceptedWrite: false,
+        staleIgnored: false,
+        finalCommittedTheme: serverTheme,
+      };
+      txLog.push(tx);
+    }
+    try {
+      if (isThemePut && tx!.theme === 'light' && !a1Held) {
+        a1Held = true;
+        await a1Gate.promise;
+      } else if (isThemePut && tx!.theme === 'midnight' && !bHeld) {
+        bHeld = true;
+        await bGate.promise;
+      }
+      if (isThemePut) {
+        serverTheme = tx!.theme;
+        tx!.committedAt = Date.now();
+        tx!.phase = 'committed';
+        tx!.finalCommittedTheme = serverTheme;
+      }
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+      if (tx) tx.releasedAt = Date.now();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          noOp: false,
+          partial: Boolean(body.partial),
+          revision: serverRevision,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        }),
+      });
+      if (tx) {
+        tx.deliveredAt = Date.now();
+        tx.status = 200;
+        tx.acceptedWrite = true;
+        tx.phase = 'delivered';
+      }
+    } finally {
+      if (isThemePut) inFlightCount = Math.max(0, inFlightCount - 1);
+    }
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+
+    // Step 1: A1 ('light') dispatched and held.
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+    await expect.poll(() => a1Held, { timeout: 5000 }).toBe(true);
+
+    // Step 2: Click B ('midnight'), release A1 so B dispatches deterministically and holds at bGate.
+    await page.getByRole('button', { name: /midnight/i }).click();
+    a1Gate.resolve();
+    await expect.poll(() => bHeld, { timeout: 5000 }).toBe(true);
+
+    // Step 3: Click A2 ('light') while B is deterministically held in flight.
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+
+    // Prove the OLD oracle fails right now while B is in flight (serverTheme is still A1's 'light'!).
+    expect(serverTheme).toBe('light');
+    const prematureClient = await page.evaluate(() => ({
+      fetches: ((window as any).__prc028Fetches || [])
+        .filter((f: any) => f.method === 'PUT' && !f.keepalive && f.body?.preferences?.theme)
+        .map((f: any) => ({ seq: Number(f.seq), theme: String(f.body.preferences.theme), clientRevision: Number(f.body.clientRevision || 0) })),
+      pendingFetchCount: Number((window as any).__prc028PendingFetchCount || 0),
+    }));
+    const oldOracleLastTheme = prematureClient.fetches[prematureClient.fetches.length - 1].theme;
+    expect(oldOracleLastTheme).toBe('midnight');
+
+    // Prove the STRICT oracle reports NOT settled (never falsely fails or passes mid-flight).
+    const midFlightVerdict = evaluatePrc028ThemeConvergenceOracle({
+      expectedFinalTheme: 'light',
+      a1Ordinal: 1,
+      intermediateTheme: 'midnight',
+      txLog,
+      fetches: prematureClient.fetches,
+      inFlightCount,
+      pendingFetchCount: prematureClient.pendingFetchCount,
+      serverTheme,
+    });
+    expect(midFlightVerdict.settled).toBe(false);
+
+    // Step 4: Release B and confirm runtime dispatches and commits post-B A2 ('light').
+    bGate.resolve();
+    await expect.poll(
+      async () => {
+        const c = await page.evaluate(() => ({
+          fetches: ((window as any).__prc028Fetches || [])
+            .filter((f: any) => f.method === 'PUT' && !f.keepalive && f.body?.preferences?.theme)
+            .map((f: any) => ({ seq: Number(f.seq), theme: String(f.body.preferences.theme), clientRevision: Number(f.body.clientRevision || 0) })),
+          pendingFetchCount: Number((window as any).__prc028PendingFetchCount || 0),
+        }));
+        const v = evaluatePrc028ThemeConvergenceOracle({
+          expectedFinalTheme: 'light',
+          a1Ordinal: 1,
+          intermediateTheme: 'midnight',
+          txLog,
+          fetches: c.fetches,
+          inFlightCount,
+          pendingFetchCount: c.pendingFetchCount,
+          serverTheme,
+        });
+        return v.settled && v.ok && v.mode === 'post_b_a2_committed';
+      },
+      { timeout: 5000 },
+    ).toBe(true);
+
+    expect(txLog.map((t) => t.theme)).toEqual(['light', 'midnight', 'light']);
+    expect(txLog[2].clientRevision).toBeGreaterThan(txLog[1].clientRevision);
+    expect(serverTheme).toBe('light');
+  } finally {
+    a1Gate.resolve();
+    bGate.resolve();
+  }
+});
+
+test('PREF01A2-PW02: [Case A] Controlled A1 held -> B dispatched & committed -> post-B A2 committed persists across two reloads', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  const bAckGate = createDeferredBarrier();
+  let serverTheme = 'midnight';
+  let serverRevision = 1;
+  let bCommitted = false;
+  let inFlightCount = 0;
+  let ordinalSeq = 0;
+  const txLog: Prc028ThemeTxRecord[] = [];
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    const isThemePut = !body.keepalive && Boolean(body.preferences?.theme);
+    let tx: Prc028ThemeTxRecord | null = null;
+    if (isThemePut) {
+      inFlightCount += 1;
+      tx = {
+        ordinal: ++ordinalSeq,
+        phase: 'received',
+        theme: String(body.preferences.theme),
+        clientRevision: Number(body.clientRevision || 0),
+        receivedAt: Date.now(),
+        committedAt: null,
+        releasedAt: null,
+        deliveredAt: null,
+        status: null,
+        acceptedWrite: false,
+        staleIgnored: false,
+        finalCommittedTheme: serverTheme,
+      };
+      txLog.push(tx);
+    }
+    try {
+      if (isThemePut) {
+        serverTheme = tx!.theme;
+        tx!.committedAt = Date.now();
+        tx!.phase = 'committed';
+        tx!.finalCommittedTheme = serverTheme;
+        if (tx!.theme === 'midnight' && !bCommitted) {
+          bCommitted = true;
+          await bAckGate.promise;
+        }
+      }
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+      if (tx) tx.releasedAt = Date.now();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          noOp: false,
+          partial: Boolean(body.partial),
+          revision: serverRevision,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        }),
+      });
+      if (tx) {
+        tx.deliveredAt = Date.now();
+        tx.status = 200;
+        tx.acceptedWrite = true;
+        tx.phase = 'delivered';
+      }
+    } finally {
+      if (isThemePut) inFlightCount = Math.max(0, inFlightCount - 1);
+    }
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+    await expect.poll(() => txLog.some((t) => t.ordinal === 1 && t.deliveredAt !== null), { timeout: 5000 }).toBe(true);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await expect.poll(() => bCommitted, { timeout: 5000 }).toBe(true);
+    // Select A2 while B is committed server-side and its ACK is withheld.
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+    bAckGate.resolve();
+
+    await expect.poll(
+      async () => {
+        const c = await page.evaluate(() => ({
+          fetches: ((window as any).__prc028Fetches || [])
+            .filter((f: any) => f.method === 'PUT' && !f.keepalive && f.body?.preferences?.theme)
+            .map((f: any) => ({ seq: Number(f.seq), theme: String(f.body.preferences.theme), clientRevision: Number(f.body.clientRevision || 0) })),
+          pendingFetchCount: Number((window as any).__prc028PendingFetchCount || 0),
+        }));
+        const v = evaluatePrc028ThemeConvergenceOracle({
+          expectedFinalTheme: 'light',
+          a1Ordinal: 1,
+          intermediateTheme: 'midnight',
+          txLog,
+          fetches: c.fetches,
+          inFlightCount,
+          pendingFetchCount: c.pendingFetchCount,
+          serverTheme,
+        });
+        return v.settled && v.ok && v.mode === 'post_b_a2_committed';
+      },
+      { timeout: 5000 },
+    ).toBe(true);
+    expect(txLog.length).toBe(3);
+
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toBeVisible();
+    await openSettingsThemeTab(page);
+    await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toBeVisible();
+    await openSettingsThemeTab(page);
+    await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+  } finally {
+    bAckGate.resolve();
+  }
+});
+
+test('PREF01A2-PW03: [Case B] Rapid midnight -> Lab Light in same JS tick coalesces without stray midnight commit', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 1;
+  const txLog: Prc028ThemeTxRecord[] = [];
+  let ordinalSeq = 0;
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences?.theme) {
+      serverTheme = String(body.preferences.theme);
+      txLog.push({
+        ordinal: ++ordinalSeq,
+        phase: 'delivered',
+        theme: serverTheme,
+        clientRevision: Number(body.clientRevision || 0),
+        receivedAt: Date.now(),
+        committedAt: Date.now(),
+        releasedAt: Date.now(),
+        deliveredAt: Date.now(),
+        status: 200,
+        acceptedWrite: true,
+        staleIgnored: false,
+        finalCommittedTheme: serverTheme,
+      });
+    }
+    serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => txLog.length, { timeout: 5000 }).toBe(1);
+  // Dispatch B ('midnight') and A2 ('light') synchronously in the same JS tick inside the 50ms debounce window.
+  await page.evaluate(() => {
+    const buttons = Array.from(document.querySelectorAll('button'));
+    const mid = buttons.find((b) => /midnight/i.test(b.textContent || ''));
+    const light = buttons.find((b) => /Lab Light/i.test(b.textContent || ''));
+    if (!mid || !light) throw new Error('Theme buttons not found');
+    mid.click();
+    light.click();
+  });
+
+  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+  expect(serverTheme).toBe('light');
+  expect(txLog.every((t) => t.theme === 'light')).toBe(true);
+});
+
+test('PREF01A2-PW04: [Case C] Intermediate B rejected with HTTP 503 recovers cleanly on A2 with bounded writes', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 1;
+  let rejectedBOnce = false;
+  const themeTxs: Array<{ theme: string; status: number }> = [];
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences?.theme) {
+      const requested = String(body.preferences.theme);
+      if (requested === 'midnight' && !rejectedBOnce) {
+        rejectedBOnce = true;
+        themeTxs.push({ theme: requested, status: 503 });
+        return route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'temporary_unavailable' }),
+        });
+      }
+      serverTheme = requested;
+      themeTxs.push({ theme: requested, status: 200 });
+    }
+    serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => serverTheme, { timeout: 5000 }).toBe('light');
+  await page.getByRole('button', { name: /midnight/i }).click();
+  await expect.poll(() => rejectedBOnce, { timeout: 5000 }).toBe(true);
+  // Server stayed on 'light' (never accepted rejected 'midnight').
+  expect(serverTheme).toBe('light');
+  // Subsequent explicit switch to classic/cyberpunk then back to Lab Light recovers cleanly.
+  await page.getByRole('button', { name: /Classic/i }).click();
+  await expect.poll(() => serverTheme, { timeout: 5000 }).toBe('monochrome');
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => serverTheme, { timeout: 5000 }).toBe('light');
+  expect(themeTxs.length).toBeLessThanOrEqual(5);
+
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+});
+
+test('PREF01A2-PW05: [Case D] Intermediate B returning staleIgnored emits sanitized warning and never blindly overwrites', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 1;
+  let staleHit = false;
+  const warnings: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'warning') warnings.push(msg.text());
+  });
+  const prefPuts: string[] = [];
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences?.theme) {
+      const requested = String(body.preferences.theme);
+      prefPuts.push(requested);
+      if (requested === 'light' && !staleHit) {
+        staleHit = true;
+        serverTheme = 'cyberpunk';
+        serverRevision = 12;
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: false,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: false,
+            revision: 12,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          }),
+        });
+      }
+      serverTheme = requested;
+    }
+    serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => staleHit, { timeout: 5000 }).toBe(true);
+  await expect.poll(() => warnings.some((w) => w.includes('State sync ignored as stale by server; server revision:') && w.includes('12')), { timeout: 5000 }).toBe(true);
+  expect(prefPuts).toHaveLength(1);
+  // Reload reconciles honestly to server-authoritative 'cyberpunk' (zero blind overwrite).
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /cyberpunk/i })).toHaveClass(/border-cyan-500/);
+});
+
+test('PREF01A2-PW06: [Case E] Committed A2 after B with lost ACK (502) persists server-committed Lab Light across reload', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 1;
+  let a2CommittedWithLostAck = false;
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (!body.keepalive && body.preferences?.theme) {
+      const requested = String(body.preferences.theme);
+      serverTheme = requested;
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+      if (requested === 'light' && !a2CommittedWithLostAck) {
+        a2CommittedWithLostAck = true;
+        return route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'ack_lost_post_commit', revision: serverRevision }),
+        });
+      }
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(body.partial),
+        revision: serverRevision,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+  });
+
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /Lab Light/i }).click();
+  await expect.poll(() => a2CommittedWithLostAck, { timeout: 5000 }).toBe(true);
+  expect(serverTheme).toBe('light');
+
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toBeVisible();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+});
+
+test('PREF01A2-PW07: [Case G/I] Mixed dirty session + rapid theme convergence keeps keepalive strictly session-only and writes bounded', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  let serverTheme = 'midnight';
+  let serverRevision = 2;
+  const serverSessions = new Map<string, any>(makeCleanHistorySessions().map((s) => [s.id, s]));
+  const themeTxLog: Prc028ThemeTxRecord[] = [];
+  let ordinalSeq = 0;
+  let inFlightCount = 0;
+  let bHeld = false;
+  const bGate = createDeferredBarrier();
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: Array.from(serverSessions.values()),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: TALL_NVIDIA_MODELS[0],
+            theme: serverTheme,
+            showSkillSuggestions: true,
+          },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    const isThemePut = !body.keepalive && Boolean(body.preferences?.theme);
+    let tx: Prc028ThemeTxRecord | null = null;
+    if (isThemePut) {
+      inFlightCount += 1;
+      tx = {
+        ordinal: ++ordinalSeq,
+        phase: 'received',
+        theme: String(body.preferences.theme),
+        clientRevision: Number(body.clientRevision || 0),
+        receivedAt: Date.now(),
+        committedAt: null,
+        releasedAt: null,
+        deliveredAt: null,
+        status: null,
+        acceptedWrite: false,
+        staleIgnored: false,
+        finalCommittedTheme: serverTheme,
+      };
+      themeTxLog.push(tx);
+    }
+    try {
+      if (isThemePut && tx!.theme === 'midnight' && !bHeld) {
+        bHeld = true;
+        await bGate.promise;
+      }
+      const appliedIds: string[] = [];
+      if (Array.isArray(body.sessions)) {
+        for (const s of body.sessions) {
+          serverSessions.set(String(s.id), JSON.parse(JSON.stringify(s)));
+          appliedIds.push(String(s.id));
+        }
+      }
+      if (isThemePut) {
+        serverTheme = tx!.theme;
+        tx!.committedAt = Date.now();
+        tx!.phase = 'committed';
+        tx!.finalCommittedTheme = serverTheme;
+      }
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+      if (tx) tx.releasedAt = Date.now();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          acceptedWrite: true,
+          staleIgnored: false,
+          noOp: false,
+          partial: Boolean(body.partial),
+          revision: serverRevision,
+          appliedSessionIds: appliedIds,
+          staleSessionIds: [],
+        }),
+      });
+      if (tx) {
+        tx.deliveredAt = Date.now();
+        tx.status = 200;
+        tx.acceptedWrite = true;
+        tx.phase = 'delivered';
+      }
+    } finally {
+      if (isThemePut) inFlightCount = Math.max(0, inFlightCount - 1);
+    }
+  });
+
+  try {
+    const composer = await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+    await expect.poll(() => themeTxLog.some((t) => t.ordinal === 1 && t.deliveredAt !== null), { timeout: 5000 }).toBe(true);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await expect.poll(() => bHeld, { timeout: 5000 }).toBe(true);
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+
+    const closeBtn = page.getByRole('button', { name: /Close/i }).first();
+    if (await closeBtn.isVisible().catch(() => false)) {
+      await closeBtn.click();
+    } else {
+      await page.keyboard.press('Escape');
+    }
+    await expect(page.getByRole('button', { name: /^Theme$/i })).toBeHidden({ timeout: 5000 });
+    await composer.fill('PREF01A2_MIXED_CONVERGENCE');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length === 1);
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+
+    await expect.poll(
+      async () => page.evaluate(() => ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive).length),
+      { timeout: 5000 },
+    ).toBeGreaterThanOrEqual(1);
+    const keepalives = await page.evaluate(() => ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && f.keepalive));
+    for (const kp of keepalives) {
+      expect(kp.body?.preferences).toBeUndefined();
+      expect(JSON.stringify(kp.body?.sessions)).toContain('PREF01A2_MIXED_CONVERGENCE');
+    }
+
+    bGate.resolve();
+    await page.evaluate(() => {
+      (window as any).__prc02Emit(0, 'text', 'PREF01A2_MIXED_REPLY');
+      (window as any).__prc02End(0);
+    });
+
+    await expect.poll(
+      async () => {
+        const c = await page.evaluate(() => ({
+          fetches: ((window as any).__prc028Fetches || [])
+            .filter((f: any) => f.method === 'PUT' && !f.keepalive && f.body?.preferences?.theme)
+            .map((f: any) => ({ seq: Number(f.seq), theme: String(f.body.preferences.theme), clientRevision: Number(f.body.clientRevision || 0) })),
+          pendingFetchCount: Number((window as any).__prc028PendingFetchCount || 0),
+        }));
+        const v = evaluatePrc028ThemeConvergenceOracle({
+          expectedFinalTheme: 'light',
+          a1Ordinal: 1,
+          intermediateTheme: 'midnight',
+          txLog: themeTxLog,
+          fetches: c.fetches,
+          inFlightCount,
+          pendingFetchCount: c.pendingFetchCount,
+          serverTheme,
+        });
+        return v.settled && v.ok && v.mode === 'post_b_a2_committed';
+      },
+      { timeout: 5000 },
+    ).toBe(true);
+    expect(themeTxLog.length).toBeLessThanOrEqual(5);
+  } finally {
+    bGate.resolve();
+  }
+});
+
+test('PREF01A2-PW08: [Case H/I] Model preference A1 -> held B -> A2 converges on A2 across two reloads with bounded writes', async ({ page }) => {
+  const bGate = createDeferredBarrier();
+  let bHeld = false;
+  let a1Seq = -1;
+  let bSeq = -1;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ seq, body }) => {
+      if (body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' && a1Seq === -1) {
+        a1Seq = seq;
+      } else if (body.preferences?.currentModel === 'nvidia/llama-3.3-nemotron-super-49b-v1' && !bHeld) {
+        bHeld = true;
+        bSeq = seq;
+        await bGate.promise;
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+    await selectHeaderModel(page, 'nemotron-super-49b');
+    await expect.poll(() => bHeld, { timeout: 5000 }).toBe(true);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    bGate.resolve();
+
+    await expect.poll(
+      () =>
+        srv.txLog.some(
+          (t) =>
+            t.seq > bSeq &&
+            t.body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' &&
+            t.committedAt !== null &&
+            t.deliveredAt !== null,
+        ) &&
+        srv.txLog.every((t) => t.deliveredAt !== null) &&
+        srv.getPrefs().currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      { timeout: 5000 },
+    ).toBe(true);
+
+    const modelPuts = srv.txLog.filter((t) => Boolean(t.body.preferences?.currentModel));
+    expect(modelPuts.length).toBeLessThanOrEqual(4);
+    expect(modelPuts[modelPuts.length - 1].body.preferences?.currentModel).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+  } finally {
+    bGate.resolve();
+  }
 });
