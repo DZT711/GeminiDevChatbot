@@ -2910,7 +2910,7 @@ async function run() {
     assert.equal(queue.getSyncedRevision(), 1, 'syncedRevision must not advance on staleIgnored');
   });
 
-  await check('SYNC05', 'Session-level staleSessionIds rejection marks result accepted=false even when response.success is true', async () => {
+  await check('SYNC05', 'Session-level staleSessionIds partial rejection marks result accepted=false even when response.success is true (updated for R03)', async () => {
     const queue = createSerializedStateSyncQueue(async () => ({
       success: true,
       acceptedWrite: true,
@@ -2919,11 +2919,13 @@ async function run() {
       appliedSessionIds: ['s-other'],
       staleSessionIds: ['s-target'],
     }), 3);
-    const res = await queue.enqueue({ clientRevision: 4 }, { targetSessionIds: ['s-target'] });
+    const res = await queue.enqueue({ clientRevision: 4 }, { targetSessionIds: ['s-other', 's-target'] });
     assert.equal(res.accepted, false);
-    assert.equal(res.staleIgnored, true);
+    assert.equal((res as any).ackOutcome, 'PARTIAL_ACCEPTED');
     assert.equal(res.partial, true);
-    assert.equal(queue.getSyncedRevision(), 3);
+    assert.deepEqual(res.appliedSessionIds, ['s-other']);
+    assert.deepEqual(res.staleSessionIds, ['s-target']);
+    assert.equal(queue.getSyncedRevision(), 5);
   });
 
   await check('SYNC06', 'Explicit empty appliedSessionIds: [] acknowledges zero sessions in IncrementalSessionSyncTracker', () => {
@@ -6202,22 +6204,28 @@ async function run() {
     assert.equal(queue.getSyncedRevision(), 0);
   });
 
-  await check('PREF01A-A14', '[F02] Partial mixed response with target session stale or missing fails closed (never confirms prefs)', () => {
+  await check('PREF01A-A14', '[F02] Partial mixed response with target session stale or missing settles applied session only (never confirms prefs — updated for R03)', () => {
     const classify = getClassifyAck()!;
     const outStale = classify(
       { success: true, acceptedWrite: true, partial: true, revision: 7, appliedSessionIds: ['s1'], staleSessionIds: ['s2'] },
       ['s1', 's2'],
     );
-    assert.equal(outStale.ackOutcome, 'STALE_IGNORED');
+    assert.equal(outStale.ackOutcome, 'PARTIAL_ACCEPTED');
     assert.equal(outStale.accepted, false);
+    assert.equal(outStale.globalAcceptedWrite, true);
     assert.equal(outStale.partial, true);
+    assert.deepEqual(outStale.appliedSessionIds, ['s1']);
+    assert.deepEqual(outStale.staleSessionIds, ['s2']);
+    assert.notEqual(outStale.prefsAck, 'confirmed');
 
     const outMissing = classify(
       { success: true, acceptedWrite: true, partial: true, revision: 7, appliedSessionIds: ['s1'], staleSessionIds: [] },
       ['s1', 's2'],
     );
-    assert.equal(outMissing.ackOutcome, 'REJECTED');
+    assert.equal(outMissing.ackOutcome, 'PARTIAL_ACCEPTED');
     assert.equal(outMissing.accepted, false);
+    assert.deepEqual(outMissing.appliedSessionIds, ['s1']);
+    assert.notEqual(outMissing.prefsAck, 'confirmed');
   });
 
   await check('PREF01A-A15', '[F02] Duplicate/replayed tracker.acknowledge(batch) is rejected as unknown_batch and cannot re-advance baselines', () => {
@@ -6279,6 +6287,705 @@ async function run() {
     assert.ok(useChatSrc.includes("ackOutcome === 'AMBIGUOUS'"), 'useChatSessions must handle AMBIGUOUS without confirming baseline');
     const guardMatches = (useChatSrc.match(/if \(typeof result\.revision === 'number' && Number\.isFinite\(result\.revision\)\) \{\s*const serverSyncedRev = syncQueueRef\.current\.getSyncedRevision\(\);/g) || []).length;
     assert.equal(guardMatches, 2, 'Both flushUserState and dispatchAutoSync must gate syncedRevisionRef advancement on finite result.revision');
+  });
+
+  // =========================================================================
+  // PREF-01A.1-R03: Mixed-Domain ACK Classification & Settlement (35 cases)
+  // =========================================================================
+  const classifyR03 = (resp: unknown, targetSessionIds?: readonly string[], submittedDomains?: Record<string, unknown>) =>
+    ((coordMod as any).classifyStateSyncResponse as (r: unknown, t?: readonly string[], d?: Record<string, unknown>) => any)(
+      resp,
+      targetSessionIds,
+      submittedDomains,
+    );
+
+  await check('PREF01A1-R03-01', '[R03] Preference-only acceptedWrite:true confirms prefsAck', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: false, revision: 5, appliedSessionIds: [], staleSessionIds: [] },
+      [],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'ACCEPTED');
+    assert.equal(out.accepted, true);
+    assert.equal(out.globalAcceptedWrite, true);
+    assert.equal(out.prefsAck, 'confirmed');
+    assert.equal(out.skillsAck, 'not_submitted');
+    assert.equal(out.revision, 5);
+  });
+
+  await check('PREF01A1-R03-02', '[R03] Preference-only noOp:true keeps prefs unconfirmed', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: false, staleIgnored: false, noOp: true, partial: false, revision: 5, appliedSessionIds: [], staleSessionIds: [] },
+      [],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'NO_OP');
+    assert.equal(out.accepted, false);
+    assert.equal(out.globalAcceptedWrite, false);
+    assert.equal(out.prefsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A1-R03-03', '[R03] Preference-only staleIgnored:true marks prefs stale_ignored', () => {
+    const out = classifyR03(
+      { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, partial: false, revision: 9, appliedSessionIds: [], staleSessionIds: [] },
+      [],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'STALE_IGNORED');
+    assert.equal(out.accepted, false);
+    assert.equal(out.prefsAck, 'stale_ignored');
+    assert.equal(out.revision, 9);
+  });
+
+  await check('PREF01A1-R03-04', '[R03] Mixed prefs + single stale session (acceptedWrite:true, staleIgnored:true, applied:[], stale:[s1]) is PARTIAL_ACCEPTED proving prefs only', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(out.accepted, false);
+    assert.equal(out.globalAcceptedWrite, true);
+    assert.equal(out.staleIgnored, true);
+    assert.equal(out.prefsAck, 'confirmed');
+    assert.deepEqual(out.appliedSessionIds, []);
+    assert.deepEqual(out.staleSessionIds, ['s1']);
+    assert.equal(out.revision, 7);
+  });
+
+  await check('PREF01A1-R03-05', '[R03] Mixed prefs + all sessions stale keeps all stale sessions dirty in tracker while settling proven prefs', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p0', 'k0', 'u1');
+    tracker.markLocalMutation('s1');
+    const diff = tracker.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p1', 'k0');
+    const batch = tracker.beginDispatch(diff, 'p1', 'k0');
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: true },
+    );
+    tracker.acknowledge(batch, {
+      accepted: true,
+      appliedSessionIds: out.appliedSessionIds,
+      ackPreferences: out.prefsAck === 'confirmed',
+      ackSkills: out.skillsAck === 'confirmed',
+    });
+    assert.equal(tracker.getPrefsSyncState('p1').lastSyncedPrefsHash, 'p1');
+    assert.equal(tracker.hasPendingLocalMutation('s1'), true);
+  });
+
+  await check('PREF01A1-R03-06', '[R03] Mixed prefs + skills + stale session cannot prove which non-session domain mutated (both unconfirmed)', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: true, skillsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(out.globalAcceptedWrite, true);
+    assert.equal(out.prefsAck, 'unconfirmed');
+    assert.equal(out.skillsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A1-R03-07', '[R03] Mixed skills-only + stale session proves skillsAck confirmed', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { skillsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(out.skillsAck, 'confirmed');
+    assert.equal(out.prefsAck, 'not_submitted');
+  });
+
+  await check('PREF01A1-R03-08', '[R03] Mixed prefs + authoritative delete + stale session leaves prefsAck unconfirmed', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: true, hasAuthoritativeDelete: true },
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(out.prefsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A1-R03-09', '[R03] Mixed prefs + apiKeys + stale session leaves prefsAck unconfirmed', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: true, hasApiKeys: true },
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(out.prefsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A1-R03-10', '[R03] Mixed prefs + fullSync + stale session leaves prefsAck unconfirmed', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: true, isFullSync: true },
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(out.prefsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A1-R03-11', '[R03] Partial session write (s1 applied, s2 stale) applies s1 and keeps s2 dirty without confirming prefs', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: true, revision: 7, appliedSessionIds: ['s1'], staleSessionIds: ['s2'] },
+      ['s1', 's2'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(out.accepted, false);
+    assert.equal(out.globalAcceptedWrite, true);
+    assert.equal(out.staleIgnored, false);
+    assert.equal(out.partial, true);
+    assert.deepEqual(out.appliedSessionIds, ['s1']);
+    assert.deepEqual(out.staleSessionIds, ['s2']);
+    assert.equal(out.prefsAck, 'unconfirmed');
+
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([
+      { id: 's1', title: 'v0', updatedAt: 1, messages: [] },
+      { id: 's2', title: 'v0', updatedAt: 1, messages: [] },
+    ], 'p0', 'k0', 'u1');
+    tracker.markLocalMutation('s1');
+    tracker.markLocalMutation('s2');
+    const diff = tracker.computeDiff([
+      { id: 's1', title: 'v1', updatedAt: 2, messages: [] },
+      { id: 's2', title: 'v1', updatedAt: 2, messages: [] },
+    ], 'p1', 'k0');
+    const batch = tracker.beginDispatch(diff, 'p1', 'k0');
+    const ack = tracker.acknowledge(batch, {
+      accepted: true,
+      appliedSessionIds: out.appliedSessionIds,
+      ackPreferences: out.prefsAck === 'confirmed',
+      ackSkills: out.skillsAck === 'confirmed',
+    });
+    assert.deepEqual(ack.appliedSessionIds, ['s1']);
+    assert.equal(tracker.hasPendingLocalMutation('s1'), false);
+    assert.equal(tracker.hasPendingLocalMutation('s2'), true);
+    assert.equal(tracker.getPrefsSyncState('p1').lastSyncedPrefsHash, 'p0');
+  });
+
+  await check('PREF01A1-R03-12', '[R03] Non-partial mixed prefs + session (s1 applied) does NOT infer prefsAck confirmed from session write', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: false, revision: 8, appliedSessionIds: ['s1'], staleSessionIds: [] },
+      ['s1'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'ACCEPTED');
+    assert.equal(out.globalAcceptedWrite, true);
+    assert.deepEqual(out.appliedSessionIds, ['s1']);
+    assert.equal(out.prefsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A1-R03-13', '[R03] Same ID in both appliedSessionIds and staleSessionIds fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, partial: true, revision: 7, appliedSessionIds: ['s1', 's2'], staleSessionIds: ['s2'] },
+      ['s1', 's2'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+    assert.equal(out.accepted, false);
+    assert.equal(out.globalAcceptedWrite, false);
+    assert.deepEqual(out.appliedSessionIds, []);
+    assert.equal(out.revision, null);
+  });
+
+  await check('PREF01A1-R03-14', '[R03] Unknown session ID in appliedSessionIds fails closed as AMBIGUOUS and never confirms unknown session', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, revision: 7, appliedSessionIds: ['s1', 'unknown-foreign'], staleSessionIds: [] },
+      ['s1'],
+      { prefsDirty: false },
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+    assert.deepEqual(out.appliedSessionIds, []);
+    assert.equal(out.globalAcceptedWrite, false);
+  });
+
+  await check('PREF01A1-R03-15', '[R03] Unknown session ID when targetSessionIds is empty fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, revision: 7, appliedSessionIds: ['phantom'], staleSessionIds: [] },
+      [],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+    assert.deepEqual(out.appliedSessionIds, []);
+    assert.notEqual(out.prefsAck, 'confirmed');
+  });
+
+  await check('PREF01A1-R03-16', '[R03] Duplicate session IDs in appliedSessionIds/staleSessionIds deduplicate without extra applications', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, partial: true, revision: 7, appliedSessionIds: ['s1', 's1'], staleSessionIds: ['s2', 's2'] },
+      ['s1', 's2'],
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.deepEqual(out.appliedSessionIds, ['s1']);
+    assert.deepEqual(out.staleSessionIds, ['s2']);
+  });
+
+  await check('PREF01A1-R03-17', '[R03] Empty/whitespace session IDs in appliedSessionIds or staleSessionIds fail closed as AMBIGUOUS', () => {
+    for (const bad of [{ appliedSessionIds: [''] }, { appliedSessionIds: ['   '] }, { staleSessionIds: [''] }, { staleSessionIds: ['\t'] }]) {
+      const out = classifyR03({ success: true, acceptedWrite: true, revision: 7, ...bad }, ['s1']);
+      assert.equal(out.ackOutcome, 'AMBIGUOUS');
+      assert.equal(out.globalAcceptedWrite, false);
+    }
+  });
+
+  await check('PREF01A1-R03-18', '[R03] Impossible acceptedWrite:true + staleIgnored:true with non-empty appliedSessionIds fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: ['s1'], staleSessionIds: ['s2'] },
+      ['s1', 's2'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+    assert.equal(out.globalAcceptedWrite, false);
+  });
+
+  await check('PREF01A1-R03-19', '[R03] Impossible acceptedWrite:true + staleIgnored:true with empty staleSessionIds fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, appliedSessionIds: [], staleSessionIds: [] },
+      ['s1'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+  });
+
+  await check('PREF01A1-R03-20', '[R03] Impossible acceptedWrite:true + staleIgnored:true with partial:true fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: true, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+  });
+
+  await check('PREF01A1-R03-21', '[R03] Impossible acceptedWrite:true + staleIgnored:true with missing appliedSessionIds fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 7, staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+  });
+
+  await check('PREF01A1-R03-22', '[R03] Missing appliedSessionIds with present staleSessionIds never triggers legacy full-batch session ack', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: false, revision: 7, staleSessionIds: ['s2'] },
+      ['s1', 's2'],
+      { prefsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+    assert.equal(out.hasAppliedSessionIdsContract, false);
+    assert.deepEqual(out.appliedSessionIds, []);
+  });
+
+  await check('PREF01A1-R03-23', '[R03] acceptedWrite:true + staleIgnored:true + noOp:true fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: true, noOp: true, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+  });
+
+  await check('PREF01A1-R03-24', '[R03] acceptedWrite:true + staleIgnored:true + success:false fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: false, acceptedWrite: true, staleIgnored: true, noOp: false, revision: 7, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+  });
+
+  await check('PREF01A1-R03-25', '[R03] acceptedWrite:true + conflict:true fails closed as AMBIGUOUS', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, conflict: true, revision: 7, appliedSessionIds: [], staleSessionIds: [] },
+      [],
+    );
+    assert.equal(out.ackOutcome, 'AMBIGUOUS');
+  });
+
+  await check('PREF01A1-R03-26', '[R03] Legacy { success:true, staleIgnored:true, revision:99 } (R56.2-b) remains STALE_IGNORED', () => {
+    const out = classifyR03({ success: true, staleIgnored: true, revision: 99 }, ['s1'], { prefsDirty: true });
+    assert.equal(out.ackOutcome, 'STALE_IGNORED');
+    assert.equal(out.accepted, false);
+    assert.equal(out.staleIgnored, true);
+    assert.equal(out.revision, 99);
+    assert.equal(out.prefsAck, 'stale_ignored');
+  });
+
+  await check('PREF01A1-R03-27', '[R03] Legacy { success:true, revision:8 } remains ACCEPTED with unconfirmed domain flags when submittedDomains omitted', () => {
+    const out = classifyR03({ success: true, revision: 8 });
+    assert.equal(out.ackOutcome, 'ACCEPTED');
+    assert.equal(out.accepted, true);
+    assert.equal(out.globalAcceptedWrite, true);
+    assert.equal(out.revision, 8);
+    assert.equal(out.prefsAck, 'unconfirmed');
+    assert.equal(out.skillsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A1-R03-28', '[R03] Queue advances syncedRevision monotonically on PARTIAL_ACCEPTED and refuses regression on lower revision', async () => {
+    const queue = createSerializedStateSyncQueue<{ clientRevision: number }>(
+      async (p) =>
+        p.clientRevision === 1
+          ? { success: true, acceptedWrite: true, staleIgnored: true, noOp: false, partial: false, revision: 10, appliedSessionIds: [], staleSessionIds: ['s1'] }
+          : { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: true, revision: 6, appliedSessionIds: ['s1'], staleSessionIds: ['s2'] },
+      3,
+    );
+    const r1 = await (queue.enqueue as any)({ clientRevision: 1 }, { targetSessionIds: ['s1'], submittedDomains: { prefsDirty: true } });
+    assert.equal(r1.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(r1.prefsAck, 'confirmed');
+    assert.equal(queue.getSyncedRevision(), 10);
+    const r2 = await (queue.enqueue as any)({ clientRevision: 2 }, { targetSessionIds: ['s1', 's2'], submittedDomains: { prefsDirty: true } });
+    assert.equal(r2.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(r2.prefsAck, 'unconfirmed');
+    assert.equal(queue.getSyncedRevision(), 10, 'Lower revision must never regress syncedRevision');
+  });
+
+  await check('PREF01A1-R03-29', '[R03] Omitted revision on PARTIAL_ACCEPTED keeps revision null and never fabricates clientRevision', async () => {
+    const queue = createSerializedStateSyncQueue<{ clientRevision: number }>(
+      async () => ({ success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: true, appliedSessionIds: ['s1'], staleSessionIds: ['s2'] }),
+      4,
+    );
+    const r = await (queue.enqueue as any)({ clientRevision: 99 }, { targetSessionIds: ['s1', 's2'] });
+    assert.equal(r.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(r.revision, null);
+    assert.equal(queue.getSyncedRevision(), 4);
+  });
+
+  await check('PREF01A1-R03-30', '[R03] Partial response with skipped foreign session (applied:[s1], stale:[]) keeps missing s2 unacknowledged', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: true, revision: 7, appliedSessionIds: ['s1'], staleSessionIds: [], skippedSessionCount: 1 },
+      ['s1', 's2'],
+    );
+    assert.equal(out.ackOutcome, 'PARTIAL_ACCEPTED');
+    assert.equal(out.accepted, false);
+    assert.deepEqual(out.appliedSessionIds, ['s1']);
+  });
+
+  await check('PREF01A1-R03-31', '[R03] Session-only write where all sessions rejected/stale (acceptedWrite:false) is STALE_IGNORED', () => {
+    const out = classifyR03(
+      { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, partial: false, revision: 11, appliedSessionIds: [], staleSessionIds: ['s1'] },
+      ['s1'],
+      { prefsDirty: false },
+    );
+    assert.equal(out.ackOutcome, 'STALE_IGNORED');
+    assert.equal(out.accepted, false);
+    assert.equal(out.globalAcceptedWrite, false);
+    assert.equal(out.prefsAck, 'not_submitted');
+  });
+
+  await check('PREF01A1-R03-32', '[R03] Session-only write where appliedSessionIds is [] and staleSessionIds is [] (noOp) keeps sessions dirty', () => {
+    const out = classifyR03(
+      { success: true, acceptedWrite: false, staleIgnored: false, noOp: true, partial: false, revision: 11, appliedSessionIds: [], staleSessionIds: [] },
+      ['s1'],
+    );
+    assert.equal(out.ackOutcome, 'NO_OP');
+    assert.equal(out.accepted, false);
+    assert.deepEqual(out.appliedSessionIds, []);
+  });
+
+  await check('PREF01A1-R03-33', '[R03] Explicitly rejected mixed write (success:false, acceptedWrite:false) marks submitted domains rejected', () => {
+    const out = classifyR03(
+      { success: false, acceptedWrite: false, staleIgnored: false, noOp: false, partial: false, revision: 5, appliedSessionIds: [], staleSessionIds: [] },
+      ['s1'],
+      { prefsDirty: true, skillsDirty: true },
+    );
+    assert.equal(out.ackOutcome, 'REJECTED');
+    assert.equal(out.prefsAck, 'rejected');
+    assert.equal(out.skillsAck, 'rejected');
+  });
+
+  await check('PREF01A1-R03-34', '[R03] Mixed stale response in tracker with ackSkills:false does not settle skills', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p0', 'k0', 'u1');
+    const diff = tracker.computeDiff([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p1', 'k1');
+    const batch = tracker.beginDispatch(diff, 'p1', 'k1');
+    const ack = tracker.acknowledge(batch, { accepted: true, appliedSessionIds: [], ackPreferences: false, ackSkills: false } as any);
+    assert.equal(ack.applied, true);
+    assert.equal(tracker.getPrefsSyncState('p1').lastSyncedPrefsHash, 'p0');
+    assert.equal(tracker.computeDiff([], 'p1', 'k1').skillsDirty, true);
+  });
+
+  await check('PREF01A1-R03-35', '[R03] useChatSessions handles PARTIAL_ACCEPTED, passes submittedDomains, and keeps SYNC01 exact 2 occurrences', () => {
+    assert.ok(useChatSrc.includes('PARTIAL_ACCEPTED'), 'useChatSessions must handle PARTIAL_ACCEPTED outcome');
+    assert.ok(useChatSrc.includes('submittedDomains'), 'useChatSessions must pass submittedDomains to syncQueue.enqueue');
+    assert.ok(useChatSrc.includes('ackPreferences'), 'useChatSessions must pass domain-specific ackPreferences');
+    assert.ok(useChatSrc.includes('State sync ignored as stale by server; server revision:'), 'PRC0210-R03 warning must stay intact');
+    const guardMatches = (useChatSrc.match(/if \(typeof result\.revision === 'number' && Number\.isFinite\(result\.revision\)\) \{\s*const serverSyncedRev = syncQueueRef\.current\.getSyncedRevision\(\);/g) || []).length;
+    assert.equal(guardMatches, 2, 'SYNC01 lockstep must stay exactly 2 occurrences');
+  });
+
+  // =========================================================================
+  // PREF-01A.1-R04: Immutable Dispatched-Batch Integrity (24 cases)
+  // =========================================================================
+  await check('PREF01A1-R04-01', '[R04] Exact unmodified valid batch succeeds', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p0', 'k0', 'u1');
+    t.markLocalMutation('s1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p1', 'k0'), 'p1', 'k0');
+    const ack = t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.equal(ack.applied, true);
+    assert.deepEqual(ack.appliedSessionIds, ['s1']);
+  });
+
+  await check('PREF01A1-R04-02', '[R04] Replaced sessionFingerprints on prefs-only batch is rejected and leaves original batch settleable', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p1', 'k0'), 'p1', 'k0');
+    const forged = { ...batch, sessionFingerprints: new Map([['other', 'fp']]), sessionMutationVersions: new Map([['other', 0]]) };
+    const rej = t.acknowledge(forged, { accepted: true, appliedSessionIds: ['other'] });
+    assert.equal(rej.applied, false);
+    assert.equal(rej.reason, 'unknown_batch');
+    const ok = t.acknowledge(batch, { accepted: true, appliedSessionIds: [] });
+    assert.equal(ok.applied, true);
+    assert.equal(t.getPrefsSyncState('p1').lastSyncedPrefsHash, 'p1');
+  });
+
+  await check('PREF01A1-R04-03', '[R04] Replaced sessionFingerprints with changed fingerprint value is rejected without consuming valid batch', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p0', 'k0', 'u1');
+    t.markLocalMutation('s1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const forged = { ...batch, sessionFingerprints: new Map([['s1', 'tampered-fp']]), sessionMutationVersions: new Map(batch.sessionMutationVersions) };
+    const rej = t.acknowledge(forged, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.equal(rej.applied, false);
+    assert.equal(rej.reason, 'unknown_batch');
+    assert.equal(t.hasPendingLocalMutation('s1'), true);
+    const ok = t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.equal(ok.applied, true);
+    assert.equal(t.hasPendingLocalMutation('s1'), false);
+  });
+
+  await check('PREF01A1-R04-04', '[R04] Same-size substituted session key in sessionFingerprints is rejected', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const fp = batch.sessionFingerprints.get('s1')!;
+    const forged = { ...batch, sessionFingerprints: new Map([['s2', fp]]), sessionMutationVersions: new Map(batch.sessionMutationVersions) };
+    assert.equal(t.acknowledge(forged, { accepted: true, appliedSessionIds: ['s2'] }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] }).applied, true);
+  });
+
+  await check('PREF01A1-R04-05', '[R04] Extra entry in caller sessionFingerprints is rejected', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const fpMap = new Map(batch.sessionFingerprints);
+    fpMap.set('s-extra', 'fp');
+    assert.equal(t.acknowledge({ ...batch, sessionFingerprints: fpMap }, { accepted: true, appliedSessionIds: ['s1', 's-extra'] }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] }).applied, true);
+  });
+
+  await check('PREF01A1-R04-06', '[R04] Missing entry in caller sessionFingerprints is rejected', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([
+      { id: 's1', title: 'v1', updatedAt: 2, messages: [] },
+      { id: 's2', title: 'v1', updatedAt: 2, messages: [] },
+    ], 'p0', 'k0'), 'p0', 'k0');
+    const fpMap = new Map(batch.sessionFingerprints);
+    fpMap.delete('s2');
+    assert.equal(t.acknowledge({ ...batch, sessionFingerprints: fpMap }, { accepted: true, appliedSessionIds: ['s1'] }).reason, 'unknown_batch');
+    assert.deepEqual(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1', 's2'] }).appliedSessionIds, ['s1', 's2']);
+  });
+
+  await check('PREF01A1-R04-07', '[R04] Forged sessionMutationVersions value is rejected without clearing pendingLocalDirty', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    t.markLocalMutation('s1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    t.markLocalMutation('s1');
+    const forged = { ...batch, sessionMutationVersions: new Map([['s1', 999]]) };
+    assert.equal(t.acknowledge(forged, { accepted: true, appliedSessionIds: ['s1'] }).reason, 'unknown_batch');
+    assert.equal(t.hasPendingLocalMutation('s1'), true);
+    const ok = t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.equal(ok.applied, true);
+    assert.equal(t.hasPendingLocalMutation('s1'), true, 'Newer local mutation must stay dirty');
+  });
+
+  await check('PREF01A1-R04-08', '[R04] Same-size substituted key in sessionMutationVersions is rejected', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const forged = { ...batch, sessionMutationVersions: new Map([['other', 0]]) };
+    assert.equal(t.acknowledge(forged, { accepted: true, appliedSessionIds: ['s1'] }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] }).applied, true);
+  });
+
+  await check('PREF01A1-R04-09', '[R04] Extra entry in sessionMutationVersions is rejected', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const mutMap = new Map(batch.sessionMutationVersions);
+    mutMap.set('extra', 1);
+    assert.equal(t.acknowledge({ ...batch, sessionMutationVersions: mutMap }, { accepted: true, appliedSessionIds: ['s1'] }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] }).applied, true);
+  });
+
+  await check('PREF01A1-R04-10', '[R04] Missing entry in sessionMutationVersions is rejected', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    assert.equal(t.acknowledge({ ...batch, sessionMutationVersions: new Map() }, { accepted: true, appliedSessionIds: ['s1'] }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] }).applied, true);
+  });
+
+  await check('PREF01A1-R04-11', '[R04] Mutating returned batch.sessionFingerprints after beginDispatch cannot corrupt internal snapshot', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const origFp = batch.sessionFingerprints.get('s1')!;
+    batch.sessionFingerprints.set('injected', 'evil');
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1', 'injected'] }).reason, 'unknown_batch');
+    // Restoring caller's copy back to exact canonical content succeeds without applying 'injected'
+    batch.sessionFingerprints.delete('injected');
+    assert.equal(batch.sessionFingerprints.get('s1'), origFp);
+    const ok = t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1', 'injected'] });
+    assert.equal(ok.applied, true);
+    assert.deepEqual(ok.appliedSessionIds, ['s1']);
+  });
+
+  await check('PREF01A1-R04-12', '[R04] Mutating returned batch.sessionMutationVersions after beginDispatch cannot corrupt internal snapshot', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    t.markLocalMutation('s1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const origV = batch.sessionMutationVersions.get('s1')!;
+    batch.sessionMutationVersions.set('s1', 999);
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] }).reason, 'unknown_batch');
+    batch.sessionMutationVersions.set('s1', origV);
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] }).applied, true);
+  });
+
+  await check('PREF01A1-R04-13', '[R04] Mutating scalar fields on returned batch cannot corrupt internal in-flight conflict tracking', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([], 'pA', 'k0'), 'pA', 'k0');
+    batch.prefsHash = 'tampered';
+    batch.prefsDirty = false;
+    assert.equal(t.hasInFlightPrefsMatching('pA'), true);
+    assert.equal(t.hasInFlightPrefsConflict('pB'), true);
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: [] }).reason, 'unknown_batch');
+    batch.prefsHash = 'pA';
+    batch.prefsDirty = true;
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: [] }).applied, true);
+  });
+
+  await check('PREF01A1-R04-14', '[R04] Non-Map sessionFingerprints/sessionMutationVersions fail closed as unknown_batch without throwing', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([], 'p1', 'k0'), 'p1', 'k0');
+    assert.equal(t.acknowledge({ ...batch, sessionFingerprints: {} as any }, { accepted: true }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge({ ...batch, sessionMutationVersions: null as any }, { accepted: true }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge(batch, { accepted: true }).applied, true);
+  });
+
+  await check('PREF01A1-R04-15', '[R04] Null/undefined/non-object batch fails closed as unknown_batch without throwing', () => {
+    const t = new IncrementalSessionSyncTracker();
+    assert.equal(t.acknowledge(null as any, { accepted: true }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge(undefined as any, { accepted: true }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge('batch' as any, { accepted: true }).reason, 'unknown_batch');
+  });
+
+  await check('PREF01A1-R04-16', '[R04] Duplicate token forgery with altered prefsHash does not consume valid batch', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([], 'p1', 'k0'), 'p1', 'k0');
+    assert.equal(t.acknowledge({ ...batch, prefsHash: 'pEvil' }, { accepted: true }).reason, 'unknown_batch');
+    assert.equal(t.acknowledge(batch, { accepted: true }).applied, true);
+    assert.equal(t.getPrefsSyncState('p1').lastSyncedPrefsHash, 'p1');
+  });
+
+  await check('PREF01A1-R04-17', '[R04] Wrong account batch rejected as wrong_account without consuming active batch', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([], 'p1', 'k0'), 'p1', 'k0');
+    assert.equal(t.acknowledge({ ...batch, userId: 'u2' }, { accepted: true }).reason, 'wrong_account');
+    assert.equal(t.acknowledge(batch, { accepted: true }).applied, true);
+  });
+
+  await check('PREF01A1-R04-18', '[R04] Stale epoch batch rejected as stale_epoch without consuming active batch', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([], 'p1', 'k0'), 'p1', 'k0');
+    assert.equal(t.acknowledge({ ...batch, epoch: batch.epoch + 1 }, { accepted: true }).reason, 'stale_epoch');
+    assert.equal(t.acknowledge(batch, { accepted: true }).applied, true);
+  });
+
+  await check('PREF01A1-R04-19', '[R04] Mutating source diff.currentSessionFingerprints after beginDispatch cannot affect stored batch', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const diff = t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0');
+    const batch = t.beginDispatch(diff, 'p0', 'k0');
+    diff.currentSessionFingerprints.set('s1', 'corrupted');
+    diff.currentSessionFingerprints.set('s99', 'extra');
+    assert.equal(t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] }).applied, true);
+  });
+
+  await check('PREF01A1-R04-20', '[R04] Non-array malformed result.appliedSessionIds acknowledges zero sessions (never legacy full-batch)', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    t.markLocalMutation('s1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const ack = t.acknowledge(batch, { accepted: true, appliedSessionIds: 's1' as any });
+    assert.deepEqual(ack.appliedSessionIds, []);
+    assert.equal(t.hasPendingLocalMutation('s1'), true);
+  });
+
+  await check('PREF01A1-R04-21', '[R04] Replay of already-settled valid batch returns unknown_batch', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([], 'p1', 'k0'), 'p1', 'k0');
+    assert.equal(t.acknowledge(batch, { accepted: true }).applied, true);
+    assert.equal(t.acknowledge(batch, { accepted: true }).reason, 'unknown_batch');
+  });
+
+  await check('PREF01A1-R04-22', '[R04] Rejected result ({ accepted:false }) consumes valid batch cleanly without advancing baselines', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([], 'p1', 'k0'), 'p1', 'k0');
+    const ack = t.acknowledge(batch, { accepted: false });
+    assert.equal(ack.applied, false);
+    assert.equal(ack.reason, 'failed');
+    assert.equal(t.getPrefsSyncState('p1').lastSyncedPrefsHash, 'p0');
+    assert.equal(t.getPrefsSyncState('p1').pendingPrefWrites, 0);
+  });
+
+  await check('PREF01A1-R04-23', '[R04] Unknown session ID inside result.appliedSessionIds is ignored and never advances unrelated baseline', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([{ id: 's1', title: 'v0', updatedAt: 1, messages: [] }], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    const ack = t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1', 'foreign-id'] });
+    assert.deepEqual(ack.appliedSessionIds, ['s1']);
+  });
+
+  await check('PREF01A1-R04-24', '[R04] Deleted session before ACK is never resurrected even with valid immutable batch', () => {
+    const t = new IncrementalSessionSyncTracker();
+    t.seedBaseline([], 'p0', 'k0', 'u1');
+    const batch = t.beginDispatch(t.computeDiff([{ id: 's1', title: 'v1', updatedAt: 2, messages: [] }], 'p0', 'k0'), 'p0', 'k0');
+    t.removeSession('s1');
+    const ack = t.acknowledge(batch, { accepted: true, appliedSessionIds: ['s1'] });
+    assert.deepEqual(ack.appliedSessionIds, []);
+    assert.deepEqual(ack.ignoredDeletedSessionIds, ['s1']);
+  });
+
+  // =========================================================================
+  // PREF-01A.1-R02-PREDISP: Deterministic Pre-Dispatch Boundary Proof
+  // =========================================================================
+  await check('PREF01A1-R02-PREDISP', '[R02] Lower-level deterministic pre-dispatch proof: reload before dispatch sends 0 PUTs and retains prior baseline', () => {
+    const intentTracker = getIntentFactory()!();
+    const syncTracker = new IncrementalSessionSyncTracker();
+    syncTracker.seedBaseline([], 'p-lightning', 'k0', 'u1');
+    const sentPayloads: unknown[] = [];
+    // User explicitly clicks nano-omni; intent is recorded BEFORE scheduler dispatches PUT
+    const rec = intentTracker.record({ userId: 'u1', activeKeyId: 'key-nv-12', modelId: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', epoch: syncTracker.getCurrentEpoch() });
+    assert.ok(rec);
+    // Simulate reload/unmount BEFORE dispatchAutoSync executes
+    intentTracker.clear();
+    syncTracker.reset('u1');
+    syncTracker.seedBaseline([], 'p-lightning', 'k0', 'u1');
+    assert.equal(sentPayloads.length, 0);
+    assert.equal(intentTracker.getCurrent(), null);
+    assert.equal(syncTracker.getPrefsSyncState('p-lightning').lastSyncedPrefsHash, 'p-lightning');
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

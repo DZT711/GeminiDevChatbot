@@ -923,8 +923,24 @@ export function createKeepaliveDeduplicationTracker() {
   };
 }
 
+export type DomainAckStatus =
+  | 'confirmed'
+  | 'unconfirmed'
+  | 'stale_ignored'
+  | 'rejected'
+  | 'not_submitted';
+
+export interface SubmittedSyncDomains {
+  prefsDirty?: boolean;
+  skillsDirty?: boolean;
+  hasAuthoritativeDelete?: boolean;
+  hasApiKeys?: boolean;
+  isFullSync?: boolean;
+}
+
 export type StateSyncAckOutcome =
   | 'ACCEPTED'
+  | 'PARTIAL_ACCEPTED'
   | 'STALE_IGNORED'
   | 'REJECTED'
   | 'NO_OP'
@@ -950,6 +966,7 @@ export interface StateSyncResponse {
 export interface StateSyncResult {
   ackOutcome: StateSyncAckOutcome;
   accepted: boolean;
+  globalAcceptedWrite?: boolean;
   staleIgnored: boolean;
   partial: boolean;
   noOp: boolean;
@@ -957,7 +974,10 @@ export interface StateSyncResult {
   revision: number | null;
   appliedSessionIds: string[];
   hasAppliedSessionIdsContract?: boolean;
+  hasStaleSessionIdsContract?: boolean;
   staleSessionIds: string[];
+  prefsAck?: DomainAckStatus;
+  skillsAck?: DomainAckStatus;
   correlationId?: string;
   timingsMs?: Record<string, unknown>;
   error?: unknown;
@@ -966,13 +986,17 @@ export interface StateSyncResult {
 export interface ClassifiedStateSyncAck {
   ackOutcome: Exclude<StateSyncAckOutcome, 'TRANSPORT_FAILURE' | 'OBSOLETE_RESPONSE'>;
   accepted: boolean;
+  globalAcceptedWrite: boolean;
   staleIgnored: boolean;
   partial: boolean;
   noOp: boolean;
   revision: number | null;
   appliedSessionIds: string[];
   hasAppliedSessionIdsContract: boolean;
+  hasStaleSessionIdsContract: boolean;
   staleSessionIds: string[];
+  prefsAck: DomainAckStatus;
+  skillsAck: DomainAckStatus;
   correlationId?: string;
   timingsMs?: Record<string, unknown>;
 }
@@ -989,18 +1013,37 @@ export interface ClassifiedStateSyncAck {
  */
 export function classifyStateSyncResponse(
   resp: unknown,
-  targetSessionIds: readonly string[] = [],
+  targetSessionIds?: readonly string[],
+  submittedDomains?: SubmittedSyncDomains,
 ): ClassifiedStateSyncAck {
+  const prefsSubmitted = submittedDomains?.prefsDirty === true;
+  const skillsSubmitted = submittedDomains?.skillsDirty === true;
+  const hasOtherNonSession = Boolean(
+    submittedDomains?.hasAuthoritativeDelete ||
+    submittedDomains?.hasApiKeys ||
+    submittedDomains?.isFullSync,
+  );
+  const unconfirmedPrefs: DomainAckStatus = submittedDomains
+    ? (prefsSubmitted ? 'unconfirmed' : 'not_submitted')
+    : 'unconfirmed';
+  const unconfirmedSkills: DomainAckStatus = submittedDomains
+    ? (skillsSubmitted ? 'unconfirmed' : 'not_submitted')
+    : 'unconfirmed';
+
   const ambiguous = (correlationId?: string): ClassifiedStateSyncAck => ({
     ackOutcome: 'AMBIGUOUS',
     accepted: false,
+    globalAcceptedWrite: false,
     staleIgnored: false,
     partial: false,
     noOp: false,
     revision: null,
     appliedSessionIds: [],
     hasAppliedSessionIdsContract: false,
+    hasStaleSessionIdsContract: false,
     staleSessionIds: [],
+    prefsAck: unconfirmedPrefs,
+    skillsAck: unconfirmedSkills,
     ...(correlationId ? { correlationId } : {}),
   });
 
@@ -1033,21 +1076,44 @@ export function classifyStateSyncResponse(
     parsedRev = r.revision;
   }
 
-  const isStringArray = (val: unknown): val is string[] =>
-    Array.isArray(val) && val.every((item) => typeof item === 'string');
+  const isNonEmptyStringArray = (val: unknown): val is string[] =>
+    Array.isArray(val) && val.every((item) => typeof item === 'string' && item.trim().length > 0);
 
-  if (r.appliedSessionIds !== undefined && !isStringArray(r.appliedSessionIds)) {
+  if (r.appliedSessionIds !== undefined && !isNonEmptyStringArray(r.appliedSessionIds)) {
     return ambiguous(correlationId);
   }
-  if (r.staleSessionIds !== undefined && !isStringArray(r.staleSessionIds)) {
+  if (r.staleSessionIds !== undefined && !isNonEmptyStringArray(r.staleSessionIds)) {
     return ambiguous(correlationId);
   }
 
   const hasAppliedSessionIdsContract = Array.isArray(r.appliedSessionIds);
-  const appliedSessionIds = hasAppliedSessionIdsContract ? (r.appliedSessionIds as string[]) : [];
+  const rawAppliedIds = hasAppliedSessionIdsContract ? (r.appliedSessionIds as string[]) : [];
   const hasStaleSessionIdsContract = Array.isArray(r.staleSessionIds);
-  const staleSessionIds = hasStaleSessionIdsContract ? (r.staleSessionIds as string[]) : [];
-  const hasSessionAckContract = hasAppliedSessionIdsContract || hasStaleSessionIdsContract;
+  const rawStaleIds = hasStaleSessionIdsContract ? (r.staleSessionIds as string[]) : [];
+
+  // Deduplicate session IDs preserving order so duplicates never cause extra applications.
+  const appliedSessionIds = Array.from(new Set(rawAppliedIds));
+  const staleSessionIds = Array.from(new Set(rawStaleIds));
+  const appliedSet = new Set(appliedSessionIds);
+  const staleSet = new Set(staleSessionIds);
+
+  // Conflicting session IDs appearing in both applied and stale lists fail closed.
+  for (const id of appliedSessionIds) {
+    if (staleSet.has(id)) {
+      return ambiguous(correlationId);
+    }
+  }
+
+  const hasExplicitTargets = Array.isArray(targetSessionIds);
+  const canonicalTargets = hasExplicitTargets
+    ? Array.from(
+        new Set(targetSessionIds.filter((id) => typeof id === 'string' && id.trim().length > 0)),
+      )
+    : [];
+  const targetSet = new Set(canonicalTargets);
+  const targetMarkedStale = canonicalTargets.some((id) => staleSet.has(id));
+  const hasUnknownApplied =
+    hasExplicitTargets && hasAppliedSessionIdsContract && appliedSessionIds.some((id) => !targetSet.has(id));
 
   const success = r.success as boolean | undefined;
   const acceptedWrite = r.acceptedWrite as boolean | undefined;
@@ -1056,11 +1122,41 @@ export function classifyStateSyncResponse(
   const partial = Boolean(r.partial);
   const conflict = r.conflict as boolean | undefined;
 
+  // Reject impossible unknown session IDs in appliedSessionIds when targets were explicitly provided
+  // (UserController only emits IDs that were present in the submitted sessions array).
+  // Exception: if every explicit target was rejected as stale and zero targets were applied,
+  // fail closed below as STALE_IGNORED with filtered appliedSessionIds: [] (ACK-01 compatibility).
+  const isTargetOnlyStaleWithSiblingApplied =
+    hasUnknownApplied &&
+    targetMarkedStale &&
+    staleIgnored !== true &&
+    appliedSessionIds.every((id) => !targetSet.has(id));
+
+  if (hasUnknownApplied && !isTargetOnlyStaleWithSiblingApplied) {
+    return ambiguous(correlationId);
+  }
+
   // Reject contradictory write-confirmation combinations fail-closed as AMBIGUOUS.
-  // Legacy HTTP 200 `{ success: true, staleIgnored: true }` (acceptedWrite omitted) is
-  // handled fail-closed as STALE_IGNORED below (`R56.2-b` contract).
+  // Under UserController.ts:1915-1937, `acceptedWrite:true && staleIgnored:true` is ONLY
+  // legitimate when: success !== false, noOp !== true, conflict !== true, partial !== true,
+  // both appliedSessionIds & staleSessionIds arrays are present, appliedSessionIds is EMPTY,
+  // and staleSessionIds is NON-EMPTY (proving nonSessionMutated === true while all sessions were stale).
+  const isLegitimateMixedNonSessionWithAllSessionsStale =
+    acceptedWrite === true &&
+    staleIgnored === true &&
+    success !== false &&
+    noOp !== true &&
+    conflict !== true &&
+    partial !== true &&
+    hasAppliedSessionIdsContract &&
+    hasStaleSessionIdsContract &&
+    appliedSessionIds.length === 0 &&
+    staleSessionIds.length > 0;
+
   if (
-    (acceptedWrite === true && (success === false || staleIgnored === true || noOp === true || conflict === true)) ||
+    (acceptedWrite === true && (success === false || noOp === true || conflict === true)) ||
+    (acceptedWrite === true && staleIgnored === true && !isLegitimateMixedNonSessionWithAllSessionsStale) ||
+    (acceptedWrite === true && hasStaleSessionIdsContract && !hasAppliedSessionIdsContract) ||
     (success === true && conflict === true) ||
     (acceptedWrite === false && success === true && noOp !== true && staleIgnored !== true)
   ) {
@@ -1072,23 +1168,103 @@ export function classifyStateSyncResponse(
     revision: parsedRev,
     appliedSessionIds,
     hasAppliedSessionIdsContract,
+    hasStaleSessionIdsContract,
     staleSessionIds,
     ...(correlationId ? { correlationId } : {}),
   };
 
-  const targetMarkedStale = targetSessionIds.some((id) => staleSessionIds.includes(id));
+  if (isTargetOnlyStaleWithSiblingApplied) {
+    return {
+      ...base,
+      appliedSessionIds: [],
+      staleSessionIds: staleSessionIds.filter((id) => targetSet.has(id)),
+      ackOutcome: 'STALE_IGNORED',
+      accepted: false,
+      globalAcceptedWrite: false,
+      staleIgnored: true,
+      noOp: Boolean(noOp),
+      prefsAck: submittedDomains ? (prefsSubmitted ? 'stale_ignored' : 'not_submitted') : 'unconfirmed',
+      skillsAck: submittedDomains ? (skillsSubmitted ? 'stale_ignored' : 'not_submitted') : 'unconfirmed',
+    };
+  }
+
+  const hasSessionAckContract = hasAppliedSessionIdsContract || hasStaleSessionIdsContract;
   const targetMissingFromApplied =
     hasSessionAckContract &&
-    targetSessionIds.length > 0 &&
-    targetSessionIds.some((id) => !appliedSessionIds.includes(id));
+    canonicalTargets.length > 0 &&
+    canonicalTargets.some((id) => !appliedSet.has(id));
 
+  // Confirmed write (either acceptedWrite:true OR legacy { success:true } with no contradictions/stale).
+  const isConfirmedGlobalWrite =
+    acceptedWrite === true ||
+    (acceptedWrite === undefined && success === true && staleIgnored !== true && noOp !== true);
+
+  if (isConfirmedGlobalWrite) {
+    // Domain proof strictly per UserController.ts:1915-1937:
+    // nonSessionMutated is proven ONLY when appliedSessionIds is empty (either zero target
+    // sessions OR explicit appliedSessionIds:[] contract) AND a single non-session domain
+    // was submitted without deletes/apiKeys/fullSync ambiguity.
+    const canProveNonSession =
+      submittedDomains !== undefined &&
+      appliedSessionIds.length === 0 &&
+      !hasOtherNonSession &&
+      (canonicalTargets.length === 0 || hasAppliedSessionIdsContract);
+
+    const prefsAck: DomainAckStatus = submittedDomains
+      ? (prefsSubmitted
+          ? (canProveNonSession && !skillsSubmitted ? 'confirmed' : 'unconfirmed')
+          : 'not_submitted')
+      : 'unconfirmed';
+    const skillsAck: DomainAckStatus = submittedDomains
+      ? (skillsSubmitted
+          ? (canProveNonSession && !prefsSubmitted ? 'confirmed' : 'unconfirmed')
+          : 'not_submitted')
+      : 'unconfirmed';
+
+    const hasPartialOrStaleOutcome =
+      isLegitimateMixedNonSessionWithAllSessionsStale ||
+      staleIgnored === true ||
+      targetMarkedStale ||
+      (staleSessionIds.length > 0 && !hasExplicitTargets) ||
+      targetMissingFromApplied;
+
+    return {
+      ...base,
+      ackOutcome: hasPartialOrStaleOutcome ? 'PARTIAL_ACCEPTED' : 'ACCEPTED',
+      accepted: !hasPartialOrStaleOutcome,
+      globalAcceptedWrite: true,
+      staleIgnored: staleIgnored === true,
+      noOp: false,
+      prefsAck,
+      skillsAck,
+      ...(r.timingsMs && typeof r.timingsMs === 'object' ? { timingsMs: r.timingsMs as Record<string, unknown> } : {}),
+    };
+  }
+
+  // Legacy HTTP 200 `{ success: true, staleIgnored: true }` (acceptedWrite omitted) stays STALE_IGNORED (R56.2-b).
   if (staleIgnored === true || targetMarkedStale) {
     return {
       ...base,
       ackOutcome: 'STALE_IGNORED',
       accepted: false,
+      globalAcceptedWrite: false,
       staleIgnored: true,
       noOp: Boolean(noOp),
+      prefsAck: submittedDomains ? (prefsSubmitted ? 'stale_ignored' : 'not_submitted') : 'unconfirmed',
+      skillsAck: submittedDomains ? (skillsSubmitted ? 'stale_ignored' : 'not_submitted') : 'unconfirmed',
+    };
+  }
+
+  if (noOp === true && appliedSessionIds.length === 0) {
+    return {
+      ...base,
+      ackOutcome: 'NO_OP',
+      accepted: false,
+      globalAcceptedWrite: false,
+      staleIgnored: false,
+      noOp: true,
+      prefsAck: unconfirmedPrefs,
+      skillsAck: unconfirmedSkills,
     };
   }
 
@@ -1097,18 +1273,11 @@ export function classifyStateSyncResponse(
       ...base,
       ackOutcome: 'REJECTED',
       accepted: false,
+      globalAcceptedWrite: false,
       staleIgnored: false,
       noOp: Boolean(noOp),
-    };
-  }
-
-  if (noOp === true) {
-    return {
-      ...base,
-      ackOutcome: 'NO_OP',
-      accepted: false,
-      staleIgnored: false,
-      noOp: true,
+      prefsAck: submittedDomains ? (prefsSubmitted ? 'rejected' : 'not_submitted') : 'unconfirmed',
+      skillsAck: submittedDomains ? (skillsSubmitted ? 'rejected' : 'not_submitted') : 'unconfirmed',
     };
   }
 
@@ -1117,20 +1286,11 @@ export function classifyStateSyncResponse(
       ...base,
       ackOutcome: 'REJECTED',
       accepted: false,
+      globalAcceptedWrite: false,
       staleIgnored: false,
       noOp: false,
-    };
-  }
-
-  // Confirmed write: explicit acceptedWrite:true OR legacy { success:true } with no contradictions.
-  if (acceptedWrite === true || (acceptedWrite === undefined && success === true)) {
-    return {
-      ...base,
-      ackOutcome: 'ACCEPTED',
-      accepted: true,
-      staleIgnored: false,
-      noOp: false,
-      ...(r.timingsMs && typeof r.timingsMs === 'object' ? { timingsMs: r.timingsMs as Record<string, unknown> } : {}),
+      prefsAck: submittedDomains ? (prefsSubmitted ? 'rejected' : 'not_submitted') : 'unconfirmed',
+      skillsAck: submittedDomains ? (skillsSubmitted ? 'rejected' : 'not_submitted') : 'unconfirmed',
     };
   }
 
@@ -1174,10 +1334,16 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
   return {
     enqueue(
       payload: TPayload,
-      enqueueOptions?: { targetSessionIds?: string[]; timeoutMs?: number; coalesceKey?: string },
+      enqueueOptions?: {
+        targetSessionIds?: string[];
+        timeoutMs?: number;
+        coalesceKey?: string;
+        submittedDomains?: SubmittedSyncDomains;
+      },
     ): Promise<StateSyncResult> {
       const enqueuedEpoch = epoch;
-      const targetSessionIds = enqueueOptions?.targetSessionIds || [];
+      const targetSessionIds = enqueueOptions?.targetSessionIds;
+      const submittedDomains = enqueueOptions?.submittedDomains;
       const timeoutMs = enqueueOptions?.timeoutMs ?? defaultTimeoutMs;
       const coalesceKey = enqueueOptions?.coalesceKey;
       const coalesceToken = coalesceKey ? payload.clientRevision : undefined;
@@ -1266,14 +1432,19 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               return;
             }
 
-            const classified = classifyStateSyncResponse(resp, targetSessionIds);
-            if (classified.accepted && classified.revision !== null && classified.revision > syncedRevision) {
+            const classified = classifyStateSyncResponse(resp, targetSessionIds, submittedDomains);
+            if (
+              classified.globalAcceptedWrite &&
+              classified.revision !== null &&
+              classified.revision > syncedRevision
+            ) {
               syncedRevision = classified.revision;
             }
 
             resolve({
               ackOutcome: classified.ackOutcome,
               accepted: classified.accepted,
+              globalAcceptedWrite: classified.globalAcceptedWrite,
               staleIgnored: classified.staleIgnored,
               partial: classified.partial,
               noOp: classified.noOp,
@@ -1281,7 +1452,10 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               revision: classified.revision,
               appliedSessionIds: classified.appliedSessionIds,
               hasAppliedSessionIdsContract: classified.hasAppliedSessionIdsContract,
+              hasStaleSessionIdsContract: classified.hasStaleSessionIdsContract,
               staleSessionIds: classified.staleSessionIds,
+              prefsAck: classified.prefsAck,
+              skillsAck: classified.skillsAck,
               ...(classified.correlationId ? { correlationId: classified.correlationId } : {}),
               ...(classified.timingsMs ? { timingsMs: classified.timingsMs } : {}),
             });

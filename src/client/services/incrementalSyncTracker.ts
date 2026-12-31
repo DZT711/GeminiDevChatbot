@@ -103,6 +103,16 @@ export interface AckResult {
   ignoredSkillsStale: boolean;
 }
 
+function mapsExactlyEqual<K, V>(a: Map<K, V>, b: Map<K, V>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, val] of a.entries()) {
+    if (!b.has(key) || !Object.is(b.get(key), val)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class IncrementalSessionSyncTracker {
   private readonly messageDigestCache = new WeakMap<object, string>();
   private userId: string | null = null;
@@ -394,49 +404,72 @@ export class IncrementalSessionSyncTracker {
     prefsHash: string,
     skillsHash: string,
   ): DispatchedSyncBatch {
-    const sessionFingerprints = new Map<string, string>();
-    const sessionMutationVersions = new Map<string, number>();
+    const internalFingerprints = new Map<string, string>();
+    const internalMutationVersions = new Map<string, number>();
     for (const s of diff.dirtySessions) {
       if (!s?.id) continue;
       const fp = diff.currentSessionFingerprints.get(s.id) ?? this.fingerprintSession(s);
-      sessionFingerprints.set(s.id, fp);
-      sessionMutationVersions.set(s.id, this.sessionMutationVersions.get(s.id) ?? 0);
+      internalFingerprints.set(s.id, fp);
+      internalMutationVersions.set(s.id, this.sessionMutationVersions.get(s.id) ?? 0);
     }
 
     if (diff.prefsDirty) {
       this.recordDesiredPreferences(prefsHash);
     }
-    const batch: DispatchedSyncBatch = {
-      token: this.nextToken++,
+    const token = this.nextToken++;
+    const prefsVersion = diff.prefsDirty ? this.latestPrefsMutationVersion : undefined;
+    const internalBatch: DispatchedSyncBatch = {
+      token,
       epoch: this.epoch,
       userId: this.userId,
       prefsDirty: diff.prefsDirty,
       prefsHash,
-      prefsVersion: diff.prefsDirty ? this.latestPrefsMutationVersion : undefined,
+      prefsVersion,
       skillsDirty: diff.skillsDirty,
       skillsHash,
-      sessionFingerprints,
-      sessionMutationVersions,
+      sessionFingerprints: internalFingerprints,
+      sessionMutationVersions: internalMutationVersions,
     };
-    this.inFlightBatches.set(batch.token, batch);
-    return batch;
+    this.inFlightBatches.set(token, internalBatch);
+    return {
+      token,
+      epoch: internalBatch.epoch,
+      userId: internalBatch.userId,
+      prefsDirty: internalBatch.prefsDirty,
+      prefsHash: internalBatch.prefsHash,
+      prefsVersion: internalBatch.prefsVersion,
+      skillsDirty: internalBatch.skillsDirty,
+      skillsHash: internalBatch.skillsHash,
+      sessionFingerprints: new Map(internalFingerprints),
+      sessionMutationVersions: new Map(internalMutationVersions),
+    };
   }
 
   /**
    * Applies an async PUT acknowledgment strictly when:
    * - `accepted === true`
    * - `epoch` and `userId` match the active account session
-   * - Per-resource ordering is monotonic (`batch.token >= lastCommittedToken`)
+   * - Exact immutable snapshot equality matches the internal `inFlightBatches` record
+   *   including both `sessionFingerprints` and `sessionMutationVersions` Maps (R04).
+   *   Forged/mutated rejections NEVER consume the valid pending batch.
+   * - Per-resource ordering is monotonic (`tracked.token >= lastCommittedToken`)
    *   so out-of-order late ACKs from older batches NEVER regress newer baselines.
    * - If `result.appliedSessionIds` is an Array (INCLUDING explicit `[]`), ONLY those
    *   IDs are acknowledged (`[]` acknowledges ZERO sessions!). Only `undefined` is
-   *   treated as legacy full-batch compatibility.
+   *   treated as legacy full-batch compatibility; non-array defined values fail closed.
+   * - Optional `ackPreferences`/`ackSkills` allow mixed-domain callers to leave
+   *   unconfirmed domains dirty (defaulting to `true` for legacy callers).
    * - Deleted sessions (recorded via `removeSession`) are NEVER resurrected by late ACKs.
    * - Sessions mutated locally AFTER this batch was dispatched stay marked dirty.
    */
   public acknowledge(
     batch: DispatchedSyncBatch,
-    result: { accepted: boolean; appliedSessionIds?: string[] },
+    result: {
+      accepted: boolean;
+      appliedSessionIds?: string[];
+      ackPreferences?: boolean;
+      ackSkills?: boolean;
+    },
   ): AckResult {
     const emptyMeta = {
       ignoredStaleSessionIds: [] as string[],
@@ -445,6 +478,9 @@ export class IncrementalSessionSyncTracker {
       ignoredSkillsStale: false,
     };
 
+    if (!batch || typeof batch !== 'object' || typeof batch.token !== 'number' || !Number.isFinite(batch.token)) {
+      return { applied: false, reason: 'unknown_batch', appliedSessionIds: [], ...emptyMeta };
+    }
     if (batch.userId !== this.userId) {
       return { applied: false, reason: 'wrong_account', appliedSessionIds: [], ...emptyMeta };
     }
@@ -458,72 +494,82 @@ export class IncrementalSessionSyncTracker {
       tracked.userId !== batch.userId ||
       tracked.prefsDirty !== batch.prefsDirty ||
       tracked.prefsHash !== batch.prefsHash ||
-      tracked.prefsVersion !== batch.prefsVersion ||
+      !Object.is(tracked.prefsVersion, batch.prefsVersion) ||
       tracked.skillsDirty !== batch.skillsDirty ||
-      tracked.skillsHash !== batch.skillsHash
+      tracked.skillsHash !== batch.skillsHash ||
+      !(batch.sessionFingerprints instanceof Map) ||
+      !(batch.sessionMutationVersions instanceof Map) ||
+      !mapsExactlyEqual(tracked.sessionFingerprints, batch.sessionFingerprints) ||
+      !mapsExactlyEqual(tracked.sessionMutationVersions, batch.sessionMutationVersions)
     ) {
       return { applied: false, reason: 'unknown_batch', appliedSessionIds: [], ...emptyMeta };
     }
-    this.inFlightBatches.delete(batch.token);
-    if (!result.accepted) {
+    this.inFlightBatches.delete(tracked.token);
+    if (!result || typeof result !== 'object' || !result.accepted) {
       return { applied: false, reason: 'failed', appliedSessionIds: [], ...emptyMeta };
     }
 
+    const shouldAckPrefs = result.ackPreferences !== false;
     let ignoredPrefsStale = false;
-    if (batch.prefsDirty) {
-      if (batch.token >= this.lastCommittedPrefsToken) {
-        this.lastSyncedPrefsHash = batch.prefsHash;
-        this.lastCommittedPrefsToken = batch.token;
-        if (typeof batch.prefsVersion === 'number' && batch.prefsVersion >= this.lastAckedPrefsVersion) {
-          this.lastAckedPrefsVersion = batch.prefsVersion;
+    if (tracked.prefsDirty && shouldAckPrefs) {
+      if (tracked.token >= this.lastCommittedPrefsToken) {
+        this.lastSyncedPrefsHash = tracked.prefsHash;
+        this.lastCommittedPrefsToken = tracked.token;
+        if (typeof tracked.prefsVersion === 'number' && tracked.prefsVersion >= this.lastAckedPrefsVersion) {
+          this.lastAckedPrefsVersion = tracked.prefsVersion;
         }
       } else {
         ignoredPrefsStale = true;
       }
     }
 
+    const shouldAckSkills = result.ackSkills !== false;
     let ignoredSkillsStale = false;
-    if (batch.skillsDirty) {
-      if (batch.token >= this.lastCommittedSkillsToken) {
-        this.lastSyncedSkillsHash = batch.skillsHash;
-        this.lastCommittedSkillsToken = batch.token;
+    if (tracked.skillsDirty && shouldAckSkills) {
+      if (tracked.token >= this.lastCommittedSkillsToken) {
+        this.lastSyncedSkillsHash = tracked.skillsHash;
+        this.lastCommittedSkillsToken = tracked.token;
       } else {
         ignoredSkillsStale = true;
       }
     }
 
-    // CRITICAL (R6-03): Explicit empty array `[]` MUST acknowledge ZERO sessions.
+    // CRITICAL (R6-03 / R04): Explicit empty array `[]` MUST acknowledge ZERO sessions.
+    // Malformed non-array defined values fail closed (acknowledge ZERO sessions).
     // Only `undefined` falls back to legacy full-batch compatibility.
-    const allowedSet = Array.isArray(result.appliedSessionIds)
-      ? new Set(result.appliedSessionIds)
-      : null;
+    let allowedSet: Set<string> | null = null;
+    if (result.appliedSessionIds !== undefined) {
+      allowedSet = Array.isArray(result.appliedSessionIds)
+        ? new Set(result.appliedSessionIds.filter((id): id is string => typeof id === 'string'))
+        : new Set<string>();
+    }
 
     const appliedSessionIds: string[] = [];
     const ignoredStaleSessionIds: string[] = [];
     const ignoredDeletedSessionIds: string[] = [];
 
-    for (const [sessionId, dispatchedFp] of batch.sessionFingerprints.entries()) {
+    for (const [sessionId, dispatchedFp] of tracked.sessionFingerprints.entries()) {
       if (allowedSet !== null && !allowedSet.has(sessionId)) {
         continue;
       }
 
       const deletedAtToken = this.deletedSessionTokens.get(sessionId);
-      if (deletedAtToken !== undefined && batch.token <= deletedAtToken) {
+      if (deletedAtToken !== undefined && tracked.token <= deletedAtToken) {
         ignoredDeletedSessionIds.push(sessionId);
         continue;
       }
 
       const lastCommittedToken = this.lastCommittedSessionTokens.get(sessionId) ?? 0;
-      if (batch.token < lastCommittedToken) {
+      if (tracked.token < lastCommittedToken) {
         ignoredStaleSessionIds.push(sessionId);
         continue;
       }
 
       this.lastSyncedSessionFingerprints.set(sessionId, dispatchedFp);
-      this.lastCommittedSessionTokens.set(sessionId, batch.token);
+      this.lastCommittedSessionTokens.set(sessionId, tracked.token);
 
       const currentMutVersion = this.sessionMutationVersions.get(sessionId) ?? 0;
-      const dispatchedMutVersion = batch.sessionMutationVersions?.get(sessionId) ?? 0;
+      const dispatchedMutVersion = tracked.sessionMutationVersions.get(sessionId) ?? 0;
       if (currentMutVersion === dispatchedMutVersion) {
         this.pendingLocalDirtySessionIds.delete(sessionId);
       }

@@ -2665,6 +2665,13 @@ export function useDevEngineEffects(options: any) {
     const result = await syncQueueRef.current.enqueue(body as any, {
       targetSessionIds,
       ...(override?.timeoutMs ? { timeoutMs: override.timeoutMs } : {}),
+      submittedDomains: {
+        prefsDirty: Boolean(body.preferences),
+        skillsDirty: Boolean(body.customSkills),
+        hasAuthoritativeDelete: Boolean(body.authoritativeDelete && Array.isArray(body.deletedSessionIds) && body.deletedSessionIds.length > 0),
+        hasApiKeys: Boolean(body.apiKeys),
+        isFullSync: !isNarrowPartial,
+      },
     });
     if (result.accepted && result.ackOutcome === 'ACCEPTED') {
       if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
@@ -3188,6 +3195,81 @@ useEffect(() => {
       return;
     }
 
+    const runBoundedSessionRescue = async (
+      batch: ReturnType<typeof tracker.beginDispatch>,
+      serverRev: number,
+      isReconcile: boolean,
+      appliedIds: readonly string[],
+      staleOnlyIds: readonly string[] | null,
+    ): Promise<void> => {
+      if (!isReconcile && scheduledEpoch === tracker.getCurrentEpoch() && batch.sessionFingerprints.size > 0) {
+        // Proceed with bounded single session-only rescue.
+      } else {
+        return;
+      }
+      const rescueSnap = latestSyncPayloadRef.current;
+      if (!rescueSnap.isStateLoaded) return;
+      const rescuePrefsHash = tracker.hashSnapshot({
+        theme: rescueSnap.theme,
+        currentModel: rescueSnap.currentModel,
+        activeKeyId: rescueSnap.activeKeyId,
+        showSkillSuggestions: rescueSnap.showSkillSuggestions,
+        enabledModels: rescueSnap.globalEnabledModels,
+      });
+      const rescueSkillsHash = tracker.hashSnapshot(rescueSnap.customSkills || []);
+      const rescueFullDiff = tracker.computeDiff(rescueSnap.sessions || [], rescuePrefsHash, rescueSkillsHash);
+      const appliedSet = new Set(appliedIds);
+      const staleFilter = staleOnlyIds ? new Set(staleOnlyIds) : null;
+      const stillDirtySessions = rescueFullDiff.dirtySessions.filter((s: any) =>
+        batch.sessionFingerprints.has(s.id) &&
+        !appliedSet.has(s.id) &&
+        (staleFilter === null || staleFilter.has(s.id)),
+      );
+      if (stillDirtySessions.length === 0 || scheduledEpoch !== tracker.getCurrentEpoch()) {
+        return;
+      }
+      const sessionOnlyDiff = {
+        ...rescueFullDiff,
+        prefsDirty: false,
+        skillsDirty: false,
+        dirtySessions: stillDirtySessions,
+        hasChanges: true,
+      };
+      const rescueBatch = tracker.beginDispatch(sessionOnlyDiff, rescuePrefsHash, rescueSkillsHash);
+      const rescueRev = Math.max(++pendingSyncRevisionRef.current, serverRev);
+      pendingSyncRevisionRef.current = rescueRev;
+      const rescueResult = await syncQueueRef.current.enqueue(
+        {
+          clientRevision: rescueRev,
+          partial: true,
+          operationType: 'autosave',
+          sessions: stillDirtySessions,
+        },
+        {
+          targetSessionIds: stillDirtySessions.map((s: any) => s.id),
+          coalesceKey: 'debounced-session-rescue',
+          submittedDomains: { prefsDirty: false, skillsDirty: false },
+        },
+      );
+      if (
+        scheduledEpoch === tracker.getCurrentEpoch() &&
+        (rescueResult.ackOutcome === 'ACCEPTED' || rescueResult.ackOutcome === 'PARTIAL_ACCEPTED')
+      ) {
+        if (typeof rescueResult.revision === 'number' && Number.isFinite(rescueResult.revision)) {
+          syncedRevisionRef.current = Math.max(syncedRevisionRef.current, rescueResult.revision);
+          pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, rescueResult.revision);
+        }
+        tracker.acknowledge(rescueBatch, {
+          accepted: true,
+          appliedSessionIds: rescueResult.hasAppliedSessionIdsContract ? rescueResult.appliedSessionIds : undefined,
+          ackPreferences: false,
+          ackSkills: false,
+        });
+      } else {
+        tracker.acknowledge(rescueBatch, { accepted: false });
+      }
+    };
+
     const dispatchAutoSync = async (isReconcile = false, scheduledIntentSeq?: number): Promise<void> => {
       if (scheduledEpoch !== tracker.getCurrentEpoch()) {
         return;
@@ -3247,38 +3329,40 @@ useEffect(() => {
         ...(liveDiff.dirtySessions.length > 0 ? { sessions: liveDiff.dirtySessions } : {}),
       };
       const isPrefsOnlyLive = shouldDispatchPreferenceSyncImmediately(liveDiff);
-      // R2-11.4 / R2-12 / PRC-02.8-F01: Omit apiKeys from auto-sync so it never
-      // races with or erases credentials persisted via /api/user/keys. Give immediate
-      // preference-only writes their own coalesceKey so they never drop queued session writes.
+      // Omit apiKeys; separate coalesceKey prevents dropping queued session writes.
+      const autoSubmittedDomains = { prefsDirty: liveDiff.prefsDirty, skillsDirty: liveDiff.skillsDirty };
       const result = await syncQueueRef.current.enqueue(
         body,
         isPrefsOnlyLive
-          ? {
-              targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id),
-              coalesceKey: 'immediate-preference-sync',
-            }
-          : {
-              targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id),
-              coalesceKey: 'debounced-auto-sync',
-            },
+          ? { targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id), coalesceKey: 'immediate-preference-sync', submittedDomains: autoSubmittedDomains }
+          : { targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id), coalesceKey: 'debounced-auto-sync', submittedDomains: autoSubmittedDomains },
       );
       if (scheduledEpoch !== tracker.getCurrentEpoch() || result.ackOutcome === 'OBSOLETE_RESPONSE') {
         tracker.acknowledge(batch, { accepted: false });
         return;
       }
-      if (result.accepted && result.ackOutcome === 'ACCEPTED') {
+      if ((result.accepted && result.ackOutcome === 'ACCEPTED') || result.ackOutcome === 'PARTIAL_ACCEPTED') {
         if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
           const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
           syncedRevisionRef.current = Math.max(syncedRevisionRef.current, result.revision, serverSyncedRev);
           pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, serverSyncedRev);
         }
-        // R6-03: Preserve explicit empty `appliedSessionIds: []` vs legacy `undefined`.
         tracker.acknowledge(batch, {
           accepted: true,
           appliedSessionIds: result.hasAppliedSessionIdsContract ? result.appliedSessionIds : undefined,
+          ackPreferences: result.prefsAck === 'confirmed',
+          ackSkills: result.skillsAck === 'confirmed',
         });
-        // R7.4-02: If a newer desired preference changed while this PUT was in flight
-        // and no matching prefs batch is already in flight, run ONE bounded reconcile.
+        if (result.ackOutcome === 'PARTIAL_ACCEPTED') {
+          if (result.staleIgnored) {
+            console.warn("State sync ignored as stale by server; server revision:", result.revision);
+          } else if (result.staleSessionIds.length > 0) {
+            console.warn("State sync partially accepted; stale session count:", result.staleSessionIds.length);
+          }
+          if (typeof result.revision === 'number' && Number.isFinite(result.revision) && result.staleSessionIds.length > 0) {
+            await runBoundedSessionRescue(batch, result.revision, isReconcile, result.appliedSessionIds, result.staleSessionIds);
+          }
+        }
         if (!isReconcile && scheduledEpoch === tracker.getCurrentEpoch()) {
           const postSnap = latestSyncPayloadRef.current;
           const postPrefsHash = tracker.hashSnapshot({
@@ -3288,7 +3372,7 @@ useEffect(() => {
             showSkillSuggestions: postSnap.showSkillSuggestions,
             enabledModels: postSnap.globalEnabledModels,
           });
-          if (tracker.needsPrefsReconcile(postPrefsHash) && !tracker.hasInFlightPrefsMatching(postPrefsHash)) {
+          if (postPrefsHash !== batch.prefsHash && tracker.needsPrefsReconcile(postPrefsHash) && !tracker.hasInFlightPrefsMatching(postPrefsHash)) {
             void dispatchAutoSync(true);
           }
         }
@@ -3299,72 +3383,8 @@ useEffect(() => {
         if (hasFiniteServerRev) {
           pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
         }
-        // PRC-02.6 F01: When a mixed batch (sessions + preferences/skills) is rejected at the
-        // server revision gate, do NOT blind-bump clientRevision to overwrite potentially fresher
-        // server preferences/skills (no preference OCC exists). Issue at most ONE bounded
-        // session-only partial write for demonstrably still-dirty sessions under the existing
-        // server session-only exemption while keeping preferences/skills unacknowledged.
-        if (
-          hasFiniteServerRev &&
-          !isReconcile &&
-          scheduledEpoch === tracker.getCurrentEpoch() &&
-          batch.sessionFingerprints.size > 0 &&
-          (batch.prefsDirty || batch.skillsDirty)
-        ) {
-          const rescueSnap = latestSyncPayloadRef.current;
-          if (rescueSnap.isStateLoaded) {
-            const rescuePrefsHash = tracker.hashSnapshot({
-              theme: rescueSnap.theme,
-              currentModel: rescueSnap.currentModel,
-              activeKeyId: rescueSnap.activeKeyId,
-              showSkillSuggestions: rescueSnap.showSkillSuggestions,
-              enabledModels: rescueSnap.globalEnabledModels,
-            });
-            const rescueSkillsHash = tracker.hashSnapshot(rescueSnap.customSkills || []);
-            const rescueFullDiff = tracker.computeDiff(rescueSnap.sessions || [], rescuePrefsHash, rescueSkillsHash);
-            const stillDirtySessions = rescueFullDiff.dirtySessions.filter((s: any) =>
-              batch.sessionFingerprints.has(s.id),
-            );
-            if (stillDirtySessions.length > 0 && scheduledEpoch === tracker.getCurrentEpoch()) {
-              const sessionOnlyDiff = {
-                ...rescueFullDiff,
-                prefsDirty: false,
-                skillsDirty: false,
-                dirtySessions: stillDirtySessions,
-                hasChanges: true,
-              };
-              const rescueBatch = tracker.beginDispatch(sessionOnlyDiff, rescuePrefsHash, rescueSkillsHash);
-              const rescueRev = ++pendingSyncRevisionRef.current;
-              const rescueResult = await syncQueueRef.current.enqueue(
-                {
-                  clientRevision: rescueRev,
-                  partial: true,
-                  operationType: 'autosave',
-                  sessions: stillDirtySessions,
-                },
-                {
-                  targetSessionIds: stillDirtySessions.map((s: any) => s.id),
-                  coalesceKey: 'debounced-session-rescue',
-                },
-              );
-              if (
-                scheduledEpoch === tracker.getCurrentEpoch() &&
-                rescueResult.accepted &&
-                rescueResult.ackOutcome === 'ACCEPTED'
-              ) {
-                if (typeof rescueResult.revision === 'number' && Number.isFinite(rescueResult.revision)) {
-                  syncedRevisionRef.current = Math.max(syncedRevisionRef.current, rescueResult.revision);
-                  pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, rescueResult.revision);
-                }
-                tracker.acknowledge(rescueBatch, {
-                  accepted: true,
-                  appliedSessionIds: rescueResult.hasAppliedSessionIdsContract ? rescueResult.appliedSessionIds : undefined,
-                });
-              } else {
-                tracker.acknowledge(rescueBatch, { accepted: false });
-              }
-            }
-          }
+        if (hasFiniteServerRev && (batch.prefsDirty || batch.skillsDirty)) {
+          await runBoundedSessionRescue(batch, result.revision!, isReconcile, [], null);
         }
       } else if (result.ackOutcome === 'AMBIGUOUS') {
         tracker.acknowledge(batch, { accepted: false });
