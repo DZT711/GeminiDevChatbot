@@ -46,7 +46,7 @@ Root `.gitignore` excludes the generated `/agents/` cache and keeps `.gemini/`, 
 2. Run `npm run verify:skills` after any workflow, routing, or skill update.
 3. Run `npm run verify:portability` (or `-- --pre-bootstrap` before restoration in an initial checkout; snapshot mode honestly reports `gitTrackingVerified: false`).
 4. Run `npm run verify:ci` (`bootstrap:skills`, `verify:skills`, `verify:portability`, typecheck, unit, security, sandbox-security, regressions, R39–R45, R46–R48, R49–R52, R53, sentinel build, build-security, bundle budget, serverless smoke).
-5. Run `npx playwright test --reporter=list` and remove transient outputs (`test-results/`, `playwright-report/`, `blob-report/`, `playwright/.auth/`, `storageState*.json`, `playwright-state*.json`, `*.trace.zip`, `*.tmp.png`).
+5. Run mocked Playwright sequentially (via `node scripts/playwright-ci-partitions.mjs plan`, `run --group group-a|group-b|group-c`, and `node scripts/verify-playwright-ci-partitions.mjs verify`, or `npx playwright test --reporter=list` for targeted runs) and remove transient outputs (`test-results/`, `playwright-report/`, `blob-report/`, `playwright/.auth/`, `storageState*.json`, `playwright-state*.json`, `*.trace.zip`, `*.tmp.png`).
 6. Run `node scripts/report-npm-audit.mjs` (informational baseline; never blindly run `npm audit fix --force`).
 7. Confirm `dist/`, `server-build/`, and `api/index.js` contain **no** `agents/`, `AGENTS.md`, `docs/brain/`, or `aistudio` screenshot artifacts (note: AI Studio chat image uploads land in `public/assets/aistudio/` and must be removed if unreferenced).
 8. Confirm `src/server/tests/agentActivityPersistence.test.ts` remains untouched.
