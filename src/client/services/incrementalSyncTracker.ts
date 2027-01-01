@@ -133,6 +133,7 @@ export class IncrementalSessionSyncTracker {
   private sessionMutationVersions = new Map<string, number>();
   private pendingLocalDirtySessionIds = new Set<string>();
   private inFlightBatches = new Map<number, DispatchedSyncBatch>();
+  private batchMeta = new Map<number, { coalesceKey?: string; dispatchPhase: 'queued' | 'dispatched' }>();
 
   public getCurrentEpoch(): number {
     return this.epoch;
@@ -179,6 +180,7 @@ export class IncrementalSessionSyncTracker {
     this.sessionMutationVersions = new Map();
     this.pendingLocalDirtySessionIds.clear();
     this.inFlightBatches.clear();
+    this.batchMeta.clear();
   }
 
   public ensureUser(userId: string | null): boolean {
@@ -249,6 +251,79 @@ export class IncrementalSessionSyncTracker {
       }
     }
     return latest !== null && latest.prefsHash === prefsHash;
+  }
+
+  /**
+   * Like `hasLatestInFlightPrefsMatching`, except returns false when the latest active
+   * `prefsDirty` batch is still `queued` under the exact same `coalesceKey` as the
+   * incoming dispatch — because enqueueing the incoming batch will supersede that
+   * queued owner into `NO_OP` before `sender()` ever executes (`PREF-01A.3-R01`).
+   */
+  public hasSurvivingPrefsOwnerForCoalesceKey(
+    prefsHash: string,
+    incomingCoalesceKey?: string,
+  ): boolean {
+    let latest: DispatchedSyncBatch | null = null;
+    for (const batch of this.inFlightBatches.values()) {
+      if (batch.epoch !== this.epoch || !batch.prefsDirty) continue;
+      if (!latest || batch.token > latest.token) {
+        latest = batch;
+      }
+    }
+    if (latest === null || latest.prefsHash !== prefsHash) {
+      return false;
+    }
+    const meta = this.batchMeta.get(latest.token);
+    if (
+      meta &&
+      meta.dispatchPhase === 'queued' &&
+      meta.coalesceKey !== undefined &&
+      incomingCoalesceKey !== undefined &&
+      meta.coalesceKey === incomingCoalesceKey
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private matchesTrackedBatch(tracked: DispatchedSyncBatch, batch: DispatchedSyncBatch): boolean {
+    return (
+      tracked.epoch === batch.epoch &&
+      tracked.userId === batch.userId &&
+      tracked.prefsDirty === batch.prefsDirty &&
+      tracked.prefsHash === batch.prefsHash &&
+      Object.is(tracked.prefsVersion, batch.prefsVersion) &&
+      tracked.skillsDirty === batch.skillsDirty &&
+      tracked.skillsHash === batch.skillsHash &&
+      batch.sessionFingerprints instanceof Map &&
+      batch.sessionMutationVersions instanceof Map &&
+      mapsExactlyEqual(tracked.sessionFingerprints, batch.sessionFingerprints) &&
+      mapsExactlyEqual(tracked.sessionMutationVersions, batch.sessionMutationVersions)
+    );
+  }
+
+  /**
+   * Transitions an active tracked batch from `'queued'` to `'dispatched'` right before
+   * the serialized queue invokes `sender()`. Validated by account, epoch, and exact
+   * immutable snapshot equality so stale/forged callbacks cannot mutate active state.
+   */
+  public markBatchDispatched(batch: DispatchedSyncBatch): boolean {
+    if (!batch || typeof batch !== 'object' || typeof batch.token !== 'number' || !Number.isFinite(batch.token)) {
+      return false;
+    }
+    if (batch.userId !== this.userId || batch.epoch !== this.epoch) {
+      return false;
+    }
+    const tracked = this.inFlightBatches.get(batch.token);
+    if (!tracked || !this.matchesTrackedBatch(tracked, batch)) {
+      return false;
+    }
+    const existing = this.batchMeta.get(tracked.token);
+    this.batchMeta.set(tracked.token, {
+      coalesceKey: existing?.coalesceKey,
+      dispatchPhase: 'dispatched',
+    });
+    return true;
   }
 
   public getPrefsSyncState(currentPrefsHash?: string): PrefsSyncStateSnapshot {
@@ -420,6 +495,10 @@ export class IncrementalSessionSyncTracker {
     diff: SyncDiffResult<TSession>,
     prefsHash: string,
     skillsHash: string,
+    options?: {
+      coalesceKey?: string;
+      initialDispatchPhase?: 'queued' | 'dispatched';
+    },
   ): DispatchedSyncBatch {
     const internalFingerprints = new Map<string, string>();
     const internalMutationVersions = new Map<string, number>();
@@ -448,6 +527,10 @@ export class IncrementalSessionSyncTracker {
       sessionMutationVersions: internalMutationVersions,
     };
     this.inFlightBatches.set(token, internalBatch);
+    this.batchMeta.set(token, {
+      coalesceKey: options?.coalesceKey,
+      dispatchPhase: options?.initialDispatchPhase ?? 'dispatched',
+    });
     return {
       token,
       epoch: internalBatch.epoch,
@@ -505,23 +588,11 @@ export class IncrementalSessionSyncTracker {
       return { applied: false, reason: 'stale_epoch', appliedSessionIds: [], ...emptyMeta };
     }
     const tracked = this.inFlightBatches.get(batch.token);
-    if (
-      !tracked ||
-      tracked.epoch !== batch.epoch ||
-      tracked.userId !== batch.userId ||
-      tracked.prefsDirty !== batch.prefsDirty ||
-      tracked.prefsHash !== batch.prefsHash ||
-      !Object.is(tracked.prefsVersion, batch.prefsVersion) ||
-      tracked.skillsDirty !== batch.skillsDirty ||
-      tracked.skillsHash !== batch.skillsHash ||
-      !(batch.sessionFingerprints instanceof Map) ||
-      !(batch.sessionMutationVersions instanceof Map) ||
-      !mapsExactlyEqual(tracked.sessionFingerprints, batch.sessionFingerprints) ||
-      !mapsExactlyEqual(tracked.sessionMutationVersions, batch.sessionMutationVersions)
-    ) {
+    if (!tracked || !this.matchesTrackedBatch(tracked, batch)) {
       return { applied: false, reason: 'unknown_batch', appliedSessionIds: [], ...emptyMeta };
     }
     this.inFlightBatches.delete(tracked.token);
+    this.batchMeta.delete(tracked.token);
     if (!result || typeof result !== 'object' || !result.accepted) {
       return { applied: false, reason: 'failed', appliedSessionIds: [], ...emptyMeta };
     }

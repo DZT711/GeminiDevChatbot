@@ -466,4 +466,15 @@ type:: [[type/task]]
 - [x] `PREF-01A.3-F04` (`LOCALLY_VERIFIED`): `typecheck`/`lint` **`PASS`**, `test:prc02-reliability` **`377/377 PASS`**, `verify-ci-coverage.mjs` **`PASS`**, isolated `/tmp/pref01a3-ci-verify` `verify:ci` **`PASS`** (`api/index.js` untouched), `PREF01A2-PW01` repeat 30 **`30/30 PASS`**, `PRC028-PW05` repeat 20 **`20/20 PASS`**, related repeat-3 **`87/87 PASS`**, full mocked PW **`184/184 PASS`** (`71 + 40 + 3 + 32 + 38`, `overlap_or_missing = 0`, `--workers=1 --retries=0`), PG discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
 - [ ] **Owner decisions & gates**: Independent review & new exact-commit hosted CI (incl. real PG) required before CI `#57` is considered repaired; `PREF-01A` / `PREF-01A.1` / `PREF-01A.2` / `PREF-01A.3` pending acceptance; `PREF-01B/C/D` remain **`HOLD / NOT AUTHORIZED`**; `PRC-02`, `PROD-05`, `A05` remain **`OPEN`**; `RAG-REC-01` `NOT STARTED`; `OPENROUTER_POLICY_DECISION_REQUIRED`; `NOTION_READ_UNAVAILABLE` / `NOTION_SYNC_SKIPPED`.
 
+---
+
+## `PREF-01A.4` — Preference Ownership Preservation During Queue Replacement (`2027-01-01`, `RUNTIME_FILES_CHANGED = 3`)
+
+- [x] `PREF-01A.4-F01` (`SOURCE_CONFIRMED` + `HELPER_LEVEL_REPRODUCED`): Reproduced `PREF-01A.3-R01` RED (`398 passed, 34 failed` before runtime edit; `B+K1 -> B+K2`, `B+S1 -> B+S2`, `B+K1 -> B+K2 -> B+K3` left `B` stranded dirty with zero owners).
+- [x] `PREF-01A.4-F02` (`LOCALLY_VERIFIED`): Added `batchMeta`, `matchesTrackedBatch`, `markBatchDispatched`, `hasSurvivingPrefsOwnerForCoalesceKey` (`incrementalSyncTracker.ts`); `onBeforeDispatch` and epoch-before-coalesce check (`chatGenerationCoordinator.ts`); coalesce-aware owner check + `initialDispatchPhase: 'queued'` (`useChatSessions.ts`).
+- [x] `PREF-01A.4-F03` (`LOCALLY_VERIFIED`): Preserved duplicate dispatched PUT prevention, `PREF01A3-12`, `SYNC01` lockstep, and mixed-domain `PARTIAL_ACCEPTED`/`unconfirmed` semantics.
+- [x] `PREF-01A.4-F04` (`LOCALLY_VERIFIED`): Added 55 unit tests (`PREF01A4-A01..F05`, `432/432 PASS`) and 10 mounted PW tests (`PREF01A4-PW01..PW10`, `50/50` repeat-5 PASS); `30/30` suites + `verify-ci-coverage.mjs` **`PASS`**, isolated `/tmp/pref01a4-ci-verify` `verify:ci` **`PASS`**, `PREF01A2-PW01` `30/30`, `PRC028-PW05` `20/20`, related repeat-3 `81/81`, full mocked PW **`194/194 PASS`** (`71 + 48 + 75`, `overlap_or_missing = 0`), DB PW discovery `28 tests in 3 files` (`BLOCKED_ENVIRONMENT`).
+- [ ] **Owner decisions & gates**: Independent review & exact-commit hosted CI (incl. real PG) for `PREF-01A.4`; `PREF-01A`..`PREF-01A.4` pending acceptance; `PREF-01B/C/D` remain **`HOLD / NOT AUTHORIZED`**; `PRC-02`, `PROD-05`, `A05` remain **`OPEN`**; `RAG-REC-01` `NOT STARTED`; `OPENROUTER_POLICY_DECISION_REQUIRED`; `NOTION_READ_UNAVAILABLE` / `NOTION_SYNC_SKIPPED`.
+
+
 

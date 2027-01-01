@@ -1339,6 +1339,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
         timeoutMs?: number;
         coalesceKey?: string;
         submittedDomains?: SubmittedSyncDomains;
+        onBeforeDispatch?: () => void;
       },
     ): Promise<StateSyncResult> {
       const enqueuedEpoch = epoch;
@@ -1356,6 +1357,22 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
         const nextTask = async () => {
           pendingCount = Math.max(0, pendingCount - 1);
 
+          if (enqueuedEpoch !== epoch) {
+            resolve({
+              ackOutcome: 'OBSOLETE_RESPONSE',
+              accepted: false,
+              staleIgnored: false,
+              partial: false,
+              noOp: true,
+              timedOut: false,
+              revision: null,
+              appliedSessionIds: [],
+              staleSessionIds: [],
+              error: new Error('Sync cancelled due to account switch.'),
+            });
+            return;
+          }
+
           // Skip superseded queued snapshots with the same coalesceKey (R4-07/R4-08)
           if (
             coalesceKey &&
@@ -1372,22 +1389,6 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               revision: syncedRevision,
               appliedSessionIds: [],
               staleSessionIds: [],
-            });
-            return;
-          }
-
-          if (enqueuedEpoch !== epoch) {
-            resolve({
-              ackOutcome: 'OBSOLETE_RESPONSE',
-              accepted: false,
-              staleIgnored: false,
-              partial: false,
-              noOp: true,
-              timedOut: false,
-              revision: null,
-              appliedSessionIds: [],
-              staleSessionIds: [],
-              error: new Error('Sync cancelled due to account switch.'),
             });
             return;
           }
@@ -1411,6 +1412,7 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               }
             });
 
+            enqueueOptions?.onBeforeDispatch?.();
             const resp = await Promise.race([
               sender(payload, abortCtrl?.signal),
               timeoutPromise,

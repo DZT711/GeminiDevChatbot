@@ -4563,6 +4563,7 @@ async function setupPrc0211Backend(
     showSkillSuggestions: true,
   };
   let serverSessions: Array<Record<string, any>> = [];
+  let serverCustomSkills: Array<Record<string, any>> = [];
   const txLog: Prc0211TxEvent[] = [];
   const warnLog: string[] = [];
   let seqCounter = 0;
@@ -4608,6 +4609,9 @@ async function setupPrc0211Backend(
         appliedIds.push(String(s.id));
       }
     }
+    if (Array.isArray(body.customSkills) && !body.keepalive) {
+      serverCustomSkills = body.customSkills;
+    }
     return appliedIds;
   };
 
@@ -4619,7 +4623,7 @@ async function setupPrc0211Backend(
         contentType: 'application/json',
         body: JSON.stringify({
           sessions: serverSessions,
-          customSkills: [],
+          customSkills: serverCustomSkills,
           apiKeys: keys.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
           preferences: { ...serverPrefs },
           revision: serverRevision,
@@ -7909,6 +7913,678 @@ test('PREF01A3-PW06: [Case L] Model A1 -> B held past 50ms window -> A2 emits no
     await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
   } finally {
     bGate.resolve();
+  }
+});
+
+// ===========================================================================
+// PREF-01A.4: Queue-Replacement Preference Ownership & Duplicate Prevention
+// ===========================================================================
+
+async function closeSettingsModal(page: Page) {
+  const closeBtn = page.locator('div:has(> div > h2:has-text("System Configuration")) > button').first();
+  await expect(closeBtn).toBeVisible();
+  await closeBtn.click();
+  await expect(page.getByRole('heading', { name: 'System Configuration' })).toBeHidden();
+}
+
+test('PREF01A4-PW01: [F01/F02] Mixed prefs + skill replacement B+K1 -> B+K2 behind held PUT preserves B on the wire', async ({ page }) => {
+  const holdGate = createDeferredBarrier();
+  let holdReached = false;
+  let holdUsed = false;
+  let skillSeq = 0;
+
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body }) => {
+      if (!holdUsed && body.preferences?.theme === 'midnight') {
+        holdUsed = true;
+        holdReached = true;
+        await holdGate.promise;
+      }
+      return null;
+    },
+  });
+
+  await page.route('**/api/ai/create-skill', async (route) => {
+    const idx = ++skillSeq;
+    const reqBody = (route.request().postDataJSON() ?? {}) as Record<string, any>;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        skill: {
+          id: `sk-pref01a4-${idx}`,
+          name: `PREF01A4 Skill ${idx}`,
+          description: String(reqBody.description || `skill-${idx}`),
+          systemPrompt: `Prompt ${idx}`,
+          icon: 'Code2',
+          isCustom: true,
+        },
+      }),
+    });
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    // PUT #1 (midnight) held in flight
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await expect.poll(() => holdReached, { timeout: 5000 }).toBe(true);
+    await closeSettingsModal(page);
+
+    await page.getByRole('button', { name: /Skills Lab/i }).click();
+    const skillInput = page.getByPlaceholder(/Describe a specialized role/i);
+    const initBtn = page.getByRole('button', { name: /^Initialize$/i });
+
+    // Create K1 (starts 300ms mixed debounce), switch to Terminals to open System Settings and change theme to cyberpunk (B).
+    // Because held PUT #1 blocks the serialized queue, K1 remains un-ACKed even if its debounce fires first, so B+K1 forms a mixed batch on 'debounced-auto-sync'.
+    await skillInput.fill('PREF01A4 K1');
+    await initBtn.click();
+    await expect.poll(() => skillSeq, { timeout: 5000 }).toBe(1);
+    const k1At = Date.now();
+    await page.getByRole('button', { name: /^Terminals$/i }).click();
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /cyberpunk/i }).first().click();
+    await closeSettingsModal(page);
+
+    // Wait past real 300ms debounce so B+K1 is queued behind held PUT #1 under 'debounced-auto-sync'
+    await expect.poll(() => Date.now() - k1At >= 380, { timeout: 5000 }).toBe(true);
+
+    // Return to Skills Lab, create K2, and wait past real 300ms debounce so B+K2 supersedes B+K1
+    await page.getByRole('button', { name: /Skills Lab/i }).click();
+    await skillInput.fill('PREF01A4 K2');
+    await initBtn.click();
+    await expect.poll(() => skillSeq, { timeout: 5000 }).toBe(2);
+    const k2At = Date.now();
+    await expect.poll(() => Date.now() - k2At >= 380, { timeout: 5000 }).toBe(true);
+
+    // Release held PUT #1 and wait for replacement PUT to hit the server
+    holdGate.resolve();
+    await expect.poll(
+      () => srv.txLog.some((t) => Array.isArray(t.body.customSkills) && t.body.customSkills.some((s: any) => s.id === 'sk-pref01a4-2') && t.deliveredAt !== null),
+      { timeout: 5000 },
+    ).toBe(true);
+
+    // Confirm queued B+K1 was superseded (no K1-only PUT carrying cyberpunk hit the wire) and K2 preserved B on the wire
+    const k1OnlyWithB = srv.txLog.find(
+      (t) =>
+        Array.isArray(t.body.customSkills) &&
+        t.body.customSkills.some((s: any) => s.id === 'sk-pref01a4-1') &&
+        !t.body.customSkills.some((s: any) => s.id === 'sk-pref01a4-2') &&
+        t.body.preferences?.theme === 'cyberpunk',
+    );
+    expect(k1OnlyWithB).toBeUndefined();
+    const k2Tx = srv.txLog.find((t) => Array.isArray(t.body.customSkills) && t.body.customSkills.some((s: any) => s.id === 'sk-pref01a4-2'));
+    expect(k2Tx).toBeTruthy();
+    expect(k2Tx!.body.preferences?.theme).toBe('cyberpunk');
+  } finally {
+    holdGate.resolve();
+  }
+});
+
+test('PREF01A4-PW02: [F01/F02] Mixed prefs + dirty-session replacement B+S1 -> B+S2 preserves B on the wire', async ({ page }) => {
+  const holdGate = createDeferredBarrier();
+  let holdReached = false;
+  let holdUsed = false;
+
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body }) => {
+      if (!holdUsed && body.preferences?.theme === 'midnight') {
+        holdUsed = true;
+        holdReached = true;
+        await holdGate.promise;
+      }
+      return null;
+    },
+  });
+
+  try {
+    const composer = await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await expect.poll(() => holdReached, { timeout: 5000 }).toBe(true);
+
+    await closeSettingsModal(page);
+
+    // Trigger session mutation S1 + model B while PUT #1 is held, then cleanly complete stream 0
+    await composer.fill('PREF01A4_S1');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length >= 1);
+    const s1At = Date.now();
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    await page.evaluate(() => {
+      (window as any).__prc02Emit(0, 'text', 'REPLY_S1');
+      (window as any).__prc02End(0);
+    });
+    await expect.poll(() => Date.now() - s1At >= 380, { timeout: 5000 }).toBe(true);
+
+    // Trigger S2 while PUT #1 is still held so B+S2 supersedes B+S1
+    await expect(composer).toBeEnabled({ timeout: 5000 });
+    await composer.fill('PREF01A4_S2');
+    await composer.press('Enter');
+    await page.waitForFunction(() => (window as any).__prc02Streams?.length >= 2);
+    const s2At = Date.now();
+    await page.evaluate(() => {
+      (window as any).__prc02Emit(1, 'text', 'REPLY_S2');
+      (window as any).__prc02End(1);
+    });
+    await expect.poll(() => Date.now() - s2At >= 380, { timeout: 5000 }).toBe(true);
+
+    holdGate.resolve();
+    await expect.poll(
+      () =>
+        srv.txLog.some(
+          (t) =>
+            t.body.operationType === 'autosave' &&
+            Array.isArray(t.body.sessions) &&
+            JSON.stringify(t.body.sessions).includes('PREF01A4_S2') &&
+            t.deliveredAt !== null,
+        ),
+      { timeout: 5000 },
+    ).toBe(true);
+
+    // Queued B+S1 autosave was superseded before dispatch; replacement B+S2 autosave preserves B on the wire
+    const s1OnlyAutosave = srv.txLog.find(
+      (t) =>
+        t.body.operationType === 'autosave' &&
+        Array.isArray(t.body.sessions) &&
+        JSON.stringify(t.body.sessions).includes('PREF01A4_S1') &&
+        !JSON.stringify(t.body.sessions).includes('PREF01A4_S2'),
+    );
+    expect(s1OnlyAutosave).toBeUndefined();
+    const s2Tx = srv.txLog.find(
+      (t) =>
+        t.body.operationType === 'autosave' &&
+        Array.isArray(t.body.sessions) &&
+        JSON.stringify(t.body.sessions).includes('PREF01A4_S2'),
+    );
+    expect(s2Tx).toBeTruthy();
+    expect(s2Tx!.body.preferences?.currentModel).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+  } finally {
+    holdGate.resolve();
+  }
+});
+
+test('PREF01A4-PW03: [F02] Repeated mixed replacements B+K1 -> B+K2 -> B+K3 preserve latest B with K3', async ({ page }) => {
+  const holdGate = createDeferredBarrier();
+  let holdReached = false;
+  let holdUsed = false;
+  let skillSeq = 0;
+
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body }) => {
+      if (!holdUsed && body.preferences?.theme === 'midnight') {
+        holdUsed = true;
+        holdReached = true;
+        await holdGate.promise;
+      }
+      return null;
+    },
+  });
+
+  await page.route('**/api/ai/create-skill', async (route) => {
+    const idx = ++skillSeq;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        skill: {
+          id: `sk-hop-${idx}`,
+          name: `Hop Skill ${idx}`,
+          description: `hop-${idx}`,
+          systemPrompt: `Hop Prompt ${idx}`,
+          icon: 'Code2',
+          isCustom: true,
+        },
+      }),
+    });
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await expect.poll(() => holdReached, { timeout: 5000 }).toBe(true);
+    await closeSettingsModal(page);
+
+    await page.getByRole('button', { name: /Skills Lab/i }).click();
+    const skillInput = page.getByPlaceholder(/Describe a specialized role/i);
+    const initBtn = page.getByRole('button', { name: /^Initialize$/i });
+
+    await skillInput.fill('Hop 1');
+    await initBtn.click();
+    await expect.poll(() => skillSeq, { timeout: 5000 }).toBe(1);
+    const t1 = Date.now();
+    await page.getByRole('button', { name: /^Terminals$/i }).click();
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /cyberpunk/i }).first().click();
+    await closeSettingsModal(page);
+    await expect.poll(() => Date.now() - t1 >= 380, { timeout: 5000 }).toBe(true);
+
+    await page.getByRole('button', { name: /Skills Lab/i }).click();
+    await skillInput.fill('Hop 2');
+    await initBtn.click();
+    await expect.poll(() => skillSeq, { timeout: 5000 }).toBe(2);
+    const t2 = Date.now();
+    await expect.poll(() => Date.now() - t2 >= 380, { timeout: 5000 }).toBe(true);
+
+    await skillInput.fill('Hop 3');
+    await initBtn.click();
+    await expect.poll(() => skillSeq, { timeout: 5000 }).toBe(3);
+    const t3 = Date.now();
+    await expect.poll(() => Date.now() - t3 >= 380, { timeout: 5000 }).toBe(true);
+
+    holdGate.resolve();
+    await expect.poll(
+      () => srv.txLog.some((t) => Array.isArray(t.body.customSkills) && t.body.customSkills.some((s: any) => s.id === 'sk-hop-3') && t.deliveredAt !== null),
+      { timeout: 5000 },
+    ).toBe(true);
+
+    const supersededHopWithB = srv.txLog.find(
+      (t) =>
+        Array.isArray(t.body.customSkills) &&
+        !t.body.customSkills.some((s: any) => s.id === 'sk-hop-3') &&
+        t.body.preferences?.theme === 'cyberpunk',
+    );
+    expect(supersededHopWithB).toBeUndefined();
+    const k3Tx = srv.txLog.find((t) => Array.isArray(t.body.customSkills) && t.body.customSkills.some((s: any) => s.id === 'sk-hop-3'));
+    expect(k3Tx).toBeTruthy();
+    expect(k3Tx!.body.preferences?.theme).toBe('cyberpunk');
+  } finally {
+    holdGate.resolve();
+  }
+});
+
+test('PREF01A4-PW04: [F03] Genuine dispatched equivalent pref held past 50ms window emits NO redundant duplicate PUT', async ({ page }) => {
+  const bGate = createDeferredBarrier();
+  let bHeld = false;
+  let bHeldAt = 0;
+  let serverTheme = 'light';
+  let serverRevision = 1;
+  let ordinalSeq = 0;
+  const txLog: Prc028ThemeTxRecord[] = [];
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: { activeKeyId: 'key-nvidia-1', enabledModels: TALL_NVIDIA_MODELS, currentModel: TALL_NVIDIA_MODELS[0], theme: serverTheme, showSkillSuggestions: true },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    const isThemePut = !body.keepalive && Boolean(body.preferences?.theme);
+    let tx: Prc028ThemeTxRecord | null = null;
+    if (isThemePut) {
+      tx = { ordinal: ++ordinalSeq, phase: 'received', theme: String(body.preferences.theme), clientRevision: Number(body.clientRevision || 0), receivedAt: Date.now(), committedAt: null, releasedAt: null, deliveredAt: null, status: null, acceptedWrite: false, staleIgnored: false, finalCommittedTheme: serverTheme };
+      txLog.push(tx);
+      if (tx.theme === 'midnight' && !bHeld) {
+        bHeld = true;
+        bHeldAt = Date.now();
+        await bGate.promise;
+      }
+      serverTheme = tx.theme;
+      tx.committedAt = Date.now();
+      tx.phase = 'committed';
+      tx.finalCommittedTheme = serverTheme;
+    }
+    serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: Boolean(body.partial), revision: serverRevision, appliedSessionIds: [], staleSessionIds: [] }),
+    });
+    if (tx) {
+      tx.deliveredAt = Date.now();
+      tx.status = 200;
+      tx.acceptedWrite = true;
+      tx.phase = 'delivered';
+    }
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await expect.poll(() => bHeld, { timeout: 5000 }).toBe(true);
+    await expect.poll(() => Date.now() - bHeldAt >= 120, { timeout: 5000 }).toBe(true);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    bGate.resolve();
+    await expect.poll(() => txLog.length > 0 && txLog.every((t) => t.deliveredAt !== null) && serverTheme === 'midnight', { timeout: 5000 }).toBe(true);
+    expect(txLog.filter((t) => t.theme === 'midnight').length).toBe(1);
+    expect(hasDuplicateConsecutiveThemeTx(txLog)).toBe(false);
+  } finally {
+    bGate.resolve();
+  }
+});
+
+test('PREF01A4-PW05: [F03] Controlled A1/B/A2 converges strictly on [light, midnight, light] with monotonic revisions', async ({ page }) => {
+  await setupPrc02Backend(page);
+  await attachPrc028TimingObserver(page);
+  const a1Gate = createDeferredBarrier();
+  const bGate = createDeferredBarrier();
+  let serverTheme = 'midnight';
+  let serverRevision = 1;
+  let a1Held = false;
+  let bHeld = false;
+  let inFlightCount = 0;
+  let ordinalSeq = 0;
+  const txLog: Prc028ThemeTxRecord[] = [];
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: makeCleanHistorySessions(),
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: { activeKeyId: 'key-nvidia-1', enabledModels: TALL_NVIDIA_MODELS, currentModel: TALL_NVIDIA_MODELS[0], theme: serverTheme, showSkillSuggestions: true },
+          revision: serverRevision,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    const isThemePut = !body.keepalive && Boolean(body.preferences?.theme);
+    let tx: Prc028ThemeTxRecord | null = null;
+    if (isThemePut) {
+      inFlightCount += 1;
+      tx = { ordinal: ++ordinalSeq, phase: 'received', theme: String(body.preferences.theme), clientRevision: Number(body.clientRevision || 0), receivedAt: Date.now(), committedAt: null, releasedAt: null, deliveredAt: null, status: null, acceptedWrite: false, staleIgnored: false, finalCommittedTheme: serverTheme };
+      txLog.push(tx);
+    }
+    try {
+      if (isThemePut && tx!.theme === 'light' && !a1Held) { a1Held = true; await a1Gate.promise; }
+      else if (isThemePut && tx!.theme === 'midnight' && !bHeld) { bHeld = true; await bGate.promise; }
+      if (isThemePut) { serverTheme = tx!.theme; tx!.committedAt = Date.now(); tx!.phase = 'committed'; tx!.finalCommittedTheme = serverTheme; }
+      serverRevision = Math.max(serverRevision, Number(body.clientRevision || 0));
+      if (tx) tx.releasedAt = Date.now();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: Boolean(body.partial), revision: serverRevision, appliedSessionIds: [], staleSessionIds: [] }),
+      });
+      if (tx) { tx.deliveredAt = Date.now(); tx.status = 200; tx.acceptedWrite = true; tx.phase = 'delivered'; }
+    } finally {
+      if (isThemePut) inFlightCount = Math.max(0, inFlightCount - 1);
+    }
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+    await expect.poll(() => a1Held, { timeout: 5000 }).toBe(true);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    a1Gate.resolve();
+    await expect.poll(() => bHeld, { timeout: 5000 }).toBe(true);
+    await page.getByRole('button', { name: /Lab Light/i }).click();
+    bGate.resolve();
+
+    await expect.poll(
+      async () => {
+        const c = await page.evaluate(() => ({
+          fetches: ((window as any).__prc028Fetches || []).filter((f: any) => f.method === 'PUT' && !f.keepalive && f.body?.preferences?.theme).map((f: any) => ({ seq: Number(f.seq), theme: String(f.body.preferences.theme), clientRevision: Number(f.body.clientRevision || 0) })),
+          pendingFetchCount: Number((window as any).__prc028PendingFetchCount || 0),
+        }));
+        const v = evaluatePrc028ThemeConvergenceOracle({ expectedFinalTheme: 'light', a1Ordinal: 1, intermediateTheme: 'midnight', txLog, fetches: c.fetches, inFlightCount, pendingFetchCount: c.pendingFetchCount, serverTheme });
+        return v.settled && v.ok && v.mode === 'post_b_a2_committed';
+      },
+      { timeout: 5000 },
+    ).toBe(true);
+
+    expect(txLog.map((t) => t.theme)).toEqual(['light', 'midnight', 'light']);
+    expect(hasDuplicateConsecutiveThemeTx(txLog)).toBe(false);
+    expect(txLog[2].clientRevision).toBeGreaterThan(txLog[1].clientRevision);
+  } finally {
+    a1Gate.resolve();
+    bGate.resolve();
+  }
+});
+
+test('PREF01A4-PW06: [F02] Failed replacement PUT (HTTP 503) leaves no orphan lock and allows subsequent mutation to persist', async ({ page }) => {
+  let failOnce = true;
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body }) => {
+      if (failOnce && body.preferences?.currentModel === 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning') {
+        failOnce = false;
+        return { status: 503, body: { error: 'Service temporarily unavailable' }, skipDefaultCommit: true };
+      }
+      return null;
+    },
+  });
+
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  await expect.poll(() => !failOnce && srv.txLog.some((t) => t.status === 503), { timeout: 5000 }).toBe(true);
+  expect(srv.getPrefs().currentModel).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
+
+  // Subsequent distinct selection commits cleanly
+  await selectHeaderModel(page, 'nemotron-super-49b');
+  await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/llama-3.3-nemotron-super-49b-v1');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/super 49b/i, { timeout: 10000 });
+});
+
+test('PREF01A4-PW07: [F02] Account transition while user A replacement is pending isolates user B state', async ({ page }) => {
+  let activeUser = 'usr-a';
+  const aHold = createDeferredBarrier();
+  let aHeld = false;
+  const userAPuts: any[] = [];
+  const userBPuts: any[] = [];
+  await setupPrc02Backend(page);
+
+  await page.route('**/api/auth/me', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ id: activeUser, email: `${activeUser}@devgenie.invalid`, name: activeUser.toUpperCase(), role: 'user' }),
+    }),
+  );
+
+  await page.route('**/api/user/state', async (route) => {
+    const req = route.request();
+    if (req.method() === 'GET') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          sessions: [],
+          customSkills: [],
+          apiKeys: MOCK_KEYS.map((k) => ({ id: k.id, name: k.name, provider: k.provider, maskedKey: 'xxxx****xxxx', models: k.models })),
+          preferences: {
+            activeKeyId: 'key-nvidia-1',
+            enabledModels: TALL_NVIDIA_MODELS,
+            currentModel: activeUser === 'usr-a' ? TALL_NVIDIA_MODELS[0] : TALL_NVIDIA_MODELS[1],
+            theme: activeUser === 'usr-a' ? 'dark' : 'light',
+            showSkillSuggestions: true,
+          },
+          revision: 1,
+        }),
+      });
+    }
+    const body = (req.postDataJSON() ?? {}) as Record<string, any>;
+    if (activeUser === 'usr-a') {
+      userAPuts.push(body);
+      if (!aHeld) { aHeld = true; await aHold.promise; }
+    } else {
+      userBPuts.push(body);
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, acceptedWrite: true, staleIgnored: false, noOp: false, partial: Boolean(body.partial), revision: Number(body.clientRevision || 2), appliedSessionIds: [], staleSessionIds: [] }),
+    });
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await expect.poll(() => aHeld, { timeout: 5000 }).toBe(true);
+
+    // Switch account to usr-b cleanly
+    activeUser = 'usr-b';
+    await page.reload();
+    await expect(page.locator('#model-selector-container')).toBeVisible({ timeout: 10000 });
+    aHold.resolve();
+
+    await openSettingsThemeTab(page);
+    await expect(page.getByRole('button', { name: /Lab Light/i })).toHaveClass(/border-cyan-500/);
+    expect(userBPuts.some((p) => p.preferences?.theme === 'midnight')).toBe(false);
+  } finally {
+    aHold.resolve();
+  }
+});
+
+test('PREF01A4-PW08: [F03] NVIDIA Lightning -> Nano -> Lightning -> Nano sequence converges strictly on Nano', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+  await selectHeaderModel(page, 'nemotron-3.5-lightning');
+  await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
+  await selectHeaderModel(page, 'nemotron-3-nano-omni');
+  await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+
+  const modelPuts = srv.txLog.filter((t) => Boolean(t.body.preferences?.currentModel));
+  expect(modelPuts.map((t) => t.body.preferences.currentModel)).toEqual([
+    'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    'nvidia/nemotron-3.5-lightning-30b-a3b',
+    'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  ]);
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/nano omni/i, { timeout: 10000 });
+});
+
+test('PREF01A4-PW09: [F03] OpenRouter Qwen4 -> Flint v1.1 Free sequence commits cleanly and persists across reload', async ({ page }) => {
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'qwen/qwen4-35b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await selectHeaderModel(page, 'flint v1.1');
+  await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('recursive/flint-v1.1:free');
+  expect(srv.getPrefs().activeKeyId).toBe('key-or-12');
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/flint v1\.1/i, { timeout: 10000 });
+});
+
+test('PREF01A4-PW10: [F02] Confirmed server-backed hydration after mixed replacement restores both final model and skill', async ({ page }) => {
+  const holdGate = createDeferredBarrier();
+  let holdReached = false;
+  let holdUsed = false;
+  let skillSeq = 0;
+
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body }) => {
+      if (!holdUsed && body.preferences?.theme === 'midnight') {
+        holdUsed = true;
+        holdReached = true;
+        await holdGate.promise;
+      }
+      return null;
+    },
+  });
+
+  await page.route('**/api/ai/create-skill', async (route) => {
+    const idx = ++skillSeq;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        skill: {
+          id: `sk-hydrate-${idx}`,
+          name: `Hydrate Skill ${idx}`,
+          description: `hydrate-${idx}`,
+          systemPrompt: `Hydrate Prompt ${idx}`,
+          icon: 'Code2',
+          isCustom: true,
+        },
+      }),
+    });
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /midnight/i }).click();
+    await expect.poll(() => holdReached, { timeout: 5000 }).toBe(true);
+    await closeSettingsModal(page);
+
+    await page.getByRole('button', { name: /Skills Lab/i }).click();
+    const skillInput = page.getByPlaceholder(/Describe a specialized role/i);
+    const initBtn = page.getByRole('button', { name: /^Initialize$/i });
+
+    await skillInput.fill('Hydrate 1');
+    await initBtn.click();
+    await expect.poll(() => skillSeq, { timeout: 5000 }).toBe(1);
+    const t1 = Date.now();
+    await page.getByRole('button', { name: /^Terminals$/i }).click();
+    await openSettingsThemeTab(page);
+    await page.getByRole('button', { name: /cyberpunk/i }).first().click();
+    await closeSettingsModal(page);
+    await expect.poll(() => Date.now() - t1 >= 380, { timeout: 5000 }).toBe(true);
+
+    await page.getByRole('button', { name: /Skills Lab/i }).click();
+    await skillInput.fill('Hydrate 2');
+    await initBtn.click();
+    await expect.poll(() => skillSeq, { timeout: 5000 }).toBe(2);
+    const t2 = Date.now();
+    await expect.poll(() => Date.now() - t2 >= 380, { timeout: 5000 }).toBe(true);
+
+    holdGate.resolve();
+    await expect.poll(
+      () => srv.txLog.some((t) => Array.isArray(t.body.customSkills) && t.body.customSkills.some((s: any) => s.id === 'sk-hydrate-2') && t.deliveredAt !== null),
+      { timeout: 5000 },
+    ).toBe(true);
+    expect(srv.getPrefs().theme).toBe('cyberpunk');
+
+    await page.reload();
+    await openSettingsThemeTab(page);
+    await expect(page.getByRole('button', { name: /cyberpunk/i }).first()).toHaveClass(/border-cyan-500/, { timeout: 10000 });
+    await closeSettingsModal(page);
+    await page.getByRole('button', { name: /Skills Lab/i }).click();
+    await expect(page.getByText('Hydrate Skill 2')).toBeVisible({ timeout: 10000 });
+  } finally {
+    holdGate.resolve();
   }
 });
 

@@ -4603,7 +4603,7 @@ async function run() {
   const modelPolicySrc = fs.readFileSync(path.resolve('src/client/services/modelSelectionPolicy.ts'), 'utf8');
   const modelCtrlSrc = fs.readFileSync(path.resolve('src/server/controllers/ModelController.ts'), 'utf8');
   const dispatchAutoSyncStart = useChatSrc.indexOf('const dispatchAutoSync = async');
-  const dispatchAutoSyncSlice = dispatchAutoSyncStart > -1 ? useChatSrc.slice(dispatchAutoSyncStart, dispatchAutoSyncStart + 6500) : '';
+  const dispatchAutoSyncSlice = dispatchAutoSyncStart > -1 ? useChatSrc.slice(dispatchAutoSyncStart, dispatchAutoSyncStart + 7500) : '';
   const staleWarnMsg = 'State sync ignored as stale by server; server revision:';
 
   await check('PRC0210-P01', '[F01] useModelSettings preserves server-hydrated liveCurrentModel on initial isStateLoaded false->true transition even when scoped localStorage is stale or blocked', () => {
@@ -7456,6 +7456,1247 @@ async function run() {
     assert.equal(sync01Matches, 2, 'SYNC01 lockstep must stay exactly 2 occurrences');
     assert.equal(specSrc.includes("expect(txLog.map((t) => t.theme)).toEqual(['light', 'midnight', 'light'])"), true, 'PREF01A2-PW01 strict txLog equality must stay unrelaxed');
     assert.equal(specSrc.includes('expect(txLog[2].clientRevision).toBeGreaterThan(txLog[1].clientRevision)'), true, 'PREF01A2-PW01 revision monotonicity must stay unrelaxed');
+  });
+
+  // =========================================================================
+  // PREF-01A.4: Queue-Replacement Preference Ownership Preservation (Groups A-F)
+  // =========================================================================
+  const createPref01A4Harness = (opts?: {
+    userId?: string;
+    initialPrefs?: any;
+    initialSkills?: any;
+    initialSessions?: any[];
+    senderOverride?: (payload: any, signal?: AbortSignal) => Promise<any>;
+    queueTimeoutMs?: number;
+  }) => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const userId = opts?.userId ?? 'usr-pref01a4';
+    const basePrefs = opts?.initialPrefs ?? {
+      theme: 'light',
+      currentModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      activeKeyId: 'key-nv-1',
+      showSkillSuggestions: true,
+      enabledModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+    };
+    const baseSkills = opts?.initialSkills ?? [];
+    const baseSessions = opts?.initialSessions ?? [];
+    let livePrefs = basePrefs;
+    let liveSkills = baseSkills;
+    let liveSessions = baseSessions;
+    let pendingRev = 1;
+    let syncedRev = 1;
+    let epochUserId = userId;
+    const sent: Array<{ payload: any; coalesceKey?: string; batchToken: number; epoch: number }> = [];
+    const outcomes: Array<{ batchToken: number; ackOutcome: string; noOp: boolean; prefsDirty: boolean; prefsHash: string }> = [];
+    const pendingInFlight: Array<Promise<void>> = [];
+
+    tracker.seedBaseline(baseSessions, tracker.hashSnapshot(basePrefs), tracker.hashSnapshot(baseSkills), userId);
+
+    const defaultSender = async (payload: any) => {
+      const hasSessions = Array.isArray(payload.sessions);
+      return {
+        success: true,
+        acceptedWrite: true,
+        staleIgnored: false,
+        noOp: false,
+        partial: Boolean(payload.partial),
+        revision: payload.clientRevision,
+        appliedSessionIds: hasSessions ? payload.sessions.map((s: any) => s.id) : [],
+        staleSessionIds: [],
+      };
+    };
+
+    const queue = createSerializedStateSyncQueue<any>(async (payload: any, signal?: AbortSignal) => {
+      if (opts?.senderOverride) {
+        return opts.senderOverride(payload, signal);
+      }
+      return defaultSender(payload);
+    }, { initialSyncedRevision: 1, ...(opts?.queueTimeoutMs !== undefined ? { timeoutMs: opts.queueTimeoutMs } : {}) });
+
+    const dispatch = async (isReconcile = false): Promise<{
+      skipped: boolean;
+      batch?: any;
+      result?: any;
+      liveDiff?: any;
+      coalesceKey?: string;
+    }> => {
+      const scheduledEpoch = tracker.getCurrentEpoch();
+      const prefsSnapshot = livePrefs;
+      const prefsHash = tracker.hashSnapshot(prefsSnapshot);
+      const skillsHash = tracker.hashSnapshot(liveSkills);
+      const rawLiveDiff = tracker.computeDiff(liveSessions, prefsHash, skillsHash);
+      const isPrefsOnlyRaw = shouldDispatchPreferenceSyncImmediately(rawLiveDiff);
+      const hasOwner = isPrefsOnlyRaw
+        ? tracker.hasLatestInFlightPrefsMatching(prefsHash)
+        : typeof (tracker as any).hasSurvivingPrefsOwnerForCoalesceKey === 'function'
+          ? (tracker as any).hasSurvivingPrefsOwnerForCoalesceKey(prefsHash, 'debounced-auto-sync')
+          : tracker.hasLatestInFlightPrefsMatching(prefsHash);
+      const liveDiff =
+        rawLiveDiff.prefsDirty && hasOwner
+          ? { ...rawLiveDiff, prefsDirty: false, hasChanges: rawLiveDiff.skillsDirty || rawLiveDiff.dirtySessions.length > 0 }
+          : rawLiveDiff;
+      if (!liveDiff.hasChanges) {
+        return { skipped: true, liveDiff };
+      }
+      if (isReconcile && !liveDiff.prefsDirty) {
+        return { skipped: true, liveDiff };
+      }
+      const isPrefsOnlyLive = shouldDispatchPreferenceSyncImmediately(liveDiff);
+      const coalesceKey = isPrefsOnlyLive ? 'immediate-preference-sync' : 'debounced-auto-sync';
+      const batch = (tracker as any).beginDispatch(liveDiff, prefsHash, skillsHash, {
+        coalesceKey,
+        initialDispatchPhase: 'queued',
+      });
+      const myRevision = ++pendingRev;
+      const body: Record<string, any> = {
+        clientRevision: myRevision,
+        partial: true,
+        operationType: liveDiff.dirtySessions.length > 0 ? 'autosave' : liveDiff.prefsDirty ? 'preference_update' : 'skills_update',
+        ...(liveDiff.prefsDirty ? { preferences: prefsSnapshot } : {}),
+        ...(liveDiff.skillsDirty ? { customSkills: liveSkills } : {}),
+        ...(liveDiff.dirtySessions.length > 0 ? { sessions: liveDiff.dirtySessions } : {}),
+      };
+      sent.push({ payload: body, coalesceKey, batchToken: batch.token, epoch: scheduledEpoch });
+      const result = await queue.enqueue(body, {
+        targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id),
+        coalesceKey,
+        submittedDomains: { prefsDirty: liveDiff.prefsDirty, skillsDirty: liveDiff.skillsDirty },
+        onBeforeDispatch: () => {
+          if (typeof (tracker as any).markBatchDispatched === 'function') {
+            (tracker as any).markBatchDispatched(batch);
+          }
+        },
+      } as any);
+      outcomes.push({
+        batchToken: batch.token,
+        ackOutcome: result.ackOutcome,
+        noOp: Boolean(result.noOp),
+        prefsDirty: batch.prefsDirty,
+        prefsHash: batch.prefsHash,
+      });
+      if (scheduledEpoch !== tracker.getCurrentEpoch() || result.ackOutcome === 'OBSOLETE_RESPONSE') {
+        tracker.acknowledge(batch, { accepted: false });
+        return { skipped: false, batch, result, liveDiff, coalesceKey };
+      }
+      if ((result.accepted && result.ackOutcome === 'ACCEPTED') || result.ackOutcome === 'PARTIAL_ACCEPTED') {
+        if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
+          const serverSyncedRev = queue.getSyncedRevision();
+          syncedRev = Math.max(syncedRev, result.revision, serverSyncedRev);
+          pendingRev = Math.max(pendingRev, serverSyncedRev);
+        }
+        tracker.acknowledge(batch, {
+          accepted: true,
+          appliedSessionIds: result.hasAppliedSessionIdsContract ? result.appliedSessionIds : undefined,
+          ackPreferences: result.prefsAck === 'confirmed',
+          ackSkills: result.skillsAck === 'confirmed',
+        });
+        if (!isReconcile && scheduledEpoch === tracker.getCurrentEpoch()) {
+          const postPrefsHash = tracker.hashSnapshot(livePrefs);
+          if (postPrefsHash !== batch.prefsHash && tracker.needsPrefsReconcile(postPrefsHash) && !tracker.hasLatestInFlightPrefsMatching(postPrefsHash)) {
+            await dispatch(true);
+          }
+        }
+      } else {
+        tracker.acknowledge(batch, { accepted: false });
+      }
+      return { skipped: false, batch, result, liveDiff, coalesceKey };
+    };
+
+    const launch = (isReconcile = false) => {
+      const p = dispatch(isReconcile);
+      pendingInFlight.push(p.then(() => undefined));
+      return p;
+    };
+
+    const settleAll = async () => {
+      while (pendingInFlight.length > 0) {
+        const batch = pendingInFlight.splice(0, pendingInFlight.length);
+        await Promise.all(batch);
+      }
+    };
+
+    const getBatchMetaSize = (): number => {
+      const meta = (tracker as any).batchMeta;
+      return meta instanceof Map ? meta.size : 0;
+    };
+
+    return {
+      tracker,
+      queue,
+      sent,
+      outcomes,
+      dispatch,
+      launch,
+      settleAll,
+      getBatchMetaSize,
+      getPendingRev: () => pendingRev,
+      getSyncedRev: () => syncedRev,
+      getUserId: () => epochUserId,
+      setPrefs: (p: any) => { livePrefs = p; },
+      setSkills: (k: any) => { liveSkills = k; },
+      setSessions: (s: any[]) => { liveSessions = s; },
+      getLiveDiff: () => tracker.computeDiff(liveSessions, tracker.hashSnapshot(livePrefs), tracker.hashSnapshot(liveSkills)),
+      switchAccount: (newUserId: string, nextPrefs: any, nextSkills: any = [], nextSessions: any[] = []) => {
+        epochUserId = newUserId;
+        queue.resetForAccountSwitch();
+        tracker.reset(newUserId);
+        pendingRev = 1;
+        syncedRev = 1;
+        livePrefs = nextPrefs;
+        liveSkills = nextSkills;
+        liveSessions = nextSessions;
+        tracker.seedBaseline(nextSessions, tracker.hashSnapshot(nextPrefs), tracker.hashSnapshot(nextSkills), newUserId);
+      },
+    };
+  };
+
+  const makeGate = () => {
+    let release!: () => void;
+    const promise = new Promise<void>((r) => { release = r; });
+    return { promise, release };
+  };
+
+  const makeSessionObj = (id: string, text: string, updatedAt = 1) => ({
+    id,
+    title: `Session ${id}`,
+    updatedAt,
+    messages: [{ id: `m-${id}-${updatedAt}`, role: 'user', content: text }],
+  });
+
+  // Group A: Queue-Replacement Ownership Preservation (A01-A08)
+  await check('PREF01A4-A01', 'B+K1 queued behind unrelated hold, then B+K2 supersedes -> B is NOT dropped and commits cleanly', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) {
+          await holdGate.promise;
+        }
+        return {
+          success: true,
+          acceptedWrite: true,
+          revision: payload.clientRevision,
+          appliedSessionIds: Array.isArray(payload.sessions) ? payload.sessions.map((s: any) => s.id) : [],
+          staleSessionIds: [],
+        };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ ...{ theme: 'midnight', currentModel: 'nvidia/nemotron-3.5-lightning-30b-a3b', activeKeyId: 'key-nv-1', showSkillSuggestions: true, enabledModels: ['nvidia/nemotron-3.5-lightning-30b-a3b'] } });
+    h.setSkills([{ id: 'k1', name: 'Skill 1' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k2', name: 'Skill 2' }]);
+    const p3 = h.launch();
+    holdGate.release();
+    const [, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r2.result.ackOutcome, 'NO_OP');
+    assert.equal(r3.result.ackOutcome, 'ACCEPTED');
+    const replacement = wire.find((w) => Array.isArray(w.customSkills));
+    assert.ok(replacement, 'Replacement PUT must hit the wire');
+    assert.equal(replacement.preferences?.theme, 'midnight', 'Replacement PUT must preserve B preferences');
+    assert.equal(replacement.customSkills[0].id, 'k2');
+    // Under PREF-01A.1-R03 mixed aggregate response lacks per-domain proof, so prefs/skills remain honestly unconfirmed/dirty.
+    assert.equal(r3.result.prefsAck, 'unconfirmed');
+    assert.equal(r3.result.skillsAck, 'unconfirmed');
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.getLiveDiff().skillsDirty, true);
+    assert.equal(h.tracker.getPrefsSyncState().pendingPrefWrites, 0);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  await check('PREF01A4-A02', 'B+S1 queued behind unrelated hold, then B+S2 supersedes -> B is NOT dropped and both B+S2 settle', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) {
+          await holdGate.promise;
+        }
+        return {
+          success: true,
+          acceptedWrite: true,
+          revision: payload.clientRevision,
+          appliedSessionIds: Array.isArray(payload.sessions) ? payload.sessions.map((s: any) => s.id) : [],
+          staleSessionIds: [],
+        };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    const bPrefs = { theme: 'cyberpunk', currentModel: 'nvidia/nemotron-3.5-lightning-30b-a3b', activeKeyId: 'key-nv-1', showSkillSuggestions: true, enabledModels: ['nvidia/nemotron-3.5-lightning-30b-a3b'] };
+    h.setPrefs(bPrefs);
+    h.setSessions([makeSessionObj('s1', 'v1', 2)]);
+    const p2 = h.launch();
+    h.setSessions([makeSessionObj('s1', 'v2', 3)]);
+    const p3 = h.launch();
+    holdGate.release();
+    const [, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r2.result.ackOutcome, 'NO_OP');
+    assert.equal(r3.result.ackOutcome, 'ACCEPTED');
+    const replacement = wire.find((w) => w.sessions?.some((s: any) => s.id === 's1'));
+    assert.ok(replacement);
+    assert.equal(replacement.preferences?.theme, 'cyberpunk', 'B+S2 replacement must carry B preferences');
+    assert.equal(replacement.sessions.find((s: any) => s.id === 's1').messages[0].content, 'v2');
+    assert.equal(r3.result.prefsAck, 'unconfirmed');
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.getLiveDiff().dirtySessions.length, 0);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  await check('PREF01A4-A03', 'Multi-hop replacement B+K1 -> B+K2 -> B+K3 delivers B exactly once with K3', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) await holdGate.promise;
+        return {
+          success: true,
+          acceptedWrite: true,
+          revision: payload.clientRevision,
+          appliedSessionIds: Array.isArray(payload.sessions) ? payload.sessions.map((s: any) => s.id) : [],
+          staleSessionIds: [],
+        };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'nvidia/nemotron-3.5-lightning-30b-a3b', activeKeyId: 'key-nv-1', showSkillSuggestions: false, enabledModels: ['nvidia/nemotron-3.5-lightning-30b-a3b'] });
+    h.setSkills([{ id: 'k1', name: 'K1' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k2', name: 'K2' }]);
+    const p3 = h.launch();
+    h.setSkills([{ id: 'k3', name: 'K3' }]);
+    const p4 = h.launch();
+    holdGate.release();
+    const [, r2, r3, r4] = await Promise.all([p1, p2, p3, p4]);
+    assert.equal(r2.result.ackOutcome, 'NO_OP');
+    assert.equal(r3.result.ackOutcome, 'NO_OP');
+    assert.equal(r4.result.ackOutcome, 'ACCEPTED');
+    const prefPuts = wire.filter((w) => Boolean(w.preferences));
+    assert.equal(prefPuts.length, 1);
+    assert.equal(prefPuts[0].preferences.theme, 'midnight');
+    assert.equal(prefPuts[0].preferences.showSkillSuggestions, false);
+    assert.equal(prefPuts[0].customSkills[0].id, 'k3');
+    assert.equal(r4.result.prefsAck, 'unconfirmed');
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  await check('PREF01A4-A04', 'Replacement changing prefs B -> C while B+K1 queued delivers C+K2 without stale B', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'sk1', name: '1' }]);
+    const p2 = h.launch();
+    h.setPrefs({ theme: 'cyberpunk', currentModel: 'm2', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1', 'm2'] });
+    h.setSkills([{ id: 'sk2', name: '2' }]);
+    const p3 = h.launch();
+    holdGate.release();
+    await Promise.all([p1, p2, p3]);
+    const prefPuts = wire.filter((w) => Boolean(w.preferences));
+    assert.equal(prefPuts.length, 1);
+    assert.equal(prefPuts[0].preferences.theme, 'cyberpunk');
+    assert.equal(prefPuts[0].preferences.currentModel, 'm2');
+    assert.equal(prefPuts[0].customSkills[0].id, 'sk2');
+  });
+
+  await check('PREF01A4-A05', 'NO_OP superseded batch never advances lastSyncedPrefsHash or lastAckedPrefsVersion', async () => {
+    const holdGate = makeGate();
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const initSyncedHash = h.tracker.getPrefsSyncState().lastSyncedPrefsHash;
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k2' }]);
+    const p3 = h.launch();
+    const r2 = await p2;
+    assert.equal(r2.result.ackOutcome, 'NO_OP');
+    assert.equal(h.tracker.getPrefsSyncState().lastSyncedPrefsHash, initSyncedHash, 'NO_OP must not advance baseline before replacement commits');
+    assert.equal(h.tracker.getPrefsSyncState().lastAckedPrefsVersion, 0);
+    holdGate.release();
+    const [, r3] = await Promise.all([p1, p3]);
+    assert.equal(r3.result.prefsAck, 'unconfirmed');
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.tracker.getPrefsSyncState().lastAckedPrefsVersion, 0);
+  });
+
+  await check('PREF01A4-A06', 'beginDispatch preserves DispatchedSyncBatch public shape and exact immutable map integrity', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const diff = tracker.computeDiff([makeSessionObj('s1', 'hi')], 'h1', 'k1');
+    const batch = (tracker as any).beginDispatch(diff, 'h1', 'k1', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    assert.equal('coalesceKey' in batch, false, 'Public DispatchedSyncBatch shape must remain unchanged');
+    assert.equal('dispatchPhase' in batch, false, 'Public DispatchedSyncBatch shape must remain unchanged');
+    const forged = { ...batch, sessionFingerprints: new Map([['s1', 'tampered']]) };
+    assert.equal(tracker.acknowledge(forged, { accepted: false }).reason, 'unknown_batch');
+    assert.equal(tracker.acknowledge(batch, { accepted: true, ackPreferences: true, ackSkills: true, appliedSessionIds: ['s1'] }).applied, true);
+  });
+
+  await check('PREF01A4-A07', 'Queued vs dispatched metadata cleans up completely across accepted, rejected, and reset paths', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b1 = (tracker as any).beginDispatch(tracker.computeDiff([], 'h1', 'k1'), 'h1', 'k1', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    const b2 = (tracker as any).beginDispatch(tracker.computeDiff([], 'h2', 'k2'), 'h2', 'k2', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    assert.equal((tracker as any).batchMeta instanceof Map ? (tracker as any).batchMeta.size : -1, 2);
+    tracker.acknowledge(b1, { accepted: false });
+    assert.equal((tracker as any).batchMeta.size, 1);
+    tracker.acknowledge(b2, { accepted: true, ackPreferences: true, ackSkills: true });
+    assert.equal((tracker as any).batchMeta.size, 0);
+    (tracker as any).beginDispatch(tracker.computeDiff([], 'h3', 'k3'), 'h3', 'k3', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    assert.equal((tracker as any).batchMeta.size, 1);
+    tracker.reset('u2');
+    assert.equal((tracker as any).batchMeta.size, 0);
+  });
+
+  await check('PREF01A4-A08', 'markBatchDispatched validates token, epoch, userId, and snapshot integrity before flipping phase', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const batch = (tracker as any).beginDispatch(tracker.computeDiff([], 'h1', 'k1'), 'h1', 'k1', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('h1', 'debounced-auto-sync'), false);
+    assert.equal((tracker as any).markBatchDispatched({ ...batch, userId: 'other' }), false);
+    assert.equal((tracker as any).markBatchDispatched({ ...batch, epoch: batch.epoch + 1 }), false);
+    assert.equal((tracker as any).markBatchDispatched({ ...batch, prefsHash: 'forged' }), false);
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('h1', 'debounced-auto-sync'), false);
+    assert.equal((tracker as any).markBatchDispatched(batch), true);
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('h1', 'debounced-auto-sync'), true);
+    tracker.acknowledge(batch, { accepted: true, ackPreferences: true, ackSkills: true });
+    assert.equal((tracker as any).markBatchDispatched(batch), false);
+  });
+
+  // Group B: Duplicate PUT Prevention & Surviving Owner Protection (B01-B10)
+  await check('PREF01A4-B01', 'Already-dispatched in-flight mixed B+K1 suppresses redundant B in follow-up B+K2', async () => {
+    const bGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.preferences?.theme === 'midnight') await bGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p1 = h.launch();
+    // Wait a microtask so queue invokes sender() and markBatchDispatched runs
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(wire.length, 1);
+    h.setSkills([{ id: 'k2' }]);
+    const p2 = h.launch();
+    bGate.release();
+    await Promise.all([p1, p2]);
+    assert.equal(wire.filter((w) => Boolean(w.preferences)).length, 1, 'Already-dispatched B must suppress duplicate B in K2');
+    assert.equal(wire.length, 2);
+    assert.equal(wire[1].preferences, undefined);
+    assert.equal(wire[1].customSkills[0].id, 'k2');
+    assert.equal(h.getLiveDiff().dirtySessions.length, 0);
+    assert.equal(h.getLiveDiff().skillsDirty, false);
+  });
+
+  await check('PREF01A4-B02', 'Queued prefs-only owner on immediate-preference-sync survives mixed debounced-auto-sync', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    // Prefs-only B queued on immediate-preference-sync
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p2 = h.launch();
+    // Now K1 added -> mixed on debounced-auto-sync; immediate-preference-sync owner survives!
+    h.setSkills([{ id: 'k1' }]);
+    const p3 = h.launch();
+    holdGate.release();
+    await Promise.all([p1, p2, p3]);
+    assert.equal(wire.filter((w) => Boolean(w.preferences)).length, 1, 'Distinct surviving coalesceKey must prevent duplicate B PUT');
+    assert.equal(wire.find((w) => Array.isArray(w.customSkills))?.preferences, undefined);
+    assert.equal(h.getLiveDiff().hasChanges, false);
+  });
+
+  await check('PREF01A4-B03', 'Same-key queued owner cannot suppress replacement on debounced-auto-sync', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const diff = tracker.computeDiff([], 'h1', 'k1');
+    (tracker as any).beginDispatch(diff, 'h1', 'k1', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('h1', 'debounced-auto-sync'), false);
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('h1', 'immediate-preference-sync'), true);
+    assert.equal(tracker.hasLatestInFlightPrefsMatching('h1'), true);
+  });
+
+  await check('PREF01A4-B04', 'Duplicate prefs-only dispatch while prefs-only batch is queued skips without superseding', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p2 = h.launch();
+    const p3 = h.launch();
+    assert.equal((await p3).skipped, true);
+    holdGate.release();
+    await Promise.all([p1, p2]);
+    assert.equal(wire.filter((w) => Boolean(w.preferences)).length, 1);
+  });
+
+  await check('PREF01A4-B05', 'Reconcile timer cannot emit redundant B PUT when dispatched B is already in flight', async () => {
+    const bGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.preferences?.theme === 'midnight') await bGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p1 = h.launch();
+    await Promise.resolve();
+    await Promise.resolve();
+    const rTimer = await h.dispatch(false);
+    const rReconcile = await h.dispatch(true);
+    assert.equal(rTimer.skipped, true);
+    assert.equal(rReconcile.skipped, true);
+    bGate.release();
+    await p1;
+    assert.equal(wire.length, 1);
+  });
+
+  await check('PREF01A4-B06', 'Mixed B+K1 queued then K1 reverted to K0 (prefs-only B) skips enqueue so B+K1 still delivers B', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setSkills([]);
+    const r3 = await h.dispatch(false);
+    assert.equal(r3.skipped, true);
+    holdGate.release();
+    await Promise.all([p1, p2]);
+    const prefPuts = wire.filter((w) => Boolean(w.preferences));
+    assert.equal(prefPuts.length, 1);
+    assert.equal(prefPuts[0].preferences.theme, 'midnight');
+    // Unconfirmed mixed B+K1 honestly remains prefsDirty: true
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+  });
+
+  await check('PREF01A4-B07', 'Distinct preference field change with same theme is NEVER suppressed', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const p1 = tracker.hashSnapshot({ theme: 'light', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p2 = tracker.hashSnapshot({ theme: 'light', currentModel: 'm2', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b = (tracker as any).beginDispatch(tracker.computeDiff([], p1, 'k1'), p1, 'k1', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    (tracker as any).markBatchDispatched(b);
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey(p1, 'debounced-auto-sync'), true);
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey(p2, 'debounced-auto-sync'), false);
+  });
+
+  await check('PREF01A4-B08', 'Failed dispatched equivalent B releases owner so subsequent legitimate B PUT is deliverable', async () => {
+    let attempt = 0;
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        attempt++;
+        if (attempt === 1) return { success: false, acceptedWrite: false };
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const r1 = await h.dispatch();
+    assert.equal(r1.result.ackOutcome, 'REJECTED');
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    const r2 = await h.dispatch();
+    assert.equal(r2.result.ackOutcome, 'ACCEPTED');
+    assert.equal(h.getLiveDiff().prefsDirty, false);
+  });
+
+  await check('PREF01A4-B09', 'Higher-token session-only rescue batch never hides an earlier dispatched prefs owner', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b = (tracker as any).beginDispatch(tracker.computeDiff([], 'h1', 'k0'), 'h1', 'k0', { coalesceKey: 'immediate-preference-sync', initialDispatchPhase: 'queued' });
+    (tracker as any).markBatchDispatched(b);
+    (tracker as any).beginDispatch({ prefsDirty: false, skillsDirty: false, dirtySessions: [makeSessionObj('s1', 'x')], currentSessionFingerprints: new Map([['s1', 'fp']]), hasChanges: true }, 'h1', 'k0', { coalesceKey: 'debounced-session-rescue', initialDispatchPhase: 'queued' });
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('h1', 'debounced-auto-sync'), true);
+  });
+
+  await check('PREF01A4-B10', 'Source guard: useChatSessions preserves PREF01A3-12, SYNC01, R4, and R7 contracts alongside PREF01A4 hookup', () => {
+    const hookSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/client/hooks/useChatSessions.ts'), 'utf-8');
+    const coordSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/client/services/chatGenerationCoordinator.ts'), 'utf-8');
+    assert.equal(hookSrc.includes('hasSurvivingPrefsOwnerForCoalesceKey(livePrefsHash,'), true);
+    assert.equal(hookSrc.includes('markBatchDispatched(batch)'), true);
+    assert.equal(hookSrc.includes('initialDispatchPhase:'), true);
+    assert.equal(hookSrc.includes('hasLatestInFlightPrefsMatching(livePrefsHash)'), true);
+    assert.equal(hookSrc.includes('hasLatestInFlightPrefsMatching(postPrefsHash)'), true);
+    assert.equal(hookSrc.includes('needsPrefsReconcile(postPrefsHash)'), true);
+    assert.equal(coordSrc.includes('onBeforeDispatch'), true);
+  });
+
+  // Group C: Ordering & A1/B/A2 Sequences (C01-C09)
+  await check('PREF01A4-C01', 'Controlled A1 -> B -> A2 emits exact [A1, B, A2] with monotonic revisions', async () => {
+    const a1Gate = makeGate();
+    const bGate = makeGate();
+    const themes: Array<{ theme: string; rev: number }> = [];
+    let heldA1 = false;
+    let heldB = false;
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        const t = payload.preferences?.theme;
+        if (t) themes.push({ theme: t, rev: payload.clientRevision });
+        if (t === 'midnight' && !heldA1) { heldA1 = true; await a1Gate.promise; }
+        else if (t === 'cyberpunk' && !heldB) { heldB = true; await bGate.promise; }
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p1 = h.launch();
+    await Promise.resolve(); await Promise.resolve();
+    h.setPrefs({ theme: 'cyberpunk', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p2 = h.launch();
+    a1Gate.release();
+    await new Promise((r) => setTimeout(r, 10));
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p3 = h.launch();
+    bGate.release();
+    await Promise.all([p1, p2, p3]);
+    assert.deepEqual(themes.map((t) => t.theme), ['midnight', 'cyberpunk', 'midnight']);
+    assert.equal(themes[2].rev > themes[1].rev, true);
+  });
+
+  await check('PREF01A4-C02', 'A1 queued behind hold, replaced by B, then A2 keeps distinct post-B A2 without suppression', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'A0', 'k0', 'u1');
+    const a1 = (tracker as any).beginDispatch(tracker.computeDiff([], 'A1', 'k0'), 'A1', 'k0', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    (tracker as any).markBatchDispatched(a1);
+    const b = (tracker as any).beginDispatch(tracker.computeDiff([], 'B', 'k0'), 'B', 'k0', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    (tracker as any).markBatchDispatched(b);
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('A1', 'debounced-auto-sync'), false, 'Older A1 behind B must NEVER suppress A2');
+  });
+
+  await check('PREF01A4-C03', 'Out-of-order late ACK for A1 cannot regress committed B baseline', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'A0', 'k0', 'u1');
+    const a1 = tracker.beginDispatch(tracker.computeDiff([], 'A1', 'k0'), 'A1', 'k0');
+    const b = tracker.beginDispatch(tracker.computeDiff([], 'B', 'k0'), 'B', 'k0');
+    assert.equal(tracker.acknowledge(b, { accepted: true, ackPreferences: true }).applied, true);
+    const lateA1 = tracker.acknowledge(a1, { accepted: true, ackPreferences: true });
+    assert.equal(lateA1.ignoredPrefsStale, true);
+    assert.equal(tracker.getPrefsSyncState('B').lastSyncedPrefsHash, 'B');
+  });
+
+  await check('PREF01A4-C04', 'Return to baseline A0 while mixed B+K1 is queued supersedes B+K1 and delivers A0+K1', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const basePrefs = { theme: 'light', currentModel: 'nvidia/nemotron-3.5-lightning-30b-a3b', activeKeyId: 'key-nv-1', showSkillSuggestions: true, enabledModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'] };
+    const h = createPref01A4Harness({
+      initialPrefs: basePrefs,
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ ...basePrefs, theme: 'midnight' });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setPrefs(basePrefs); // Return to baseline A0 while B+K1 queued
+    const p3 = h.launch();
+    holdGate.release();
+    await Promise.all([p1, p2, p3]);
+    const last = wire[wire.length - 1];
+    assert.equal(last.preferences?.theme, 'light');
+    // Unconfirmed mixed A0+K1 leaves prefsDirty=true only if prefs differ or conflict; baseline A0 matches lastSyncedPrefsHash with 0 in-flight batches!
+    assert.equal(h.getLiveDiff().prefsDirty, false);
+  });
+
+  await check('PREF01A4-C05', 'Mixed replacement preserving prefs across model+skill interleaving settles at final model and skill', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'light', currentModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', activeKeyId: 'key-nv-1', showSkillSuggestions: true, enabledModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k2' }]);
+    const p3 = h.launch();
+    holdGate.release();
+    await Promise.all([p1, p2, p3]);
+    const prefPut = wire.find((w) => Boolean(w.preferences));
+    assert.equal(prefPut.preferences.currentModel, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+    assert.equal(prefPut.customSkills[0].id, 'k2');
+  });
+
+  await check('PREF01A4-C06', 'Lightning -> Nano -> Lightning -> Nano rapid model sequence converges strictly on Nano', async () => {
+    const h = createPref01A4Harness();
+    const models = [
+      'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    ];
+    for (const m of models) {
+      h.setPrefs({ theme: 'light', currentModel: m, activeKeyId: 'key-nv-1', showSkillSuggestions: true, enabledModels: models });
+      await h.dispatch();
+    }
+    const lastPref = h.sent.filter((s) => Boolean(s.payload.preferences)).pop();
+    assert.equal(lastPref?.payload.preferences.currentModel, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+  });
+
+  await check('PREF01A4-C07', 'OpenRouter Qwen4 -> Flint v1.1 Free sequence commits cleanly with exact model and key', async () => {
+    const base = { theme: 'dark', currentModel: 'qwen/qwen4-35b-a3b', activeKeyId: 'key-or-1', showSkillSuggestions: true, enabledModels: ['qwen/qwen4-35b-a3b', 'recursive/flint-v1.1:free'] };
+    const h = createPref01A4Harness({ initialPrefs: base });
+    h.setPrefs({ ...base, currentModel: 'recursive/flint-v1.1:free' });
+    const res = await h.dispatch();
+    assert.equal(res.result.ackOutcome, 'ACCEPTED');
+    assert.equal(h.sent[0].payload.preferences.currentModel, 'recursive/flint-v1.1:free');
+    assert.equal(h.getLiveDiff().prefsDirty, false);
+  });
+
+  await check('PREF01A4-C08', 'Dispatched B+K1 followed by queued B+K2 followed by queued B+K3 drops B from both K2 and K3', async () => {
+    const bGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.preferences?.theme === 'midnight') await bGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p1 = h.launch();
+    await Promise.resolve(); await Promise.resolve();
+    h.setSkills([{ id: 'k2' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k3' }]);
+    const p3 = h.launch();
+    bGate.release();
+    await Promise.all([p1, p2, p3]);
+    assert.equal(wire.filter((w) => Boolean(w.preferences)).length, 1);
+    assert.equal(wire[wire.length - 1].customSkills[0].id, 'k3');
+  });
+
+  await check('PREF01A4-C09', 'Sequential distinct B1 -> B2 -> B3 mixed replacements retain monotonically increasing clientRevision', async () => {
+    const holdGate = makeGate();
+    const wire: any[] = [];
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        wire.push(payload);
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setPrefs({ theme: 'cyberpunk', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k2' }]);
+    const p3 = h.launch();
+    holdGate.release();
+    await Promise.all([p1, p2, p3]);
+    assert.equal(wire.length, 2);
+    assert.equal(wire[1].clientRevision > wire[0].clientRevision, true);
+    assert.equal(wire[1].preferences.theme, 'cyberpunk');
+  });
+
+  // Group D: ACK & Partial Settlement Semantics (D01-D12)
+  await check('PREF01A4-D01', 'Explicit appliedSessionIds: [] acknowledges ZERO sessions while still settling confirmed prefs', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b = tracker.beginDispatch(tracker.computeDiff([makeSessionObj('s1', 'hello')], 'h1', 'k0'), 'h1', 'k0');
+    const ack = tracker.acknowledge(b, { accepted: true, appliedSessionIds: [], ackPreferences: true, ackSkills: false });
+    assert.deepEqual(ack.appliedSessionIds, []);
+    assert.equal(tracker.computeDiff([makeSessionObj('s1', 'hello')], 'h1', 'k0').dirtySessions.length, 1);
+    assert.equal(tracker.computeDiff([makeSessionObj('s1', 'hello')], 'h1', 'k0').prefsDirty, false);
+  });
+
+  await check('PREF01A4-D02', 'Omitted appliedSessionIds preserves legacy full-batch compatibility', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const s = makeSessionObj('s1', 'legacy');
+    const b = tracker.beginDispatch(tracker.computeDiff([s], 'h1', 'k0'), 'h1', 'k0');
+    const ack = tracker.acknowledge(b, { accepted: true });
+    assert.deepEqual(ack.appliedSessionIds, ['s1']);
+  });
+
+  await check('PREF01A4-D03', 'Mixed aggregate response without domain confirmation leaves prefs and skills dirty', async () => {
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => ({
+        success: true,
+        acceptedWrite: true,
+        revision: payload.clientRevision,
+        appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [],
+        staleSessionIds: [],
+      }),
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    h.setSessions([makeSessionObj('s1', 'hello')]);
+    const res = await h.dispatch();
+    assert.equal(res.result.prefsAck, 'unconfirmed');
+    assert.equal(res.result.skillsAck, 'unconfirmed');
+    assert.equal(h.getLiveDiff().dirtySessions.length, 0);
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.getLiveDiff().skillsDirty, true);
+  });
+
+  await check('PREF01A4-D04', 'staleIgnored response does not advance baseline or revision', async () => {
+    const h = createPref01A4Harness({
+      senderOverride: async () => ({
+        success: true,
+        acceptedWrite: false,
+        staleIgnored: true,
+        revision: 1,
+        appliedSessionIds: [],
+        staleSessionIds: [],
+      }),
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const res = await h.dispatch();
+    assert.equal(res.result.staleIgnored, true);
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.getSyncedRev(), 1);
+  });
+
+  await check('PREF01A4-D05', 'AMBIGUOUS response does not advance baseline or consume future valid owner', async () => {
+    const h = createPref01A4Harness({
+      senderOverride: async () => ({ weird: true } as any),
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const res = await h.dispatch();
+    assert.equal(res.result.ackOutcome, 'AMBIGUOUS');
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  await check('PREF01A4-D06', 'NO_OP outcome never advances queue syncedRevision or tracker baseline', async () => {
+    const holdGate = makeGate();
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k2' }]);
+    const p3 = h.launch();
+    const r2 = await p2;
+    assert.equal(r2.result.ackOutcome, 'NO_OP');
+    assert.equal(h.queue.getSyncedRevision(), 1);
+    holdGate.release();
+    await Promise.all([p1, p3]);
+  });
+
+  await check('PREF01A4-D07', 'Malformed non-array appliedSessionIds fails closed (zero sessions acknowledged)', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const s = makeSessionObj('s1', 'hi');
+    const b = tracker.beginDispatch(tracker.computeDiff([s], 'h0', 'k0'), 'h0', 'k0');
+    const ack = tracker.acknowledge(b, { accepted: true, appliedSessionIds: 's1' as any });
+    assert.deepEqual(ack.appliedSessionIds, []);
+  });
+
+  await check('PREF01A4-D08', 'Deleted session is never resurrected by late replacement ACK', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    const s = makeSessionObj('s-del', 'bye');
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b = tracker.beginDispatch(tracker.computeDiff([s], 'h0', 'k0'), 'h0', 'k0');
+    tracker.removeSession('s-del');
+    const ack = tracker.acknowledge(b, { accepted: true, appliedSessionIds: ['s-del'] });
+    assert.deepEqual(ack.ignoredDeletedSessionIds, ['s-del']);
+    assert.deepEqual(ack.appliedSessionIds, []);
+  });
+
+  await check('PREF01A4-D09', 'Session mutated after replacement dispatch stays dirty post-ACK', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    tracker.markLocalMutation('s1');
+    const b = tracker.beginDispatch(tracker.computeDiff([makeSessionObj('s1', 'v1', 1)], 'h1', 'k0'), 'h1', 'k0');
+    tracker.markLocalMutation('s1');
+    tracker.acknowledge(b, { accepted: true, ackPreferences: true, appliedSessionIds: ['s1'] });
+    assert.equal(tracker.hasPendingLocalMutation('s1'), true);
+    assert.equal(tracker.computeDiff([makeSessionObj('s1', 'v2', 2)], 'h1', 'k0').prefsDirty, false);
+    assert.equal(tracker.computeDiff([makeSessionObj('s1', 'v2', 2)], 'h1', 'k0').dirtySessions.length, 1);
+  });
+
+  await check('PREF01A4-D10', 'Partial ACK with staleSessionIds keeps stale session dirty while confirming prefs', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b = tracker.beginDispatch(tracker.computeDiff([makeSessionObj('s1', 'a'), makeSessionObj('s2', 'b')], 'h1', 'k0'), 'h1', 'k0');
+    const ack = tracker.acknowledge(b, { accepted: true, appliedSessionIds: ['s1'], ackPreferences: true });
+    assert.deepEqual(ack.appliedSessionIds, ['s1']);
+    const after = tracker.computeDiff([makeSessionObj('s1', 'a'), makeSessionObj('s2', 'b')], 'h1', 'k0');
+    assert.equal(after.prefsDirty, false);
+    assert.deepEqual(after.dirtySessions.map((s) => s.id), ['s2']);
+  });
+
+  await check('PREF01A4-D11', 'Monotonic syncedRevision never regresses when lower server revision returns', async () => {
+    let call = 0;
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        call++;
+        return { success: true, acceptedWrite: true, revision: call === 1 ? 10 : 4, appliedSessionIds: [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    await h.dispatch();
+    assert.equal(h.getSyncedRev(), 10);
+    h.setPrefs({ theme: 'cyberpunk', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    await h.dispatch();
+    assert.equal(h.getSyncedRev(), 10);
+  });
+
+  await check('PREF01A4-D12', 'Explicit ackPreferences:false leaves prefs dirty even when skills are confirmed', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b = tracker.beginDispatch(tracker.computeDiff([], 'h1', 'k1'), 'h1', 'k1');
+    tracker.acknowledge(b, { accepted: true, ackPreferences: false, ackSkills: true });
+    const diff = tracker.computeDiff([], 'h1', 'k1');
+    assert.equal(diff.prefsDirty, true);
+    assert.equal(diff.skillsDirty, false);
+  });
+
+  // Group E: Failures, Cancellation, Account Switch & Cleanup (E01-E11)
+  await check('PREF01A4-E01', 'Transport rejection on replacement clears batchMeta and keeps B dirty', async () => {
+    const holdGate = makeGate();
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        if (payload.unrelatedHold) {
+          await holdGate.promise;
+          return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+        }
+        throw new TypeError('network offline');
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k2' }]);
+    const p3 = h.launch();
+    holdGate.release();
+    const [, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r2.result.ackOutcome, 'NO_OP');
+    assert.equal(r3.result.ackOutcome, 'TRANSPORT_FAILURE');
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  await check('PREF01A4-E02', 'HTTP 503 on replacement leaves B dirty without orphan ownership', async () => {
+    const holdGate = makeGate();
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        if (payload.unrelatedHold) {
+          await holdGate.promise;
+          return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+        }
+        return { success: false, acceptedWrite: false };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k2' }]);
+    const p3 = h.launch();
+    holdGate.release();
+    await Promise.all([p1, p2, p3]);
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.tracker.getPrefsSyncState().pendingPrefWrites, 0);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  await check('PREF01A4-E03', 'AbortError on replacement releases queue and allows subsequent sync to succeed', async () => {
+    let first = true;
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        if (first) {
+          first = false;
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          throw err;
+        }
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const r1 = await h.dispatch();
+    assert.equal(r1.result.ackOutcome, 'TRANSPORT_FAILURE');
+    const r2 = await h.dispatch();
+    assert.equal(r2.result.ackOutcome, 'ACCEPTED');
+    assert.equal(h.getLiveDiff().prefsDirty, false);
+  });
+
+  await check('PREF01A4-E04', 'Timeout on held request frees queue and leaves subsequent replacement deliverable', async () => {
+    let call = 0;
+    const h = createPref01A4Harness({
+      queueTimeoutMs: 40,
+      senderOverride: async (payload, signal) => {
+        call++;
+        if (call === 1) {
+          return new Promise((_, reject) => {
+            signal?.addEventListener('abort', () => reject(new Error('timeout')));
+          });
+        }
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const r1 = await h.dispatch();
+    assert.equal(r1.result.timedOut, true);
+    const r2 = await h.dispatch();
+    assert.equal(r2.result.ackOutcome, 'ACCEPTED');
+    assert.equal(h.getLiveDiff().prefsDirty, false);
+  });
+
+  await check('PREF01A4-E05', 'Account switch while original B+K1 is queued discards old batch and isolates new account', async () => {
+    const holdGate = makeGate();
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.switchAccount('usr-2', { theme: 'light', currentModel: 'm-u2', activeKeyId: 'k-u2', showSkillSuggestions: true, enabledModels: ['m-u2'] });
+    holdGate.release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ackOutcome, 'OBSOLETE_RESPONSE');
+    assert.equal(r2.result.ackOutcome, 'OBSOLETE_RESPONSE');
+    assert.equal(h.getLiveDiff().hasChanges, false);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  await check('PREF01A4-E06', 'Account switch while replacement B+K2 is queued prevents leaking B into usr-2', async () => {
+    const holdGate = makeGate();
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        if (payload.unrelatedHold) await holdGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: payload.sessions?.map((s: any) => s.id) ?? [], staleSessionIds: [] };
+      },
+    });
+    const p1 = h.queue.enqueue({ clientRevision: 1, unrelatedHold: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k1' }]);
+    const p2 = h.launch();
+    h.setSkills([{ id: 'k2' }]);
+    const p3 = h.launch();
+    h.switchAccount('usr-2', { theme: 'light', currentModel: 'm-u2', activeKeyId: 'k-u2', showSkillSuggestions: true, enabledModels: ['m-u2'] });
+    holdGate.release();
+    await Promise.all([p1, p2, p3]);
+    assert.equal(h.tracker.getCurrentUserId(), 'usr-2');
+    assert.equal(h.getLiveDiff().hasChanges, false);
+    assert.equal(h.getBatchMetaSize(), 0);
+    h.setPrefs({ theme: 'cyberpunk', currentModel: 'm-u2', activeKeyId: 'k-u2', showSkillSuggestions: true, enabledModels: ['m-u2'] });
+    const after = await h.dispatch();
+    assert.equal(after.result.ackOutcome, 'ACCEPTED');
+  });
+
+  await check('PREF01A4-E07', 'Account switch after replacement dispatch rejects late callback cleanly', async () => {
+    const replGate = makeGate();
+    const h = createPref01A4Harness({
+      senderOverride: async (payload) => {
+        if (payload.preferences?.theme === 'midnight') await replGate.promise;
+        return { success: true, acceptedWrite: true, revision: payload.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+      },
+    });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    const p1 = h.launch();
+    await Promise.resolve(); await Promise.resolve();
+    h.switchAccount('usr-2', { theme: 'light', currentModel: 'm-u2', activeKeyId: 'k-u2', showSkillSuggestions: true, enabledModels: ['m-u2'] });
+    replGate.release();
+    const r1 = await p1;
+    assert.equal(r1.result.ackOutcome, 'OBSOLETE_RESPONSE');
+    assert.equal(h.getLiveDiff().hasChanges, false);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  await check('PREF01A4-E08', 'Repeated acknowledge/cleanup on same batch is idempotent and never corrupts active owners', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b1 = (tracker as any).beginDispatch(tracker.computeDiff([], 'h1', 'k0'), 'h1', 'k0', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    const b2 = (tracker as any).beginDispatch(tracker.computeDiff([], 'h2', 'k0'), 'h2', 'k0', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    assert.equal(tracker.acknowledge(b1, { accepted: false }).applied, false);
+    assert.equal(tracker.acknowledge(b1, { accepted: false }).reason, 'unknown_batch');
+    assert.equal(tracker.acknowledge(b1, { accepted: true, ackPreferences: true }).reason, 'unknown_batch');
+    assert.equal((tracker as any).batchMeta.size, 1);
+    assert.equal((tracker as any).markBatchDispatched(b2), true);
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('h2', 'debounced-auto-sync'), true);
+  });
+
+  await check('PREF01A4-E09', 'Late onBeforeDispatch after resetForAccountSwitch never invokes markBatchDispatched on new epoch', async () => {
+    const holdGate = makeGate();
+    let beforeDispatchCalls = 0;
+    const queue = createSerializedStateSyncQueue<any>(async (payload) => {
+      if (payload.hold) await holdGate.promise;
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision };
+    });
+    const p1 = queue.enqueue({ clientRevision: 1, hold: true });
+    const p2 = queue.enqueue({ clientRevision: 2 }, {
+      coalesceKey: 'debounced-auto-sync',
+      onBeforeDispatch: () => { beforeDispatchCalls++; },
+    } as any);
+    queue.resetForAccountSwitch();
+    holdGate.release();
+    const [, r2] = await Promise.all([p1, p2]);
+    assert.equal(r2.ackOutcome, 'OBSOLETE_RESPONSE');
+    assert.equal(beforeDispatchCalls, 0);
+  });
+
+  await check('PREF01A4-E10', 'onBeforeDispatch is NEVER invoked for superseded NO_OP queue items', async () => {
+    const holdGate = makeGate();
+    const dispatchedRevs: number[] = [];
+    const queue = createSerializedStateSyncQueue<any>(async (payload) => {
+      if (payload.hold) await holdGate.promise;
+      return { success: true, acceptedWrite: true, revision: payload.clientRevision };
+    });
+    const p1 = queue.enqueue({ clientRevision: 1, hold: true });
+    const p2 = queue.enqueue({ clientRevision: 2 }, {
+      coalesceKey: 'debounced-auto-sync',
+      onBeforeDispatch: () => { dispatchedRevs.push(2); },
+    } as any);
+    const p3 = queue.enqueue({ clientRevision: 3 }, {
+      coalesceKey: 'debounced-auto-sync',
+      onBeforeDispatch: () => { dispatchedRevs.push(3); },
+    } as any);
+    holdGate.release();
+    const [, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r2.ackOutcome, 'NO_OP');
+    assert.equal(r3.ackOutcome, 'ACCEPTED');
+    assert.deepEqual(dispatchedRevs, [3]);
+  });
+
+  await check('PREF01A4-E11', 'After unmount/reset simulation and re-seed, subsequent replacement sync works cleanly', async () => {
+    const h = createPref01A4Harness();
+    h.switchAccount('usr-remount', { theme: 'light', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setPrefs({ theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1', showSkillSuggestions: true, enabledModels: ['m1'] });
+    h.setSkills([{ id: 'k-after' }]);
+    const res = await h.dispatch();
+    assert.equal(res.result.ackOutcome, 'ACCEPTED');
+    assert.equal(res.result.prefsAck, 'unconfirmed');
+    assert.equal(h.getLiveDiff().prefsDirty, true);
+    assert.equal(h.getBatchMetaSize(), 0);
+  });
+
+  // Group F: Negative Controls (F01-F05)
+  await check('PREF01A4-F01', 'Negative control: naive hasLatestInFlightPrefsMatching suppresses B in B+K1->B+K2 and strands B dirty', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b1 = (tracker as any).beginDispatch(tracker.computeDiff([], 'B', 'K1'), 'B', 'K1', { coalesceKey: 'debounced-auto-sync', initialDispatchPhase: 'queued' });
+    assert.equal(tracker.hasLatestInFlightPrefsMatching('B'), true, 'Old check naively sees queued B+K1 as owner');
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('B', 'debounced-auto-sync'), false, 'New check correctly detects queued same-key owner will be superseded');
+    tracker.acknowledge(b1, { accepted: false });
+  });
+
+  await check('PREF01A4-F02', 'Negative control: omitting initialDispatchPhase defaults to dispatched (preserves backward compatibility)', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    tracker.beginDispatch(tracker.computeDiff([], 'B', 'K1'), 'B', 'K1');
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('B', 'debounced-auto-sync'), true);
+  });
+
+  await check('PREF01A4-F03', 'Negative control: queued batch with undefined coalesceKey fails closed as surviving owner', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    (tracker as any).beginDispatch(tracker.computeDiff([], 'B', 'K1'), 'B', 'K1', { initialDispatchPhase: 'queued' });
+    assert.equal((tracker as any).hasSurvivingPrefsOwnerForCoalesceKey('B', 'debounced-auto-sync'), true);
+  });
+
+  await check('PREF01A4-F04', 'Negative control: duplicate consecutive identical theme PUT is detected by wire assertion', () => {
+    const wire = [
+      { preferences: { theme: 'light' } },
+      { preferences: { theme: 'midnight' } },
+      { preferences: { theme: 'midnight' } },
+    ];
+    let hasDup = false;
+    for (let i = 1; i < wire.length; i++) {
+      if (wire[i].preferences.theme === wire[i - 1].preferences.theme) hasDup = true;
+    }
+    assert.equal(hasDup, true);
+  });
+
+  await check('PREF01A4-F05', 'Negative control: mixed batch with unconfirmed prefs must NEVER be counted as settled prefs', () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 'k0', 'u1');
+    const b = tracker.beginDispatch(tracker.computeDiff([], 'B', 'K1'), 'B', 'K1');
+    tracker.acknowledge(b, { accepted: true, ackPreferences: false, ackSkills: true });
+    assert.equal(tracker.getPrefsSyncState('B').lastSyncedPrefsHash, 'h0');
+    assert.equal(tracker.needsPrefsReconcile('B'), true);
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);

@@ -3286,8 +3286,12 @@ useEffect(() => {
       const livePrefsHash = tracker.hashSnapshot(livePrefsSnapshot);
       const liveSkillsHash = tracker.hashSnapshot(snap.customSkills || []);
       const rawLiveDiff = tracker.computeDiff(snap.sessions || [], livePrefsHash, liveSkillsHash);
+      const isPrefsOnlyRaw = shouldDispatchPreferenceSyncImmediately(rawLiveDiff);
+      const hasSurvivingPrefsOwner = isPrefsOnlyRaw
+        ? tracker.hasLatestInFlightPrefsMatching(livePrefsHash)
+        : tracker.hasSurvivingPrefsOwnerForCoalesceKey(livePrefsHash, 'debounced-auto-sync');
       const liveDiff =
-        rawLiveDiff.prefsDirty && tracker.hasLatestInFlightPrefsMatching(livePrefsHash)
+        rawLiveDiff.prefsDirty && hasSurvivingPrefsOwner
           ? {
               ...rawLiveDiff,
               prefsDirty: false,
@@ -3309,7 +3313,11 @@ useEffect(() => {
       if (isReconcile && !liveDiff.prefsDirty) {
         return;
       }
-      const batch = tracker.beginDispatch(liveDiff, livePrefsHash, liveSkillsHash);
+      const isPrefsOnlyLive = shouldDispatchPreferenceSyncImmediately(liveDiff);
+      const batch = tracker.beginDispatch(liveDiff, livePrefsHash, liveSkillsHash, {
+        coalesceKey: isPrefsOnlyLive ? 'immediate-preference-sync' : 'debounced-auto-sync',
+        initialDispatchPhase: 'queued',
+      });
       if (liveDiff.prefsDirty) {
         lastDispatchedPrefsSnapshotRef.current = livePrefsSnapshot;
         if (scheduledIntentSeq !== undefined) {
@@ -3336,14 +3344,16 @@ useEffect(() => {
         ...(liveDiff.skillsDirty ? { customSkills: snap.customSkills } : {}),
         ...(liveDiff.dirtySessions.length > 0 ? { sessions: liveDiff.dirtySessions } : {}),
       };
-      const isPrefsOnlyLive = shouldDispatchPreferenceSyncImmediately(liveDiff);
       // Omit apiKeys; separate coalesceKey prevents dropping queued session writes.
       const autoSubmittedDomains = { prefsDirty: liveDiff.prefsDirty, skillsDirty: liveDiff.skillsDirty };
+      const onBeforeDispatch = () => {
+        tracker.markBatchDispatched(batch);
+      };
       const result = await syncQueueRef.current.enqueue(
         body,
         isPrefsOnlyLive
-          ? { targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id), coalesceKey: 'immediate-preference-sync', submittedDomains: autoSubmittedDomains }
-          : { targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id), coalesceKey: 'debounced-auto-sync', submittedDomains: autoSubmittedDomains },
+          ? { targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id), coalesceKey: 'immediate-preference-sync', submittedDomains: autoSubmittedDomains, onBeforeDispatch }
+          : { targetSessionIds: liveDiff.dirtySessions.map((s: any) => s.id), coalesceKey: 'debounced-auto-sync', submittedDomains: autoSubmittedDomains, onBeforeDispatch },
       );
       if (scheduledEpoch !== tracker.getCurrentEpoch() || result.ackOutcome === 'OBSOLETE_RESPONSE') {
         tracker.acknowledge(batch, { accepted: false });
