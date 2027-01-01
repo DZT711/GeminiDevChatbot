@@ -5,6 +5,7 @@ import {
   extractVisibleTextForStop,
   type GenerationPhase,
 } from '../../shared/streamingProtocol';
+import { classifySyncDomain, recordSyncDiagnostic } from '../../shared/syncDiagnostics';
 
 export interface GenerationBinding {
   readonly runId: number;
@@ -685,6 +686,12 @@ export function createExplicitModelIntentTracker(): ExplicitModelIntentTracker {
         seq: ++seqCounter,
       });
       current = rec;
+      recordSyncDiagnostic({
+        event: 'PREF_INTENT_RECORDED',
+        source: 'client_intent',
+        epoch: rec.epoch,
+        intentSeq: rec.seq,
+      });
       return rec;
     },
     matches(query: ExplicitModelIntentQuery): boolean {
@@ -695,12 +702,30 @@ export function createExplicitModelIntentTracker(): ExplicitModelIntentTracker {
     },
     consumeMatching(query: ExplicitModelIntentQuery): boolean {
       if (!isMatch(current, query)) return false;
+      const consumedSeq = current!.seq;
+      const consumedEpoch = current!.epoch;
       current = null;
+      recordSyncDiagnostic({
+        event: 'PREF_INTENT_CONSUMED',
+        source: 'client_intent',
+        epoch: consumedEpoch,
+        intentSeq: consumedSeq,
+        reason: 'matching_consume',
+      });
       return true;
     },
     invalidateMatching(query: ExplicitModelIntentQuery): boolean {
       if (!isMatch(current, query)) return false;
+      const invSeq = current!.seq;
+      const invEpoch = current!.epoch;
       current = null;
+      recordSyncDiagnostic({
+        event: 'PREF_INTENT_INVALIDATED',
+        source: 'client_intent',
+        epoch: invEpoch,
+        intentSeq: invSeq,
+        reason: 'matching_invalidate',
+      });
       return true;
     },
     invalidateIfMismatch(query: Omit<ExplicitModelIntentQuery, 'seq'>): boolean {
@@ -713,10 +738,28 @@ export function createExplicitModelIntentTracker(): ExplicitModelIntentTracker {
         current.activeKeyId === normalizeIntentKeyId(query.activeKeyId) &&
         current.modelId === modelId;
       if (stillMatches) return false;
+      const invSeq = current.seq;
+      const invEpoch = current.epoch;
       current = null;
+      recordSyncDiagnostic({
+        event: 'PREF_INTENT_INVALIDATED',
+        source: 'client_intent',
+        epoch: invEpoch,
+        intentSeq: invSeq,
+        reason: 'mismatch',
+      });
       return true;
     },
     clear(): void {
+      if (current) {
+        recordSyncDiagnostic({
+          event: 'PREF_INTENT_CLEARED',
+          source: 'client_intent',
+          epoch: current.epoch,
+          intentSeq: current.seq,
+          reason: 'explicit_clear',
+        });
+      }
       current = null;
     },
     getCurrent(): ExplicitModelIntentRecord | null {
@@ -1352,6 +1395,24 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
         latestByCoalesceKey.set(coalesceKey, coalesceToken);
       }
       pendingCount += 1;
+      recordSyncDiagnostic({
+        event: 'SYNC_BATCH_ENQUEUED',
+        source: 'client_queue',
+        epoch: enqueuedEpoch,
+        clientRev: payload.clientRevision,
+        coalesceKey: coalesceKey ?? 'none',
+        domain: classifySyncDomain({
+          prefsDirty: submittedDomains?.prefsDirty,
+          skillsDirty: submittedDomains?.skillsDirty,
+          sessionCount: targetSessionIds?.length ?? 0,
+          hasAuthoritativeDelete: submittedDomains?.hasAuthoritativeDelete,
+          isFullSync: submittedDomains?.isFullSync,
+        }),
+        phase: 'queued',
+        prefsDirty: submittedDomains?.prefsDirty,
+        skillsDirty: submittedDomains?.skillsDirty,
+        sessionCount: targetSessionIds?.length ?? 0,
+      });
 
       return new Promise<StateSyncResult>((resolve) => {
         const nextTask = async () => {
@@ -1379,6 +1440,16 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
             coalesceToken !== undefined &&
             latestByCoalesceKey.get(coalesceKey) !== coalesceToken
           ) {
+            recordSyncDiagnostic({
+              event: 'SYNC_BATCH_SUPERSEDED',
+              source: 'client_queue',
+              epoch: enqueuedEpoch,
+              clientRev: payload.clientRevision,
+              coalesceKey,
+              outcome: 'NO_OP',
+              reason: 'superseded_same_key',
+              phase: 'settled',
+            });
             resolve({
               ackOutcome: 'NO_OP',
               accepted: false,
@@ -1435,6 +1506,21 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
             }
 
             const classified = classifyStateSyncResponse(resp, targetSessionIds, submittedDomains);
+            recordSyncDiagnostic({
+              event: 'SYNC_ACK_CLASSIFIED',
+              source: 'client_queue',
+              epoch: enqueuedEpoch,
+              clientRev: payload.clientRevision,
+              serverRevAfter: classified.revision,
+              correlationId: classified.correlationId,
+              outcome: classified.ackOutcome,
+              prefsAck: classified.prefsAck,
+              skillsAck: classified.skillsAck,
+              appliedSessionCount: classified.appliedSessionIds.length,
+              staleSessionCount: classified.staleSessionIds.length,
+              reason: classified.staleIgnored ? 'revision_stale' : 'none',
+              phase: 'settled',
+            });
             if (
               classified.globalAcceptedWrite &&
               classified.revision !== null &&
@@ -1462,8 +1548,18 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               ...(classified.timingsMs ? { timingsMs: classified.timingsMs } : {}),
             });
           } catch (error) {
+            const catchOutcome = enqueuedEpoch !== epoch ? 'OBSOLETE_RESPONSE' : 'TRANSPORT_FAILURE';
+            recordSyncDiagnostic({
+              event: 'SYNC_ACK_CLASSIFIED',
+              source: 'client_queue',
+              epoch: enqueuedEpoch,
+              clientRev: payload.clientRevision,
+              outcome: catchOutcome,
+              reason: enqueuedEpoch !== epoch ? 'stale_epoch' : 'failed',
+              phase: 'settled',
+            });
             resolve({
-              ackOutcome: enqueuedEpoch !== epoch ? 'OBSOLETE_RESPONSE' : 'TRANSPORT_FAILURE',
+              ackOutcome: catchOutcome,
               accepted: false,
               staleIgnored: false,
               partial: false,

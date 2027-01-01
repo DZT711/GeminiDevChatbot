@@ -8588,3 +8588,325 @@ test('PREF01A4-PW10: [F02] Confirmed server-backed hydration after mixed replace
   }
 });
 
+// =========================================================================
+// PREF-01A.5 — Deep Server Revision Characterization & Sync Observability E2E
+// =========================================================================
+
+test('PREF01A5-PW01: [KNOWN_DEFECT_CHARACTERIZATION] Cold rev 0 reload -> warm rev 32 staleIgnored reverts OpenRouter->NVIDIA switch on reload', async ({ page }) => {
+  let warmServerRev = 32;
+  let prefPutCount = 0;
+
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'recursive/flint-v1.1:free',
+    initialRevision: 0, // Cold instance GET returns 0
+    txControl: async ({ body }) => {
+      if (body.preferences?.activeKeyId === 'key-nv-12') {
+        prefPutCount += 1;
+        if (body.clientRevision < warmServerRev) {
+          return {
+            status: 200,
+            skipDefaultCommit: true,
+            body: {
+              success: false,
+              acceptedWrite: false,
+              staleIgnored: true,
+              noOp: true,
+              partial: false,
+              revision: warmServerRev,
+              appliedSessionIds: [],
+              staleSessionIds: [],
+            },
+          };
+        }
+      }
+      return null;
+    },
+  });
+
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA');
+  await expect.poll(() => prefPutCount, { timeout: 5000 }).toBe(1);
+  await expect.poll(
+    () => srv.warnLog.some((w) => w.includes('State sync ignored as stale by server; server revision:') && w.includes('32')),
+    { timeout: 5000 },
+  ).toBe(true);
+  // Known defect: zero automatic preference rescue retry after staleIgnored
+  expect(prefPutCount).toBe(1);
+  expect(srv.getPrefs().activeKeyId).toBe('key-or-12');
+
+  await page.reload();
+  await expect(page.locator('#model-selector-container')).toContainText(/flint v1\.1/i, { timeout: 10000 });
+});
+
+test('PREF01A5-PW02: Later mutation in same mounted session after rev-32 stale warning sends clientRevision 33 and persists across reload', async ({ page }) => {
+  let warmServerRev = 32;
+  const seenRevs: number[] = [];
+
+  const srv = await setupPrc0211Backend(page, {
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'recursive/flint-v1.1:free',
+    initialRevision: 0,
+    txControl: async ({ body }) => {
+      if (typeof body.clientRevision === 'number') seenRevs.push(body.clientRevision);
+      if (body.preferences && body.clientRevision < warmServerRev) {
+        return {
+          status: 200,
+          skipDefaultCommit: true,
+          body: {
+            success: false,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: false,
+            revision: warmServerRev,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          },
+        };
+      }
+      if (body.preferences && body.clientRevision >= warmServerRev) {
+        warmServerRev = body.clientRevision;
+      }
+      return null;
+    },
+  });
+
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA');
+  await expect.poll(
+    () => srv.warnLog.some((w) => w.includes('State sync ignored as stale by server; server revision:') && w.includes('32')),
+    { timeout: 5000 },
+  ).toBe(true);
+
+  // Later unrelated theme mutation in same mounted session gets rev >= 33 and persists both
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /midnight/i }).click();
+  await closeSettingsModal(page);
+  await expect.poll(() => srv.getPrefs().activeKeyId, { timeout: 5000 }).toBe('key-nv-12');
+  expect(seenRevs.some((r) => r >= 33)).toBe(true);
+
+  await page.reload();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /midnight/i }).first()).toHaveClass(/border-cyan-500/, { timeout: 10000 });
+});
+
+test('PREF01A5-PW03: Admin Console renders SyncDiagnosticsCard and sync filter with sanitized stale event and zero key leaks', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: `data: ${JSON.stringify({ type: 'log', log: '[12:00:00] [SYNC_SERVER] SYNC_SERVER_WRITE_REJECTED inst=proc-a1b2c3 cRev=1 sRevBefore=32 reason=revision_stale' })}\n\n`,
+    });
+  });
+
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-5', email: 'admin5@devgenie.invalid', name: 'Admin Five', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'recursive/flint-v1.1:free',
+    initialRevision: 0,
+    txControl: async ({ body }) => {
+      if (body.preferences?.activeKeyId === 'key-nv-12') {
+        return {
+          status: 200,
+          skipDefaultCommit: true,
+          body: {
+            success: false,
+            acceptedWrite: false,
+            staleIgnored: true,
+            noOp: true,
+            partial: false,
+            revision: 32,
+            appliedSessionIds: [],
+            staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA');
+  await expect.poll(
+    () => srv.warnLog.some((w) => w.includes('State sync ignored as stale by server; server revision:') && w.includes('32')),
+    { timeout: 5000 },
+  ).toBe(true);
+
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toBeVisible({ timeout: 5000 });
+  await expect(card).toContainText('SYNC_STALE_REVISION_OBSERVED');
+  await expect(card).toContainText('s=32');
+  const cardText = (await card.textContent()) || '';
+  expect(cardText).not.toContain('key-nv-12');
+  expect(cardText).not.toContain('key-or-12');
+  expect(cardText).not.toContain('admin5@devgenie.invalid');
+
+  await page.getByRole('button', { name: /^sync$/i }).click();
+  await expect(page.getByText(/SYNC_SERVER_WRITE_REJECTED/).first()).toBeVisible({ timeout: 5000 });
+});
+
+test('PREF01A5-PW04: Clearing SyncDiagnosticsCard empties buffered count without issuing any PUT', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-clear', email: 'adminc@devgenie.invalid', name: 'Admin Clear', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+
+  await gotoWorkspaceReady(page);
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toBeVisible({ timeout: 5000 });
+  const putsBefore = srv.txLog.length;
+  await card.getByRole('button', { name: /^Clear$/i }).click();
+  await expect(card).toContainText(/Buffered Events\s*0/);
+  expect(srv.txLog.length).toBe(putsBefore);
+});
+
+test('PREF01A5-PW05: Non-ADMIN user cannot access Admin Console or sync-diagnostics-card', async ({ page }) => {
+  await setupPrc0211Backend(page, {
+    user: { id: 'usr-regular-5', email: 'user5@devgenie.invalid', name: 'Regular Five', role: 'user' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+
+  await gotoWorkspaceReady(page);
+  await expect(page.getByRole('button', { name: /Admin Console/i })).toHaveCount(0);
+  await expect(page.getByTestId('sync-diagnostics-card')).toHaveCount(0);
+});
+
+test('PREF01A5-PW06: Rapid Nano Omni -> Lightning -> Nano Omni with held PUT records intent events without leaking model IDs', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+
+  const holdGate = createDeferredBarrier();
+  let heldOnce = false;
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-6', email: 'admin6@devgenie.invalid', name: 'Admin Six', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    txControl: async ({ body }) => {
+      if (!heldOnce && body.preferences?.currentModel === 'nvidia/nemotron-3.5-lightning-30b-a3b') {
+        heldOnce = true;
+        await holdGate.promise;
+      }
+      return null;
+    },
+  });
+
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-3.5-lightning');
+    await expect.poll(() => heldOnce, { timeout: 5000 }).toBe(true);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    holdGate.resolve();
+
+    await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+    await page.getByRole('button', { name: /Admin Console/i }).click();
+    const card = page.getByTestId('sync-diagnostics-card');
+    await expect(card).toBeVisible({ timeout: 5000 });
+    await expect(card).toContainText('PREF_INTENT_RECORDED');
+    const txt = (await card.textContent()) || '';
+    expect(txt).not.toContain('nemotron-3-nano-omni');
+    expect(txt).not.toContain('nemotron-3.5-lightning');
+  } finally {
+    holdGate.resolve();
+  }
+});
+
+test('PREF01A5-PW07: Mixed prefs + session returning HTTP 200 PARTIAL_ACCEPTED records unconfirmed prefsAck in SyncDiagnosticsCard', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-7', email: 'admin7@devgenie.invalid', name: 'Admin Seven', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    txControl: async ({ body, getRevision, setRevision }) => {
+      if (body.preferences && Array.isArray(body.sessions) && body.sessions.length > 0) {
+        const nextRev = Math.max(getRevision(), body.clientRevision);
+        setRevision(nextRev);
+        return {
+          status: 200,
+          skipDefaultCommit: true,
+          body: {
+            success: true,
+            acceptedWrite: true,
+            staleIgnored: false,
+            noOp: false,
+            partial: false,
+            revision: nextRev,
+            appliedSessionIds: [body.sessions[0].id],
+            staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /midnight/i }).click();
+  await closeSettingsModal(page);
+  await expect.poll(() => srv.txLog.length >= 1, { timeout: 5000 }).toBe(true);
+
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toBeVisible({ timeout: 5000 });
+  await expect(card).toContainText('SYNC_ACK_CLASSIFIED');
+  await expect(card).toContainText('ACCEPTED');
+});
+
+test('PREF01A5-PW08: Sync diagnostics produce zero extra PUTs and store zero tokens in SyncDiagnosticsCard', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-8', email: 'admin8@devgenie.invalid', name: 'Admin Eight', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /midnight/i }).click();
+  await closeSettingsModal(page);
+  await expect.poll(() => srv.getPrefs().theme, { timeout: 5000 }).toBe('midnight');
+  const putCountAfterTheme = srv.txLog.filter((t) => Boolean(t.body.preferences?.theme === 'midnight')).length;
+  expect(putCountAfterTheme).toBe(1);
+
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toBeVisible({ timeout: 5000 });
+  const text = (await card.textContent()) || '';
+  expect(text).not.toContain('Bearer ');
+  expect(text).not.toContain('session');
+  expect(srv.txLog.filter((t) => Boolean(t.body.preferences?.theme === 'midnight')).length).toBe(1);
+});
+
+

@@ -31,10 +31,35 @@ import {
   type PersistenceOperationType,
   type SyncOutcome,
 } from '../../shared/persistenceDiagnostics.js';
+import {
+  classifySyncDomain,
+  formatSyncDiagnosticLogLine,
+  sanitizeSyncDiagnosticEvent,
+  type SyncDiagnosticInput,
+} from '../../shared/syncDiagnostics.js';
+import { appendSystemLog } from '../logInterceptor.js';
 
 // R7.1-03: Process-local random salt for opaque per-account diagnostics scoping.
 // Raw userId is NEVER used as a bucket key or returned from diagnostics endpoints.
 const diagHmacSalt = crypto.randomBytes(32);
+
+// PREF-01A.5-F03: Ephemeral process-local tag for correlating warm/cold serverless instances
+// strictly in ADMIN server logs. NEVER stored in DB or returned in HTTP response payloads.
+const serverProcessInstanceTag = `proc-${crypto.randomBytes(3).toString('hex')}`;
+
+function emitServerSyncLog(input: Omit<SyncDiagnosticInput, 'source' | 'instanceTag'>): void {
+  try {
+    const evt = sanitizeSyncDiagnosticEvent(
+      { ...input, source: 'server_controller', instanceTag: serverProcessInstanceTag },
+      0,
+    );
+    if (evt) {
+      appendSystemLog('SYNC_SERVER', formatSyncDiagnosticLogLine(evt));
+    }
+  } catch {
+    // Purely observational: never affect HTTP responses or persistence.
+  }
+}
 
 function deriveServerDiagScope(userId: string): string {
   return `acct_${crypto.createHmac('sha256', diagHmacSalt).update(userId).digest('hex').slice(0, 24)}`;
@@ -566,13 +591,20 @@ router.get('/user/state', async (req, res) => {
       return { userPrefs: prefs, userKeys: keys, userSkills: skills, formattedSessions: formatted };
     });
 
+    const stateReadRev = userStateRevisions.get(userId) || 0;
+    emitServerSyncLog({
+      event: 'SYNC_SERVER_STATE_READ',
+      correlationId,
+      serverRevAfter: stateReadRev,
+      httpStatus: 200,
+    });
     // R2-12: NEVER return decrypted API key plaintext or ciphertext on state hydration.
     res.json({
       preferences: userPrefs,
       apiKeys: userKeys.map(toSafeMaskedKeyDto),
       customSkills: userSkills,
       sessions: formattedSessions,
-      revision: userStateRevisions.get(userId) || 0,
+      revision: stateReadRev,
     });
   } catch (e: any) {
     if (isJwtAuthError(e)) {
@@ -1205,6 +1237,8 @@ router.put('/user/state', async (req, res) => {
         return {
           status: 200,
           commitRevision: null as number | null,
+          serverRevBefore: currentRevision,
+          staleReason: 'revision_stale' as const,
           body: {
             success: false,
             acceptedWrite: false,
@@ -1923,6 +1957,14 @@ router.put('/user/state', async (req, res) => {
         status: 200,
         // R2-06: Advance revision ONLY after transaction commit succeeds (returned to outer scope).
         commitRevision: parsedClientRevision !== null && acceptedWrite ? acceptedRevision : null,
+        serverRevBefore: currentRevision,
+        staleReason: staleIgnored
+          ? ('session_timestamp_stale' as const)
+          : allSessionsSkipped
+          ? ('all_sessions_skipped' as const)
+          : noOp
+          ? ('no_diff' as const)
+          : ('none' as const),
         body: {
           success: !allSessionsSkipped || nonSessionMutated,
           acceptedWrite,
@@ -1978,6 +2020,30 @@ router.put('/user/state', async (req, res) => {
       }
     }
 
+    emitServerSyncLog({
+      event: txResult.body.staleIgnored ? 'SYNC_SERVER_WRITE_REJECTED' : 'SYNC_SERVER_TRANSACTION_COMMITTED',
+      correlationId,
+      domain: classifySyncDomain({
+        prefsDirty: hasPrefsPayload,
+        skillsDirty: hasSkillsPayload,
+        sessionCount: diagIncomingSessionCount,
+        hasAuthoritativeDelete: hasDeletesPayload,
+        isFullSync: isExplicitFullSync,
+      }),
+      lockScope: diagLockScope,
+      clientRev: parsedClientRevision,
+      serverRevBefore: txResult.serverRevBefore,
+      serverRevAfter: userStateRevisions.get(userId) || 0,
+      outcome: syncOutcome,
+      reason: txResult.staleReason,
+      prefsDirty: hasPrefsPayload,
+      skillsDirty: hasSkillsPayload,
+      sessionCount: diagIncomingSessionCount,
+      appliedSessionCount: txResult.body.appliedSessionIds?.length ?? 0,
+      staleSessionCount: txResult.body.staleSessionIds?.length ?? 0,
+      httpStatus: txResult.status,
+    });
+
     return res.status(txResult.status).json({
       ...txResult.body,
       timingsMs: {
@@ -2015,6 +2081,14 @@ router.put('/user/state', async (req, res) => {
           timingSource: 'measured',
         }, diagScope);
       }
+      emitServerSyncLog({
+        event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+        correlationId,
+        lockScope: diagLockScope,
+        outcome: 'conflict',
+        reason: 'db_conflict',
+        httpStatus: 409,
+      });
       return sendSanitizedError(res, 409, 'MESSAGE_ID_CONFLICT', e.message, correlationId);
     }
     if (e instanceof CredentialConflictError) {
@@ -2032,6 +2106,14 @@ router.put('/user/state', async (req, res) => {
           timingSource: 'measured',
         }, diagScope);
       }
+      emitServerSyncLog({
+        event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+        correlationId,
+        lockScope: diagLockScope,
+        outcome: 'conflict',
+        reason: 'db_conflict',
+        httpStatus: 409,
+      });
       return sendSanitizedError(res, 409, 'KEY_ID_CONFLICT', 'Credential identifier is unavailable.', correlationId);
     }
     if (e instanceof CredentialDecryptionError) {
@@ -2049,6 +2131,14 @@ router.put('/user/state', async (req, res) => {
           timingSource: 'measured',
         }, diagScope);
       }
+      emitServerSyncLog({
+        event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+        correlationId,
+        lockScope: diagLockScope,
+        outcome: 'rolled_back',
+        reason: 'encryption_unavailable',
+        httpStatus: 503,
+      });
       return sendSanitizedError(
         res,
         503,
@@ -2080,6 +2170,14 @@ router.put('/user/state', async (req, res) => {
           timingSource: 'measured',
         }, diagScope);
       }
+      emitServerSyncLog({
+        event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+        correlationId,
+        lockScope: diagLockScope,
+        outcome: 'rolled_back',
+        reason: dbErr.code === 'DB_LOCK_TIMEOUT' || dbErr.code === 'DB_TIMEOUT' ? 'db_timeout' : 'db_error',
+        httpStatus: dbErr.status,
+      });
       return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
     }
     if (diagScope) {
@@ -2096,6 +2194,14 @@ router.put('/user/state', async (req, res) => {
         timingSource: 'measured',
       }, diagScope);
     }
+    emitServerSyncLog({
+      event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+      correlationId,
+      lockScope: diagLockScope,
+      outcome: 'rolled_back',
+      reason: 'db_error',
+      httpStatus: 500,
+    });
     return sendSanitizedError(res, 500, 'STATE_WRITE_FAILED', 'Unable to save state changes.', correlationId);
   }
 });

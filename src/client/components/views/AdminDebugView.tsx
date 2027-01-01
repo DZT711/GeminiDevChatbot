@@ -16,6 +16,13 @@ import {
   subscribePersistenceDiagnostics,
   type PersistenceTimingSummary,
 } from "../../../shared/persistenceDiagnostics";
+import {
+  clearSyncDiagnostics,
+  getSyncDiagnosticEvents,
+  subscribeSyncDiagnostics,
+  SYNC_DIAGNOSTICS_SCOPE,
+  type SyncDiagnosticEvent,
+} from "../../../shared/syncDiagnostics";
 
 export function AdminDebugView(props: any) {
 
@@ -163,7 +170,7 @@ export function AdminDebugView(props: any) {
   } = props;
 
   const [copiedLogs, setCopiedLogs] = useState(false);
-  const [logFilter, setLogFilter] = useState<'all' | 'errors' | 'http' | 'backend' | 'system' | 'agent'>('all');
+  const [logFilter, setLogFilter] = useState<'all' | 'errors' | 'http' | 'backend' | 'system' | 'agent' | 'sync'>('all');
   const [logSearch, setLogSearch] = useState('');
   const [autoScrollLogs, setAutoScrollLogs] = useState(true);
   const logContainerRef = React.useRef<HTMLDivElement>(null);
@@ -215,6 +222,9 @@ export function AdminDebugView(props: any) {
     }
     if (logFilter === 'agent') {
       return log.includes('[AGENT') || log.includes('[MODEL') || log.includes('[FALLBACK]') || log.includes('[SKILL') || log.includes('[TOOL');
+    }
+    if (logFilter === 'sync') {
+      return log.includes('[SYNC_SERVER]') || log.includes('[SYNC_') || log.includes('State sync ignored as stale') || log.includes('State sync partially accepted') || log.includes('ambiguous acknowledgement') || log.includes('Failed to sync state');
     }
     return true;
   });
@@ -360,12 +370,13 @@ export function AdminDebugView(props: any) {
                   </div>
                 </div>
                 <PersistenceDiagnosticsCard />
+                <SyncDiagnosticsCard />
               </section>
 
               {/* Filter & Search Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-950/60 border border-zinc-900 p-3 rounded-xl font-mono text-xs">
                 <div className="flex items-center flex-wrap gap-1.5">
-                  {(['all', 'errors', 'http', 'backend', 'system', 'agent'] as const).map((filter) => (
+                  {(['all', 'errors', 'http', 'backend', 'system', 'agent', 'sync'] as const).map((filter) => (
                     <button
                       key={filter}
                       type="button"
@@ -632,6 +643,81 @@ function PersistenceDiagnosticsCard() {
           </div>
         ))}
       </div>
+    </div>
+  );
+}
+
+function SyncDiagnosticsCard() {
+  const [events, setEvents] = React.useState<readonly SyncDiagnosticEvent[]>(() => getSyncDiagnosticEvents());
+  const [copiedSync, setCopiedSync] = React.useState(false);
+  React.useEffect(() => subscribeSyncDiagnostics(setEvents), []);
+
+  const staleCount = events.filter((e) => e.event === 'SYNC_STALE_REVISION_OBSERVED' || e.outcome === 'STALE_IGNORED').length;
+  const supersededCount = events.filter((e) => e.event === 'SYNC_BATCH_SUPERSEDED').length;
+  const lastWithRev = [...events].reverse().find((e) => e.clientRev !== undefined || e.serverRevAfter !== undefined);
+  const lastOutcome = [...events].reverse().find((e) => e.outcome !== undefined)?.outcome ?? 'unavailable';
+
+  const handleCopySyncJson = async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(events, null, 2));
+      setCopiedSync(true);
+      setTimeout(() => setCopiedSync(false), 2000);
+    } catch {
+      // Never affect runtime state if clipboard write is blocked.
+    }
+  };
+
+  return (
+    <div className="mt-3 pt-3 border-t border-zinc-900/80 space-y-2" data-testid="sync-diagnostics-card">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+        <span>Sync Lifecycle Diagnostics (Privacy-Safe · {SYNC_DIAGNOSTICS_SCOPE})</span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleCopySyncJson}
+            className="px-2 py-0.5 rounded border border-zinc-800 bg-black/40 text-zinc-300 hover:bg-zinc-900 transition-colors cursor-pointer"
+          >
+            {copiedSync ? 'Copied JSON' : 'Copy JSON'}
+          </button>
+          <button
+            type="button"
+            onClick={() => clearSyncDiagnostics()}
+            className="px-2 py-0.5 rounded border border-zinc-800 bg-black/40 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900 transition-colors cursor-pointer"
+          >
+            Clear
+          </button>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+        {[
+          ['Buffered Events', `${events.length}`],
+          ['Stale / Superseded', `${staleCount} / ${supersededCount}`],
+          ['Last Outcome', lastOutcome],
+          ['Last Rev (C→S)', lastWithRev ? `${lastWithRev.clientRev ?? '-'} → ${lastWithRev.serverRevAfter ?? '-'}` : 'unavailable'],
+        ].map(([label, val]) => (
+          <div key={label} className="bg-black/40 border border-zinc-900 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2">
+            <span className="text-zinc-500 truncate" title={label}>{label}</span>
+            <span className={val === 'unavailable' ? 'text-zinc-600 shrink-0' : 'text-zinc-200 font-semibold shrink-0'}>{val}</span>
+          </div>
+        ))}
+      </div>
+      {events.length > 0 && (
+        <div className="max-h-40 overflow-y-auto bg-black/50 border border-zinc-900 rounded-lg divide-y divide-zinc-900/70 text-[10px] font-mono">
+          {[...events].reverse().slice(0, 20).map((evt) => (
+            <div key={evt.seq} className="px-2.5 py-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-zinc-400">
+              <span className="text-zinc-600">{evt.recordedAt.slice(11, 23)}</span>
+              <span className={evt.event.includes('STALE') || evt.outcome === 'STALE_IGNORED' ? 'text-amber-400 font-semibold' : 'text-cyan-400'}>{evt.event}</span>
+              {evt.domain && <span>dom={evt.domain}</span>}
+              {evt.clientRev !== undefined && <span>c={evt.clientRev}</span>}
+              {evt.serverRevAfter !== undefined && <span>s={evt.serverRevAfter}</span>}
+              {evt.outcome && <span className="text-zinc-200">{evt.outcome}</span>}
+              {evt.prefsAck && evt.prefsAck !== 'not_submitted' && <span>prefs={evt.prefsAck}</span>}
+              {evt.reason && evt.reason !== 'none' && <span className="text-amber-300">{evt.reason}</span>}
+              {evt.correlationId && <span className="text-zinc-600">{evt.correlationId}</span>}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

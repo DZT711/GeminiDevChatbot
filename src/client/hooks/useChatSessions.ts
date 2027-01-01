@@ -64,6 +64,7 @@ import {
   type PersistenceOperationType,
   type SupersededTargetDescriptor,
 } from "../../shared/persistenceDiagnostics";
+import { clearSyncDiagnostics, recordSyncDiagnostic } from "../../shared/syncDiagnostics";
 
 function toUsableCustomKey(key?: string): string | undefined {
   if (typeof key !== "string") return undefined;
@@ -2673,6 +2674,17 @@ export function useDevEngineEffects(options: any) {
         isFullSync: !isNarrowPartial,
       },
     });
+    recordSyncDiagnostic({
+      event: "SYNC_FLUSH_STATE_RESULT",
+      source: "client_hook",
+      clientRev: myRevision,
+      serverRevAfter: result.revision,
+      correlationId: result.correlationId,
+      outcome: result.ackOutcome,
+      prefsAck: result.prefsAck,
+      skillsAck: result.skillsAck,
+      reason: result.staleIgnored ? "revision_stale" : "none",
+    });
     if (result.accepted && result.ackOutcome === 'ACCEPTED') {
       if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
         const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
@@ -2945,6 +2957,7 @@ useEffect(() => {
         sharedRecoveryVersionBySession.clear();
         clearChatDiagnostics();
         clearPersistenceDiagnostics();
+        clearSyncDiagnostics();
         setUser(null);
       } finally {
         if (!isStaleHydration()) {
@@ -3129,6 +3142,7 @@ useEffect(() => {
       sharedRecoveryVersionBySession.clear();
       clearChatDiagnostics();
       clearPersistenceDiagnostics();
+      clearSyncDiagnostics();
       pendingSyncRevisionRef.current = 0;
       syncedRevisionRef.current = 0;
       lastKeepaliveRevisionRef.current = -1;
@@ -3391,6 +3405,7 @@ useEffect(() => {
             enabledModels: postSnap.globalEnabledModels,
           });
           if (postPrefsHash !== batch.prefsHash && tracker.needsPrefsReconcile(postPrefsHash) && !tracker.hasLatestInFlightPrefsMatching(postPrefsHash)) {
+            recordSyncDiagnostic({ event: 'SYNC_RECONCILE_EVALUATED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, reason: 'prefs_changed_in_flight' });
             void dispatchAutoSync(true);
           }
         }
@@ -3402,7 +3417,11 @@ useEffect(() => {
           pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
         }
         if (hasFiniteServerRev && (batch.prefsDirty || batch.skillsDirty)) {
+          recordSyncDiagnostic({ event: 'SYNC_STALE_REVISION_OBSERVED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, clientRev: myRevision, serverRevAfter: result.revision, correlationId: result.correlationId, prefsDirty: batch.prefsDirty, skillsDirty: batch.skillsDirty, outcome: result.ackOutcome, reason: 'revision_stale' });
+          recordSyncDiagnostic({ event: 'SYNC_RESCUE_EVALUATED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, serverRevAfter: result.revision, prefsDirty: batch.prefsDirty, skillsDirty: batch.skillsDirty, reason: 'session_rescue_dispatched' });
           await runBoundedSessionRescue(batch, result.revision!, isReconcile, [], null);
+        } else {
+          recordSyncDiagnostic({ event: 'SYNC_STALE_REVISION_OBSERVED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, clientRev: myRevision, serverRevAfter: result.revision, correlationId: result.correlationId, prefsDirty: batch.prefsDirty, skillsDirty: batch.skillsDirty, outcome: result.ackOutcome, reason: 'revision_stale' });
         }
       } else if (result.ackOutcome === 'AMBIGUOUS') {
         tracker.acknowledge(batch, { accepted: false });

@@ -18,6 +18,8 @@
  *   session baseline so debounced auto-sync skips redundant follow-up PUTs.
  */
 
+import { classifySyncDomain, recordSyncDiagnostic } from '../../shared/syncDiagnostics';
+
 export function fnv1aHash(input: string): string {
   let h = 2166136261;
   for (let i = 0; i < input.length; i++) {
@@ -181,6 +183,7 @@ export class IncrementalSessionSyncTracker {
     this.pendingLocalDirtySessionIds.clear();
     this.inFlightBatches.clear();
     this.batchMeta.clear();
+    recordSyncDiagnostic({ event: 'SYNC_ACCOUNT_RESET', source: 'client_tracker', epoch: this.epoch, reason: 'account_switch' });
   }
 
   public ensureUser(userId: string | null): boolean {
@@ -323,6 +326,14 @@ export class IncrementalSessionSyncTracker {
       coalesceKey: existing?.coalesceKey,
       dispatchPhase: 'dispatched',
     });
+    recordSyncDiagnostic({
+      event: 'SYNC_BATCH_DISPATCHED',
+      source: 'client_tracker',
+      epoch: this.epoch,
+      batchToken: tracked.token,
+      coalesceKey: existing?.coalesceKey ?? 'none',
+      phase: 'dispatched',
+    });
     return true;
   }
 
@@ -457,6 +468,12 @@ export class IncrementalSessionSyncTracker {
       nextMap.set(s.id, this.fingerprintSession(s));
     }
     this.lastSyncedSessionFingerprints = nextMap;
+    recordSyncDiagnostic({
+      event: 'SYNC_HYDRATION_BASELINE_SEEDED',
+      source: 'client_tracker',
+      epoch: this.epoch,
+      sessionCount: nextMap.size,
+    });
   }
 
   public computeDiff<TSession extends SyncSessionLike>(
@@ -527,9 +544,26 @@ export class IncrementalSessionSyncTracker {
       sessionMutationVersions: internalMutationVersions,
     };
     this.inFlightBatches.set(token, internalBatch);
+    const initialPhase = options?.initialDispatchPhase ?? 'dispatched';
     this.batchMeta.set(token, {
       coalesceKey: options?.coalesceKey,
-      dispatchPhase: options?.initialDispatchPhase ?? 'dispatched',
+      dispatchPhase: initialPhase,
+    });
+    recordSyncDiagnostic({
+      event: 'SYNC_BATCH_REGISTERED',
+      source: 'client_tracker',
+      epoch: this.epoch,
+      batchToken: token,
+      domain: classifySyncDomain({
+        prefsDirty: diff.prefsDirty,
+        skillsDirty: diff.skillsDirty,
+        sessionCount: internalFingerprints.size,
+      }),
+      coalesceKey: options?.coalesceKey ?? 'none',
+      phase: initialPhase,
+      prefsDirty: diff.prefsDirty,
+      skillsDirty: diff.skillsDirty,
+      sessionCount: internalFingerprints.size,
     });
     return {
       token,
@@ -665,6 +699,25 @@ export class IncrementalSessionSyncTracker {
       appliedSessionIds.push(sessionId);
     }
 
+    recordSyncDiagnostic({
+      event: 'SYNC_TRACKER_ACK_APPLIED',
+      source: 'client_tracker',
+      epoch: this.epoch,
+      batchToken: tracked.token,
+      domain: classifySyncDomain({
+        prefsDirty: tracked.prefsDirty,
+        skillsDirty: tracked.skillsDirty,
+        sessionCount: tracked.sessionFingerprints.size,
+      }),
+      prefsDirty: tracked.prefsDirty,
+      skillsDirty: tracked.skillsDirty,
+      appliedSessionCount: appliedSessionIds.length,
+      ignoredStaleCount: ignoredStaleSessionIds.length,
+      ignoredDeletedCount: ignoredDeletedSessionIds.length,
+      ignoredPrefsStale,
+      ignoredSkillsStale,
+      phase: 'settled',
+    });
     return {
       applied: true,
       appliedSessionIds,

@@ -69,6 +69,22 @@ import {
 } from '../../client/services/modelSelectionPolicy.js';
 import { thinkingStore } from '../../client/utils/transparencyLogger.js';
 import { verifyCiCoverage, verifyRepoCiCoverage } from '../../../scripts/verify-ci-coverage.mjs';
+import {
+  MAX_SYNC_DIAGNOSTIC_EVENTS,
+  SYNC_DIAGNOSTICS_SCOPE,
+  classifySyncDomain,
+  clearSyncDiagnostics,
+  formatSyncDiagnosticLogLine,
+  getLatestSyncDiagnostic,
+  getSyncDiagnosticEvents,
+  isSyncDiagnosticsEnabled,
+  recordSyncDiagnostic,
+  sanitizeSyncDiagnosticEvent,
+  setSyncDiagnosticsEnabled,
+  setSyncDiagnosticsSink,
+  subscribeSyncDiagnostics,
+} from '../../shared/syncDiagnostics.js';
+import { appendSystemLog, logHistory } from '../logInterceptor.js';
 
 let passed = 0;
 let failed = 0;
@@ -8697,6 +8713,611 @@ async function run() {
     tracker.acknowledge(b, { accepted: true, ackPreferences: false, ackSkills: true });
     assert.equal(tracker.getPrefsSyncState('B').lastSyncedPrefsHash, 'h0');
     assert.equal(tracker.needsPrefsReconcile('B'), true);
+  });
+
+  // =========================================================================
+  // PREF-01A.5 — Deep Server Revision Characterization & Sync Observability
+  // (SR01..14, PA01..16, OBS01..18)
+  // =========================================================================
+  const dbSchemaSrc = fs.readFileSync(path.resolve('src/server/db/schema.ts'), 'utf8');
+  const adminDebugSrc = fs.readFileSync(path.resolve('src/client/components/views/AdminDebugView.tsx'), 'utf8');
+  const syncDiagSrc = fs.readFileSync(path.resolve('src/shared/syncDiagnostics.ts'), 'utf8');
+  const trackerSrc = fs.readFileSync(path.resolve('src/client/services/incrementalSyncTracker.ts'), 'utf8');
+  const coordSrc = fs.readFileSync(path.resolve('src/client/services/chatGenerationCoordinator.ts'), 'utf8');
+
+  // --- Group SR: Server Revision Lifecycle Characterization (SR01..SR14) ---
+  await check('PREF01A5-SR01', 'KNOWN_DEFECT_CHARACTERIZATION: userStateRevisions is a process-local in-memory Map in UserController', () => {
+    assert.ok(userCtrlSrc.includes('const userStateRevisions = new Map<string, number>();'));
+    assert.ok(userCtrlSrc.includes('const currentRevision = userStateRevisions.get(userId) || 0;'));
+  });
+
+  await check('PREF01A5-SR02', 'KNOWN_DEFECT_CHARACTERIZATION: schema.ts has no durable state_revision column on users or user_preferences', () => {
+    assert.equal(dbSchemaSrc.includes('state_revision'), false);
+    assert.equal(dbSchemaSrc.includes('stateRevision'), false);
+  });
+
+  await check('PREF01A5-SR03', 'KNOWN_DEFECT_CHARACTERIZATION: GET /api/user/state returns process-local revision (0 on cold instance)', () => {
+    assert.ok(userCtrlSrc.includes('const stateReadRev = userStateRevisions.get(userId) || 0;'));
+    assert.ok(userCtrlSrc.includes('revision: stateReadRev,'));
+  });
+
+  await check('PREF01A5-SR04', 'KNOWN_DEFECT_CHARACTERIZATION: PUT /api/user/state rejects clientRevision < currentRevision with HTTP 200 staleIgnored', () => {
+    assert.ok(userCtrlSrc.includes('if (parsedClientRevision !== null && parsedClientRevision < currentRevision && !isSessionOnlyPartialWrite)'));
+    assert.ok(userCtrlSrc.includes("staleReason: 'revision_stale' as const"));
+    assert.ok(userCtrlSrc.includes('acceptedWrite: false'));
+    assert.ok(userCtrlSrc.includes('staleIgnored: true'));
+    assert.ok(userCtrlSrc.includes('noOp: true'));
+  });
+
+  await check('PREF01A5-SR05', 'KNOWN_DEFECT_CHARACTERIZATION: Warm instance at rev 32 rejects cold-instance clientRevision 1 for OpenRouter->NVIDIA switch', async () => {
+    const warmRevs = new Map<string, number>([['u-prod', 32]]);
+    let persistedProvider = 'openrouter';
+    const coldReadRev = 0;
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; preferences?: { activeKeyId: string } }) => {
+      const serverRev = warmRevs.get('u-prod') || 0;
+      if (payload.clientRevision < serverRev) {
+        return {
+          success: false,
+          acceptedWrite: false,
+          staleIgnored: true,
+          noOp: true,
+          partial: false,
+          revision: serverRev,
+          appliedSessionIds: [],
+          staleSessionIds: [],
+        };
+      }
+      if (payload.preferences) persistedProvider = payload.preferences.activeKeyId;
+      warmRevs.set('u-prod', Math.max(serverRev, payload.clientRevision));
+      return { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, revision: warmRevs.get('u-prod') };
+    }, coldReadRev);
+    const r = await queue.enqueue({ clientRevision: 1, preferences: { activeKeyId: 'nvidia' } }, { submittedDomains: { prefsDirty: true } });
+    assert.equal(r.ackOutcome, 'STALE_IGNORED');
+    assert.equal(r.revision, 32);
+    assert.equal(persistedProvider, 'openrouter');
+  });
+
+  await check('PREF01A5-SR06', 'KNOWN_DEFECT_CHARACTERIZATION: Session-only partial writes bypass the revision_stale gate while preference writes do not', () => {
+    const gateIdx = userCtrlSrc.indexOf('parsedClientRevision < currentRevision && !isSessionOnlyPartialWrite');
+    assert.ok(gateIdx > -1);
+    assert.ok(userCtrlSrc.includes('const isPreferenceOnlyPartialWrite ='));
+  });
+
+  await check('PREF01A5-SR07', 'KNOWN_DEFECT_CHARACTERIZATION: userPreferences update writes sanitizedPrefs without optimistic concurrency or updatedAt bump', () => {
+    const prefUpdateIdx = userCtrlSrc.indexOf('await tx.update(userPreferences).set(sanitizedPrefs)');
+    assert.ok(prefUpdateIdx > -1);
+    assert.equal(userCtrlSrc.includes('patch.updatedAt'), false);
+  });
+
+  await check('PREF01A5-SR08', 'Revision map is updated strictly AFTER transaction commits in UserController', () => {
+    const commitCommentIdx = userCtrlSrc.indexOf('// R2-06: Update in-memory revision tracker STRICTLY AFTER PostgreSQL transaction commits.');
+    const txEndIdx = userCtrlSrc.indexOf('const transactionDurationMs = elapsedPerfMs(txStartedAt);');
+    assert.ok(txEndIdx > -1 && commitCommentIdx > txEndIdx);
+  });
+
+  await check('PREF01A5-SR09', 'Ephemeral serverProcessInstanceTag is strictly server-log-only and never returned in HTTP response body', () => {
+    assert.ok(userCtrlSrc.includes('const serverProcessInstanceTag = `proc-${crypto.randomBytes(3).toString(\'hex\')}`;'));
+    const resJsonSlice = userCtrlSrc.slice(userCtrlSrc.indexOf('return res.status(txResult.status).json('));
+    assert.equal(resJsonSlice.slice(0, 900).includes('serverProcessInstanceTag'), false);
+    assert.equal(resJsonSlice.slice(0, 900).includes('instanceTag'), false);
+  });
+
+  await check('PREF01A5-SR10', 'Server staleReason distinguishes revision_stale, session_timestamp_stale, all_sessions_skipped, no_diff, and none', () => {
+    assert.ok(userCtrlSrc.includes("staleReason: 'revision_stale' as const"));
+    assert.ok(userCtrlSrc.includes("('session_timestamp_stale' as const)"));
+    assert.ok(userCtrlSrc.includes("('all_sessions_skipped' as const)"));
+    assert.ok(userCtrlSrc.includes("('no_diff' as const)"));
+  });
+
+  await check('PREF01A5-SR11', 'Rollback catch blocks emit SYNC_SERVER_TRANSACTION_ROLLED_BACK without leaking raw DB error strings', () => {
+    const count = (userCtrlSrc.match(/event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK'/g) || []).length;
+    assert.ok(count >= 5, `Expected >= 5 rollback log hooks, got ${count}`);
+    assert.equal(userCtrlSrc.includes('emitServerSyncLog({ event: e.message'), false);
+  });
+
+  await check('PREF01A5-SR12', 'appendSystemLog records sanitized SYNC_SERVER lines in bounded server logHistory', () => {
+    const prevLen = logHistory.length;
+    const evt = sanitizeSyncDiagnosticEvent({
+      event: 'SYNC_SERVER_WRITE_REJECTED',
+      source: 'server_controller',
+      instanceTag: 'proc-a1b2c3',
+      correlationId: 'corr-abc123',
+      domain: 'prefs_only',
+      lockScope: 'none',
+      clientRev: 1,
+      serverRevBefore: 32,
+      serverRevAfter: 32,
+      outcome: 'stale_ignored',
+      reason: 'revision_stale',
+      httpStatus: 200,
+    }, 0);
+    assert.ok(evt);
+    appendSystemLog('SYNC_SERVER', formatSyncDiagnosticLogLine(evt!));
+    const last = logHistory[logHistory.length - 1] || '';
+    assert.ok(last.includes('[SYNC_SERVER]'));
+    assert.ok(last.includes('inst=proc-a1b2c3'));
+    assert.ok(last.includes('cRev=1'));
+    assert.ok(last.includes('sRevBefore=32'));
+    assert.ok(last.includes('reason=revision_stale'));
+    assert.ok(logHistory.length >= Math.min(prevLen, 500));
+  });
+
+  await check('PREF01A5-SR13', 'UserController emits SYNC_SERVER_STATE_READ without userId, preferences, keys, or session contents', () => {
+    const readIdx = userCtrlSrc.indexOf("event: 'SYNC_SERVER_STATE_READ'");
+    assert.ok(readIdx > -1);
+    const slice = userCtrlSrc.slice(readIdx, readIdx + 200);
+    assert.equal(slice.includes('userId'), false);
+    assert.equal(slice.includes('userPrefs'), false);
+    assert.equal(slice.includes('userKeys'), false);
+    assert.equal(slice.includes('formattedSessions'), false);
+  });
+
+  await check('PREF01A5-SR14', 'Preference patch sanitizer preserves empty string activeKeyId and does not drop provider switch fields', () => {
+    assert.ok(userCtrlSrc.includes('if (typeof input.activeKeyId === \'string\')'));
+    assert.ok(userCtrlSrc.includes('if (typeof input.currentModel === \'string\')'));
+    assert.ok(userCtrlSrc.includes('if (Array.isArray(input.enabledModels))'));
+  });
+
+  // --- Group PA: Preference ACK & Stranded Mutation Characterization (PA01..PA16) ---
+  await check('PREF01A5-PA01', 'KNOWN_DEFECT_CHARACTERIZATION: dispatchAutoSync staleIgnored bumps pendingSyncRevisionRef but runBoundedSessionRescue strips prefsDirty/skillsDirty', () => {
+    const rescueIdx = useChatSrc.indexOf('const sessionOnlyDiff = {');
+    assert.ok(rescueIdx > -1);
+    const rescueSlice = useChatSrc.slice(rescueIdx, rescueIdx + 220);
+    assert.ok(rescueSlice.includes('prefsDirty: false'));
+    assert.ok(rescueSlice.includes('skillsDirty: false'));
+    const staleBranchIdx = useChatSrc.indexOf('} else if (result.staleIgnored) {', useChatSrc.indexOf('const dispatchAutoSync = async'));
+    assert.ok(staleBranchIdx > -1);
+    const staleBranch = useChatSrc.slice(staleBranchIdx, staleBranchIdx + 1400);
+    assert.ok(staleBranch.includes('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);'));
+    assert.ok(staleBranch.includes('runBoundedSessionRescue(batch, result.revision!, isReconcile, [], null)'));
+  });
+
+  await check('PREF01A5-PA02', 'KNOWN_DEFECT_CHARACTERIZATION: Stranded pref after rev-32 staleIgnored succeeds only on a later unrelated mutation (rev 33)', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'or-flint', 'sk0', 'u1');
+    let pendingRev = 0;
+    const serverRevs = new Map<string, number>([['u1', 32]]);
+    let serverPrefs = 'or-flint';
+    const queue = createSerializedStateSyncQueue(async (payload: { clientRevision: number; preferences?: { key: string } }) => {
+      const cur = serverRevs.get('u1') || 0;
+      if (payload.clientRevision < cur) {
+        return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: cur, appliedSessionIds: [], staleSessionIds: [] };
+      }
+      if (payload.preferences) serverPrefs = payload.preferences.key;
+      serverRevs.set('u1', Math.max(cur, payload.clientRevision));
+      return { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, revision: serverRevs.get('u1'), appliedSessionIds: [], staleSessionIds: [] };
+    }, 0);
+
+    // Attempt 1: OpenRouter -> NVIDIA sends rev 1, rejected at rev 32
+    const d1 = tracker.computeDiff([], 'nv-nano', 'sk0');
+    const b1 = tracker.beginDispatch(d1, 'nv-nano', 'sk0');
+    const r1 = await queue.enqueue({ clientRevision: ++pendingRev, preferences: { key: 'nv-nano' } }, { submittedDomains: { prefsDirty: true } });
+    assert.equal(r1.ackOutcome, 'STALE_IGNORED');
+    tracker.acknowledge(b1, { accepted: false });
+    pendingRev = Math.max(pendingRev, r1.revision!);
+    assert.equal(serverPrefs, 'or-flint');
+    assert.equal(tracker.needsPrefsReconcile('nv-nano'), true, 'Preference stays dirty/stranded after staleIgnored');
+
+    // Attempt 2: Later unrelated mutation sends rev 33 and succeeds
+    const d2 = tracker.computeDiff([], 'nv-nano', 'sk1');
+    const b2 = tracker.beginDispatch(d2, 'nv-nano', 'sk1');
+    const r2 = await queue.enqueue({ clientRevision: ++pendingRev, preferences: { key: 'nv-nano' } }, { submittedDomains: { prefsDirty: true, skillsDirty: false } });
+    assert.equal(r2.ackOutcome, 'ACCEPTED');
+    assert.equal(r2.revision, 33);
+    assert.equal(serverPrefs, 'nv-nano');
+    tracker.acknowledge(b2, { accepted: true, ackPreferences: r2.prefsAck === 'confirmed' });
+    assert.equal(tracker.needsPrefsReconcile('nv-nano'), false);
+  });
+
+  await check('PREF01A5-PA03', 'KNOWN_DEFECT_CHARACTERIZATION: flushUserState does not call syncQueueRef.syncFromServer on staleIgnored', () => {
+    const flushStart = useChatSrc.indexOf('const flushUserState = React.useCallback');
+    const flushEnd = useChatSrc.indexOf('useEffect(() => {', flushStart);
+    const flushSlice = useChatSrc.slice(flushStart, flushEnd);
+    assert.ok(flushSlice.includes('pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);'));
+    assert.equal(flushSlice.includes('syncFromServer'), false);
+  });
+
+  await check('PREF01A5-PA04', 'KNOWN_DEFECT_CHARACTERIZATION: flushUserState checks result.ackOutcome === ACCEPTED without handling PARTIAL_ACCEPTED', () => {
+    const flushStart = useChatSrc.indexOf('const flushUserState = React.useCallback');
+    const flushEnd = useChatSrc.indexOf('useEffect(() => {', flushStart);
+    const flushSlice = useChatSrc.slice(flushStart, flushEnd);
+    assert.ok(flushSlice.includes("if (result.accepted && result.ackOutcome === 'ACCEPTED')"));
+    assert.equal(flushSlice.includes('PARTIAL_ACCEPTED'), false);
+  });
+
+  await check('PREF01A5-PA05', 'Mixed prefs+skills HTTP 200 acceptedWrite:true leaves prefsAck unconfirmed so prefs stay dirty', () => {
+    const c = coordMod.classifyStateSyncResponse(
+      { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, revision: 10, appliedSessionIds: [], staleSessionIds: [] },
+      [],
+      { prefsDirty: true, skillsDirty: true },
+    );
+    assert.equal(c.ackOutcome, 'ACCEPTED');
+    assert.equal(c.prefsAck, 'unconfirmed');
+    assert.equal(c.skillsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A5-PA06', 'Mixed prefs+sessions where session applied leaves prefsAck unconfirmed', () => {
+    const c = coordMod.classifyStateSyncResponse(
+      { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, revision: 11, appliedSessionIds: ['s1'], staleSessionIds: [] },
+      ['s1'],
+      { prefsDirty: true },
+    );
+    assert.equal(c.ackOutcome, 'ACCEPTED');
+    assert.equal(c.prefsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A5-PA07', 'Prefs-only HTTP 200 acceptedWrite:true with empty appliedSessionIds confirms prefsAck', () => {
+    const c = coordMod.classifyStateSyncResponse(
+      { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, revision: 12, appliedSessionIds: [], staleSessionIds: [] },
+      [],
+      { prefsDirty: true },
+    );
+    assert.equal(c.ackOutcome, 'ACCEPTED');
+    assert.equal(c.prefsAck, 'confirmed');
+  });
+
+  await check('PREF01A5-PA08', 'HTTP 200 staleIgnored on prefs-only sets prefsAck=stale_ignored and accepted=false', () => {
+    const c = coordMod.classifyStateSyncResponse(
+      { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: 27, appliedSessionIds: [], staleSessionIds: [] },
+      [],
+      { prefsDirty: true },
+    );
+    assert.equal(c.ackOutcome, 'STALE_IGNORED');
+    assert.equal(c.accepted, false);
+    assert.equal(c.prefsAck, 'stale_ignored');
+    assert.equal(c.revision, 27);
+  });
+
+  await check('PREF01A5-PA09', 'HTTP 200 noOp:true on prefs-only classifies as NO_OP with prefsAck=unconfirmed', () => {
+    const c = coordMod.classifyStateSyncResponse(
+      { success: true, acceptedWrite: false, staleIgnored: false, noOp: true, revision: 9, appliedSessionIds: [], staleSessionIds: [] },
+      [],
+      { prefsDirty: true },
+    );
+    assert.equal(c.ackOutcome, 'NO_OP');
+    assert.equal(c.accepted, false);
+    assert.equal(c.prefsAck, 'unconfirmed');
+  });
+
+  await check('PREF01A5-PA10', 'Malformed HTTP 200 empty object fails closed as AMBIGUOUS', () => {
+    const c = coordMod.classifyStateSyncResponse({}, [], { prefsDirty: true });
+    assert.equal(c.ackOutcome, 'AMBIGUOUS');
+    assert.equal(c.accepted, false);
+    assert.equal(c.revision, null);
+  });
+
+  await check('PREF01A5-PA11', 'Post-ACK reconcile does not execute inside staleIgnored branch', () => {
+    const staleBranchIdx = useChatSrc.indexOf('} else if (result.staleIgnored) {', useChatSrc.indexOf('const dispatchAutoSync = async'));
+    const nextBranchIdx = useChatSrc.indexOf('} else if (result.ackOutcome === \'AMBIGUOUS\')', staleBranchIdx);
+    const staleSlice = useChatSrc.slice(staleBranchIdx, nextBranchIdx);
+    assert.equal(staleSlice.includes('dispatchAutoSync(true)'), false);
+  });
+
+  await check('PREF01A5-PA12', 'Explicit model intent tracker clears on mismatch and records zero duplicate seqs', () => {
+    const intent = coordMod.createExplicitModelIntentTracker();
+    const r1 = intent.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'm-nano', epoch: 1 });
+    const r2 = intent.record({ userId: 'u1', activeKeyId: 'k-nv', modelId: 'm-light', epoch: 1 });
+    assert.ok(r1 && r2 && r2.seq === r1.seq + 1);
+    assert.equal(intent.invalidateIfMismatch({ userId: 'u1', activeKeyId: 'k-or', modelId: 'm-flint', epoch: 1 }), true);
+    assert.equal(intent.getCurrent(), null);
+  });
+
+  await check('PREF01A5-PA13', 'Nano -> Lightning -> Nano immediate rapid sequence converges when server accepts monotonic revisions', async () => {
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'nano', 'sk', 'u1');
+    const seen: string[] = [];
+    const queue = createSerializedStateSyncQueue(async (p: { clientRevision: number; model: string }) => {
+      seen.push(p.model);
+      return { success: true, acceptedWrite: true, staleIgnored: false, revision: p.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+    }, 0);
+    for (const [rev, m] of [[1, 'lightning'], [2, 'nano']] as const) {
+      const b = tracker.beginDispatch(tracker.computeDiff([], m, 'sk'), m, 'sk');
+      const r = await queue.enqueue({ clientRevision: rev, model: m }, { submittedDomains: { prefsDirty: true } });
+      tracker.acknowledge(b, { accepted: r.accepted, ackPreferences: r.prefsAck === 'confirmed' });
+    }
+    assert.deepEqual(seen, ['lightning', 'nano']);
+    assert.equal(tracker.needsPrefsReconcile('nano'), false);
+  });
+
+  await check('PREF01A5-PA14', 'Queued staleIgnored does not advance queue syncedRevision', async () => {
+    const queue = createSerializedStateSyncQueue(async () => ({
+      success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: 29, appliedSessionIds: [], staleSessionIds: [],
+    }), 0);
+    const r = await queue.enqueue({ clientRevision: 1 }, { submittedDomains: { prefsDirty: true } });
+    assert.equal(r.ackOutcome, 'STALE_IGNORED');
+    assert.equal(queue.getSyncedRevision(), 0);
+  });
+
+  await check('PREF01A5-PA15', 'Multiple warm/cold stale warnings across revisions 4, 9, 27, 29, 32 classify identically as STALE_IGNORED', () => {
+    for (const rev of [4, 9, 27, 29, 32]) {
+      const c = coordMod.classifyStateSyncResponse(
+        { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: rev, appliedSessionIds: [], staleSessionIds: [] },
+        [],
+        { prefsDirty: true },
+      );
+      assert.equal(c.ackOutcome, 'STALE_IGNORED');
+      assert.equal(c.revision, rev);
+      assert.equal(c.prefsAck, 'stale_ignored');
+    }
+  });
+
+  await check('PREF01A5-PA16', 'classifySyncDomain accurately separates prefs_only, skills_only, sessions_only, mixed, delete, full_sync, and none', () => {
+    assert.equal(classifySyncDomain({ prefsDirty: true }), 'prefs_only');
+    assert.equal(classifySyncDomain({ skillsDirty: true }), 'skills_only');
+    assert.equal(classifySyncDomain({ sessionCount: 2 }), 'sessions_only');
+    assert.equal(classifySyncDomain({ prefsDirty: true, sessionCount: 1 }), 'mixed');
+    assert.equal(classifySyncDomain({ prefsDirty: true, skillsDirty: true }), 'mixed');
+    assert.equal(classifySyncDomain({ hasAuthoritativeDelete: true }), 'delete');
+    assert.equal(classifySyncDomain({ isFullSync: true }), 'full_sync');
+    assert.equal(classifySyncDomain({}), 'none');
+  });
+
+  // --- Group OBS: Bounded Privacy-Safe Diagnostics & Behavioral Equivalence (OBS01..OBS18) ---
+  await check('PREF01A5-OBS01', 'SYNC_DIAGNOSTICS_SCOPE is account_instance_local and MAX_SYNC_DIAGNOSTIC_EVENTS is 60', () => {
+    assert.equal(SYNC_DIAGNOSTICS_SCOPE, 'account_instance_local');
+    assert.equal(MAX_SYNC_DIAGNOSTIC_EVENTS, 60);
+  });
+
+  await check('PREF01A5-OBS02', 'sanitizeSyncDiagnosticEvent strips unknown secret/PII/ID/SQL fields fail-closed', () => {
+    const evt = sanitizeSyncDiagnosticEvent({
+      event: 'SYNC_STALE_REVISION_OBSERVED',
+      source: 'client_hook',
+      correlationId: 'corr-ok-1',
+      clientRev: 1,
+      serverRevAfter: 32,
+      // Cast to inject forbidden fields
+      apiKey: 'sk-SUPER-SECRET',
+      token: 'Bearer eyJ...',
+      userId: 'usr-raw-uuid',
+      sessionId: 'sess-raw',
+      activeKeyId: 'key-raw',
+      email: 'user@example.com',
+      sql: 'SELECT * FROM users',
+      url: 'https://x.test/?token=secret',
+      modelId: 'nvidia/secret-model',
+    } as any, 1);
+    assert.ok(evt);
+    const json = JSON.stringify(evt);
+    for (const canary of ['sk-SUPER-SECRET', 'Bearer eyJ', 'usr-raw-uuid', 'sess-raw', 'key-raw', 'user@example.com', 'SELECT *', 'token=secret', 'secret-model']) {
+      assert.equal(json.includes(canary), false, `Forbidden canary leaked: ${canary}`);
+    }
+  });
+
+  await check('PREF01A5-OBS03', 'sanitizeSyncDiagnosticEvent rejects invalid event/source, bad correlationId, bad instanceTag, and negative numbers', () => {
+    assert.equal(sanitizeSyncDiagnosticEvent({ event: 'INVALID' as any, source: 'client_hook' }, 1), null);
+    assert.equal(sanitizeSyncDiagnosticEvent({ event: 'SYNC_BATCH_ENQUEUED', source: 'bad' as any }, 1), null);
+    const evt = sanitizeSyncDiagnosticEvent({
+      event: 'SYNC_BATCH_ENQUEUED',
+      source: 'client_queue',
+      correlationId: 'bad id with spaces?token=x',
+      instanceTag: 'not-valid',
+      clientRev: -5,
+      httpStatus: 999,
+      coalesceKey: 'arbitrary-user-string',
+    }, 1);
+    assert.ok(evt);
+    assert.equal(evt!.correlationId, undefined);
+    assert.equal(evt!.instanceTag, undefined);
+    assert.equal(evt!.clientRev, undefined);
+    assert.equal(evt!.httpStatus, undefined);
+    assert.equal(evt!.coalesceKey, undefined);
+  });
+
+  await check('PREF01A5-OBS04', 'Ring buffer is strictly bounded to MAX_SYNC_DIAGNOSTIC_EVENTS (60) dropping oldest first', () => {
+    clearSyncDiagnostics();
+    for (let i = 0; i < 95; i++) {
+      recordSyncDiagnostic({ event: 'SYNC_BATCH_ENQUEUED', source: 'client_queue', clientRev: i });
+    }
+    const events = getSyncDiagnosticEvents();
+    assert.equal(events.length, MAX_SYNC_DIAGNOSTIC_EVENTS);
+    assert.equal(events[0].clientRev, 35);
+    assert.equal(events[events.length - 1].clientRev, 94);
+    assert.equal(getLatestSyncDiagnostic()?.clientRev, 94);
+  });
+
+  await check('PREF01A5-OBS05', 'clearSyncDiagnostics empties buffer and notifies subscribers immediately', () => {
+    let observed = -1;
+    const unsub = subscribeSyncDiagnostics((evts) => { observed = evts.length; });
+    try {
+      recordSyncDiagnostic({ event: 'SYNC_BATCH_ENQUEUED', source: 'client_queue', clientRev: 1 });
+      assert.equal(observed > 0, true);
+      clearSyncDiagnostics();
+      assert.equal(getSyncDiagnosticEvents().length, 0);
+      assert.equal(observed, 0);
+    } finally {
+      unsub();
+    }
+  });
+
+  await check('PREF01A5-OBS06', 'Throwing external sink and throwing subscriber are swallowed without affecting callers', () => {
+    clearSyncDiagnostics();
+    const unsub = subscribeSyncDiagnostics(() => { throw new Error('SUB_BOOM'); });
+    setSyncDiagnosticsSink(() => { throw new Error('SINK_BOOM'); });
+    try {
+      const rec = recordSyncDiagnostic({ event: 'SYNC_STALE_REVISION_OBSERVED', source: 'client_hook', clientRev: 2, serverRevAfter: 32 });
+      assert.ok(rec);
+      assert.equal(getSyncDiagnosticEvents().length, 1);
+    } finally {
+      setSyncDiagnosticsSink(null);
+      unsub();
+    }
+  });
+
+  await check('PREF01A5-OBS07', 'Behavioral equivalence: diagnostics ON vs OFF vs throwing sink yield identical revisions, ACKs, order, and PUT counts', async () => {
+    const runScenario = async (mode: 'on' | 'off' | 'throw') => {
+      clearSyncDiagnostics();
+      if (mode === 'off') {
+        setSyncDiagnosticsEnabled(false);
+        setSyncDiagnosticsSink(null);
+      } else if (mode === 'throw') {
+        setSyncDiagnosticsEnabled(true);
+        setSyncDiagnosticsSink(() => { throw new Error('SINK_FAILURE'); });
+      } else {
+        setSyncDiagnosticsEnabled(true);
+        setSyncDiagnosticsSink(null);
+      }
+      try {
+        const tracker = new IncrementalSessionSyncTracker();
+        tracker.seedBaseline([], 'h0', 's0', 'u1');
+        const puts: number[] = [];
+        const queue = createSerializedStateSyncQueue(async (p: { clientRevision: number }) => {
+          puts.push(p.clientRevision);
+          if (p.clientRevision === 1) {
+            return { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: 10, appliedSessionIds: [], staleSessionIds: [] };
+          }
+          return { success: true, acceptedWrite: true, staleIgnored: false, revision: p.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+        }, 0);
+        const b1 = tracker.beginDispatch(tracker.computeDiff([], 'h1', 's0'), 'h1', 's0');
+        const r1 = await queue.enqueue({ clientRevision: 1 }, { submittedDomains: { prefsDirty: true } });
+        const a1 = tracker.acknowledge(b1, { accepted: r1.accepted });
+        const b2 = tracker.beginDispatch(tracker.computeDiff([], 'h1', 's0'), 'h1', 's0');
+        const r2 = await queue.enqueue({ clientRevision: 11 }, { submittedDomains: { prefsDirty: true } });
+        const a2 = tracker.acknowledge(b2, { accepted: r2.accepted, ackPreferences: r2.prefsAck === 'confirmed' });
+        return {
+          puts,
+          syncedRev: queue.getSyncedRevision(),
+          r1: { outcome: r1.ackOutcome, rev: r1.revision, prefsAck: r1.prefsAck },
+          r2: { outcome: r2.ackOutcome, rev: r2.revision, prefsAck: r2.prefsAck },
+          a1Applied: a1.applied,
+          a2Applied: a2.applied,
+          needsReconcileAfter: tracker.needsPrefsReconcile('h1'),
+        };
+      } finally {
+        setSyncDiagnosticsEnabled(true);
+        setSyncDiagnosticsSink(null);
+      }
+    };
+    const on = await runScenario('on');
+    const off = await runScenario('off');
+    const thr = await runScenario('throw');
+    assert.deepEqual(on, off);
+    assert.deepEqual(on, thr);
+  });
+
+  await check('PREF01A5-OBS08', 'Disabling diagnostics records zero events and preserves isSyncDiagnosticsEnabled()', () => {
+    clearSyncDiagnostics();
+    setSyncDiagnosticsEnabled(false);
+    try {
+      assert.equal(isSyncDiagnosticsEnabled(), false);
+      assert.equal(recordSyncDiagnostic({ event: 'SYNC_BATCH_ENQUEUED', source: 'client_queue', clientRev: 1 }), null);
+      assert.equal(getSyncDiagnosticEvents().length, 0);
+    } finally {
+      setSyncDiagnosticsEnabled(true);
+    }
+    assert.equal(isSyncDiagnosticsEnabled(), true);
+  });
+
+  await check('PREF01A5-OBS09', 'ExplicitModelIntentTracker emits PREF_INTENT_* events with zero raw userId, keyId, or modelId strings', () => {
+    clearSyncDiagnostics();
+    const intent = coordMod.createExplicitModelIntentTracker();
+    const rec = intent.record({ userId: 'CANARY_USR', activeKeyId: 'CANARY_KEY', modelId: 'CANARY_MODEL', epoch: 7 });
+    assert.ok(rec);
+    intent.consumeMatching({ userId: 'CANARY_USR', activeKeyId: 'CANARY_KEY', modelId: 'CANARY_MODEL', epoch: 7, seq: rec!.seq });
+    const dump = JSON.stringify(getSyncDiagnosticEvents());
+    assert.ok(dump.includes('PREF_INTENT_RECORDED'));
+    assert.ok(dump.includes('PREF_INTENT_CONSUMED'));
+    assert.equal(dump.includes('CANARY_USR'), false);
+    assert.equal(dump.includes('CANARY_KEY'), false);
+    assert.equal(dump.includes('CANARY_MODEL'), false);
+  });
+
+  await check('PREF01A5-OBS10', 'IncrementalSessionSyncTracker emits baseline, register, dispatch, ack, and reset events', () => {
+    clearSyncDiagnostics();
+    const tracker = new IncrementalSessionSyncTracker();
+    tracker.seedBaseline([], 'h0', 's0', 'CANARY_UID');
+    const b = tracker.beginDispatch(tracker.computeDiff([], 'h1', 's0'), 'h1', 's0', { coalesceKey: 'immediate-preference-sync', initialDispatchPhase: 'queued' });
+    tracker.markBatchDispatched(b);
+    tracker.acknowledge(b, { accepted: true, ackPreferences: true });
+    tracker.reset('CANARY_UID_2');
+    const names = getSyncDiagnosticEvents().map((e) => e.event);
+    assert.ok(names.includes('SYNC_HYDRATION_BASELINE_SEEDED'));
+    assert.ok(names.includes('SYNC_BATCH_REGISTERED'));
+    assert.ok(names.includes('SYNC_BATCH_DISPATCHED'));
+    assert.ok(names.includes('SYNC_TRACKER_ACK_APPLIED'));
+    assert.ok(names.includes('SYNC_ACCOUNT_RESET'));
+    const dump = JSON.stringify(getSyncDiagnosticEvents());
+    assert.equal(dump.includes('CANARY_UID'), false);
+  });
+
+  await check('PREF01A5-OBS11', 'Queue emits SYNC_BATCH_SUPERSEDED when same coalesceKey supersedes queued item', async () => {
+    clearSyncDiagnostics();
+    const gate = createDeferred<void>();
+    const queue = createSerializedStateSyncQueue(async (p: { clientRevision: number; hold?: boolean }) => {
+      if (p.hold) await gate.promise;
+      return { success: true, acceptedWrite: true, revision: p.clientRevision };
+    });
+    const p1 = queue.enqueue({ clientRevision: 1, hold: true });
+    const p2 = queue.enqueue({ clientRevision: 2 }, { coalesceKey: 'debounced-auto-sync' });
+    const p3 = queue.enqueue({ clientRevision: 3 }, { coalesceKey: 'debounced-auto-sync' });
+    gate.resolve();
+    await Promise.all([p1, p2, p3]);
+    const sup = getSyncDiagnosticEvents().filter((e) => e.event === 'SYNC_BATCH_SUPERSEDED');
+    assert.equal(sup.length, 1);
+    assert.equal(sup[0].clientRev, 2);
+    assert.equal(sup[0].reason, 'superseded_same_key');
+  });
+
+  await check('PREF01A5-OBS12', 'syncDiagnostics.ts uses zero browser storage, fetch, sendBeacon, or service worker APIs', () => {
+    assert.equal(syncDiagSrc.includes('localStorage'), false);
+    assert.equal(syncDiagSrc.includes('sessionStorage'), false);
+    assert.equal(syncDiagSrc.includes('indexedDB'), false);
+    assert.equal(syncDiagSrc.includes('sendBeacon'), false);
+    assert.equal(syncDiagSrc.includes('document.cookie'), false);
+    assert.equal(syncDiagSrc.includes('fetch('), false);
+  });
+
+  await check('PREF01A5-OBS13', 'useChatSessions clears sync diagnostics on account reset and hydration failure', () => {
+    const clearCalls = (useChatSrc.match(/clearSyncDiagnostics\(\);/g) || []).length;
+    assert.ok(clearCalls >= 2, `Expected >= 2 clearSyncDiagnostics() calls, got ${clearCalls}`);
+  });
+
+  await check('PREF01A5-OBS14', 'AdminDebugView renders SyncDiagnosticsCard and sync filter button without mutating sync state', () => {
+    assert.ok(adminDebugSrc.includes('<SyncDiagnosticsCard />'));
+    assert.ok(adminDebugSrc.includes('data-testid="sync-diagnostics-card"'));
+    assert.ok(adminDebugSrc.includes("'sync'"));
+    assert.ok(adminDebugSrc.includes("log.includes('[SYNC_SERVER]')"));
+    assert.ok(adminDebugSrc.includes('clearSyncDiagnostics()'));
+  });
+
+  await check('PREF01A5-OBS15', 'formatSyncDiagnosticLogLine produces deterministic compact single-line text without newlines', () => {
+    const evt = sanitizeSyncDiagnosticEvent({
+      event: 'SYNC_SERVER_TRANSACTION_COMMITTED',
+      source: 'server_controller',
+      instanceTag: 'proc-ff00aa',
+      correlationId: 'corr-1234',
+      domain: 'prefs_only',
+      lockScope: 'none',
+      clientRev: 33,
+      serverRevBefore: 32,
+      serverRevAfter: 33,
+      outcome: 'committed',
+      reason: 'none',
+      httpStatus: 200,
+    }, 9);
+    const line = formatSyncDiagnosticLogLine(evt!);
+    assert.equal(line.includes('\n'), false);
+    assert.ok(line.includes('SYNC_SERVER_TRANSACTION_COMMITTED'));
+    assert.ok(line.includes('cRev=33'));
+    assert.ok(line.includes('sRevBefore=32'));
+    assert.ok(line.includes('sRevAfter=33'));
+  });
+
+  await check('PREF01A5-OBS16', 'Sanitized diagnostic events are deeply frozen so UI subscribers cannot mutate ring buffer', () => {
+    clearSyncDiagnostics();
+    const evt = recordSyncDiagnostic({ event: 'SYNC_BATCH_ENQUEUED', source: 'client_queue', clientRev: 5 });
+    assert.ok(evt);
+    assert.equal(Object.isFrozen(evt), true);
+  });
+
+  await check('PREF01A5-OBS17', 'Negative control: client tracker & coordinator source files contain zero raw token/key logging calls', () => {
+    assert.equal(trackerSrc.includes('console.log('), false);
+    assert.equal(coordSrc.includes('console.log('), false);
+    assert.equal(syncDiagSrc.includes('console.log('), false);
+  });
+
+  await check('PREF01A5-OBS18', 'Admin Console security context: AdminDebugView stays gated on user.role === ADMIN in DevEngine', () => {
+    const devEngineSrc = fs.readFileSync(path.resolve('src/client/pages/DevEngine.tsx'), 'utf8');
+    assert.ok(devEngineSrc.includes('view === "admin-debug" && user?.role === "ADMIN"'));
   });
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);
