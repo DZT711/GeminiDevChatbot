@@ -64,7 +64,12 @@ import {
   type PersistenceOperationType,
   type SupersededTargetDescriptor,
 } from "../../shared/persistenceDiagnostics";
-import { clearSyncDiagnostics, recordSyncDiagnostic } from "../../shared/syncDiagnostics";
+import {
+  classifyClientStaleReason,
+  classifyClientStalenessCategory,
+  clearSyncDiagnostics,
+  recordSyncDiagnostic,
+} from "../../shared/syncDiagnostics";
 
 function toUsableCustomKey(key?: string): string | undefined {
   if (typeof key !== "string") return undefined;
@@ -2609,6 +2614,7 @@ export function useDevEngineEffects(options: any) {
     const token = storageService.getItem("session");
     if (!token) return false;
     const snap = latestSyncPayloadRef.current;
+    const scheduledEpoch = syncTrackerRef.current.getCurrentEpoch();
     const myRevision = ++pendingSyncRevisionRef.current;
 
     const hasExplicitSessions = override?.sessions !== undefined;
@@ -2674,17 +2680,25 @@ export function useDevEngineEffects(options: any) {
         isFullSync: !isNarrowPartial,
       },
     });
-    recordSyncDiagnostic({
-      event: "SYNC_FLUSH_STATE_RESULT",
-      source: "client_hook",
-      clientRev: myRevision,
-      serverRevAfter: result.revision,
-      correlationId: result.correlationId,
-      outcome: result.ackOutcome,
-      prefsAck: result.prefsAck,
-      skillsAck: result.skillsAck,
-      reason: result.staleIgnored ? "revision_stale" : "none",
-    });
+    if (scheduledEpoch === syncTrackerRef.current.getCurrentEpoch() && result.ackOutcome !== 'OBSOLETE_RESPONSE') {
+      recordSyncDiagnostic({
+        event: "SYNC_FLUSH_STATE_RESULT",
+        source: "client_hook",
+        epoch: scheduledEpoch,
+        clientRev: myRevision,
+        serverRevAfter: result.revision,
+        correlationId: result.correlationId,
+        outcome: result.ackOutcome,
+        prefsAck: result.prefsAck,
+        skillsAck: result.skillsAck,
+        reason: classifyClientStaleReason(result),
+        stalenessCategory: classifyClientStalenessCategory(result),
+        evidenceLevel: "client_observed",
+        globalAcceptedWrite: result.globalAcceptedWrite,
+        noOp: result.noOp,
+        partial: result.partial,
+      });
+    }
     if (result.accepted && result.ackOutcome === 'ACCEPTED') {
       if (typeof result.revision === 'number' && Number.isFinite(result.revision)) {
         const serverSyncedRev = syncQueueRef.current.getSyncedRevision();
@@ -3417,11 +3431,11 @@ useEffect(() => {
           pendingSyncRevisionRef.current = Math.max(pendingSyncRevisionRef.current, result.revision);
         }
         if (hasFiniteServerRev && (batch.prefsDirty || batch.skillsDirty)) {
-          recordSyncDiagnostic({ event: 'SYNC_STALE_REVISION_OBSERVED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, clientRev: myRevision, serverRevAfter: result.revision, correlationId: result.correlationId, prefsDirty: batch.prefsDirty, skillsDirty: batch.skillsDirty, outcome: result.ackOutcome, reason: 'revision_stale' });
+          recordSyncDiagnostic({ event: 'SYNC_STALE_OBSERVED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, clientRev: myRevision, serverRevAfter: result.revision, correlationId: result.correlationId, prefsDirty: batch.prefsDirty, skillsDirty: batch.skillsDirty, outcome: result.ackOutcome, reason: 'stale_unspecified', stalenessCategory: 'stale_unspecified', evidenceLevel: 'client_observed' });
           recordSyncDiagnostic({ event: 'SYNC_RESCUE_EVALUATED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, serverRevAfter: result.revision, prefsDirty: batch.prefsDirty, skillsDirty: batch.skillsDirty, reason: 'session_rescue_dispatched' });
           await runBoundedSessionRescue(batch, result.revision!, isReconcile, [], null);
         } else {
-          recordSyncDiagnostic({ event: 'SYNC_STALE_REVISION_OBSERVED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, clientRev: myRevision, serverRevAfter: result.revision, correlationId: result.correlationId, prefsDirty: batch.prefsDirty, skillsDirty: batch.skillsDirty, outcome: result.ackOutcome, reason: 'revision_stale' });
+          recordSyncDiagnostic({ event: 'SYNC_STALE_OBSERVED', source: 'client_hook', epoch: scheduledEpoch, batchToken: batch.token, clientRev: myRevision, serverRevAfter: result.revision, correlationId: result.correlationId, prefsDirty: batch.prefsDirty, skillsDirty: batch.skillsDirty, outcome: result.ackOutcome, reason: 'stale_unspecified', stalenessCategory: 'stale_unspecified', evidenceLevel: 'client_observed' });
         }
       } else if (result.ackOutcome === 'AMBIGUOUS') {
         tracker.acknowledge(batch, { accepted: false });

@@ -31,6 +31,7 @@ export type SyncDiagnosticEventName =
   | 'SYNC_ACK_CLASSIFIED'
   | 'SYNC_TRACKER_ACK_APPLIED'
   | 'SYNC_STALE_REVISION_OBSERVED'
+  | 'SYNC_STALE_OBSERVED'
   | 'SYNC_RECONCILE_EVALUATED'
   | 'SYNC_RESCUE_EVALUATED'
   | 'SYNC_FLUSH_STATE_RESULT'
@@ -38,7 +39,14 @@ export type SyncDiagnosticEventName =
   | 'SYNC_SERVER_STATE_READ'
   | 'SYNC_SERVER_REVISION_CHECK'
   | 'SYNC_SERVER_WRITE_REJECTED'
+  | 'SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS'
+  | 'SYNC_SERVER_PARTIAL_ACCEPTED'
+  | 'SYNC_SERVER_NO_MUTATION'
   | 'SYNC_SERVER_TRANSACTION_COMMITTED'
+  | 'SYNC_SERVER_PRE_TRANSACTION_FAILURE'
+  | 'SYNC_SERVER_TRANSACTION_FAILED'
+  | 'SYNC_SERVER_TRANSACTION_OUTCOME_UNKNOWN'
+  | 'SYNC_SERVER_RESPONSE_FAILURE_AFTER_COMMIT'
   | 'SYNC_SERVER_TRANSACTION_ROLLED_BACK';
 
 const VALID_EVENT_NAMES: ReadonlySet<string> = new Set<SyncDiagnosticEventName>([
@@ -54,6 +62,7 @@ const VALID_EVENT_NAMES: ReadonlySet<string> = new Set<SyncDiagnosticEventName>(
   'SYNC_ACK_CLASSIFIED',
   'SYNC_TRACKER_ACK_APPLIED',
   'SYNC_STALE_REVISION_OBSERVED',
+  'SYNC_STALE_OBSERVED',
   'SYNC_RECONCILE_EVALUATED',
   'SYNC_RESCUE_EVALUATED',
   'SYNC_FLUSH_STATE_RESULT',
@@ -61,7 +70,14 @@ const VALID_EVENT_NAMES: ReadonlySet<string> = new Set<SyncDiagnosticEventName>(
   'SYNC_SERVER_STATE_READ',
   'SYNC_SERVER_REVISION_CHECK',
   'SYNC_SERVER_WRITE_REJECTED',
+  'SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS',
+  'SYNC_SERVER_PARTIAL_ACCEPTED',
+  'SYNC_SERVER_NO_MUTATION',
   'SYNC_SERVER_TRANSACTION_COMMITTED',
+  'SYNC_SERVER_PRE_TRANSACTION_FAILURE',
+  'SYNC_SERVER_TRANSACTION_FAILED',
+  'SYNC_SERVER_TRANSACTION_OUTCOME_UNKNOWN',
+  'SYNC_SERVER_RESPONSE_FAILURE_AFTER_COMMIT',
   'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
 ]);
 
@@ -126,7 +142,11 @@ export type SyncDiagnosticAckOutcome =
   | 'stale_ignored'
   | 'partial'
   | 'conflict'
-  | 'rolled_back';
+  | 'rolled_back'
+  | 'failed_before_tx'
+  | 'unconfirmed_rollback'
+  | 'outcome_unknown'
+  | 'committed_response_failed';
 
 const VALID_OUTCOMES: ReadonlySet<string> = new Set<SyncDiagnosticAckOutcome>([
   'ACCEPTED',
@@ -143,6 +163,10 @@ const VALID_OUTCOMES: ReadonlySet<string> = new Set<SyncDiagnosticAckOutcome>([
   'partial',
   'conflict',
   'rolled_back',
+  'failed_before_tx',
+  'unconfirmed_rollback',
+  'outcome_unknown',
+  'committed_response_failed',
 ]);
 
 export type SyncDiagnosticDomainAck =
@@ -164,7 +188,9 @@ export type SyncDiagnosticReason =
   | 'none'
   | 'revision_stale'
   | 'session_timestamp_stale'
+  | 'stale_unspecified'
   | 'all_sessions_skipped'
+  | 'all_sessions_skipped_ownership'
   | 'no_diff'
   | 'wrong_account'
   | 'stale_epoch'
@@ -184,13 +210,20 @@ export type SyncDiagnosticReason =
   | 'db_conflict'
   | 'db_timeout'
   | 'db_error'
-  | 'encryption_unavailable';
+  | 'encryption_unavailable'
+  | 'pre_transaction_error'
+  | 'transaction_callback_failed'
+  | 'commit_outcome_unknown'
+  | 'response_error_after_commit'
+  | 'unconfirmed_rollback';
 
 const VALID_REASONS: ReadonlySet<string> = new Set<SyncDiagnosticReason>([
   'none',
   'revision_stale',
   'session_timestamp_stale',
+  'stale_unspecified',
   'all_sessions_skipped',
+  'all_sessions_skipped_ownership',
   'no_diff',
   'wrong_account',
   'stale_epoch',
@@ -211,6 +244,11 @@ const VALID_REASONS: ReadonlySet<string> = new Set<SyncDiagnosticReason>([
   'db_timeout',
   'db_error',
   'encryption_unavailable',
+  'pre_transaction_error',
+  'transaction_callback_failed',
+  'commit_outcome_unknown',
+  'response_error_after_commit',
+  'unconfirmed_rollback',
 ]);
 
 export type SyncDiagnosticLockScope = 'none' | 'session_rows' | 'user_row';
@@ -218,6 +256,54 @@ const VALID_LOCK_SCOPES: ReadonlySet<string> = new Set<SyncDiagnosticLockScope>(
   'none',
   'session_rows',
   'user_row',
+]);
+
+export type SyncDiagnosticTxPhase =
+  | 'BEFORE_TRANSACTION'
+  | 'TRANSACTION_CALLBACK_ENTERED'
+  | 'TRANSACTION_CALLBACK_COMPLETED'
+  | 'COMMIT_CONFIRMED'
+  | 'RESPONSE_ATTEMPTED'
+  | 'RESPONSE_COMPLETED'
+  | 'OUTCOME_UNKNOWN';
+
+const VALID_TX_PHASES: ReadonlySet<string> = new Set<SyncDiagnosticTxPhase>([
+  'BEFORE_TRANSACTION',
+  'TRANSACTION_CALLBACK_ENTERED',
+  'TRANSACTION_CALLBACK_COMPLETED',
+  'COMMIT_CONFIRMED',
+  'RESPONSE_ATTEMPTED',
+  'RESPONSE_COMPLETED',
+  'OUTCOME_UNKNOWN',
+]);
+
+export type SyncDiagnosticEvidenceLevel = 'server_verified' | 'client_observed' | 'unknown';
+
+const VALID_EVIDENCE_LEVELS: ReadonlySet<string> = new Set<SyncDiagnosticEvidenceLevel>([
+  'server_verified',
+  'client_observed',
+  'unknown',
+]);
+
+export type SyncDiagnosticStalenessCategory =
+  | 'global_revision_rejected'
+  | 'session_timestamp_stale'
+  | 'mixed_accepted_with_stale_sessions'
+  | 'partial_acceptance'
+  | 'all_sessions_skipped'
+  | 'no_mutation'
+  | 'stale_unspecified'
+  | 'none';
+
+const VALID_STALENESS_CATEGORIES: ReadonlySet<string> = new Set<SyncDiagnosticStalenessCategory>([
+  'global_revision_rejected',
+  'session_timestamp_stale',
+  'mixed_accepted_with_stale_sessions',
+  'partial_acceptance',
+  'all_sessions_skipped',
+  'no_mutation',
+  'stale_unspecified',
+  'none',
 ]);
 
 export interface SyncDiagnosticInput {
@@ -252,6 +338,12 @@ export interface SyncDiagnosticInput {
   hasInFlightConflict?: boolean;
   isReconcile?: boolean;
   httpStatus?: number;
+  txPhase?: SyncDiagnosticTxPhase;
+  evidenceLevel?: SyncDiagnosticEvidenceLevel;
+  stalenessCategory?: SyncDiagnosticStalenessCategory;
+  globalAcceptedWrite?: boolean;
+  noOp?: boolean;
+  partial?: boolean;
 }
 
 export interface SyncDiagnosticEvent {
@@ -289,6 +381,12 @@ export interface SyncDiagnosticEvent {
   readonly hasInFlightConflict?: boolean;
   readonly isReconcile?: boolean;
   readonly httpStatus?: number;
+  readonly txPhase?: SyncDiagnosticTxPhase;
+  readonly evidenceLevel?: SyncDiagnosticEvidenceLevel;
+  readonly stalenessCategory?: SyncDiagnosticStalenessCategory;
+  readonly globalAcceptedWrite?: boolean;
+  readonly noOp?: boolean;
+  readonly partial?: boolean;
 }
 
 const SAFE_CORRELATION_ID_RE = /^[A-Za-z0-9._-]{3,64}$/;
@@ -386,6 +484,12 @@ export function sanitizeSyncDiagnosticEvent(
   const hasInFlightConflict = safeBool(input.hasInFlightConflict);
   const isReconcile = safeBool(input.isReconcile);
   const httpStatus = safeHttpStatus(input.httpStatus);
+  const txPhase = safeEnum<SyncDiagnosticTxPhase>(input.txPhase, VALID_TX_PHASES);
+  const evidenceLevel = safeEnum<SyncDiagnosticEvidenceLevel>(input.evidenceLevel, VALID_EVIDENCE_LEVELS);
+  const stalenessCategory = safeEnum<SyncDiagnosticStalenessCategory>(input.stalenessCategory, VALID_STALENESS_CATEGORIES);
+  const globalAcceptedWrite = safeBool(input.globalAcceptedWrite);
+  const noOp = safeBool(input.noOp);
+  const partial = safeBool(input.partial);
 
   return Object.freeze({
     seq,
@@ -422,6 +526,12 @@ export function sanitizeSyncDiagnosticEvent(
     ...(hasInFlightConflict !== undefined ? { hasInFlightConflict } : {}),
     ...(isReconcile !== undefined ? { isReconcile } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(txPhase !== undefined ? { txPhase } : {}),
+    ...(evidenceLevel !== undefined ? { evidenceLevel } : {}),
+    ...(stalenessCategory !== undefined ? { stalenessCategory } : {}),
+    ...(globalAcceptedWrite !== undefined ? { globalAcceptedWrite } : {}),
+    ...(noOp !== undefined ? { noOp } : {}),
+    ...(partial !== undefined ? { partial } : {}),
   });
 }
 
@@ -517,8 +627,199 @@ export function formatSyncDiagnosticLogLine(event: SyncDiagnosticEvent): string 
   if (event.serverRevAfter !== undefined) parts.push(`sRevAfter=${event.serverRevAfter}`);
   if (event.outcome) parts.push(`outcome=${event.outcome}`);
   if (event.reason) parts.push(`reason=${event.reason}`);
+  if (event.stalenessCategory) parts.push(`cat=${event.stalenessCategory}`);
+  if (event.txPhase) parts.push(`txPhase=${event.txPhase}`);
+  if (event.evidenceLevel) parts.push(`ev=${event.evidenceLevel}`);
+  if (event.globalAcceptedWrite !== undefined) parts.push(`acceptedWrite=${event.globalAcceptedWrite}`);
+  if (event.noOp !== undefined) parts.push(`noOp=${event.noOp}`);
+  if (event.partial !== undefined) parts.push(`partial=${event.partial}`);
   if (event.appliedSessionCount !== undefined) parts.push(`applied=${event.appliedSessionCount}`);
   if (event.staleSessionCount !== undefined) parts.push(`stale=${event.staleSessionCount}`);
   if (event.httpStatus !== undefined) parts.push(`status=${event.httpStatus}`);
   return parts.join(' ');
+}
+
+/**
+ * Pure server-side sync outcome diagnostic classifier (PREF-01A.5.1-F01).
+ * Separates global revision rejection, mixed accepted+stale sessions, session timestamp
+ * staleness, partial acceptance, all-sessions-skipped, no-mutation, and accepted writes.
+ * Never infers preference acceptance on mixed payloads.
+ */
+export function classifyServerSyncDiagnostic(input: {
+  acceptedWrite: boolean;
+  staleIgnored: boolean;
+  noOp: boolean;
+  partial: boolean;
+  staleReason: SyncDiagnosticReason;
+  staleSessionCount: number;
+  skippedForeignSessionCount?: number;
+}): {
+  event: SyncDiagnosticEventName;
+  outcome: SyncDiagnosticAckOutcome;
+  reason: SyncDiagnosticReason;
+  stalenessCategory: SyncDiagnosticStalenessCategory;
+  evidenceLevel: SyncDiagnosticEvidenceLevel;
+} {
+  const skippedForeign = input.skippedForeignSessionCount ?? 0;
+
+  if (input.staleReason === 'revision_stale' && !input.acceptedWrite) {
+    return {
+      event: 'SYNC_SERVER_WRITE_REJECTED',
+      outcome: 'stale_ignored',
+      reason: 'revision_stale',
+      stalenessCategory: 'global_revision_rejected',
+      evidenceLevel: 'server_verified',
+    };
+  }
+
+  if (input.acceptedWrite && input.staleIgnored) {
+    return {
+      event: 'SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS',
+      outcome: 'partial',
+      reason: 'session_timestamp_stale',
+      stalenessCategory: 'mixed_accepted_with_stale_sessions',
+      evidenceLevel: 'server_verified',
+    };
+  }
+
+  if (!input.acceptedWrite && input.staleIgnored) {
+    return {
+      event: 'SYNC_SERVER_WRITE_REJECTED',
+      outcome: 'stale_ignored',
+      reason: 'session_timestamp_stale',
+      stalenessCategory: 'session_timestamp_stale',
+      evidenceLevel: 'server_verified',
+    };
+  }
+
+  if (input.acceptedWrite && (input.partial || skippedForeign > 0 || input.staleSessionCount > 0)) {
+    const reason: SyncDiagnosticReason =
+      input.staleSessionCount > 0
+        ? 'session_timestamp_stale'
+        : skippedForeign > 0
+        ? 'all_sessions_skipped_ownership'
+        : 'none';
+    return {
+      event: 'SYNC_SERVER_PARTIAL_ACCEPTED',
+      outcome: 'partial',
+      reason,
+      stalenessCategory: 'partial_acceptance',
+      evidenceLevel: 'server_verified',
+    };
+  }
+
+  if (!input.acceptedWrite && input.staleReason === 'all_sessions_skipped') {
+    return {
+      event: 'SYNC_SERVER_WRITE_REJECTED',
+      outcome: 'no_op',
+      reason: skippedForeign > 0 ? 'all_sessions_skipped_ownership' : 'all_sessions_skipped',
+      stalenessCategory: 'all_sessions_skipped',
+      evidenceLevel: 'server_verified',
+    };
+  }
+
+  if (!input.acceptedWrite && input.noOp) {
+    return {
+      event: 'SYNC_SERVER_NO_MUTATION',
+      outcome: 'no_op',
+      reason: 'no_diff',
+      stalenessCategory: 'no_mutation',
+      evidenceLevel: 'server_verified',
+    };
+  }
+
+  return {
+    event: 'SYNC_SERVER_TRANSACTION_COMMITTED',
+    outcome: 'committed',
+    reason: 'none',
+    stalenessCategory: 'none',
+    evidenceLevel: 'server_verified',
+  };
+}
+
+/**
+ * Pure server-side transaction failure classifier (PREF-01A.5.1-F02).
+ * NEVER emits SYNC_SERVER_TRANSACTION_ROLLED_BACK without independent rollback proof.
+ */
+export function classifyServerTxFailureDiagnostic(
+  txPhase: SyncDiagnosticTxPhase,
+  errorCategory: 'db_conflict' | 'db_timeout' | 'db_error' | 'encryption_unavailable',
+): {
+  event: SyncDiagnosticEventName;
+  outcome: SyncDiagnosticAckOutcome;
+  reason: SyncDiagnosticReason;
+  txPhase: SyncDiagnosticTxPhase;
+  evidenceLevel: SyncDiagnosticEvidenceLevel;
+} {
+  if (txPhase === 'COMMIT_CONFIRMED' || txPhase === 'RESPONSE_ATTEMPTED' || txPhase === 'RESPONSE_COMPLETED') {
+    return {
+      event: 'SYNC_SERVER_RESPONSE_FAILURE_AFTER_COMMIT',
+      outcome: 'committed_response_failed',
+      reason: 'response_error_after_commit',
+      txPhase,
+      evidenceLevel: 'server_verified',
+    };
+  }
+
+  if (txPhase === 'BEFORE_TRANSACTION') {
+    return {
+      event: 'SYNC_SERVER_PRE_TRANSACTION_FAILURE',
+      outcome: 'failed_before_tx',
+      reason: errorCategory === 'encryption_unavailable' ? 'encryption_unavailable' : 'pre_transaction_error',
+      txPhase,
+      evidenceLevel: 'server_verified',
+    };
+  }
+
+  if (txPhase === 'TRANSACTION_CALLBACK_COMPLETED') {
+    return {
+      event: 'SYNC_SERVER_TRANSACTION_OUTCOME_UNKNOWN',
+      outcome: 'outcome_unknown',
+      reason: 'commit_outcome_unknown',
+      txPhase,
+      evidenceLevel: 'unknown',
+    };
+  }
+
+  return {
+    event: 'SYNC_SERVER_TRANSACTION_FAILED',
+    outcome: errorCategory === 'db_conflict' ? 'conflict' : 'unconfirmed_rollback',
+    reason: errorCategory,
+    txPhase: txPhase === 'TRANSACTION_CALLBACK_ENTERED' ? txPhase : 'OUTCOME_UNKNOWN',
+    evidenceLevel: 'unknown',
+  };
+}
+
+/**
+ * Pure client-side stale reason classifier (PREF-01A.5.1-F01).
+ * The PUT /api/user/state contract does NOT disclose whether staleIgnored originated from
+ * global revision rejection or session timestamp staleness; therefore the client NEVER
+ * fabricates server-specific 'revision_stale'.
+ */
+export function classifyClientStaleReason(result: {
+  staleIgnored?: boolean;
+}): SyncDiagnosticReason {
+  return result.staleIgnored ? 'stale_unspecified' : 'none';
+}
+
+export function classifyClientStalenessCategory(result: {
+  ackOutcome?: string;
+  staleIgnored?: boolean;
+  globalAcceptedWrite?: boolean;
+  noOp?: boolean;
+  partial?: boolean;
+}): SyncDiagnosticStalenessCategory {
+  if (result.staleIgnored && result.globalAcceptedWrite) {
+    return 'mixed_accepted_with_stale_sessions';
+  }
+  if (result.staleIgnored) {
+    return 'stale_unspecified';
+  }
+  if (result.ackOutcome === 'PARTIAL_ACCEPTED' || result.partial) {
+    return 'partial_acceptance';
+  }
+  if (result.ackOutcome === 'NO_OP' || result.noOp) {
+    return 'no_mutation';
+  }
+  return 'none';
 }

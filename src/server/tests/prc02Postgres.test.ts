@@ -7,9 +7,11 @@
  * DEVGENIE_ALLOW_EPHEMERAL_TEST_DB=true is explicitly set.
  */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import path from 'node:path';
+import readline from 'node:readline';
 import express from 'express';
 import * as jose from 'jose';
 import { Pool } from 'pg';
@@ -1554,7 +1556,304 @@ async function main() {
     assert.deepEqual(rows.map((r) => r.id), [aWin]);
   });
 
-  console.log('\n=== PRC-02.6 Real PostgreSQL Suite (PRC02-PG-01..25) ===\n');
+  // =========================================================================
+  // PREF-01A.5.1 — Real Multi-Process PostgreSQL Revision Qualification (PG01..PG08)
+  // Uses separate Node child processes mounting the real production UserController
+  // with independent process-local `userStateRevisions` Maps against real PostgreSQL.
+  // =========================================================================
+  const spawnWorker = async (): Promise<{
+    baseUrl: string;
+    pid: number;
+    stop: () => Promise<void>;
+  }> => {
+    const workerScript = path.resolve('src/server/tests/fixtures/pref01a51RevisionWorker.ts');
+    const child: ChildProcess = spawn(
+      process.execPath,
+      ['--import', 'tsx', workerScript],
+      {
+        env: {
+          ...process.env,
+          DATABASE_URL: validatedDbUrl,
+          JWT_SECRET: process.env.JWT_SECRET,
+          ENCRYPTION_MASTER_KEY: process.env.ENCRYPTION_MASTER_KEY,
+          DEVGENIE_SKIP_AUTO_MIGRATIONS: 'true',
+          ALLOW_SHARED_SERVER_GEMINI_KEY: 'false',
+          USE_EXECUTION_TOOLS: 'false',
+          NODE_ENV: 'test',
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+    const rl = readline.createInterface({ input: child.stdout! });
+    const ready = await new Promise<{ port: number; pid: number }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        reject(new Error('pref01a51RevisionWorker timed out waiting for ready'));
+      }, 10000);
+      rl.on('line', (line) => {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed?.ready && typeof parsed.port === 'number') {
+            clearTimeout(timer);
+            resolve({ port: parsed.port, pid: parsed.pid });
+          }
+        } catch {
+          // ignore non-JSON boot logs
+        }
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`pref01a51RevisionWorker exited prematurely with code ${code}`));
+      });
+    });
+    const stop = async () => {
+      rl.close();
+      if (child.exitCode === null) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(() => {
+            child.kill('SIGKILL');
+            resolve();
+          }, 3000);
+          child.once('exit', () => {
+            clearTimeout(t);
+            resolve();
+          });
+          child.kill('SIGTERM');
+        });
+      }
+    };
+    return { baseUrl: `http://127.0.0.1:${ready.port}`, pid: ready.pid, stop };
+  };
+
+  const fetchStateAt = async (url: string, token: string) => {
+    const resp = await fetch(`${url}/api/user/state`, { headers: { Authorization: `Bearer ${token}` } });
+    return { status: resp.status, body: (await resp.json()) as any };
+  };
+
+  const putStateAt = async (url: string, token: string, body: Record<string, unknown>) => {
+    const resp = await fetch(`${url}/api/user/state`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    return { status: resp.status, body: (await resp.json()) as any };
+  };
+
+  const pgUsersToCleanup: string[] = [];
+  const createDisposableUser = async (label: string) => {
+    const id = crypto.randomUUID();
+    pgUsersToCleanup.push(id);
+    await poolA.query(
+      `INSERT INTO users (id, email, password_hash, role) VALUES ($1, $2, 'hash', 'USER')`,
+      [id, `pref01a51_${label}_${runTag}@example.test`],
+    );
+    return { id, token: await makeJwt(id) };
+  };
+
+  register('PREF01A51-PG01', '[REAL_MULTIPROCESS_WITH_REAL_PG] Warm proc rev 32 rejects cold proc rev 1 OpenRouter->NVIDIA switch', async () => {
+    const wA = await spawnWorker();
+    const wB = await spawnWorker();
+    try {
+      assert.notEqual(wA.pid, wB.pid);
+      const u = await createDisposableUser('pg01');
+      const warmSeed = await putStateAt(wA.baseUrl, u.token, {
+        clientRevision: 32, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-or', currentModel: 'flint' },
+      });
+      assert.equal(warmSeed.body.acceptedWrite, true);
+      assert.equal(warmSeed.body.revision, 32);
+
+      // Cold worker B reads revision 0 despite PostgreSQL having persisted prefs
+      const coldRead = await fetchStateAt(wB.baseUrl, u.token);
+      assert.equal(coldRead.body.revision, 0);
+      assert.equal(coldRead.body.preferences?.activeKeyId, 'key-or');
+
+      // Client sends clientRevision 1 to warm worker A -> rejected as staleIgnored at rev 32
+      const stalePut = await putStateAt(wA.baseUrl, u.token, {
+        clientRevision: 1, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-nv', currentModel: 'nano' },
+      });
+      assert.equal(stalePut.status, 200);
+      assert.equal(stalePut.body.acceptedWrite, false);
+      assert.equal(stalePut.body.staleIgnored, true);
+      assert.equal(stalePut.body.revision, 32);
+      const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(rows[0]?.active_key_id, 'key-or');
+    } finally {
+      await Promise.all([wA.stop(), wB.stop()]);
+    }
+  });
+
+  register('PREF01A51-PG02', '[REAL_MULTIPROCESS_WITH_REAL_PG] Reverse routing: stale clientRevision 1 commits on cold proc B and overwrites warm proc A prefs', async () => {
+    const wA = await spawnWorker();
+    const wB = await spawnWorker();
+    try {
+      const u = await createDisposableUser('pg02');
+      await putStateAt(wA.baseUrl, u.token, {
+        clientRevision: 10, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-or', theme: 'midnight' },
+      });
+      const rB = await putStateAt(wB.baseUrl, u.token, {
+        clientRevision: 1, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-nv', theme: 'obsidian' },
+      });
+      assert.equal(rB.body.acceptedWrite, true);
+      assert.equal(rB.body.revision, 1);
+      const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(rows[0]?.active_key_id, 'key-nv');
+    } finally {
+      await Promise.all([wA.stop(), wB.stop()]);
+    }
+  });
+
+  register('PREF01A51-PG03', '[REAL_MULTIPROCESS_WITH_REAL_PG] Process restart resets GET revision to 0 while PostgreSQL keeps persisted preferences', async () => {
+    const u = await createDisposableUser('pg03');
+    const w1 = await spawnWorker();
+    try {
+      await putStateAt(w1.baseUrl, u.token, {
+        clientRevision: 15, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-or', currentModel: 'flint' },
+      });
+    } finally {
+      await w1.stop();
+    }
+    const w2 = await spawnWorker();
+    try {
+      const r = await fetchStateAt(w2.baseUrl, u.token);
+      assert.equal(r.body.revision, 0);
+      assert.equal(r.body.preferences?.activeKeyId, 'key-or');
+    } finally {
+      await w2.stop();
+    }
+  });
+
+  register('PREF01A51-PG04', '[REAL_MULTIPROCESS_WITH_REAL_PG] Session-only partial write bypasses revision gate without blocking or advancing prefs', async () => {
+    const wA = await spawnWorker();
+    try {
+      const u = await createDisposableUser('pg04');
+      await putStateAt(wA.baseUrl, u.token, {
+        clientRevision: 20, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-or' },
+      });
+      const sessId = `pref01a51-s-${runTag}`;
+      const r = await putStateAt(wA.baseUrl, u.token, {
+        clientRevision: 1, partial: true, operationType: 'autosave',
+        sessions: [{ id: sessId, title: 'PG04', updatedAt: 5000, messages: [] }],
+      });
+      assert.equal(r.body.acceptedWrite, true);
+      assert.deepEqual(r.body.appliedSessionIds, [sessId]);
+      const getAfter = await fetchStateAt(wA.baseUrl, u.token);
+      assert.equal(getAfter.body.revision, 20);
+    } finally {
+      await wA.stop();
+    }
+  });
+
+  register('PREF01A51-PG05', '[REAL_MULTIPROCESS_WITH_REAL_PG] Concurrent preference PUTs serialize cleanly on PostgreSQL without 5xx errors', async () => {
+    const wA = await spawnWorker();
+    const wB = await spawnWorker();
+    try {
+      const u = await createDisposableUser('pg05');
+      const [r1, r2] = await Promise.all([
+        putStateAt(wA.baseUrl, u.token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-a', theme: 'midnight' },
+        }),
+        putStateAt(wB.baseUrl, u.token, {
+          clientRevision: 3, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-b', theme: 'obsidian' },
+        }),
+      ]);
+      assert.equal(r1.status, 200);
+      assert.equal(r2.status, 200);
+      const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.ok(rows[0]?.active_key_id === 'key-a' || rows[0]?.active_key_id === 'key-b');
+    } finally {
+      await Promise.all([wA.stop(), wB.stop()]);
+    }
+  });
+
+  register('PREF01A51-PG06', '[REAL_MULTIPROCESS_WITH_REAL_PG] Per-account revision isolation: user 1 rev 32 does not reject user 2 rev 1', async () => {
+    const wA = await spawnWorker();
+    try {
+      const u1 = await createDisposableUser('pg06a');
+      const u2 = await createDisposableUser('pg06b');
+      await putStateAt(wA.baseUrl, u1.token, {
+        clientRevision: 32, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-u1' },
+      });
+      const r2 = await putStateAt(wA.baseUrl, u2.token, {
+        clientRevision: 1, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-u2' },
+      });
+      assert.equal(r2.body.acceptedWrite, true);
+      assert.equal(r2.body.staleIgnored, false);
+      assert.equal(r2.body.revision, 1);
+    } finally {
+      await wA.stop();
+    }
+  });
+
+  register('PREF01A51-PG07', '[REAL_MULTIPROCESS_WITH_REAL_PG] Mixed accepted pref + stale session persists pref and returns acceptedWrite:true + staleIgnored:true', async () => {
+    const wA = await spawnWorker();
+    try {
+      const u = await createDisposableUser('pg07');
+      const sessId = `pref01a51-stale-${runTag}`;
+      await poolA.query(
+        `INSERT INTO sessions (id, user_id, title, status, created_at, updated_at)
+         VALUES ($1, $2, 'Newer', 'IDLE', to_timestamp(1000 / 1000.0), to_timestamp(9000 / 1000.0))`,
+        [sessId, u.id],
+      );
+      const r = await putStateAt(wA.baseUrl, u.token, {
+        clientRevision: 4,
+        preferences: { activeKeyId: 'key-mixed-nv', theme: 'midnight' },
+        sessions: [{ id: sessId, title: 'Older', updatedAt: 2000, messages: [] }],
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.body.acceptedWrite, true);
+      assert.equal(r.body.staleIgnored, true);
+      assert.equal(r.body.noOp, false);
+      const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(rows[0]?.active_key_id, 'key-mixed-nv');
+    } finally {
+      await wA.stop();
+    }
+  });
+
+  register('PREF01A51-PG08', '[REAL_CONTROLLER_WITH_REAL_PG] Transaction failure does not advance userStateRevisions or mutate persisted prefs', async () => {
+    const u = await createDisposableUser('pg08');
+    await putState(u.token, {
+      clientRevision: 5, partial: true, operationType: 'preference_update',
+      preferences: { activeKeyId: 'key-before' },
+    });
+    const origHasOwnTx = Object.prototype.hasOwnProperty.call(db, 'transaction');
+    const origTx = (db as any).transaction;
+    (db as any).transaction = new Proxy(origTx, {
+      apply(target, thisArg, args) {
+        const cb = args[0];
+        return Reflect.apply(target, thisArg, [async (tx: any) => {
+          await cb(tx);
+          throw Object.assign(new Error('synthetic PG lock timeout'), { code: '55P03' });
+        }]);
+      },
+    });
+    try {
+      const failRes = await putState(u.token, {
+        clientRevision: 6, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'key-should-rollback' },
+      });
+      assert.equal(failRes.status, 503);
+      const getAfter = await fetchStateAt(baseUrl, u.token);
+      assert.equal(getAfter.body.revision, 5);
+      const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(rows[0]?.active_key_id, 'key-before');
+    } finally {
+      if (origHasOwnTx) (db as any).transaction = origTx;
+      else delete (db as any).transaction;
+    }
+  });
+
+  console.log('\n=== PRC-02.6 + PREF-01A.5.1 Real PostgreSQL Suite (PRC02-PG-01..25 + PREF01A51-PG01..08) ===\n');
   for (const t of tests) {
     try {
       await t.fn();
@@ -1566,7 +1865,7 @@ async function main() {
     }
   }
 
-  await poolA.query(`DELETE FROM users WHERE id = ANY($1::uuid[])`, [[userA, userB]]).catch(() => {});
+  await poolA.query(`DELETE FROM users WHERE id = ANY($1::uuid[])`, [[userA, userB, ...pgUsersToCleanup]]).catch(() => {});
   await poolA.end();
   await poolB.end();
   await appPool.end();

@@ -8742,7 +8742,8 @@ test('PREF01A5-PW03: Admin Console renders SyncDiagnosticsCard and sync filter w
   await page.getByRole('button', { name: /Admin Console/i }).click();
   const card = page.getByTestId('sync-diagnostics-card');
   await expect(card).toBeVisible({ timeout: 5000 });
-  await expect(card).toContainText('SYNC_STALE_REVISION_OBSERVED');
+  await expect(card).toContainText('SYNC_STALE_OBSERVED');
+  await expect(card).toContainText('stale_unspecified');
   await expect(card).toContainText('s=32');
   const cardText = (await card.textContent()) || '';
   expect(cardText).not.toContain('key-nv-12');
@@ -8909,4 +8910,229 @@ test('PREF01A5-PW08: Sync diagnostics produce zero extra PUTs and store zero tok
   expect(srv.txLog.filter((t) => Boolean(t.body.preferences?.theme === 'midnight')).length).toBe(1);
 });
 
+// =========================================================================
+// PREF-01A.5.1 — Truthful Sync Diagnostics & Admin Observability E2E (PW01..PW08)
+// =========================================================================
 
+test('PREF01A51-PW01: Global staleIgnored shows SYNC_STALE_OBSERVED + stale_unspecified (never fabricated revision_stale)', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-a51-1', email: 'a51_1@devgenie.invalid', name: 'Admin A51-1', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'recursive/flint-v1.1:free',
+    initialRevision: 0,
+    txControl: async ({ body }) => {
+      if (body.preferences?.activeKeyId === 'key-nv-12' && body.clientRevision < 32) {
+        return {
+          status: 200,
+          skipDefaultCommit: true,
+          body: {
+            success: false, acceptedWrite: false, staleIgnored: true, noOp: true, partial: false,
+            revision: 32, appliedSessionIds: [], staleSessionIds: [],
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA');
+  await expect.poll(() => srv.warnLog.some((w) => w.includes('State sync ignored as stale')), { timeout: 5000 }).toBe(true);
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toBeVisible({ timeout: 5000 });
+  await expect(card).toContainText('SYNC_STALE_OBSERVED');
+  await expect(card).toContainText('stale_unspecified');
+  const txt = (await card.textContent()) || '';
+  expect(txt).not.toContain('SYNC_STALE_REVISION_OBSERVED');
+  expect(txt).not.toContain('revision_stale');
+});
+
+test('PREF01A51-PW02: Mixed accepted pref + stale session shows mixed_accepted_with_stale_sessions in Admin logs', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: `data: ${JSON.stringify({ type: 'log', log: '[12:00:01] [SYNC_SERVER] SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS inst=proc-a1b2c3 cat=mixed_accepted_with_stale_sessions outcome=partial acceptedWrite=true ev=server_verified' })}\n\n`,
+    });
+  });
+  await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-a51-2', email: 'a51_2@devgenie.invalid', name: 'Admin A51-2', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  await page.getByRole('button', { name: /^sync$/i }).click();
+  await expect(page.getByText(/SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS/).first()).toBeVisible({ timeout: 5000 });
+  await expect(page.getByText(/mixed_accepted_with_stale_sessions/).first()).toBeVisible({ timeout: 5000 });
+});
+
+test('PREF01A51-PW03: Session timestamp staleness server log renders in sync filter without claiming ROLLED_BACK', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: [
+        `data: ${JSON.stringify({ type: 'log', log: '[12:00:02] [SYNC_SERVER] SYNC_SERVER_WRITE_REJECTED cat=session_timestamp_stale reason=session_timestamp_stale ev=server_verified' })}`,
+        `data: ${JSON.stringify({ type: 'log', log: '[12:00:03] [SYNC_SERVER] SYNC_SERVER_PRE_TRANSACTION_FAILURE txPhase=BEFORE_TRANSACTION outcome=failed_before_tx reason=encryption_unavailable ev=server_verified' })}`,
+      ].join('\n\n') + '\n\n',
+    });
+  });
+  await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-a51-3', email: 'a51_3@devgenie.invalid', name: 'Admin A51-3', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  await page.getByRole('button', { name: /^sync$/i }).click();
+  await expect(page.getByText(/session_timestamp_stale/).first()).toBeVisible({ timeout: 5000 });
+  await expect(page.getByText(/SYNC_SERVER_PRE_TRANSACTION_FAILURE/).first()).toBeVisible({ timeout: 5000 });
+});
+
+test('PREF01A51-PW04: Confirmed preference switch persists across reload and records client_observed evidence', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-a51-4', email: 'a51_4@devgenie.invalid', name: 'Admin A51-4', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /midnight/i }).click();
+  await closeSettingsModal(page);
+  await expect.poll(() => srv.getPrefs().theme, { timeout: 5000 }).toBe('midnight');
+
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toContainText('ev=client_observed', { timeout: 5000 });
+
+  await page.reload();
+  await openSettingsThemeTab(page);
+  await expect(page.getByRole('button', { name: /midnight/i }).first()).toHaveClass(/border-cyan-500/, { timeout: 10000 });
+});
+
+test('PREF01A51-PW05: Account-reset clear empties SyncDiagnosticsCard immediately with zero extra PUTs', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-a51-5', email: 'a51_5@devgenie.invalid', name: 'Admin A51-5', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /midnight/i }).click();
+  await closeSettingsModal(page);
+  await expect.poll(() => srv.getPrefs().theme, { timeout: 5000 }).toBe('midnight');
+
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toBeVisible({ timeout: 5000 });
+  const putsBefore = srv.txLog.length;
+  await card.getByRole('button', { name: /^Clear$/i }).click();
+  await expect(card).toContainText(/Buffered Events\s*0/);
+  expect(srv.txLog.length).toBe(putsBefore);
+});
+
+test('PREF01A51-PW06: Private-data canary check ensures keys, emails, and model IDs never appear in SyncDiagnosticsCard', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-canary', email: 'canary-admin@devgenie.invalid', name: 'Canary Admin', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-or-12',
+    initialModel: 'recursive/flint-v1.1:free',
+  });
+  await gotoWorkspaceReady(page);
+  await switchProviderKey(page, 'NVIDIA');
+  await expect.poll(() => srv.getPrefs().activeKeyId, { timeout: 5000 }).toBe('key-nv-12');
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toBeVisible({ timeout: 5000 });
+  const txt = (await card.textContent()) || '';
+  for (const canary of ['usr-admin-canary', 'canary-admin@devgenie.invalid', 'key-or-12', 'key-nv-12', 'flint-v1.1', 'nemotron', 'Bearer ']) {
+    expect(txt).not.toContain(canary);
+  }
+});
+
+test('PREF01A51-PW07: Viewing and clearing Admin Console diagnostics causes zero extra PUT requests', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-a51-7', email: 'a51_7@devgenie.invalid', name: 'Admin A51-7', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+  });
+  await gotoWorkspaceReady(page);
+  await openSettingsThemeTab(page);
+  await page.getByRole('button', { name: /midnight/i }).click();
+  await closeSettingsModal(page);
+  await expect.poll(() => srv.getPrefs().theme, { timeout: 5000 }).toBe('midnight');
+  const countBefore = srv.txLog.length;
+  await page.getByRole('button', { name: /Admin Console/i }).click();
+  const card = page.getByTestId('sync-diagnostics-card');
+  await expect(card).toBeVisible({ timeout: 5000 });
+  await card.getByRole('button', { name: /^Clear$/i }).click();
+  await expect(card).toContainText(/Buffered Events\s*0/);
+  expect(srv.txLog.length).toBe(countBefore);
+});
+
+test('PREF01A51-PW08: Rapid Nano -> Lightning -> Nano records sanitized client_observed ACK & intent sequence', async ({ page }) => {
+  await page.route('**/api/admin/logs*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' });
+  });
+  const holdGate = createDeferredBarrier();
+  let heldOnce = false;
+  const srv = await setupPrc0211Backend(page, {
+    user: { id: 'usr-admin-a51-8', email: 'a51_8@devgenie.invalid', name: 'Admin A51-8', role: 'ADMIN' },
+    keys: PRC0212_KEYS as any,
+    modelsCatalog: PRC0212_CATALOG,
+    initialActiveKeyId: 'key-nv-12',
+    initialModel: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    txControl: async ({ body }) => {
+      if (!heldOnce && body.preferences?.currentModel === 'nvidia/nemotron-3.5-lightning-30b-a3b') {
+        heldOnce = true;
+        await holdGate.promise;
+      }
+      return null;
+    },
+  });
+  try {
+    await gotoWorkspaceReady(page);
+    await selectHeaderModel(page, 'nemotron-3.5-lightning');
+    await expect.poll(() => heldOnce, { timeout: 5000 }).toBe(true);
+    await selectHeaderModel(page, 'nemotron-3-nano-omni');
+    holdGate.resolve();
+    await expect.poll(() => srv.getPrefs().currentModel, { timeout: 5000 }).toBe('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning');
+    await page.getByRole('button', { name: /Admin Console/i }).click();
+    const card = page.getByTestId('sync-diagnostics-card');
+    await expect(card).toContainText('PREF_INTENT_RECORDED', { timeout: 5000 });
+    await expect(card).toContainText('SYNC_ACK_CLASSIFIED');
+    await expect(card).toContainText('ev=client_observed');
+  } finally {
+    holdGate.resolve();
+  }
+});

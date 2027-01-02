@@ -32,10 +32,13 @@ import {
   type SyncOutcome,
 } from '../../shared/persistenceDiagnostics.js';
 import {
+  classifyServerSyncDiagnostic,
+  classifyServerTxFailureDiagnostic,
   classifySyncDomain,
   formatSyncDiagnosticLogLine,
   sanitizeSyncDiagnosticEvent,
   type SyncDiagnosticInput,
+  type SyncDiagnosticTxPhase,
 } from '../../shared/syncDiagnostics.js';
 import { appendSystemLog } from '../logInterceptor.js';
 
@@ -1074,6 +1077,7 @@ router.put('/user/state', async (req, res) => {
   let diagSubmittedMessages = 0;
   let diagIncomingSessionCount = 0;
   let diagScope: string | null = null;
+  let diagTxPhase: SyncDiagnosticTxPhase = 'BEFORE_TRANSACTION';
   try {
     const userId = await requireAuthenticatedUser(req, res, correlationId);
     if (!userId) return;
@@ -1217,6 +1221,7 @@ router.put('/user/state', async (req, res) => {
     const txStartedAt = nowPerfMs();
 
     const txResult = await db.transaction(async (tx) => {
+      diagTxPhase = 'TRANSACTION_CALLBACK_ENTERED';
       await applyTransactionTimeouts(tx, isSessionOnlyPartialWrite || isPreferenceOnlyPartialWrite ? 3000 : 4000, 10000);
       await tx.execute(sql`SELECT set_config('app.current_user_id', ${userId}, true)`);
       queryCount += 3;
@@ -1234,10 +1239,12 @@ router.put('/user/state', async (req, res) => {
 
       if (parsedClientRevision !== null && parsedClientRevision < currentRevision && !isSessionOnlyPartialWrite) {
         const attemptedIds = Array.from(uniqueSessionsMap.keys());
+        diagTxPhase = 'TRANSACTION_CALLBACK_COMPLETED';
         return {
           status: 200,
           commitRevision: null as number | null,
           serverRevBefore: currentRevision,
+          skippedForeignSessionCount: 0,
           staleReason: 'revision_stale' as const,
           body: {
             success: false,
@@ -1953,11 +1960,13 @@ router.put('/user/state', async (req, res) => {
       const acceptedWrite = appliedSessionIds.length > 0 || nonSessionMutated;
       const noOp = !acceptedWrite;
 
+      diagTxPhase = 'TRANSACTION_CALLBACK_COMPLETED';
       return {
         status: 200,
         // R2-06: Advance revision ONLY after transaction commit succeeds (returned to outer scope).
         commitRevision: parsedClientRevision !== null && acceptedWrite ? acceptedRevision : null,
         serverRevBefore: currentRevision,
+        skippedForeignSessionCount,
         staleReason: staleIgnored
           ? ('session_timestamp_stale' as const)
           : allSessionsSkipped
@@ -1980,6 +1989,7 @@ router.put('/user/state', async (req, res) => {
       };
     });
 
+    diagTxPhase = 'COMMIT_CONFIRMED';
     const transactionDurationMs = elapsedPerfMs(txStartedAt);
     const totalMs = elapsedPerfMs(requestStartedAt);
     const syncOutcome: SyncOutcome = txResult.body.staleIgnored
@@ -2020,8 +2030,17 @@ router.put('/user/state', async (req, res) => {
       }
     }
 
+    const serverDiagClass = classifyServerSyncDiagnostic({
+      acceptedWrite: Boolean(txResult.body.acceptedWrite),
+      staleIgnored: Boolean(txResult.body.staleIgnored),
+      noOp: Boolean(txResult.body.noOp),
+      partial: Boolean(txResult.body.partial),
+      staleReason: txResult.staleReason,
+      staleSessionCount: txResult.body.staleSessionIds?.length ?? 0,
+      skippedForeignSessionCount: txResult.skippedForeignSessionCount ?? 0,
+    });
     emitServerSyncLog({
-      event: txResult.body.staleIgnored ? 'SYNC_SERVER_WRITE_REJECTED' : 'SYNC_SERVER_TRANSACTION_COMMITTED',
+      event: serverDiagClass.event,
       correlationId,
       domain: classifySyncDomain({
         prefsDirty: hasPrefsPayload,
@@ -2034,8 +2053,14 @@ router.put('/user/state', async (req, res) => {
       clientRev: parsedClientRevision,
       serverRevBefore: txResult.serverRevBefore,
       serverRevAfter: userStateRevisions.get(userId) || 0,
-      outcome: syncOutcome,
-      reason: txResult.staleReason,
+      outcome: serverDiagClass.outcome,
+      reason: serverDiagClass.reason,
+      stalenessCategory: serverDiagClass.stalenessCategory,
+      evidenceLevel: serverDiagClass.evidenceLevel,
+      txPhase: diagTxPhase,
+      globalAcceptedWrite: Boolean(txResult.body.acceptedWrite),
+      noOp: Boolean(txResult.body.noOp),
+      partial: Boolean(txResult.body.partial),
       prefsDirty: hasPrefsPayload,
       skillsDirty: hasSkillsPayload,
       sessionCount: diagIncomingSessionCount,
@@ -2044,6 +2069,7 @@ router.put('/user/state', async (req, res) => {
       httpStatus: txResult.status,
     });
 
+    diagTxPhase = 'RESPONSE_ATTEMPTED';
     return res.status(txResult.status).json({
       ...txResult.body,
       timingsMs: {
@@ -2081,12 +2107,15 @@ router.put('/user/state', async (req, res) => {
           timingSource: 'measured',
         }, diagScope);
       }
+      const failDiag = classifyServerTxFailureDiagnostic(diagTxPhase, 'db_conflict');
       emitServerSyncLog({
-        event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+        event: failDiag.event,
         correlationId,
         lockScope: diagLockScope,
-        outcome: 'conflict',
-        reason: 'db_conflict',
+        outcome: failDiag.outcome,
+        reason: failDiag.reason,
+        txPhase: failDiag.txPhase,
+        evidenceLevel: failDiag.evidenceLevel,
         httpStatus: 409,
       });
       return sendSanitizedError(res, 409, 'MESSAGE_ID_CONFLICT', e.message, correlationId);
@@ -2106,12 +2135,15 @@ router.put('/user/state', async (req, res) => {
           timingSource: 'measured',
         }, diagScope);
       }
+      const failDiag = classifyServerTxFailureDiagnostic(diagTxPhase, 'db_conflict');
       emitServerSyncLog({
-        event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+        event: failDiag.event,
         correlationId,
         lockScope: diagLockScope,
-        outcome: 'conflict',
-        reason: 'db_conflict',
+        outcome: failDiag.outcome,
+        reason: failDiag.reason,
+        txPhase: failDiag.txPhase,
+        evidenceLevel: failDiag.evidenceLevel,
         httpStatus: 409,
       });
       return sendSanitizedError(res, 409, 'KEY_ID_CONFLICT', 'Credential identifier is unavailable.', correlationId);
@@ -2131,12 +2163,15 @@ router.put('/user/state', async (req, res) => {
           timingSource: 'measured',
         }, diagScope);
       }
+      const failDiag = classifyServerTxFailureDiagnostic(diagTxPhase, 'encryption_unavailable');
       emitServerSyncLog({
-        event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+        event: failDiag.event,
         correlationId,
         lockScope: diagLockScope,
-        outcome: 'rolled_back',
-        reason: 'encryption_unavailable',
+        outcome: failDiag.outcome,
+        reason: failDiag.reason,
+        txPhase: failDiag.txPhase,
+        evidenceLevel: failDiag.evidenceLevel,
         httpStatus: 503,
       });
       return sendSanitizedError(
@@ -2170,12 +2205,18 @@ router.put('/user/state', async (req, res) => {
           timingSource: 'measured',
         }, diagScope);
       }
+      const failDiag = classifyServerTxFailureDiagnostic(
+        diagTxPhase,
+        dbErr.code === 'DB_LOCK_TIMEOUT' || dbErr.code === 'DB_TIMEOUT' ? 'db_timeout' : 'db_error',
+      );
       emitServerSyncLog({
-        event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+        event: failDiag.event,
         correlationId,
         lockScope: diagLockScope,
-        outcome: 'rolled_back',
-        reason: dbErr.code === 'DB_LOCK_TIMEOUT' || dbErr.code === 'DB_TIMEOUT' ? 'db_timeout' : 'db_error',
+        outcome: failDiag.outcome,
+        reason: failDiag.reason,
+        txPhase: failDiag.txPhase,
+        evidenceLevel: failDiag.evidenceLevel,
         httpStatus: dbErr.status,
       });
       return sendSanitizedError(res, dbErr.status, dbErr.code, dbErr.message, correlationId);
@@ -2194,12 +2235,15 @@ router.put('/user/state', async (req, res) => {
         timingSource: 'measured',
       }, diagScope);
     }
+    const failDiag = classifyServerTxFailureDiagnostic(diagTxPhase, 'db_error');
     emitServerSyncLog({
-      event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK',
+      event: failDiag.event,
       correlationId,
       lockScope: diagLockScope,
-      outcome: 'rolled_back',
-      reason: 'db_error',
+      outcome: failDiag.outcome,
+      reason: failDiag.reason,
+      txPhase: failDiag.txPhase,
+      evidenceLevel: failDiag.evidenceLevel,
       httpStatus: 500,
     });
     return sendSanitizedError(res, 500, 'STATE_WRITE_FAILED', 'Unable to save state changes.', correlationId);

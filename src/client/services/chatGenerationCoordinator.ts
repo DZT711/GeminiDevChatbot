@@ -5,7 +5,12 @@ import {
   extractVisibleTextForStop,
   type GenerationPhase,
 } from '../../shared/streamingProtocol';
-import { classifySyncDomain, recordSyncDiagnostic } from '../../shared/syncDiagnostics';
+import {
+  classifyClientStaleReason,
+  classifyClientStalenessCategory,
+  classifySyncDomain,
+  recordSyncDiagnostic,
+} from '../../shared/syncDiagnostics';
 
 export interface GenerationBinding {
   readonly runId: number;
@@ -1518,7 +1523,12 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
               skillsAck: classified.skillsAck,
               appliedSessionCount: classified.appliedSessionIds.length,
               staleSessionCount: classified.staleSessionIds.length,
-              reason: classified.staleIgnored ? 'revision_stale' : 'none',
+              reason: classifyClientStaleReason(classified),
+              stalenessCategory: classifyClientStalenessCategory(classified),
+              evidenceLevel: 'client_observed',
+              globalAcceptedWrite: classified.globalAcceptedWrite,
+              noOp: classified.noOp,
+              partial: classified.partial,
               phase: 'settled',
             });
             if (
@@ -1549,15 +1559,18 @@ export function createSerializedStateSyncQueue<TPayload extends { clientRevision
             });
           } catch (error) {
             const catchOutcome = enqueuedEpoch !== epoch ? 'OBSOLETE_RESPONSE' : 'TRANSPORT_FAILURE';
-            recordSyncDiagnostic({
-              event: 'SYNC_ACK_CLASSIFIED',
-              source: 'client_queue',
-              epoch: enqueuedEpoch,
-              clientRev: payload.clientRevision,
-              outcome: catchOutcome,
-              reason: enqueuedEpoch !== epoch ? 'stale_epoch' : 'failed',
-              phase: 'settled',
-            });
+            if (enqueuedEpoch === epoch) {
+              recordSyncDiagnostic({
+                event: 'SYNC_ACK_CLASSIFIED',
+                source: 'client_queue',
+                epoch: enqueuedEpoch,
+                clientRev: payload.clientRevision,
+                outcome: catchOutcome,
+                reason: 'failed',
+                evidenceLevel: 'client_observed',
+                phase: 'settled',
+              });
+            }
             resolve({
               ackOutcome: catchOutcome,
               accepted: false,

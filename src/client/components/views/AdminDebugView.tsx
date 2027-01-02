@@ -652,7 +652,13 @@ function SyncDiagnosticsCard() {
   const [copiedSync, setCopiedSync] = React.useState(false);
   React.useEffect(() => subscribeSyncDiagnostics(setEvents), []);
 
-  const staleCount = events.filter((e) => e.event === 'SYNC_STALE_REVISION_OBSERVED' || e.outcome === 'STALE_IGNORED').length;
+  const staleCount = events.filter(
+    (e) =>
+      e.event === 'SYNC_STALE_OBSERVED' ||
+      e.event === 'SYNC_STALE_REVISION_OBSERVED' ||
+      e.outcome === 'STALE_IGNORED' ||
+      e.stalenessCategory === 'mixed_accepted_with_stale_sessions',
+  ).length;
   const supersededCount = events.filter((e) => e.event === 'SYNC_BATCH_SUPERSEDED').length;
   const lastWithRev = [...events].reverse().find((e) => e.clientRev !== undefined || e.serverRevAfter !== undefined);
   const lastOutcome = [...events].reverse().find((e) => e.outcome !== undefined)?.outcome ?? 'unavailable';
@@ -703,19 +709,35 @@ function SyncDiagnosticsCard() {
       </div>
       {events.length > 0 && (
         <div className="max-h-40 overflow-y-auto bg-black/50 border border-zinc-900 rounded-lg divide-y divide-zinc-900/70 text-[10px] font-mono">
-          {[...events].reverse().slice(0, 20).map((evt) => (
-            <div key={evt.seq} className="px-2.5 py-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-zinc-400">
-              <span className="text-zinc-600">{evt.recordedAt.slice(11, 23)}</span>
-              <span className={evt.event.includes('STALE') || evt.outcome === 'STALE_IGNORED' ? 'text-amber-400 font-semibold' : 'text-cyan-400'}>{evt.event}</span>
-              {evt.domain && <span>dom={evt.domain}</span>}
-              {evt.clientRev !== undefined && <span>c={evt.clientRev}</span>}
-              {evt.serverRevAfter !== undefined && <span>s={evt.serverRevAfter}</span>}
-              {evt.outcome && <span className="text-zinc-200">{evt.outcome}</span>}
-              {evt.prefsAck && evt.prefsAck !== 'not_submitted' && <span>prefs={evt.prefsAck}</span>}
-              {evt.reason && evt.reason !== 'none' && <span className="text-amber-300">{evt.reason}</span>}
-              {evt.correlationId && <span className="text-zinc-600">{evt.correlationId}</span>}
-            </div>
-          ))}
+          {[...events].reverse().slice(0, 20).map((evt) => {
+            const isWarn =
+              evt.event.includes('STALE') ||
+              evt.event.includes('MIXED_ACCEPTED') ||
+              evt.outcome === 'STALE_IGNORED' ||
+              evt.outcome === 'PARTIAL_ACCEPTED';
+            const isErr =
+              evt.event.includes('FAILURE') ||
+              evt.event.includes('FAILED') ||
+              evt.event.includes('UNKNOWN');
+            return (
+              <div key={evt.seq} className="px-2.5 py-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-zinc-400">
+                <span className="text-zinc-600">{evt.recordedAt.slice(11, 23)}</span>
+                <span className={isErr ? 'text-red-400 font-semibold' : isWarn ? 'text-amber-400 font-semibold' : 'text-cyan-400'}>{evt.event}</span>
+                {evt.domain && <span>dom={evt.domain}</span>}
+                {evt.clientRev !== undefined && <span>c={evt.clientRev}</span>}
+                {evt.serverRevAfter !== undefined && <span>s={evt.serverRevAfter}</span>}
+                {evt.outcome && <span className="text-zinc-200">{evt.outcome}</span>}
+                {evt.stalenessCategory && evt.stalenessCategory !== 'none' && <span className="text-amber-300">cat={evt.stalenessCategory}</span>}
+                {evt.evidenceLevel && <span className="text-zinc-500">ev={evt.evidenceLevel}</span>}
+                {evt.txPhase && <span className="text-zinc-500">tx={evt.txPhase}</span>}
+                {evt.globalAcceptedWrite !== undefined && <span>acc={String(evt.globalAcceptedWrite)}</span>}
+                {evt.prefsAck && evt.prefsAck !== 'not_submitted' && <span>prefs={evt.prefsAck}</span>}
+                {evt.skillsAck && evt.skillsAck !== 'not_submitted' && <span>skills={evt.skillsAck}</span>}
+                {evt.reason && evt.reason !== 'none' && <span className="text-amber-300">{evt.reason}</span>}
+                {evt.correlationId && <span className="text-zinc-600">{evt.correlationId}</span>}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

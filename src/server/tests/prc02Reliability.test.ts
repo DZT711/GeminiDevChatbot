@@ -72,6 +72,10 @@ import { verifyCiCoverage, verifyRepoCiCoverage } from '../../../scripts/verify-
 import {
   MAX_SYNC_DIAGNOSTIC_EVENTS,
   SYNC_DIAGNOSTICS_SCOPE,
+  classifyClientStaleReason,
+  classifyClientStalenessCategory,
+  classifyServerSyncDiagnostic,
+  classifyServerTxFailureDiagnostic,
   classifySyncDomain,
   clearSyncDiagnostics,
   formatSyncDiagnosticLogLine,
@@ -84,6 +88,19 @@ import {
   setSyncDiagnosticsSink,
   subscribeSyncDiagnostics,
 } from '../../shared/syncDiagnostics.js';
+import {
+  _getUserStateRevisionForTest,
+  _resetUserStateRevisionsForTest,
+  mountUserController,
+} from '../controllers/UserController.js';
+import {
+  apiKeys as apiKeysTable,
+  customSkills as customSkillsTable,
+  messages as messagesTable,
+  sessions as sessionsTable,
+  userPreferences as userPreferencesTable,
+  users as usersTable,
+} from '../db/schema.js';
 import { appendSystemLog, logHistory } from '../logInterceptor.js';
 
 let passed = 0;
@@ -8726,22 +8743,24 @@ async function run() {
   const coordSrc = fs.readFileSync(path.resolve('src/client/services/chatGenerationCoordinator.ts'), 'utf8');
 
   // --- Group SR: Server Revision Lifecycle Characterization (SR01..SR14) ---
-  await check('PREF01A5-SR01', 'KNOWN_DEFECT_CHARACTERIZATION: userStateRevisions is a process-local in-memory Map in UserController', () => {
+  // PREF-01A.5.1 reclassification: SR01..04, 06..11, 13..14 are STATIC_ARCHITECTURE_GUARD;
+  // SR05 is CLIENT_WITH_MOCK_SERVER (simulated Map — NOT real server qualification); see PREF01A51-RC01..14 & PG01..08.
+  await check('PREF01A5-SR01', '[STATIC_ARCHITECTURE_GUARD] userStateRevisions is a process-local in-memory Map in UserController', () => {
     assert.ok(userCtrlSrc.includes('const userStateRevisions = new Map<string, number>();'));
     assert.ok(userCtrlSrc.includes('const currentRevision = userStateRevisions.get(userId) || 0;'));
   });
 
-  await check('PREF01A5-SR02', 'KNOWN_DEFECT_CHARACTERIZATION: schema.ts has no durable state_revision column on users or user_preferences', () => {
+  await check('PREF01A5-SR02', '[STATIC_ARCHITECTURE_GUARD] schema.ts has no durable state_revision column on users or user_preferences', () => {
     assert.equal(dbSchemaSrc.includes('state_revision'), false);
     assert.equal(dbSchemaSrc.includes('stateRevision'), false);
   });
 
-  await check('PREF01A5-SR03', 'KNOWN_DEFECT_CHARACTERIZATION: GET /api/user/state returns process-local revision (0 on cold instance)', () => {
+  await check('PREF01A5-SR03', '[STATIC_ARCHITECTURE_GUARD] GET /api/user/state returns process-local revision (0 on cold instance)', () => {
     assert.ok(userCtrlSrc.includes('const stateReadRev = userStateRevisions.get(userId) || 0;'));
     assert.ok(userCtrlSrc.includes('revision: stateReadRev,'));
   });
 
-  await check('PREF01A5-SR04', 'KNOWN_DEFECT_CHARACTERIZATION: PUT /api/user/state rejects clientRevision < currentRevision with HTTP 200 staleIgnored', () => {
+  await check('PREF01A5-SR04', '[STATIC_ARCHITECTURE_GUARD] PUT /api/user/state rejects clientRevision < currentRevision with HTTP 200 staleIgnored', () => {
     assert.ok(userCtrlSrc.includes('if (parsedClientRevision !== null && parsedClientRevision < currentRevision && !isSessionOnlyPartialWrite)'));
     assert.ok(userCtrlSrc.includes("staleReason: 'revision_stale' as const"));
     assert.ok(userCtrlSrc.includes('acceptedWrite: false'));
@@ -8749,7 +8768,7 @@ async function run() {
     assert.ok(userCtrlSrc.includes('noOp: true'));
   });
 
-  await check('PREF01A5-SR05', 'KNOWN_DEFECT_CHARACTERIZATION: Warm instance at rev 32 rejects cold-instance clientRevision 1 for OpenRouter->NVIDIA switch', async () => {
+  await check('PREF01A5-SR05', '[CLIENT_WITH_MOCK_SERVER] Simulated warm rev 32 rejects cold clientRevision 1 for OpenRouter->NVIDIA switch (NOT real server)', async () => {
     const warmRevs = new Map<string, number>([['u-prod', 32]]);
     let persistedProvider = 'openrouter';
     const coldReadRev = 0;
@@ -8809,9 +8828,11 @@ async function run() {
     assert.ok(userCtrlSrc.includes("('no_diff' as const)"));
   });
 
-  await check('PREF01A5-SR11', 'Rollback catch blocks emit SYNC_SERVER_TRANSACTION_ROLLED_BACK without leaking raw DB error strings', () => {
-    const count = (userCtrlSrc.match(/event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK'/g) || []).length;
-    assert.ok(count >= 5, `Expected >= 5 rollback log hooks, got ${count}`);
+  await check('PREF01A5-SR11', '[STATIC_ARCHITECTURE_GUARD] Catch blocks use phase-aware classifyServerTxFailureDiagnostic with zero unconditional ROLLED_BACK emissions', () => {
+    const unconditionalCount = (userCtrlSrc.match(/event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK'/g) || []).length;
+    assert.equal(unconditionalCount, 0, `Expected 0 unconditional ROLLED_BACK emissions, got ${unconditionalCount}`);
+    const phaseAwareCount = (userCtrlSrc.match(/classifyServerTxFailureDiagnostic\(/g) || []).length;
+    assert.ok(phaseAwareCount >= 5, `Expected >= 5 phase-aware failure classifications, got ${phaseAwareCount}`);
     assert.equal(userCtrlSrc.includes('emitServerSyncLog({ event: e.message'), false);
   });
 
@@ -9319,6 +9340,846 @@ async function run() {
     const devEngineSrc = fs.readFileSync(path.resolve('src/client/pages/DevEngine.tsx'), 'utf8');
     assert.ok(devEngineSrc.includes('view === "admin-debug" && user?.role === "ADMIN"'));
   });
+
+  // =========================================================================
+  // PREF-01A.5.1 — Diagnostic Correctness (DG01..24)
+  // & Real Production UserController Qualification (RC01..14)
+  // =========================================================================
+
+  // --- Group DG: Pure Classifiers, Security, Phase & Isolation (DG01..DG24) ---
+  await check('PREF01A51-DG01', 'classifyServerSyncDiagnostic: global revision rejected -> WRITE_REJECTED + global_revision_rejected', () => {
+    const c = classifyServerSyncDiagnostic({
+      acceptedWrite: false, staleIgnored: true, noOp: true, partial: false,
+      staleReason: 'revision_stale', staleSessionCount: 1,
+    });
+    assert.equal(c.event, 'SYNC_SERVER_WRITE_REJECTED');
+    assert.equal(c.outcome, 'stale_ignored');
+    assert.equal(c.reason, 'revision_stale');
+    assert.equal(c.stalenessCategory, 'global_revision_rejected');
+    assert.equal(c.evidenceLevel, 'server_verified');
+  });
+
+  await check('PREF01A51-DG02', 'classifyServerSyncDiagnostic: mixed acceptedWrite + staleIgnored -> MIXED_ACCEPTED_WITH_STALE_SESSIONS (never WRITE_REJECTED)', () => {
+    const c = classifyServerSyncDiagnostic({
+      acceptedWrite: true, staleIgnored: true, noOp: false, partial: false,
+      staleReason: 'session_timestamp_stale', staleSessionCount: 1,
+    });
+    assert.equal(c.event, 'SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS');
+    assert.equal(c.outcome, 'partial');
+    assert.equal(c.reason, 'session_timestamp_stale');
+    assert.equal(c.stalenessCategory, 'mixed_accepted_with_stale_sessions');
+    assert.equal(c.evidenceLevel, 'server_verified');
+  });
+
+  await check('PREF01A51-DG03', 'classifyServerSyncDiagnostic: session-only staleIgnored -> WRITE_REJECTED + session_timestamp_stale', () => {
+    const c = classifyServerSyncDiagnostic({
+      acceptedWrite: false, staleIgnored: true, noOp: true, partial: false,
+      staleReason: 'session_timestamp_stale', staleSessionCount: 2,
+    });
+    assert.equal(c.event, 'SYNC_SERVER_WRITE_REJECTED');
+    assert.equal(c.outcome, 'stale_ignored');
+    assert.equal(c.reason, 'session_timestamp_stale');
+    assert.equal(c.stalenessCategory, 'session_timestamp_stale');
+  });
+
+  await check('PREF01A51-DG04', 'classifyServerSyncDiagnostic: partial session acceptance (applied + stale) -> PARTIAL_ACCEPTED', () => {
+    const c = classifyServerSyncDiagnostic({
+      acceptedWrite: true, staleIgnored: false, noOp: false, partial: true,
+      staleReason: 'none', staleSessionCount: 1,
+    });
+    assert.equal(c.event, 'SYNC_SERVER_PARTIAL_ACCEPTED');
+    assert.equal(c.outcome, 'partial');
+    assert.equal(c.reason, 'session_timestamp_stale');
+    assert.equal(c.stalenessCategory, 'partial_acceptance');
+  });
+
+  await check('PREF01A51-DG05', 'classifyServerSyncDiagnostic: partial acceptance with foreign session skipped -> PARTIAL_ACCEPTED + ownership reason', () => {
+    const c = classifyServerSyncDiagnostic({
+      acceptedWrite: true, staleIgnored: false, noOp: false, partial: false,
+      staleReason: 'all_sessions_skipped', staleSessionCount: 0, skippedForeignSessionCount: 1,
+    });
+    assert.equal(c.event, 'SYNC_SERVER_PARTIAL_ACCEPTED');
+    assert.equal(c.outcome, 'partial');
+    assert.equal(c.reason, 'all_sessions_skipped_ownership');
+    assert.equal(c.stalenessCategory, 'partial_acceptance');
+  });
+
+  await check('PREF01A51-DG06', 'classifyServerSyncDiagnostic: all sessions skipped (no write) -> WRITE_REJECTED + all_sessions_skipped_ownership', () => {
+    const c = classifyServerSyncDiagnostic({
+      acceptedWrite: false, staleIgnored: false, noOp: true, partial: false,
+      staleReason: 'all_sessions_skipped', staleSessionCount: 0, skippedForeignSessionCount: 2,
+    });
+    assert.equal(c.event, 'SYNC_SERVER_WRITE_REJECTED');
+    assert.equal(c.outcome, 'no_op');
+    assert.equal(c.reason, 'all_sessions_skipped_ownership');
+    assert.equal(c.stalenessCategory, 'all_sessions_skipped');
+  });
+
+  await check('PREF01A51-DG07', 'classifyServerSyncDiagnostic: zero-mutation noOp -> NO_MUTATION (never TRANSACTION_COMMITTED)', () => {
+    const noOp = classifyServerSyncDiagnostic({
+      acceptedWrite: false, staleIgnored: false, noOp: true, partial: false,
+      staleReason: 'no_diff', staleSessionCount: 0,
+    });
+    assert.equal(noOp.event, 'SYNC_SERVER_NO_MUTATION');
+    assert.equal(noOp.outcome, 'no_op');
+    assert.equal(noOp.reason, 'no_diff');
+    assert.equal(noOp.stalenessCategory, 'no_mutation');
+
+    const ok = classifyServerSyncDiagnostic({
+      acceptedWrite: true, staleIgnored: false, noOp: false, partial: false,
+      staleReason: 'none', staleSessionCount: 0,
+    });
+    assert.equal(ok.event, 'SYNC_SERVER_TRANSACTION_COMMITTED');
+    assert.equal(ok.outcome, 'committed');
+    assert.equal(ok.stalenessCategory, 'none');
+  });
+
+  await check('PREF01A51-DG08', 'classifyServerTxFailureDiagnostic: BEFORE_TRANSACTION encryption_unavailable -> PRE_TRANSACTION_FAILURE', () => {
+    const c = classifyServerTxFailureDiagnostic('BEFORE_TRANSACTION', 'encryption_unavailable');
+    assert.equal(c.event, 'SYNC_SERVER_PRE_TRANSACTION_FAILURE');
+    assert.equal(c.outcome, 'failed_before_tx');
+    assert.equal(c.reason, 'encryption_unavailable');
+    assert.equal(c.txPhase, 'BEFORE_TRANSACTION');
+    assert.equal(c.evidenceLevel, 'server_verified');
+  });
+
+  await check('PREF01A51-DG09', 'classifyServerTxFailureDiagnostic: BEFORE_TRANSACTION db_error -> pre_transaction_error', () => {
+    const c = classifyServerTxFailureDiagnostic('BEFORE_TRANSACTION', 'db_error');
+    assert.equal(c.event, 'SYNC_SERVER_PRE_TRANSACTION_FAILURE');
+    assert.equal(c.reason, 'pre_transaction_error');
+  });
+
+  await check('PREF01A51-DG10', 'classifyServerTxFailureDiagnostic: TRANSACTION_CALLBACK_ENTERED -> TRANSACTION_FAILED (unconfirmed_rollback, unknown evidence)', () => {
+    const t = classifyServerTxFailureDiagnostic('TRANSACTION_CALLBACK_ENTERED', 'db_timeout');
+    assert.equal(t.event, 'SYNC_SERVER_TRANSACTION_FAILED');
+    assert.equal(t.outcome, 'unconfirmed_rollback');
+    assert.equal(t.reason, 'db_timeout');
+    assert.equal(t.evidenceLevel, 'unknown');
+
+    const cf = classifyServerTxFailureDiagnostic('TRANSACTION_CALLBACK_ENTERED', 'db_conflict');
+    assert.equal(cf.event, 'SYNC_SERVER_TRANSACTION_FAILED');
+    assert.equal(cf.outcome, 'conflict');
+    assert.equal(cf.evidenceLevel, 'unknown');
+  });
+
+  await check('PREF01A51-DG11', 'classifyServerTxFailureDiagnostic: TRANSACTION_CALLBACK_COMPLETED -> TRANSACTION_OUTCOME_UNKNOWN', () => {
+    const c = classifyServerTxFailureDiagnostic('TRANSACTION_CALLBACK_COMPLETED', 'db_error');
+    assert.equal(c.event, 'SYNC_SERVER_TRANSACTION_OUTCOME_UNKNOWN');
+    assert.equal(c.outcome, 'outcome_unknown');
+    assert.equal(c.reason, 'commit_outcome_unknown');
+    assert.equal(c.evidenceLevel, 'unknown');
+  });
+
+  await check('PREF01A51-DG12', 'classifyServerTxFailureDiagnostic: COMMIT_CONFIRMED / RESPONSE_ATTEMPTED -> RESPONSE_FAILURE_AFTER_COMMIT', () => {
+    for (const phase of ['COMMIT_CONFIRMED', 'RESPONSE_ATTEMPTED', 'RESPONSE_COMPLETED'] as const) {
+      const c = classifyServerTxFailureDiagnostic(phase, 'db_error');
+      assert.equal(c.event, 'SYNC_SERVER_RESPONSE_FAILURE_AFTER_COMMIT');
+      assert.equal(c.outcome, 'committed_response_failed');
+      assert.equal(c.reason, 'response_error_after_commit');
+      assert.equal(c.txPhase, phase);
+      assert.equal(c.evidenceLevel, 'server_verified');
+    }
+  });
+
+  await check('PREF01A51-DG13', 'classifyClientStaleReason never fabricates server-specific revision_stale', () => {
+    assert.equal(classifyClientStaleReason({ staleIgnored: true }), 'stale_unspecified');
+    assert.equal(classifyClientStaleReason({ staleIgnored: false }), 'none');
+    assert.equal(classifyClientStaleReason({}), 'none');
+  });
+
+  await check('PREF01A51-DG14', 'classifyClientStalenessCategory separates mixed, unspecified stale, partial, no_mutation, and none', () => {
+    assert.equal(classifyClientStalenessCategory({ staleIgnored: true, globalAcceptedWrite: true }), 'mixed_accepted_with_stale_sessions');
+    assert.equal(classifyClientStalenessCategory({ staleIgnored: true, globalAcceptedWrite: false }), 'stale_unspecified');
+    assert.equal(classifyClientStalenessCategory({ ackOutcome: 'PARTIAL_ACCEPTED' }), 'partial_acceptance');
+    assert.equal(classifyClientStalenessCategory({ ackOutcome: 'NO_OP' }), 'no_mutation');
+    assert.equal(classifyClientStalenessCategory({ ackOutcome: 'ACCEPTED' }), 'none');
+  });
+
+  await check('PREF01A51-DG15', 'classifyClientStalenessCategory handles partial/noOp boolean flags when ackOutcome omitted', () => {
+    assert.equal(classifyClientStalenessCategory({ partial: true }), 'partial_acceptance');
+    assert.equal(classifyClientStalenessCategory({ noOp: true }), 'no_mutation');
+  });
+
+  await check('PREF01A51-DG16', 'classifyServerSyncDiagnostic never reports committed when acceptedWrite is false', () => {
+    const c = classifyServerSyncDiagnostic({
+      acceptedWrite: false, staleIgnored: false, noOp: true, partial: false,
+      staleReason: 'no_diff', staleSessionCount: 0,
+    });
+    assert.notEqual(c.event, 'SYNC_SERVER_TRANSACTION_COMMITTED');
+    assert.notEqual(c.outcome, 'committed');
+  });
+
+  await check('PREF01A51-DG17', 'sanitizeSyncDiagnosticEvent strips forbidden canaries and rejects invalid phase/evidence/category enums', () => {
+    const evt = sanitizeSyncDiagnosticEvent({
+      event: 'SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS',
+      source: 'server_controller',
+      txPhase: 'BOGUS_PHASE' as any,
+      evidenceLevel: 'made_up' as any,
+      stalenessCategory: 'fake_cat' as any,
+      globalAcceptedWrite: true,
+      noOp: false,
+      partial: false,
+      apiKey: 'sk-CANARY-99',
+      email: 'canary@example.test',
+      sql: 'SELECT secret FROM users',
+    } as any, 42);
+    assert.ok(evt);
+    assert.equal(evt!.txPhase, undefined);
+    assert.equal(evt!.evidenceLevel, undefined);
+    assert.equal(evt!.stalenessCategory, undefined);
+    assert.equal(evt!.globalAcceptedWrite, true);
+    const json = JSON.stringify(evt);
+    assert.equal(json.includes('sk-CANARY-99'), false);
+    assert.equal(json.includes('canary@example.test'), false);
+    assert.equal(json.includes('SELECT secret'), false);
+  });
+
+  await check('PREF01A51-DG18', 'formatSyncDiagnosticLogLine emits compact single-line text with new independent dimension fields', () => {
+    const evt = sanitizeSyncDiagnosticEvent({
+      event: 'SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS',
+      source: 'server_controller',
+      instanceTag: 'proc-1234ab',
+      correlationId: 'corr-dg18',
+      domain: 'mixed',
+      clientRev: 5,
+      serverRevBefore: 4,
+      serverRevAfter: 5,
+      outcome: 'partial',
+      reason: 'session_timestamp_stale',
+      stalenessCategory: 'mixed_accepted_with_stale_sessions',
+      txPhase: 'COMMIT_CONFIRMED',
+      evidenceLevel: 'server_verified',
+      globalAcceptedWrite: true,
+      noOp: false,
+      partial: false,
+      httpStatus: 200,
+    }, 1);
+    const line = formatSyncDiagnosticLogLine(evt!);
+    assert.equal(line.includes('\n'), false);
+    for (const token of ['cat=mixed_accepted_with_stale_sessions', 'txPhase=COMMIT_CONFIRMED', 'ev=server_verified', 'acceptedWrite=true', 'noOp=false', 'partial=false']) {
+      assert.ok(line.includes(token), `Missing token ${token} in ${line}`);
+    }
+  });
+
+  await check('PREF01A51-DG19', '[STATIC_ARCHITECTURE_GUARD] useChatSessions emits zero SYNC_STALE_REVISION_OBSERVED and zero client revision_stale', () => {
+    assert.equal(useChatSrc.includes('SYNC_STALE_REVISION_OBSERVED'), false);
+    assert.equal(useChatSrc.includes("'revision_stale'"), false);
+    assert.equal(useChatSrc.includes('"revision_stale"'), false);
+    assert.ok(useChatSrc.includes("'SYNC_STALE_OBSERVED'"));
+    assert.ok(useChatSrc.includes('classifyClientStaleReason(result)'));
+    assert.ok(useChatSrc.includes('scheduledEpoch === syncTrackerRef.current.getCurrentEpoch()'));
+  });
+
+  await check('PREF01A51-DG20', '[STATIC_ARCHITECTURE_GUARD] chatGenerationCoordinator emits zero client revision_stale and guards catch on active epoch', () => {
+    assert.equal(coordSrc.includes("'revision_stale'"), false);
+    assert.equal(coordSrc.includes('"revision_stale"'), false);
+    assert.ok(coordSrc.includes('classifyClientStaleReason(classified)'));
+    assert.ok(coordSrc.includes('if (enqueuedEpoch === epoch) {'));
+  });
+
+  await check('PREF01A51-DG21', '[STATIC_ARCHITECTURE_GUARD] UserController tracks diagTxPhase across pre-tx, entered, completed, commit, and response boundaries', () => {
+    for (const marker of [
+      "let diagTxPhase: SyncDiagnosticTxPhase = 'BEFORE_TRANSACTION';",
+      "diagTxPhase = 'TRANSACTION_CALLBACK_ENTERED';",
+      "diagTxPhase = 'TRANSACTION_CALLBACK_COMPLETED';",
+      "diagTxPhase = 'COMMIT_CONFIRMED';",
+      "diagTxPhase = 'RESPONSE_ATTEMPTED';",
+    ]) {
+      assert.ok(userCtrlSrc.includes(marker), `Missing tx phase marker: ${marker}`);
+    }
+    assert.equal(userCtrlSrc.includes("event: 'SYNC_SERVER_TRANSACTION_ROLLED_BACK'"), false);
+  });
+
+  await check('PREF01A51-DG22', 'Behavioral equivalence: diagnostics ON vs OFF vs throwing sink yield identical queue/tracker state', async () => {
+    const runMode = async (mode: 'on' | 'off' | 'throw') => {
+      clearSyncDiagnostics();
+      setSyncDiagnosticsEnabled(mode !== 'off');
+      setSyncDiagnosticsSink(mode === 'throw' ? () => { throw new Error('BOOM'); } : null);
+      try {
+        const tracker = new IncrementalSessionSyncTracker();
+        tracker.seedBaseline([], 'h0', 's0', 'u1');
+        const seen: number[] = [];
+        const queue = createSerializedStateSyncQueue(async (p: { clientRevision: number }) => {
+          seen.push(p.clientRevision);
+          return p.clientRevision === 1
+            ? { success: false, acceptedWrite: false, staleIgnored: true, noOp: true, revision: 32, appliedSessionIds: [], staleSessionIds: [] }
+            : { success: true, acceptedWrite: true, staleIgnored: false, noOp: false, revision: p.clientRevision, appliedSessionIds: [], staleSessionIds: [] };
+        }, 0);
+        const b1 = tracker.beginDispatch(tracker.computeDiff([], 'h1', 's0'), 'h1', 's0');
+        const r1 = await queue.enqueue({ clientRevision: 1 }, { submittedDomains: { prefsDirty: true } });
+        tracker.acknowledge(b1, { accepted: r1.accepted });
+        const b2 = tracker.beginDispatch(tracker.computeDiff([], 'h1', 's0'), 'h1', 's0');
+        const r2 = await queue.enqueue({ clientRevision: 33 }, { submittedDomains: { prefsDirty: true } });
+        tracker.acknowledge(b2, { accepted: r2.accepted, ackPreferences: r2.prefsAck === 'confirmed' });
+        return { seen, syncedRev: queue.getSyncedRevision(), r1Out: r1.ackOutcome, r2Out: r2.ackOutcome, dirty: tracker.needsPrefsReconcile('h1') };
+      } finally {
+        setSyncDiagnosticsEnabled(true);
+        setSyncDiagnosticsSink(null);
+      }
+    };
+    const a = await runMode('on');
+    const b = await runMode('off');
+    const c = await runMode('throw');
+    assert.deepEqual(a, b);
+    assert.deepEqual(a, c);
+  });
+
+  await check('PREF01A51-DG23', 'Cross-account isolation: late rejected catch after account switch emits zero events into new account buffer', async () => {
+    clearSyncDiagnostics();
+    const hold = createDeferred<void>();
+    const queue = createSerializedStateSyncQueue(async () => {
+      await hold.promise;
+      throw new Error('LATE_FAILURE');
+    });
+    const p1 = queue.enqueue({ clientRevision: 1 }, { submittedDomains: { prefsDirty: true } });
+    // Simulate account switch clearing buffer and bumping queue epoch
+    queue.resetForAccountSwitch();
+    clearSyncDiagnostics();
+    hold.resolve();
+    const res1 = await p1;
+    assert.equal(res1.ackOutcome, 'OBSOLETE_RESPONSE');
+    assert.equal(getSyncDiagnosticEvents().length, 0, 'Obsolete catch from old account must not populate active buffer');
+  });
+
+  await check('PREF01A51-DG24', '[STATIC_ARCHITECTURE_GUARD] AdminDebugView renders new independent diagnostic dimensions and preserves ADMIN gate', () => {
+    assert.ok(adminDebugSrc.includes("'SYNC_STALE_OBSERVED'"));
+    assert.ok(adminDebugSrc.includes('evt.stalenessCategory'));
+    assert.ok(adminDebugSrc.includes('evt.evidenceLevel'));
+    assert.ok(adminDebugSrc.includes('evt.txPhase'));
+    assert.ok(adminDebugSrc.includes('evt.globalAcceptedWrite'));
+    assert.ok(adminDebugSrc.includes('evt.skillsAck'));
+    const devEngineSrc = fs.readFileSync(path.resolve('src/client/pages/DevEngine.tsx'), 'utf8');
+    assert.ok(devEngineSrc.includes('view === "admin-debug" && user?.role === "ADMIN"'));
+  });
+
+  // --- Group RC: REAL Production UserController Express Tests with Controlled DB Boundary (RC01..RC14) ---
+  // NOTE: Uses actual mountUserController (/api/user/state), real JWT verification via jose,
+  // and a minimal Drizzle-compatible backing store strictly BELOW db.transaction.
+  // Zero copied revision gates, zero stubbed controller responses.
+  const runRcSuite = async () => {
+    const origJwtSecret = process.env.JWT_SECRET;
+    const origEncKey = process.env.ENCRYPTION_MASTER_KEY;
+    const origEncKey2 = process.env.ENCRYPTION_KEY;
+    const origHasOwnTx = Object.prototype.hasOwnProperty.call(db, 'transaction');
+    const origTx = (db as any).transaction;
+
+    process.env.JWT_SECRET = 'pref01a51-rc-test-jwt-secret-key-at-least-32-bytes';
+    const validEncKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    process.env.ENCRYPTION_MASTER_KEY = validEncKey;
+
+    type RcStore = {
+      prefs: Map<string, Record<string, any>>;
+      keys: Map<string, Record<string, any>>;
+      skills: Map<string, Record<string, any>[]>;
+      sessions: Map<string, Record<string, any>>;
+      messages: Map<string, Record<string, any>>;
+    };
+    const cloneStore = (s: RcStore): RcStore => ({
+      prefs: new Map(Array.from(s.prefs.entries()).map(([k, v]) => [k, { ...v }])),
+      keys: new Map(Array.from(s.keys.entries()).map(([k, v]) => [k, { ...v }])),
+      skills: new Map(Array.from(s.skills.entries()).map(([k, v]) => [k, v.map((r) => ({ ...r }))])),
+      sessions: new Map(Array.from(s.sessions.entries()).map(([k, v]) => [k, { ...v }])),
+      messages: new Map(Array.from(s.messages.entries()).map(([k, v]) => [k, { ...v }])),
+    });
+    const makeStore = (): RcStore => ({
+      prefs: new Map(),
+      keys: new Map(),
+      skills: new Map(),
+      sessions: new Map(),
+      messages: new Map(),
+    });
+    let activeStore = makeStore();
+    let txEnterCount = 0;
+    let injectInTxError: Error | null = null;
+    let injectPostCallbackError: Error | null = null;
+    let injectPostCommitJsonError: Error | null = null;
+
+    const extractEqLiterals = (expr: any): string[] => {
+      const out: string[] = [];
+      const visit = (node: any) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach(visit); return; }
+        if (node.queryChunks && Array.isArray(node.queryChunks)) { node.queryChunks.forEach(visit); return; }
+        if (Object.prototype.hasOwnProperty.call(node, 'value')) {
+          if (typeof node.value === 'string') out.push(node.value);
+          else if (Array.isArray(node.value)) node.value.forEach((v: any) => { if (typeof v === 'string') out.push(v); });
+        }
+      };
+      visit(expr);
+      return out;
+    };
+
+    const makeFakeTx = (draft: RcStore, ctxUserIdRef: { value: string | null }) => ({
+      execute: async (q: any) => {
+        if (injectInTxError) {
+          const e = injectInTxError;
+          injectInTxError = null;
+          throw e;
+        }
+        const vals = extractEqLiterals(q);
+        for (const v of vals) {
+          if (/^u-rc-/.test(v)) ctxUserIdRef.value = v;
+        }
+        return { rows: [] };
+      },
+      select: (_cols?: any) => ({
+        from: (tbl: any) => {
+          const runQuery = (w?: any) => {
+            const wVals = w ? extractEqLiterals(w) : [];
+            const uid = wVals.find((v) => /^u-rc-/.test(v)) || ctxUserIdRef.value || '';
+            if (tbl === usersTable) return [{ id: uid }];
+            if (tbl === userPreferencesTable) {
+              const row = draft.prefs.get(uid);
+              return row ? [{ ...row }] : [];
+            }
+            if (tbl === apiKeysTable) {
+              return Array.from(draft.keys.values()).map((r) => ({ ...r }));
+            }
+            if (tbl === customSkillsTable) {
+              return (draft.skills.get(uid) || []).map((r) => ({ ...r }));
+            }
+            if (tbl === sessionsTable) {
+              return Array.from(draft.sessions.values()).map((r) => ({ ...r }));
+            }
+            if (tbl === messagesTable) {
+              return Array.from(draft.messages.values()).map((r) => ({ ...r }));
+            }
+            return [];
+          };
+          const makeWhereResult = (w?: any) => {
+            const resObj: any = {
+              orderBy: (..._cols: any[]) => ({
+                for: async () => runQuery(w),
+                limit: async (n: number) => runQuery(w).slice(0, n),
+                then: (resolve: any, reject: any) => Promise.resolve(runQuery(w)).then(resolve, reject),
+              }),
+              limit: async (n: number) => runQuery(w).slice(0, n),
+              for: async () => runQuery(w),
+              then: (resolve: any, reject: any) => Promise.resolve(runQuery(w)).then(resolve, reject),
+            };
+            return resObj;
+          };
+          const chain: any = {
+            where: (w: any) => makeWhereResult(w),
+            orderBy: (..._cols: any[]) => makeWhereResult(undefined),
+            limit: async (n: number) => runQuery().slice(0, n),
+            then: (resolve: any, reject: any) => Promise.resolve(runQuery()).then(resolve, reject),
+          };
+          return chain;
+        },
+      }),
+      insert: (tbl: any) => ({
+        values: (vals: any) => {
+          const rows = Array.isArray(vals) ? vals : [vals];
+          const applyInsert = () => {
+            if (injectInTxError) {
+              const e = injectInTxError;
+              injectInTxError = null;
+              throw e;
+            }
+            const inserted: Record<string, any>[] = [];
+            for (const r of rows) {
+              if (tbl === userPreferencesTable) {
+                const next = { ...(draft.prefs.get(r.userId) || {}), ...r };
+                draft.prefs.set(r.userId, next);
+                inserted.push(next);
+              } else if (tbl === apiKeysTable) {
+                const next = { ...(draft.keys.get(r.id) || {}), ...r };
+                draft.keys.set(r.id, next);
+                inserted.push(next);
+              } else if (tbl === customSkillsTable) {
+                const list = draft.skills.get(r.userId) || [];
+                const next = { ...r };
+                list.push(next);
+                draft.skills.set(r.userId, list);
+                inserted.push(next);
+              } else if (tbl === sessionsTable) {
+                const next = { ...(draft.sessions.get(r.id) || {}), ...r };
+                draft.sessions.set(r.id, next);
+                inserted.push(next);
+              } else if (tbl === messagesTable) {
+                const next = { ...(draft.messages.get(r.id) || {}), ...r };
+                draft.messages.set(r.id, next);
+                inserted.push(next);
+              }
+            }
+            return inserted;
+          };
+          const makeConflictRes = () => ({
+            returning: async () => applyInsert(),
+            then: (resolve: any, reject: any) => Promise.resolve().then(applyInsert).then(resolve, reject),
+          });
+          return {
+            onConflictDoUpdate: (_cfg: any) => makeConflictRes(),
+            onConflictDoNothing: () => makeConflictRes(),
+            returning: async () => applyInsert(),
+            then: (resolve: any, reject: any) => Promise.resolve().then(applyInsert).then(resolve, reject),
+          };
+        },
+      }),
+      update: (tbl: any) => ({
+        set: (patch: any) => ({
+          where: async (w: any) => {
+            if (injectInTxError) {
+              const e = injectInTxError;
+              injectInTxError = null;
+              throw e;
+            }
+            const uid = ctxUserIdRef.value || '';
+            if (tbl === userPreferencesTable) {
+              draft.prefs.set(uid, { ...(draft.prefs.get(uid) || { userId: uid }), ...patch });
+            } else if (tbl === sessionsTable) {
+              const ids = extractEqLiterals(w);
+              for (const id of ids) {
+                if (draft.sessions.has(id)) {
+                  draft.sessions.set(id, { ...draft.sessions.get(id)!, ...patch });
+                }
+              }
+            }
+            return [];
+          },
+        }),
+      }),
+      delete: (tbl: any) => ({
+        where: async (w: any) => {
+          const uid = ctxUserIdRef.value || '';
+          const ids = extractEqLiterals(w);
+          if (tbl === customSkillsTable) {
+            draft.skills.set(uid, []);
+          } else if (tbl === sessionsTable) {
+            for (const id of ids) {
+              const existing = draft.sessions.get(id);
+              if (existing && existing.userId === uid) draft.sessions.delete(id);
+            }
+          } else if (tbl === messagesTable) {
+            for (const id of ids) draft.messages.delete(id);
+          }
+          return [];
+        },
+      }),
+    });
+
+    (db as any).transaction = async (cb: (tx: any) => Promise<any>) => {
+      txEnterCount += 1;
+      const draft = cloneStore(activeStore);
+      const ctxUserIdRef = { value: null as string | null };
+      const txResult = await cb(makeFakeTx(draft, ctxUserIdRef));
+      if (injectPostCallbackError) {
+        const e = injectPostCallbackError;
+        injectPostCallbackError = null;
+        throw e;
+      }
+      activeStore = draft;
+      return txResult;
+    };
+
+    const app = express();
+    app.use(express.json({ limit: '4mb' }));
+    app.use((req, res, next) => {
+      if (injectPostCommitJsonError && req.method === 'PUT' && req.path === '/api/user/state') {
+        const origJson = res.json.bind(res);
+        res.json = ((body: any) => {
+          if (injectPostCommitJsonError) {
+            const e = injectPostCommitJsonError;
+            injectPostCommitJsonError = null;
+            throw e;
+          }
+          return origJson(body);
+        }) as any;
+      }
+      next();
+    });
+    mountUserController(app);
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const signToken = async (userId: string) =>
+      new SignJWT({ id: userId, role: 'USER' })
+        .setProtectedHeader({ alg: 'HS256' })
+        .setExpirationTime('10m')
+        .sign(new TextEncoder().encode(process.env.JWT_SECRET!));
+
+    const getSyncLogsSince = (idx: number) =>
+      logHistory.slice(idx).filter((line) => line.includes('[SYNC_SERVER]'));
+
+    const putState = async (token: string, body: Record<string, unknown>) => {
+      const resp = await fetch(`${baseUrl}/api/user/state`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      return { status: resp.status, body: await resp.json() as any };
+    };
+
+    const getState = async (token: string) => {
+      const resp = await fetch(`${baseUrl}/api/user/state`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      return { status: resp.status, body: await resp.json() as any };
+    };
+
+    const resetFixture = () => {
+      _resetUserStateRevisionsForTest();
+      activeStore = makeStore();
+      txEnterCount = 0;
+      injectInTxError = null;
+      injectPostCallbackError = null;
+      injectPostCommitJsonError = null;
+      process.env.ENCRYPTION_MASTER_KEY = validEncKey;
+    };
+
+    try {
+      const userId = 'u-rc-primary';
+      const token = await signToken(userId);
+
+      await check('PREF01A51-RC01', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] GET /api/user/state returns cold rev 0 and sanitized SYNC_SERVER_STATE_READ', async () => {
+        resetFixture();
+        const logStart = logHistory.length;
+        const r = await getState(token);
+        assert.equal(r.status, 200);
+        assert.equal(r.body.revision, 0);
+        const logs = getSyncLogsSince(logStart);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_STATE_READ') && l.includes('sRevAfter=0')));
+        assert.equal(logs.join(' ').includes(userId), false);
+      });
+
+      await check('PREF01A51-RC02', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] PUT prefs-only rev 1 commits and advances process revision to 1', async () => {
+        resetFixture();
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-or', currentModel: 'flint' },
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.equal(r.body.staleIgnored, false);
+        assert.equal(r.body.revision, 1);
+        assert.equal('instanceTag' in r.body, false);
+        assert.equal(_getUserStateRevisionForTest(userId), 1);
+        const logs = getSyncLogsSince(logStart);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_COMMITTED') && l.includes('cat=none') && l.includes('txPhase=COMMIT_CONFIRMED') && l.includes('ev=server_verified') && l.includes('acceptedWrite=true')));
+      });
+
+      await check('PREF01A51-RC03', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Real rev-32 gate rejects cold rev-1 OpenRouter->NVIDIA switch without mutation', async () => {
+        resetFixture();
+        await putState(token, {
+          clientRevision: 32, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-or', currentModel: 'flint' },
+        });
+        assert.equal(_getUserStateRevisionForTest(userId), 32);
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-nv', currentModel: 'nano' },
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, false);
+        assert.equal(r.body.staleIgnored, true);
+        assert.equal(r.body.noOp, true);
+        assert.equal(r.body.revision, 32);
+        assert.equal(activeStore.prefs.get(userId)?.activeKeyId, 'key-or');
+        const logs = getSyncLogsSince(logStart);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_WRITE_REJECTED') && l.includes('cat=global_revision_rejected') && l.includes('reason=revision_stale') && l.includes('acceptedWrite=false')));
+      });
+
+      await check('PREF01A51-RC04', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Session-only partial write rev 1 bypasses rev 32 gate without regressing server revision', async () => {
+        resetFixture();
+        await putState(token, {
+          clientRevision: 32, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-or' },
+        });
+        const r = await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'autosave',
+          sessions: [{ id: 's-rc4', title: 'Fresh Session', updatedAt: 5000, messages: [] }],
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.deepEqual(r.body.appliedSessionIds, ['s-rc4']);
+        assert.equal(_getUserStateRevisionForTest(userId), 32);
+      });
+
+      await check('PREF01A51-RC05', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Mixed accepted pref + all stale sessions emits MIXED_ACCEPTED_WITH_STALE_SESSIONS (not WRITE_REJECTED)', async () => {
+        resetFixture();
+        activeStore.sessions.set('s-old', { id: 's-old', userId, title: 'Newer', updatedAt: new Date(9000), createdAt: new Date(1000) });
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 5,
+          preferences: { activeKeyId: 'key-nv', theme: 'midnight' },
+          sessions: [{ id: 's-old', title: 'Stale', updatedAt: 2000, messages: [] }],
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.equal(r.body.staleIgnored, true);
+        assert.equal(r.body.noOp, false);
+        assert.equal(activeStore.prefs.get(userId)?.activeKeyId, 'key-nv');
+        const logs = getSyncLogsSince(logStart);
+        assert.equal(logs.some((l) => l.includes('SYNC_SERVER_WRITE_REJECTED')), false, 'Mixed accepted write must NOT log WRITE_REJECTED');
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_MIXED_ACCEPTED_WITH_STALE_SESSIONS') && l.includes('cat=mixed_accepted_with_stale_sessions') && l.includes('outcome=partial') && l.includes('acceptedWrite=true')));
+      });
+
+      await check('PREF01A51-RC06', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Session-only all stale emits WRITE_REJECTED + session_timestamp_stale', async () => {
+        resetFixture();
+        activeStore.sessions.set('s-old6', { id: 's-old6', userId, title: 'Newer', updatedAt: new Date(9000), createdAt: new Date(1000) });
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 2, partial: true, operationType: 'autosave',
+          sessions: [{ id: 's-old6', title: 'Stale', updatedAt: 1000, messages: [] }],
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, false);
+        assert.equal(r.body.staleIgnored, true);
+        const logs = getSyncLogsSince(logStart);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_WRITE_REJECTED') && l.includes('cat=session_timestamp_stale') && l.includes('reason=session_timestamp_stale')));
+      });
+
+      await check('PREF01A51-RC07', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Partial session acceptance (1 fresh + 1 stale) emits PARTIAL_ACCEPTED', async () => {
+        resetFixture();
+        activeStore.sessions.set('s-stale7', { id: 's-stale7', userId, title: 'Newer', updatedAt: new Date(9000), createdAt: new Date(1000) });
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 3, partial: true, operationType: 'autosave',
+          sessions: [
+            { id: 's-fresh7', title: 'Fresh', updatedAt: 5000, messages: [] },
+            { id: 's-stale7', title: 'Stale', updatedAt: 2000, messages: [] },
+          ],
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.equal(r.body.partial, true);
+        assert.deepEqual(r.body.appliedSessionIds, ['s-fresh7']);
+        assert.deepEqual(r.body.staleSessionIds, ['s-stale7']);
+        const logs = getSyncLogsSince(logStart);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_PARTIAL_ACCEPTED') && l.includes('cat=partial_acceptance')));
+      });
+
+      await check('PREF01A51-RC08', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Identical prefs-only PUT emits SYNC_SERVER_NO_MUTATION (not TRANSACTION_COMMITTED)', async () => {
+        resetFixture();
+        await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-or', theme: 'midnight' },
+        });
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-or', theme: 'midnight' },
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, false);
+        assert.equal(r.body.noOp, true);
+        const logs = getSyncLogsSince(logStart);
+        assert.equal(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_COMMITTED')), false);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_NO_MUTATION') && l.includes('cat=no_mutation') && l.includes('reason=no_diff')));
+      });
+
+      await check('PREF01A51-RC09', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Foreign-only session PUT emits WRITE_REJECTED + all_sessions_skipped_ownership', async () => {
+        resetFixture();
+        activeStore.sessions.set('s-foreign', { id: 's-foreign', userId: 'u-other', title: 'Other', updatedAt: new Date(1000), createdAt: new Date(1000) });
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'autosave',
+          sessions: [{ id: 's-foreign', title: 'Hijack', updatedAt: 99999, messages: [] }],
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, false);
+        assert.equal(r.body.skippedSessionCount, 1);
+        const logs = getSyncLogsSince(logStart);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_WRITE_REJECTED') && l.includes('cat=all_sessions_skipped') && l.includes('reason=all_sessions_skipped_ownership')));
+      });
+
+      await check('PREF01A51-RC10', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Mixed accepted pref + foreign session emits PARTIAL_ACCEPTED + ownership reason', async () => {
+        resetFixture();
+        activeStore.sessions.set('s-foreign10', { id: 's-foreign10', userId: 'u-other', title: 'Other', updatedAt: new Date(1000), createdAt: new Date(1000) });
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 2,
+          preferences: { activeKeyId: 'key-nv' },
+          sessions: [{ id: 's-foreign10', title: 'Hijack', updatedAt: 99999, messages: [] }],
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.equal(r.body.skippedSessionCount, 1);
+        const logs = getSyncLogsSince(logStart);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_PARTIAL_ACCEPTED') && l.includes('cat=partial_acceptance') && l.includes('reason=all_sessions_skipped_ownership')));
+      });
+
+      await check('PREF01A51-RC11', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Pre-tx CredentialDecryptionError emits PRE_TRANSACTION_FAILURE (tx never entered)', async () => {
+        resetFixture();
+        process.env.ENCRYPTION_MASTER_KEY = '';
+        delete process.env.ENCRYPTION_KEY;
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 1,
+          apiKeys: [{ id: 'k-enc', name: 'Bad', provider: 'openai', key: 'sk-REAL-PLAINTEXT-VALUE-123456' }],
+        });
+        assert.equal(r.status, 503);
+        assert.equal(r.body.code, 'ENCRYPTION_UNAVAILABLE');
+        assert.equal(txEnterCount, 0, 'Transaction must not have been entered');
+        const logs = getSyncLogsSince(logStart);
+        assert.equal(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_ROLLED_BACK')), false);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_PRE_TRANSACTION_FAILURE') && l.includes('txPhase=BEFORE_TRANSACTION') && l.includes('ev=server_verified') && l.includes('reason=encryption_unavailable')));
+        assert.equal(logs.join(' ').includes('sk-REAL-PLAINTEXT'), false);
+      });
+
+      await check('PREF01A51-RC12', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Lock timeout (55P03) inside tx emits TRANSACTION_FAILED with unconfirmed_rollback', async () => {
+        resetFixture();
+        injectInTxError = Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' });
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 7, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-nv' },
+        });
+        assert.equal(r.status, 503);
+        assert.equal(_getUserStateRevisionForTest(userId), 0);
+        const logs = getSyncLogsSince(logStart);
+        assert.equal(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_ROLLED_BACK')), false);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_FAILED') && l.includes('outcome=unconfirmed_rollback') && l.includes('txPhase=TRANSACTION_CALLBACK_ENTERED') && l.includes('ev=unknown')));
+      });
+
+      await check('PREF01A51-RC13', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Error after tx callback completes emits TRANSACTION_OUTCOME_UNKNOWN', async () => {
+        resetFixture();
+        injectPostCallbackError = new Error('SOCKET_DROP_BEFORE_COMMIT_ACK');
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 8, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-nv' },
+        });
+        assert.equal(r.status, 500);
+        assert.equal(_getUserStateRevisionForTest(userId), 0);
+        const logs = getSyncLogsSince(logStart);
+        assert.equal(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_ROLLED_BACK')), false);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_OUTCOME_UNKNOWN') && l.includes('txPhase=TRANSACTION_CALLBACK_COMPLETED') && l.includes('outcome=outcome_unknown') && l.includes('ev=unknown')));
+      });
+
+      await check('PREF01A51-RC14', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Post-commit response failure emits RESPONSE_FAILURE_AFTER_COMMIT (never ROLLED_BACK)', async () => {
+        resetFixture();
+        injectPostCommitJsonError = new Error('JSON_SERIALIZE_BOOM');
+        const logStart = logHistory.length;
+        const r = await putState(token, {
+          clientRevision: 9, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'key-nv' },
+        });
+        assert.equal(r.status, 500);
+        assert.equal(_getUserStateRevisionForTest(userId), 9, 'Commit already completed before response error');
+        const logs = getSyncLogsSince(logStart);
+        assert.equal(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_ROLLED_BACK')), false);
+        assert.ok(logs.some((l) => l.includes('SYNC_SERVER_RESPONSE_FAILURE_AFTER_COMMIT') && l.includes('txPhase=RESPONSE_ATTEMPTED') && l.includes('outcome=committed_response_failed') && l.includes('reason=response_error_after_commit')));
+      });
+    } finally {
+      server.close();
+      _resetUserStateRevisionsForTest();
+      if (origHasOwnTx) (db as any).transaction = origTx;
+      else delete (db as any).transaction;
+      if (origJwtSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = origJwtSecret;
+      if (origEncKey === undefined) delete process.env.ENCRYPTION_MASTER_KEY;
+      else process.env.ENCRYPTION_MASTER_KEY = origEncKey;
+      if (origEncKey2 === undefined) delete process.env.ENCRYPTION_KEY;
+      else process.env.ENCRYPTION_KEY = origEncKey2;
+    }
+  };
+  await runRcSuite();
 
   console.log(`\n=== Summary: ${passed} passed, ${failed} failed ===\n`);
   if (failed > 0) process.exit(1);

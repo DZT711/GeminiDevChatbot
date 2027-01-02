@@ -493,3 +493,16 @@ Single-sample observations (not averages, SLOs, or percentiles). Browser perform
 - **CI Capacity Watch Item**: Adding `PREF01A5-PW01..PW08` brought local `group-c` runtime to `327.1s` (`5.45m`) vs hosted `timeout-minutes: 5` (hosted runners are faster, but watch exact-commit CI runtime).
 - **Remaining Open Debt**: Owner decision on corrective persistence option (`A..F`; **`PREF-01B/C/D` remain `HOLD / NOT AUTHORIZED`**), `PREF-01A..01A.4` acceptance, `OPENROUTER_POLICY_DECISION_REQUIRED`, `PROD-05`, `A05`, real PG execution (`BLOCKED_ENVIRONMENT`), `TD-07`, `NOTION_READ_UNAVAILABLE` / `NOTION_SYNC_SKIPPED`, `EXPORT_PERSISTENCE_UNCONFIRMED`. **`PRC-02`, `PROD-05`, and `A05` remain `OPEN`**.
 
+---
+
+## `PREF-01A.5.1` Diagnostic Correctness & Real Server Qualification (`2027-01-02`)
+
+- **Baseline (`OWNER_SUPPLIED_INDEPENDENT_REVIEWER_EVIDENCE`)**: `6852727aedfda5f4f7eb7c9f156d444745ba59d3` (`PREF-01A.5`), CI `#61` run `53136289288` (`SUCCESS`, Verify `164543769841`, Persistence integration `164543769669`, Reliability `480/480`, Mocked PW `202/202`, PG PW `28/28`).
+- **Independent Review Findings Addressed Locally (Zero Persistence/API/DB/CI Behavior Changes)**:
+  - **`A5-F01` (HIGH — fixed locally, pending review)**: Eliminated fabricated client `'revision_stale'` / `SYNC_STALE_REVISION_OBSERVED` emissions and cross-epoch diagnostic pollution; added pure `classifyServerSyncDiagnostic()`, `classifyClientStaleReason()`, `classifyClientStalenessCategory()`, internal `skippedForeignSessionCount`, and updated `AdminDebugView.tsx` `SyncDiagnosticsCard` badges.
+  - **`A5-F02` (MEDIUM — fixed locally, pending review)**: Added request-local `diagTxPhase` in `UserController.ts` and replaced all 5 unconditional `SYNC_SERVER_TRANSACTION_ROLLED_BACK` catch emissions with `classifyServerTxFailureDiagnostic(diagTxPhase, ...)`.
+  - **`A5-F03` (HIGH — fixed locally, pending review + PG `BLOCKED_ENVIRONMENT`)**: Reclassified `PREF01A5-SR01..05`, updated `SR11`, added `PREF01A51-DG01..24`, real controller `PREF01A51-RC01..14`, multi-process PG worker fixture + `PREF01A51-PG01..08`, and `PREF01A51-PW01..08`.
+- **CI Capacity Watch Item**: Adding `PREF01A51-PW01..08` brought local `group-c` runtime to `332.0s` (`5.5m`) vs hosted `timeout-minutes: 5` (hosted CI `#61` was `~2.4m`; watch exact-commit CI runtime without changing workflow caps).
+- **Remaining Open Debt**: `PREF-01A.5` (`CORRECTIVE_REVIEW_PENDING`), `PREF-01A.5.1` (`PENDING_INDEPENDENT_REVIEW`), `PREF-01B/C/D` (`HOLD`), `PRC-02`, `PROD-05`, `A05` (`OPEN`), `SEC-CTX-01/02` (disclosed untouched: `?token=` SSE URL & raw `POST /proxy` logging), `OPENROUTER_POLICY_DECISION_REQUIRED`, real PG execution (`BLOCKED_ENVIRONMENT`), `TD-07`, `NOTION_READ_UNAVAILABLE` / `NOTION_SYNC_SKIPPED`, `EXPORT_PERSISTENCE_UNCONFIRMED`.
+
+
