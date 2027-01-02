@@ -29,3 +29,18 @@ Resolve each `PROJECT_NOTES.md` via the registry’s `notesPath` under `docs/eng
 
 - **Post-task self-learning (`self-learning`)**: Read [`docs/engineering/SELF_LEARNING_SKILL.md`](../docs/engineering/SELF_LEARNING_SKILL.md) and [`docs/brain/pages/Lessons.md`](../docs/brain/pages/Lessons.md). Check prior lessons before fixing matching defects, append a concise lesson (`Mistake`, `Prevention Rule`, `Guard`) after any bug fix, regression, CI failure, or avoidable mistake, and sync sanitized lessons to Notion via `npx tsx scripts/sync-lessons-to-notion.ts --from-lessons` when configured.
 
+## Conditional Project Policy Routing (`ENG-04`, Instruction-Based Progressive Disclosure)
+
+These repo-owned policies supplement the registered skills above (they are **not** entries in `skill-registry.json` and assume **no** native AI Studio auto-loading).
+
+| Scenario | Trigger | Registered Skill IDs | Mandatory Canonical Policy Docs |
+|---|---|---|---|
+| **A. Database / Persistence / Schema Change** | Editing PostgreSQL queries, Drizzle schema, transactions, upserts, or `UserController.ts` persistence paths | `systematic-debugging`, `test-driven-development`, `verification-before-completion` | [`DATABASE_TESTING_RULES.md`](../DATABASE_TESTING_RULES.md) (`DB-01`–`DB-15`) |
+| **B. Database Integration / Multi-Process / Fault-Injection Test** | Authoring or debugging `prc02Postgres.test.ts`, worker fixtures, `Proxy` fault injection, or PG Playwright specs | `systematic-debugging`, `test-driven-development`, `webapp-testing`, `verification-before-completion` | [`DATABASE_TESTING_RULES.md`](../DATABASE_TESTING_RULES.md) (`DB-03`, `DB-04`, `DB-05`, `DB-09`–`DB-14`) |
+| **C. Hosted CI Failure Investigation** | Investigating failed GitHub Actions runs (mocked, verify, or persistence jobs) | `systematic-debugging`, `github-actions-efficiency`, `verification-before-completion` | [`CI_FAILURE_TRIAGE.md`](../CI_FAILURE_TRIAGE.md) (`CI-TRIAGE-01`–`CI-TRIAGE-12`) |
+| **D. Failed PostgreSQL CI Job (Combined Trigger)** | Diagnosing a failed DB-backed CI run (e.g., `CI #62` `PG05`/`PG08`) | `systematic-debugging`, `test-driven-development`, `github-actions-efficiency`, `verification-before-completion` | **Both** [`DATABASE_TESTING_RULES.md`](../DATABASE_TESTING_RULES.md) **and** [`CI_FAILURE_TRIAGE.md`](../CI_FAILURE_TRIAGE.md) |
+| **E. CI Workflow / Partitioning / Coverage Change** | Updating `.github/workflows/ci.yml` or Playwright partitioning scripts | `github-actions-hardening`, `github-actions-efficiency`, `verification-before-completion` | [`CI_FAILURE_TRIAGE.md`](../CI_FAILURE_TRIAGE.md) (`CI-TRIAGE-05`, `CI-TRIAGE-08`, `CI-TRIAGE-09`) |
+| **F. Code Review / Handoff of DB or CI Work** | Preparing independent-review handoffs for persistence or CI remediation | `requesting-code-review`, `verification-before-completion` | Matching policy doc(s) + `DB-01`, `DB-15`, `CI-TRIAGE-10`, `CI-TRIAGE-11` |
+| **G. Unrelated Frontend / Copy / Non-DB Docs** | Pure UI styling, landing text, or standalone non-DB documentation | `frontend-design` (if UI) or standard review (`requesting-code-review`, `verification-before-completion`) | None required (skip unnecessary policy reads) |
+
+> **Skill Gap Note**: A specialized PostgreSQL engineering skill is **proposal-only (not installed)**; evaluate any future candidate via `find-skills` with provenance, license, pinned commit SHA, and SHA-256 verification before registering.

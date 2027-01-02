@@ -118,3 +118,38 @@ When executing authorized live model smoke checks outside Google AI Studio:
 
 Recover only from a pinned ENG-02B or later commit with the same layout. The registry and routing live under `docs/engineering/skills/`. Follow each `notesPath` for project notes. Never recover these from the generated cache. A clean checkout may lack `agents/` entirely. Bootstrap recreates only the pinned downloads.
 After importing into AI Studio and again after a genuine workspace recreation, compare the two control files and four project notes with the pinned commit before bootstrap. Inspect the export diff for deletions or unexpected generated files before syncing. Verify the same six paths and hashes on GitHub after an authorized round trip. A local or hosted CI pass alone does not prove snapshot persistence.
+
+## 10. Conditional Preflight Checklists & Mandatory Reading Receipt (`ENG-04`)
+
+Apply the relevant checklist below alongside [`DATABASE_TESTING_RULES.md`](./DATABASE_TESTING_RULES.md) and [`CI_FAILURE_TRIAGE.md`](./CI_FAILURE_TRIAGE.md) (instruction-based loading; grants no extra edit authority).
+
+- **Before DB / Persistence / Fault-Injection Work**:
+  - [ ] Read `DATABASE_TESTING_RULES.md` (`DB-01`–`DB-15`).
+  - [ ] Confirm environment safety & exact flags (`DATABASE_URL_SET`, `TEST_DATABASE_URL_SET`, disposable target only; `DB-02`).
+  - [ ] Audit `SELECT→INSERT`, `SELECT→UPDATE`, lock scope/ordering, and process-local maps (`DB-05`, `DB-06`, `DB-09`).
+  - [ ] Verify fault-injection `finally` restoration precedes all readbacks/cleanups and HTTP status asserts precede body reads (`DB-03`, `DB-04`, `DB-12`).
+- **Before CI Failure Correction**:
+  - [ ] Read `CI_FAILURE_TRIAGE.md` (`CI-TRIAGE-01`–`CI-TRIAGE-12`, plus `DATABASE_TESTING_RULES.md` if DB-related).
+  - [ ] Record exact Run #, Run ID, Job ID(s), commit SHA, failing step/test IDs, and downstream `NOT_REACHED` steps (`CI-TRIAGE-01`, `CI-TRIAGE-08`).
+  - [ ] Classify root cause using exact 15-label taxonomy (`CI-TRIAGE-03`) and reproduce before editing (`CI-TRIAGE-04`).
+  - [ ] Verify authorization type matches edit scope; if out of scope, emit a 10-field proposal instead of editing (`CI-TRIAGE-10`).
+- **After Implementation / Before Handoff**:
+  - [ ] Confirm zero false-green shortcuts (no raised timeouts/retries, sleeps, skipped tests, weakened assertions; `CI-TRIAGE-05`, `DB-10`).
+  - [ ] Tag every check honestly (`DB-01`, `DB-15`, `CI-TRIAGE-11`); use `IMPLEMENTED — REAL POSTGRESQL VERIFICATION PENDING` if real PG did not execute.
+  - [ ] Run `npm run verify:skills` and run **`npm run verify:portability`** as the strictly final hygiene check (clean transient Playwright dirs first).
+
+### Mandatory Reading Receipt Template (10 Fields)
+
+```markdown
+1. Task ID & Authorization Type (`CI-TRIAGE-10`):
+2. Baseline Commit SHA / `HAS_DOT_GIT` Status:
+3. Relevant Triggers Matched (`DB` / `CI_FAILURE` / `BOTH` / `NONE`):
+4. Canonical Policy Docs Read (`DATABASE_TESTING_RULES.md` / `CI_FAILURE_TRIAGE.md` / `N/A`):
+5. Matched Registered Skill IDs (`skill-routing.md`):
+6. Skill Bootstrap & Registry Status (`bootstrap:skills` / `verify:skills`):
+7. `CURRENT_CONTEXT.md` & `Lessons.md` Checked:
+8. Environment Parity Flags (`DATABASE_URL_SET`, `TEST_DATABASE_URL_SET`, `E2B_API_KEY_SET`, `NOTION_PAT_SET`):
+9. Out-of-Scope Boundaries Confirmed Untouched:
+10. Historical Failure Context Verified (e.g., `CI #62` `53274362405` if relevant):
+```
+

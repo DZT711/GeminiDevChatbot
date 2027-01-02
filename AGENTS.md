@@ -2,7 +2,8 @@
 
 > **Canonical Roadmap Authority**: [`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md) (`P00–P12` roadmap; `P01-A-01` and `P01-A-02` are **OWNER ACCEPTED**; `P01-A-03`–`P12` remain paused until explicit owner authorization).  
 > **Local Brain & Debt**: `docs/TECHNICAL_DEBT.md`, `docs/brain/pages/Project State.md`, `docs/brain/pages/Tasks.md`, `docs/brain/pages/Decisions.md`.  
-> **Skill Routing**: [`docs/engineering/skills/skill-routing.md`](./docs/engineering/skills/skill-routing.md) and [`docs/engineering/skills/skill-registry.json`](./docs/engineering/skills/skill-registry.json).
+> **Skill Routing**: [`docs/engineering/skills/skill-routing.md`](./docs/engineering/skills/skill-routing.md) and [`docs/engineering/skills/skill-registry.json`](./docs/engineering/skills/skill-registry.json).  
+> **Conditional Engineering Policies (`ENG-04`)**: [`docs/engineering/DATABASE_TESTING_RULES.md`](./docs/engineering/DATABASE_TESTING_RULES.md) · [`docs/engineering/CI_FAILURE_TRIAGE.md`](./docs/engineering/CI_FAILURE_TRIAGE.md).
 
 ---
 
@@ -25,6 +26,7 @@
     - Run **`50461842616`** (`7d462d105a7530e3eb97aeb76e5e198a9dfbaef2`, job `155702986451`): **`FAILED`** in `test:review-r46-r48` (`Missing skill registry file: .agents/skill-registry.json` at `p01ReviewR46R48.test.ts:463`) because `.gitignore` excluded `.agents/` (fixed in `R49` via selective allowlisting).
     - Run **`50620144525`** (`f4e76c79a32565451096a65d788d79a6bdc42a2e`, job `156195711094`): **`FAILED`** because AI Studio snapshot exports dropped the 9 upstream `SKILL.md` and 9 upstream `LICENSE*` files downloaded via shell tools even with `.gitignore` allowlisting (fixed in `R53` via deterministic hash-verified `scripts/bootstrap-skills.mjs`).
     - Run **`51770274248`** (`b213c51d4e57bfa8ab777eb1850ce683a8124d8c`): verification job `160045718433` **`FAILED`** (`Forbidden path in public/: public/assets/aistudio/image_9c563855.png`); PostgreSQL integration job `160045718807` **`PASSED`** (`28/28` real-PG Playwright). Fixed locally in **`LFR-R1`** (awaiting independent review & hosted CI).
+    - Run **`53274362405`** (`CI #62`, `737061114d86cd748df67c607f8fe93f883078d0`, `PREF-01A.5.1`, `OWNER_SUPPLIED_INDEPENDENT_REVIEWER_EVIDENCE`): **`FAILURE`** — Verify job `164982206133` **`SUCCESS`** (Mocked PW `70+70+70 = 210/210`); Persistence integration job `164982206338` **`FAILURE`** (PG PRC-02 `31 passed, 2 failed`: `PREF01A51-PG05` first-write `user_preferences_pkey` race & `PREF01A51-PG08` un-restored fault-injection `Proxy`; PG Playwright **`NOT_REACHED`**). Previous baseline: `6852727aedfda5f4f7eb7c9f156d444745ba59d3` (`CI #61`, run `53136289288` **`SUCCESS`**).
     - Prior owner-accepted baselines: `P01-A-01` (`d0a43874` / CI `49842962887`), `P01-A-02` (`0a7d16862bf51eb4bccecfaf1cc840b8224fe76d` / CI `50281544767`).
 
 ---
@@ -43,6 +45,15 @@ Every engineering task MUST begin by executing these 8 steps:
 8. **Report skills actually applied** honestly in the final verification summary.
 
 > **Important**: Native AI Studio automatic skill loading is **not** assumed or claimed; DevGenie relies on instruction-based routing backed by deterministic hash-verified restoration (`scripts/bootstrap-skills.mjs`).
+
+### Conditional Policy Reading Gate (`ENG-04`)
+
+In addition to the 8-step skill routing procedure above, load the matching canonical engineering policy **before** designing or editing:
+- **Database / PostgreSQL / Drizzle / persistence controller / fault-injection / multi-process worker triggers** → read [`docs/engineering/DATABASE_TESTING_RULES.md`](./docs/engineering/DATABASE_TESTING_RULES.md) (`DB-01`–`DB-15`).
+- **CI failure / regression triage / flake-vs-defect / test-partition / authorization-boundary triggers** → read [`docs/engineering/CI_FAILURE_TRIAGE.md`](./docs/engineering/CI_FAILURE_TRIAGE.md) (`CI-TRIAGE-01`–`CI-TRIAGE-12`, `CASE 01`–`CASE 08`).
+- **Both triggers** (e.g., PostgreSQL CI failure) → read **both** documents.
+- **Unrelated frontend, copy, or standalone documentation work** → unaffected (skip unnecessary policy reads).
+- **Authority boundary**: These policies supplement registered skills via instruction-based loading and grant **zero** extra authorization to modify runtime code, schemas, tests, CI workflows, or deployments.
 
 ---
 

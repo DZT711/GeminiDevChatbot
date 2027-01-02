@@ -33,3 +33,10 @@ verified-date:: 2026-12-14
   - **Before building `P03` PDF/DOCX/Office artifact tools**: Automatically consult `anthropics/skills@pdf` and `anthropics/skills@docx`.
   - **Before building E2E/unit test suites**: Automatically consult `antfu/skills@vitest` and `anthropics/skills@webapp-testing` / `microsoft/playwright-cli@playwright-cli`.
   - **Always skip `find-skills`** for ordinary TypeScript questions, single-line bug fixes, or tasks already fully covered by loaded project knowledge.
+
+- ## 4. Canonical `ENG-04` Policy Cross-References (Instruction-Based Routing)
+  - **Database / PostgreSQL / fault-injection / multi-process testing**: Read [`docs/engineering/DATABASE_TESTING_RULES.md`](../../engineering/DATABASE_TESTING_RULES.md) (`DB-01`–`DB-15`).
+  - **Hosted CI failures / flake-vs-defect triage / authorization boundaries**: Read [`docs/engineering/CI_FAILURE_TRIAGE.md`](../../engineering/CI_FAILURE_TRIAGE.md) (`CI-TRIAGE-01`–`CI-TRIAGE-12`, `CASE 01`–`CASE 08`).
+  - **Deterministic task-to-skill routing matrix (scenarios `A–G`)**: Read [`docs/engineering/skills/skill-routing.md`](../../engineering/skills/skill-routing.md) (no native auto-loading assumed; only registered skills in `skill-registry.json` are active).
+  - **Specialized PostgreSQL skill status**: **Proposal only — NOT installed** (any external skill addition requires `find-skills` provenance, license, pinned commit SHA, SHA-256 verification, and owner authorization).
+
