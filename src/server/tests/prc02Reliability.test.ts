@@ -9693,10 +9693,28 @@ async function run() {
     let injectInTxError: Error | null = null;
     let injectPostCallbackError: Error | null = null;
     let injectPostCommitJsonError: Error | null = null;
+    let onBeforePrefsInsert: ((draft: RcStore, userId: string) => void) | null = null;
+    let lastPrefsInsertHadOnConflict: boolean | null = null;
+    let lastPrefsConflictSetKeys: string[] = [];
+
+    const pgDistinct = (a: unknown, b: unknown): boolean => {
+      const na = a === undefined ? null : a;
+      const nb = b === undefined ? null : b;
+      if (na === null || nb === null) return na !== nb;
+      if (Array.isArray(na) && Array.isArray(nb)) {
+        if (na.length !== nb.length) return true;
+        for (let i = 0; i < na.length; i++) {
+          if (pgDistinct(na[i], nb[i])) return true;
+        }
+        return false;
+      }
+      return JSON.stringify(na) !== JSON.stringify(nb);
+    };
 
     const extractEqLiterals = (expr: any): string[] => {
       const out: string[] = [];
       const visit = (node: any) => {
+        if (typeof node === 'string') { out.push(node); return; }
         if (!node || typeof node !== 'object') return;
         if (Array.isArray(node)) { node.forEach(visit); return; }
         if (node.queryChunks && Array.isArray(node.queryChunks)) { node.queryChunks.forEach(visit); return; }
@@ -9771,7 +9789,7 @@ async function run() {
       insert: (tbl: any) => ({
         values: (vals: any) => {
           const rows = Array.isArray(vals) ? vals : [vals];
-          const applyInsert = () => {
+          const applyInsert = (conflictCfg?: any) => {
             if (injectInTxError) {
               const e = injectInTxError;
               injectInTxError = null;
@@ -9780,9 +9798,46 @@ async function run() {
             const inserted: Record<string, any>[] = [];
             for (const r of rows) {
               if (tbl === userPreferencesTable) {
-                const next = { ...(draft.prefs.get(r.userId) || {}), ...r };
-                draft.prefs.set(r.userId, next);
-                inserted.push(next);
+                lastPrefsInsertHadOnConflict = Boolean(conflictCfg);
+                lastPrefsConflictSetKeys = conflictCfg?.set ? Object.keys(conflictCfg.set) : [];
+                if (onBeforePrefsInsert) {
+                  const hook = onBeforePrefsInsert;
+                  onBeforePrefsInsert = null;
+                  hook(draft, r.userId);
+                }
+                const existing = draft.prefs.get(r.userId);
+                if (existing) {
+                  if (!conflictCfg) {
+                    throw Object.assign(
+                      new Error('duplicate key value violates unique constraint "user_preferences_pkey"'),
+                      { code: '23505', constraint: 'user_preferences_pkey' },
+                    );
+                  }
+                  const setKeys = Object.keys(conflictCfg.set || {});
+                  const hasSetWhere = Boolean(conflictCfg.setWhere);
+                  const shouldUpdate = !hasSetWhere || setKeys.some((k) => pgDistinct(existing[k], r[k]));
+                  if (shouldUpdate && setKeys.length > 0) {
+                    const updated: Record<string, any> = { ...existing };
+                    for (const k of setKeys) {
+                      updated[k] = r[k] === undefined ? null : r[k];
+                    }
+                    draft.prefs.set(r.userId, updated);
+                    inserted.push({ userId: r.userId });
+                  }
+                } else {
+                  const next = {
+                    userId: r.userId,
+                    theme: 'midnight',
+                    currentModel: null,
+                    activeKeyId: null,
+                    showSkillSuggestions: true,
+                    enabledModels: null,
+                    updatedAt: new Date('2027-01-01T00:00:00.000Z'),
+                    ...r,
+                  };
+                  draft.prefs.set(r.userId, next);
+                  inserted.push({ userId: r.userId });
+                }
               } else if (tbl === apiKeysTable) {
                 const next = { ...(draft.keys.get(r.id) || {}), ...r };
                 draft.keys.set(r.id, next);
@@ -9805,15 +9860,15 @@ async function run() {
             }
             return inserted;
           };
-          const makeConflictRes = () => ({
-            returning: async () => applyInsert(),
-            then: (resolve: any, reject: any) => Promise.resolve().then(applyInsert).then(resolve, reject),
+          const makeConflictRes = (conflictCfg?: any) => ({
+            returning: async () => applyInsert(conflictCfg),
+            then: (resolve: any, reject: any) => Promise.resolve().then(() => applyInsert(conflictCfg)).then(resolve, reject),
           });
           return {
-            onConflictDoUpdate: (_cfg: any) => makeConflictRes(),
-            onConflictDoNothing: () => makeConflictRes(),
-            returning: async () => applyInsert(),
-            then: (resolve: any, reject: any) => Promise.resolve().then(applyInsert).then(resolve, reject),
+            onConflictDoUpdate: (cfg: any) => makeConflictRes(cfg),
+            onConflictDoNothing: () => makeConflictRes(undefined),
+            returning: async () => applyInsert(undefined),
+            then: (resolve: any, reject: any) => Promise.resolve().then(() => applyInsert(undefined)).then(resolve, reject),
           };
         },
       }),
@@ -9825,7 +9880,7 @@ async function run() {
               injectInTxError = null;
               throw e;
             }
-            const uid = ctxUserIdRef.value || '';
+            const uid = extractEqLiterals(w).find((v) => /^u-rc-/.test(v)) || ctxUserIdRef.value || '';
             if (tbl === userPreferencesTable) {
               draft.prefs.set(uid, { ...(draft.prefs.get(uid) || { userId: uid }), ...patch });
             } else if (tbl === sessionsTable) {
@@ -9927,6 +9982,9 @@ async function run() {
       injectInTxError = null;
       injectPostCallbackError = null;
       injectPostCommitJsonError = null;
+      onBeforePrefsInsert = null;
+      lastPrefsInsertHadOnConflict = null;
+      lastPrefsConflictSetKeys = [];
       process.env.ENCRYPTION_MASTER_KEY = validEncKey;
     };
 
@@ -10165,6 +10223,348 @@ async function run() {
         const logs = getSyncLogsSince(logStart);
         assert.equal(logs.some((l) => l.includes('SYNC_SERVER_TRANSACTION_ROLLED_BACK')), false);
         assert.ok(logs.some((l) => l.includes('SYNC_SERVER_RESPONSE_FAILURE_AFTER_COMMIT') && l.includes('txPhase=RESPONSE_ATTEMPTED') && l.includes('outcome=committed_response_failed') && l.includes('reason=response_error_after_commit')));
+      });
+
+      // --- PREF-01A.5.2 — Atomic user_preferences conflict-aware write & fault-injection lifecycle checks ---
+      await check('PREF01A52-RC01', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Missing row first write uses onConflictDoUpdate with only supplied keys', async () => {
+        resetFixture();
+        const r = await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-first' },
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.equal(r.body.noOp, false);
+        assert.equal(lastPrefsInsertHadOnConflict, true);
+        assert.deepEqual(lastPrefsConflictSetKeys, ['activeKeyId']);
+        assert.equal(activeStore.prefs.get(userId)?.activeKeyId, 'k-first');
+        assert.equal(activeStore.prefs.get(userId)?.theme, 'midnight');
+      });
+
+      await check('PREF01A52-RC02', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Concurrent first-write conflict with changed values updates without 23505', async () => {
+        resetFixture();
+        onBeforePrefsInsert = (draft, uid) => {
+          draft.prefs.set(uid, {
+            userId: uid, theme: 'obsidian', currentModel: null, activeKeyId: 'k-winner',
+            showSkillSuggestions: true, enabledModels: null, updatedAt: new Date('2027-01-01T00:00:00.000Z'),
+          });
+        };
+        const r = await putState(token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-loser', theme: 'light' },
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.equal(r.body.noOp, false);
+        assert.equal(r.body.revision, 2);
+        assert.equal(activeStore.prefs.get(userId)?.activeKeyId, 'k-loser');
+        assert.equal(activeStore.prefs.get(userId)?.theme, 'light');
+      });
+
+      await check('PREF01A52-RC03', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Concurrent first-write conflict with identical values returns noOp without mutating updatedAt', async () => {
+        resetFixture();
+        const frozenTs = new Date('2026-06-01T00:00:00.000Z');
+        onBeforePrefsInsert = (draft, uid) => {
+          draft.prefs.set(uid, {
+            userId: uid, theme: 'obsidian', currentModel: 'm-same', activeKeyId: 'k-same',
+            showSkillSuggestions: false, enabledModels: ['a', 'b'], updatedAt: frozenTs,
+          });
+        };
+        const r = await putState(token, {
+          clientRevision: 3, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-same', theme: 'obsidian', enabledModels: ['a', 'b'] },
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, false);
+        assert.equal(r.body.noOp, true);
+        assert.equal(r.body.revision, 0);
+        assert.equal(activeStore.prefs.get(userId)?.updatedAt?.getTime(), frozenTs.getTime());
+      });
+
+      await check('PREF01A52-RC04', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Concurrent first-write conflict with disjoint partial patch preserves sibling columns', async () => {
+        resetFixture();
+        const frozenTs = new Date('2026-06-02T00:00:00.000Z');
+        onBeforePrefsInsert = (draft, uid) => {
+          draft.prefs.set(uid, {
+            userId: uid, theme: 'obsidian', currentModel: null, activeKeyId: 'k-sibling',
+            showSkillSuggestions: false, enabledModels: ['x'], updatedAt: frozenTs,
+          });
+        };
+        const r = await putState(token, {
+          clientRevision: 4, partial: true, operationType: 'preference_update',
+          preferences: { currentModel: 'm-second' },
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.deepEqual(lastPrefsConflictSetKeys, ['currentModel']);
+        const saved = activeStore.prefs.get(userId)!;
+        assert.equal(saved.activeKeyId, 'k-sibling');
+        assert.equal(saved.theme, 'obsidian');
+        assert.equal(saved.showSkillSuggestions, false);
+        assert.deepEqual(saved.enabledModels, ['x']);
+        assert.equal(saved.currentModel, 'm-second');
+        assert.equal(saved.updatedAt.getTime(), frozenTs.getTime());
+      });
+
+      await check('PREF01A52-RC05', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Existing row changed vs unchanged preserves updatedAt and nonSessionMutated', async () => {
+        resetFixture();
+        const frozenTs = new Date('2026-07-01T00:00:00.000Z');
+        activeStore.prefs.set(userId, {
+          userId, theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1',
+          showSkillSuggestions: true, enabledModels: ['a', 'b'], updatedAt: frozenTs,
+        });
+        const same = await putState(token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k1', enabledModels: ['a', 'b'] },
+        });
+        assert.equal(same.status, 200);
+        assert.equal(same.body.acceptedWrite, false);
+        assert.equal(same.body.noOp, true);
+        assert.equal(same.body.revision, 0);
+
+        const changed = await putState(token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k2' },
+        });
+        assert.equal(changed.status, 200);
+        assert.equal(changed.body.acceptedWrite, true);
+        assert.equal(changed.body.revision, 2);
+        assert.equal(activeStore.prefs.get(userId)?.activeKeyId, 'k2');
+        assert.equal(activeStore.prefs.get(userId)?.currentModel, 'm1');
+        assert.equal(activeStore.prefs.get(userId)?.updatedAt?.getTime(), frozenTs.getTime());
+      });
+
+      await check('PREF01A52-RC06', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Array order change, false, [], and explicit null semantics on conflict', async () => {
+        resetFixture();
+        onBeforePrefsInsert = (draft, uid) => {
+          draft.prefs.set(uid, {
+            userId: uid, theme: 'midnight', currentModel: 'm1', activeKeyId: 'k1',
+            showSkillSuggestions: true, enabledModels: ['a', 'b'], updatedAt: new Date('2026-07-02T00:00:00.000Z'),
+          });
+        };
+        const rOrder = await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { enabledModels: ['b', 'a'], showSkillSuggestions: false },
+        });
+        assert.equal(rOrder.status, 200);
+        assert.equal(rOrder.body.acceptedWrite, true);
+        assert.deepEqual(activeStore.prefs.get(userId)?.enabledModels, ['b', 'a']);
+        assert.equal(activeStore.prefs.get(userId)?.showSkillSuggestions, false);
+
+        const rClear = await putState(token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { currentModel: null, enabledModels: [] },
+        });
+        assert.equal(rClear.status, 200);
+        assert.equal(rClear.body.acceptedWrite, true);
+        assert.equal(activeStore.prefs.get(userId)?.currentModel, null);
+        assert.deepEqual(activeStore.prefs.get(userId)?.enabledModels, []);
+      });
+
+      await check('PREF01A52-RC07', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Empty patch and unknown keys produce noOp and never insert a row', async () => {
+        resetFixture();
+        const r1 = await putState(token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: {} });
+        const r2 = await putState(token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: { unknownField: 123, userId: 'u-evil', updatedAt: '1999-01-01' } });
+        assert.equal(r1.status, 200);
+        assert.equal(r1.body.acceptedWrite, false);
+        assert.equal(r1.body.noOp, true);
+        assert.equal(r2.status, 200);
+        assert.equal(r2.body.acceptedWrite, false);
+        assert.equal(r2.body.noOp, true);
+        assert.equal(activeStore.prefs.has(userId), false);
+      });
+
+      await check('PREF01A52-RC08', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Tenant isolation strips forged preferences.userId on first write', async () => {
+        resetFixture();
+        const otherId = 'u-rc-other';
+        activeStore.prefs.set(otherId, {
+          userId: otherId, theme: 'obsidian', activeKeyId: 'k-other-keep', currentModel: null,
+          showSkillSuggestions: true, enabledModels: null, updatedAt: new Date('2026-07-03T00:00:00.000Z'),
+        });
+        const r = await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { userId: otherId, activeKeyId: 'k-self' },
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.equal(activeStore.prefs.get(otherId)?.activeKeyId, 'k-other-keep');
+        assert.equal(activeStore.prefs.get(userId)?.activeKeyId, 'k-self');
+      });
+
+      await check('PREF01A52-RC09', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Keepalive and session-only writes never invoke userPreferences upsert', async () => {
+        resetFixture();
+        const rKeep = await putState(token, {
+          clientRevision: 1, partial: true, keepalive: true, operationType: 'unload',
+          preferences: { activeKeyId: 'k-ignore' },
+          sessions: [{ id: 's-keep', title: 'Keep', updatedAt: 1000, messages: [] }],
+        });
+        assert.equal(rKeep.status, 200);
+        assert.equal(activeStore.prefs.has(userId), false);
+        assert.equal(lastPrefsInsertHadOnConflict, null);
+      });
+
+      await check('PREF01A52-RC10', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Mixed-domain pref conflict noOp + valid session still reports acceptedWrite:true', async () => {
+        resetFixture();
+        onBeforePrefsInsert = (draft, uid) => {
+          draft.prefs.set(uid, {
+            userId: uid, theme: 'midnight', currentModel: null, activeKeyId: 'k-same',
+            showSkillSuggestions: true, enabledModels: null, updatedAt: new Date('2026-07-04T00:00:00.000Z'),
+          });
+        };
+        const r = await putState(token, {
+          clientRevision: 5,
+          preferences: { activeKeyId: 'k-same' },
+          sessions: [{ id: 's-mix-noop', title: 'Mix', updatedAt: 5000, messages: [] }],
+        });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.acceptedWrite, true);
+        assert.equal(r.body.noOp, false);
+        assert.deepEqual(r.body.appliedSessionIds, ['s-mix-noop']);
+      });
+
+      await check('PREF01A52-RC11', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Unrelated DB error inside first-write upsert is NOT swallowed', async () => {
+        resetFixture();
+        injectInTxError = Object.assign(new Error('column missing'), { code: '42703' });
+        const r = await putState(token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-err' },
+        });
+        assert.equal(r.status, 500);
+        assert.equal(activeStore.prefs.has(userId), false);
+      });
+
+      await check('PREF01A52-RC12', '[REAL_CONTROLLER_WITH_CONTROLLED_DB] Controlled DB rejects unprotected userPreferences insert with 23505 (negative control)', async () => {
+        resetFixture();
+        activeStore.prefs.set(userId, { userId, theme: 'midnight', activeKeyId: 'k-pre' });
+        const fakeTx = makeFakeTx(cloneStore(activeStore), { value: userId });
+        await assert.rejects(
+          async () => {
+            await fakeTx.insert(userPreferencesTable).values({ userId, activeKeyId: 'k-boom' }).returning();
+          },
+          (err: any) => err?.code === '23505' && err?.constraint === 'user_preferences_pkey',
+        );
+      });
+
+      // --- PREF-01A.5.2 — Fault-injection lifecycle unit checks (FIU01..FIU08) ---
+      const restoreDescHelper = (t: any, desc: PropertyDescriptor | undefined, origRef: unknown) => {
+        if (desc) Object.defineProperty(t, 'transaction', desc);
+        else delete t.transaction;
+        assert.equal(Boolean(Object.getOwnPropertyDescriptor(t, 'transaction')), Boolean(desc));
+        assert.equal(t.transaction, origRef);
+      };
+
+      await check('PREF01A52-FIU01', 'Fault proxy restores descriptor strictly before independent readback', async () => {
+        const target: any = { transaction: async (cb: any) => cb('real') };
+        const origDesc = Object.getOwnPropertyDescriptor(target, 'transaction');
+        const origRef = target.transaction;
+        let restoredBeforeRead = false;
+        target.transaction = () => Promise.reject(Object.assign(new Error('55P03'), { code: '55P03' }));
+        try {
+          await assert.rejects(() => target.transaction(() => {}));
+        } finally {
+          restoreDescHelper(target, origDesc, origRef);
+        }
+        restoredBeforeRead = target.transaction === origRef;
+        assert.equal(restoredBeforeRead, true);
+        assert.equal(await target.transaction((x: string) => x), 'real');
+      });
+
+      await check('PREF01A52-FIU02', 'Fault proxy restores descriptor even when an assertion throws', async () => {
+        const target: any = { transaction: async () => 'ok' };
+        const origDesc = Object.getOwnPropertyDescriptor(target, 'transaction');
+        const origRef = target.transaction;
+        await assert.rejects(async () => {
+          target.transaction = async () => 'bad';
+          try {
+            assert.equal('a', 'b');
+          } finally {
+            restoreDescHelper(target, origDesc, origRef);
+          }
+        }, assert.AssertionError);
+        assert.equal(target.transaction, origRef);
+      });
+
+      await check('PREF01A52-FIU03', 'Inherited vs own-property descriptor restoration is exact', () => {
+        const proto = { transaction: () => 'proto' };
+        const inherited = Object.create(proto);
+        const inhDesc = Object.getOwnPropertyDescriptor(inherited, 'transaction');
+        inherited.transaction = () => 'patched';
+        restoreDescHelper(inherited, inhDesc, proto.transaction);
+        assert.equal(Object.prototype.hasOwnProperty.call(inherited, 'transaction'), false);
+        assert.equal(inherited.transaction, proto.transaction);
+
+        const own: any = { transaction: () => 'own' };
+        const ownDesc = Object.getOwnPropertyDescriptor(own, 'transaction');
+        const ownRef = own.transaction;
+        own.transaction = () => 'patched';
+        restoreDescHelper(own, ownDesc, ownRef);
+        assert.equal(Object.prototype.hasOwnProperty.call(own, 'transaction'), true);
+      });
+
+      await check('PREF01A52-FIU04', 'Status-first helper rejects non-200 HTTP responses before body inspection', () => {
+        const assertStatusFirst = (res: { status: number; body: any }, expected: number) => {
+          assert.equal(res.status, expected);
+          assert.ok(res.body && typeof res.body === 'object' && !Array.isArray(res.body));
+          return res.body.revision;
+        };
+        assert.throws(
+          () => assertStatusFirst({ status: 503, body: { code: 'DB_LOCK_TIMEOUT' } }, 200),
+          /503/,
+        );
+        assert.equal(assertStatusFirst({ status: 200, body: { revision: 5 } }, 200), 5);
+      });
+
+      await check('PREF01A52-FIU05', 'Single-shot fault fires exactly once and passes subsequent calls through', async () => {
+        let calls = 0;
+        let fired = false;
+        const orig = async () => 'real';
+        const wrapped = new Proxy(orig, {
+          apply(target, thisArg, args) {
+            if (fired) return Reflect.apply(target, thisArg, args);
+            fired = true;
+            calls += 1;
+            return Promise.reject(new Error('once'));
+          },
+        });
+        await assert.rejects(() => wrapped(), /once/);
+        assert.equal(await wrapped(), 'real');
+        assert.equal(calls, 1);
+      });
+
+      await check('PREF01A52-FIU06', 'Post-callback synthetic 55P03 cannot mutate committed activeStore in controlled DB', async () => {
+        resetFixture();
+        await putState(token, { clientRevision: 5, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-before' } });
+        injectPostCallbackError = Object.assign(new Error('synthetic PG lock timeout'), { code: '55P03' });
+        const failRes = await putState(token, { clientRevision: 6, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-rolled-back' } });
+        assert.equal(failRes.status, 503);
+        const getAfter = await getState(token);
+        assert.equal(getAfter.status, 200);
+        assert.equal(getAfter.body.revision, 5);
+        assert.equal(getAfter.body.preferences?.activeKeyId, 'k-before');
+      });
+
+      await check('PREF01A52-FIU07', 'Zero fault leak into subsequent independent controller requests', async () => {
+        resetFixture();
+        const r1 = await putState(token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-clean' } });
+        const r2 = await getState(token);
+        assert.equal(r1.status, 200);
+        assert.equal(r2.status, 200);
+        assert.equal(r2.body.preferences?.activeKeyId, 'k-clean');
+      });
+
+      await check('PREF01A52-FIU08', 'prc02Postgres.test.ts enforces finally restoration before GET in PREF01A51-PG08 and preserves unseeded PG05', () => {
+        const pgSrc = fs.readFileSync(path.resolve('src/server/tests/prc02Postgres.test.ts'), 'utf8');
+        const pg08Slice = pgSrc.slice(pgSrc.indexOf("register('PREF01A51-PG08'"), pgSrc.indexOf("register('PREF01A52-PG01'"));
+        assert.ok(pg08Slice.includes('withSingleShotTxFault('), 'PG08 must use withSingleShotTxFault');
+        const faultIdx = pg08Slice.indexOf('withSingleShotTxFault(');
+        const getIdx = pg08Slice.indexOf('fetchStateAt(baseUrl, u.token)');
+        assert.ok(faultIdx > -1 && getIdx > faultIdx, 'PG08 GET readback must execute strictly after withSingleShotTxFault returns/restores');
+        assert.ok(pg08Slice.includes("assertJsonBody(getAfter, 200, 'PG08 getAfter')"), 'PG08 must assert HTTP 200 before body.revision');
+        assert.ok(pg08Slice.includes("assert.equal(failRes.body.code, 'DB_LOCK_TIMEOUT')"), 'PG08 must assert DB_LOCK_TIMEOUT');
+
+        const pg05Slice = pgSrc.slice(pgSrc.indexOf("register('PREF01A51-PG05'"), pgSrc.indexOf("register('PREF01A51-PG06'"));
+        assert.ok(pg05Slice.includes('assert.equal(pre.rows.length, 0'), 'PG05 must verify unseeded user before concurrent PUTs');
+        assert.ok(pg05Slice.includes('Promise.all(['), 'PG05 must remain concurrent');
       });
     } finally {
       server.close();

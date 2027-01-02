@@ -1749,11 +1749,82 @@ async function main() {
     }
   });
 
+  // Strict DB-03 / DB-12 single-shot transaction fault-injection helper.
+  const assertJsonBody = (res: { status: number; body: any }, expectedStatus: number, label: string) => {
+    assert.equal(res.status, expectedStatus, `${label}: expected HTTP ${expectedStatus}, got ${res.status}`);
+    assert.ok(res.body && typeof res.body === 'object' && !Array.isArray(res.body), `${label}: expected JSON object body`);
+  };
+
+  const restoreTxDescriptor = (
+    target: any,
+    origDesc: PropertyDescriptor | undefined,
+    origRef: unknown,
+  ) => {
+    if (origDesc) {
+      Object.defineProperty(target, 'transaction', origDesc);
+    } else {
+      delete target.transaction;
+    }
+    const afterDesc = Object.getOwnPropertyDescriptor(target, 'transaction');
+    assert.equal(Boolean(afterDesc), Boolean(origDesc), 'DB-03: own-property presence mismatch after restoration');
+    assert.equal(target.transaction, origRef, 'DB-03: db.transaction reference mismatch after restoration');
+  };
+
+  const withSingleShotTxFault = async <T>(
+    mode: 'pre_callback' | 'in_callback_before_body' | 'after_callback',
+    makeError: () => Error,
+    runFaultedAction: () => Promise<T>,
+  ): Promise<{ result: T; faultCalls: number; injectedErrorThrown: boolean; origHasOwn: boolean }> => {
+    const origDesc = Object.getOwnPropertyDescriptor(db, 'transaction');
+    const origHasOwn = Boolean(origDesc);
+    const origTx = (db as any).transaction;
+    let faultCalls = 0;
+    let injectedErrorThrown = false;
+    let fired = false;
+
+    const proxy = new Proxy(origTx, {
+      apply(target, thisArg, args) {
+        if (fired) {
+          return Reflect.apply(target, thisArg, args);
+        }
+        fired = true;
+        faultCalls += 1;
+        if (mode === 'pre_callback') {
+          injectedErrorThrown = true;
+          return Promise.reject(makeError());
+        }
+        const cb = args[0];
+        return Reflect.apply(target, thisArg, [async (tx: any) => {
+          if (mode === 'in_callback_before_body') {
+            injectedErrorThrown = true;
+            throw makeError();
+          }
+          await cb(tx);
+          injectedErrorThrown = true;
+          throw makeError();
+        }]);
+      },
+    });
+
+    (db as any).transaction = proxy;
+    let result: T;
+    try {
+      result = await runFaultedAction();
+    } finally {
+      restoreTxDescriptor(db, origDesc, origTx);
+    }
+    return { result, faultCalls, injectedErrorThrown, origHasOwn };
+  };
+
   register('PREF01A51-PG05', '[REAL_MULTIPROCESS_WITH_REAL_PG] Concurrent preference PUTs serialize cleanly on PostgreSQL without 5xx errors', async () => {
     const wA = await spawnWorker();
     const wB = await spawnWorker();
     try {
       const u = await createDisposableUser('pg05');
+      // Verify brand-new user has NO pre-existing user_preferences row (DB-05: first-write concurrency).
+      const pre = await poolA.query(`SELECT user_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(pre.rows.length, 0, 'DB-05: PG05 must test unseeded first-write concurrency');
+
       const [r1, r2] = await Promise.all([
         putStateAt(wA.baseUrl, u.token, {
           clientRevision: 2, partial: true, operationType: 'preference_update',
@@ -1764,10 +1835,15 @@ async function main() {
           preferences: { activeKeyId: 'key-b', theme: 'obsidian' },
         }),
       ]);
-      assert.equal(r1.status, 200);
-      assert.equal(r2.status, 200);
-      const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
-      assert.ok(rows[0]?.active_key_id === 'key-a' || rows[0]?.active_key_id === 'key-b');
+      assertJsonBody(r1, 200, 'PG05 r1');
+      assertJsonBody(r2, 200, 'PG05 r2');
+      assert.equal(r1.body.acceptedWrite, true);
+      assert.equal(r2.body.acceptedWrite, true);
+      const { rows } = await poolA.query(`SELECT active_key_id, theme FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(rows.length, 1);
+      const coherentA = rows[0].active_key_id === 'key-a' && rows[0].theme === 'midnight';
+      const coherentB = rows[0].active_key_id === 'key-b' && rows[0].theme === 'obsidian';
+      assert.ok(coherentA || coherentB, `Expected coherent (key, theme) pair, got ${JSON.stringify(rows[0])}`);
     } finally {
       await Promise.all([wA.stop(), wB.stop()]);
     }
@@ -1820,40 +1896,556 @@ async function main() {
     }
   });
 
-  register('PREF01A51-PG08', '[REAL_CONTROLLER_WITH_REAL_PG] Transaction failure does not advance userStateRevisions or mutate persisted prefs', async () => {
+  register('PREF01A51-PG08', '[REAL_CONTROLLER_WITH_REAL_PG] Synthetic 55P03 tx failure restores db.transaction before readback, keeps rev 5 and persisted prefs', async () => {
     const u = await createDisposableUser('pg08');
-    await putState(u.token, {
+    const seedRes = await putState(u.token, {
       clientRevision: 5, partial: true, operationType: 'preference_update',
       preferences: { activeKeyId: 'key-before' },
     });
-    const origHasOwnTx = Object.prototype.hasOwnProperty.call(db, 'transaction');
-    const origTx = (db as any).transaction;
-    (db as any).transaction = new Proxy(origTx, {
-      apply(target, thisArg, args) {
-        const cb = args[0];
-        return Reflect.apply(target, thisArg, [async (tx: any) => {
-          await cb(tx);
-          throw Object.assign(new Error('synthetic PG lock timeout'), { code: '55P03' });
-        }]);
-      },
-    });
-    try {
-      const failRes = await putState(u.token, {
+    assertJsonBody(seedRes, 200, 'PG08 seed');
+    assert.equal(seedRes.body.acceptedWrite, true);
+    assert.equal(seedRes.body.revision, 5);
+
+    // Fault window covers ONLY the failing PUT; db.transaction is restored in finally BEFORE any readback (DB-03).
+    const { result: failRes, faultCalls, injectedErrorThrown } = await withSingleShotTxFault(
+      'after_callback',
+      () => Object.assign(new Error('synthetic PG lock timeout'), { code: '55P03' }),
+      () => putState(u.token, {
         clientRevision: 6, partial: true, operationType: 'preference_update',
         preferences: { activeKeyId: 'key-should-rollback' },
-      });
-      assert.equal(failRes.status, 503);
-      const getAfter = await fetchStateAt(baseUrl, u.token);
-      assert.equal(getAfter.body.revision, 5);
-      const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
-      assert.equal(rows[0]?.active_key_id, 'key-before');
+      }),
+    );
+
+    assert.equal(faultCalls, 1, 'Synthetic 55P03 fault must fire exactly once');
+    assert.equal(injectedErrorThrown, true);
+    assertJsonBody(failRes, 503, 'PG08 failRes');
+    assert.equal(failRes.body.code, 'DB_LOCK_TIMEOUT');
+
+    // Independent GET readback strictly AFTER db.transaction restoration (DB-03, DB-04, DB-12).
+    const getAfter = await fetchStateAt(baseUrl, u.token);
+    assertJsonBody(getAfter, 200, 'PG08 getAfter');
+    assert.equal(getAfter.body.revision, 5);
+    assert.equal(getAfter.body.preferences?.activeKeyId, 'key-before');
+
+    // Direct PostgreSQL readback confirms rollback independently (DB-08 ROLLBACK_CONFIRMED).
+    const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].active_key_id, 'key-before');
+  });
+
+  // =========================================================================
+  // PREF-01A.5.2 — Atomic user_preferences First-Write & Fault-Injection Suites
+  // (PREF01A52-PG01..PG12 + PREF01A52-FI01..FI08)
+  // =========================================================================
+
+  register('PREF01A52-PG01', '[REAL_MULTIPROCESS_WITH_REAL_PG] Concurrent unseeded first writes across 5 fresh users succeed with coherent single rows', async () => {
+    const wA = await spawnWorker();
+    const wB = await spawnWorker();
+    try {
+      for (let i = 0; i < 5; i++) {
+        const u = await createDisposableUser(`a52_pg01_${i}`);
+        const pre = await poolA.query(`SELECT user_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+        assert.equal(pre.rows.length, 0);
+        const [r1, r2] = await Promise.all([
+          putStateAt(wA.baseUrl, u.token, {
+            clientRevision: 1, partial: true, operationType: 'preference_update',
+            preferences: { activeKeyId: `k-a-${i}`, theme: 'midnight' },
+          }),
+          putStateAt(wB.baseUrl, u.token, {
+            clientRevision: 2, partial: true, operationType: 'preference_update',
+            preferences: { activeKeyId: `k-b-${i}`, theme: 'obsidian' },
+          }),
+        ]);
+        assertJsonBody(r1, 200, `PG01[${i}] r1`);
+        assertJsonBody(r2, 200, `PG01[${i}] r2`);
+        assert.equal(r1.body.acceptedWrite, true);
+        assert.equal(r2.body.acceptedWrite, true);
+        const { rows } = await poolA.query(`SELECT active_key_id, theme FROM user_preferences WHERE user_id = $1`, [u.id]);
+        assert.equal(rows.length, 1);
+        const matchA = rows[0].active_key_id === `k-a-${i}` && rows[0].theme === 'midnight';
+        const matchB = rows[0].active_key_id === `k-b-${i}` && rows[0].theme === 'obsidian';
+        assert.ok(matchA || matchB, `Unexpected row state: ${JSON.stringify(rows[0])}`);
+      }
     } finally {
-      if (origHasOwnTx) (db as any).transaction = origTx;
-      else delete (db as any).transaction;
+      await Promise.all([wA.stop(), wB.stop()]);
     }
   });
 
-  console.log('\n=== PRC-02.6 + PREF-01A.5.1 Real PostgreSQL Suite (PRC02-PG-01..25 + PREF01A51-PG01..08) ===\n');
+  register('PREF01A52-PG02', '[REAL_MULTIPROCESS_WITH_REAL_PG] Concurrent updates on existing user_preferences row serialize cleanly without 5xx', async () => {
+    const wA = await spawnWorker();
+    const wB = await spawnWorker();
+    try {
+      const u = await createDisposableUser('a52_pg02');
+      const seed = await putStateAt(wA.baseUrl, u.token, {
+        clientRevision: 1, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'k-init', theme: 'midnight' },
+      });
+      assertJsonBody(seed, 200, 'PG02 seed');
+      const before = await poolA.query(`SELECT updated_at FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(before.rows.length, 1);
+      const [r1, r2] = await Promise.all([
+        putStateAt(wA.baseUrl, u.token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-upd-a', theme: 'light' },
+        }),
+        putStateAt(wB.baseUrl, u.token, {
+          clientRevision: 3, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-upd-b', theme: 'obsidian' },
+        }),
+      ]);
+      assertJsonBody(r1, 200, 'PG02 r1');
+      assertJsonBody(r2, 200, 'PG02 r2');
+      assert.equal(r1.body.acceptedWrite, true);
+      assert.equal(r2.body.acceptedWrite, true);
+      const after = await poolA.query(`SELECT active_key_id, theme, updated_at FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(after.rows.length, 1);
+      assert.ok(
+        (after.rows[0].active_key_id === 'k-upd-a' && after.rows[0].theme === 'light') ||
+        (after.rows[0].active_key_id === 'k-upd-b' && after.rows[0].theme === 'obsidian'),
+      );
+      assert.equal(new Date(after.rows[0].updated_at).getTime(), new Date(before.rows[0].updated_at).getTime());
+    } finally {
+      await Promise.all([wA.stop(), wB.stop()]);
+    }
+  });
+
+  register('PREF01A52-PG03', '[REAL_MULTIPROCESS_WITH_REAL_PG] Concurrent disjoint partial first writes preserve both supplied columns', async () => {
+    const wA = await spawnWorker();
+    const wB = await spawnWorker();
+    try {
+      const u = await createDisposableUser('a52_pg03');
+      const [r1, r2] = await Promise.all([
+        putStateAt(wA.baseUrl, u.token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-disjoint-a', theme: 'obsidian' },
+        }),
+        putStateAt(wB.baseUrl, u.token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { currentModel: 'm-disjoint-b', showSkillSuggestions: false },
+        }),
+      ]);
+      assertJsonBody(r1, 200, 'PG03 r1');
+      assertJsonBody(r2, 200, 'PG03 r2');
+      assert.equal(r1.body.acceptedWrite, true);
+      assert.equal(r2.body.acceptedWrite, true);
+      const { rows } = await poolA.query(
+        `SELECT active_key_id, theme, current_model, show_skill_suggestions FROM user_preferences WHERE user_id = $1`,
+        [u.id],
+      );
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].active_key_id, 'k-disjoint-a');
+      assert.equal(rows[0].theme, 'obsidian');
+      assert.equal(rows[0].current_model, 'm-disjoint-b');
+      assert.equal(rows[0].show_skill_suggestions, false);
+    } finally {
+      await Promise.all([wA.stop(), wB.stop()]);
+    }
+  });
+
+  register('PREF01A52-PG04', '[REAL_MULTIPROCESS_WITH_REAL_PG] Concurrent disjoint partial updates on existing row preserve all columns', async () => {
+    const wA = await spawnWorker();
+    const wB = await spawnWorker();
+    try {
+      const u = await createDisposableUser('a52_pg04');
+      await putStateAt(wA.baseUrl, u.token, {
+        clientRevision: 1, partial: true, operationType: 'preference_update',
+        preferences: { theme: 'obsidian', showSkillSuggestions: false },
+      });
+      const [r1, r2] = await Promise.all([
+        putStateAt(wA.baseUrl, u.token, {
+          clientRevision: 2, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-ex-a' },
+        }),
+        putStateAt(wB.baseUrl, u.token, {
+          clientRevision: 3, partial: true, operationType: 'preference_update',
+          preferences: { currentModel: 'm-ex-b' },
+        }),
+      ]);
+      assertJsonBody(r1, 200, 'PG04 r1');
+      assertJsonBody(r2, 200, 'PG04 r2');
+      assert.equal(r1.body.acceptedWrite, true);
+      assert.equal(r2.body.acceptedWrite, true);
+      const { rows } = await poolA.query(
+        `SELECT theme, show_skill_suggestions, active_key_id, current_model FROM user_preferences WHERE user_id = $1`,
+        [u.id],
+      );
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].theme, 'obsidian');
+      assert.equal(rows[0].show_skill_suggestions, false);
+      assert.equal(rows[0].active_key_id, 'k-ex-a');
+      assert.equal(rows[0].current_model, 'm-ex-b');
+    } finally {
+      await Promise.all([wA.stop(), wB.stop()]);
+    }
+  });
+
+  register('PREF01A52-PG05', '[REAL_MULTIPROCESS_WITH_REAL_PG] Concurrent identical first writes produce one accepted write and one no-op without 5xx', async () => {
+    const wA = await spawnWorker();
+    const wB = await spawnWorker();
+    try {
+      const u = await createDisposableUser('a52_pg05');
+      const [r1, r2] = await Promise.all([
+        putStateAt(wA.baseUrl, u.token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-same', theme: 'light' },
+        }),
+        putStateAt(wB.baseUrl, u.token, {
+          clientRevision: 1, partial: true, operationType: 'preference_update',
+          preferences: { activeKeyId: 'k-same', theme: 'light' },
+        }),
+      ]);
+      assertJsonBody(r1, 200, 'PG05 identical r1');
+      assertJsonBody(r2, 200, 'PG05 identical r2');
+      const acceptedCount = (r1.body.acceptedWrite ? 1 : 0) + (r2.body.acceptedWrite ? 1 : 0);
+      const noOpCount = (r1.body.noOp ? 1 : 0) + (r2.body.noOp ? 1 : 0);
+      assert.equal(acceptedCount, 1, `Expected exactly 1 accepted write, got r1=${JSON.stringify(r1.body)}, r2=${JSON.stringify(r2.body)}`);
+      assert.equal(noOpCount, 1);
+      const { rows } = await poolA.query(`SELECT active_key_id, theme FROM user_preferences WHERE user_id = $1`, [u.id]);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].active_key_id, 'k-same');
+      assert.equal(rows[0].theme, 'light');
+    } finally {
+      await Promise.all([wA.stop(), wB.stop()]);
+    }
+  });
+
+  register('PREF01A52-PG06', '[REAL_CONTROLLER_WITH_REAL_PG] Sequential unchanged preference write returns noOp without advancing revision or updated_at', async () => {
+    const u = await createDisposableUser('a52_pg06');
+    const r1 = await putState(u.token, {
+      clientRevision: 4, partial: true, operationType: 'preference_update',
+      preferences: { activeKeyId: 'k-seq', theme: 'obsidian', enabledModels: ['m1', 'm2'] },
+    });
+    assertJsonBody(r1, 200, 'PG06 r1');
+    assert.equal(r1.body.acceptedWrite, true);
+    assert.equal(r1.body.revision, 4);
+    const before = await poolA.query(`SELECT updated_at FROM user_preferences WHERE user_id = $1`, [u.id]);
+
+    const r2 = await putState(u.token, {
+      clientRevision: 5, partial: true, operationType: 'preference_update',
+      preferences: { activeKeyId: 'k-seq', theme: 'obsidian', enabledModels: ['m1', 'm2'] },
+    });
+    assertJsonBody(r2, 200, 'PG06 r2');
+    assert.equal(r2.body.acceptedWrite, false);
+    assert.equal(r2.body.noOp, true);
+    assert.equal(r2.body.revision, 4);
+    const after = await poolA.query(`SELECT updated_at FROM user_preferences WHERE user_id = $1`, [u.id]);
+    assert.equal(new Date(after.rows[0].updated_at).getTime(), new Date(before.rows[0].updated_at).getTime());
+  });
+
+  register('PREF01A52-PG07', '[REAL_CONTROLLER_WITH_REAL_PG] Sequential single-column patches preserve all 5 allowlisted columns', async () => {
+    const u = await createDisposableUser('a52_pg07');
+    const patches: Array<Record<string, unknown>> = [
+      { theme: 'light' },
+      { currentModel: 'flint-v1' },
+      { activeKeyId: 'key-5col' },
+      { showSkillSuggestions: false },
+      { enabledModels: ['flint-v1', 'nano-v2'] },
+    ];
+    for (let i = 0; i < patches.length; i++) {
+      const r = await putState(u.token, {
+        clientRevision: i + 1, partial: true, operationType: 'preference_update',
+        preferences: patches[i],
+      });
+      assertJsonBody(r, 200, `PG07 step ${i}`);
+      assert.equal(r.body.acceptedWrite, true);
+    }
+    const { rows } = await poolA.query(
+      `SELECT theme, current_model, active_key_id, show_skill_suggestions, enabled_models FROM user_preferences WHERE user_id = $1`,
+      [u.id],
+    );
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].theme, 'light');
+    assert.equal(rows[0].current_model, 'flint-v1');
+    assert.equal(rows[0].active_key_id, 'key-5col');
+    assert.equal(rows[0].show_skill_suggestions, false);
+    assert.deepEqual(rows[0].enabled_models, ['flint-v1', 'nano-v2']);
+  });
+
+  register('PREF01A52-PG08', '[REAL_CONTROLLER_WITH_REAL_PG] Value semantics: false/true, [] vs order vs null, unknown keys, empty patch', async () => {
+    const u = await createDisposableUser('a52_pg08');
+    // Empty patch & unknown-only patch on unseeded user must NOT create a row.
+    const rEmpty = await putState(u.token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: {} });
+    assertJsonBody(rEmpty, 200, 'PG08 empty');
+    assert.equal(rEmpty.body.acceptedWrite, false);
+    assert.equal(rEmpty.body.noOp, true);
+
+    const rUnknown = await putState(u.token, {
+      clientRevision: 1, partial: true, operationType: 'preference_update',
+      preferences: { bogusKey: 'nope', updatedAt: '1999-01-01T00:00:00Z' },
+    });
+    assertJsonBody(rUnknown, 200, 'PG08 unknown');
+    assert.equal(rUnknown.body.acceptedWrite, false);
+    assert.equal(rUnknown.body.noOp, true);
+    assert.equal((await poolA.query(`SELECT user_id FROM user_preferences WHERE user_id = $1`, [u.id])).rows.length, 0);
+
+    // false and [] persisted explicitly
+    const rSet = await putState(u.token, {
+      clientRevision: 2, partial: true, operationType: 'preference_update',
+      preferences: { showSkillSuggestions: false, enabledModels: [], currentModel: 'm1', activeKeyId: 'k1' },
+    });
+    assertJsonBody(rSet, 200, 'PG08 set');
+    assert.equal(rSet.body.acceptedWrite, true);
+
+    // Array order change mutates
+    const rArr1 = await putState(u.token, { clientRevision: 3, partial: true, operationType: 'preference_update', preferences: { enabledModels: ['a', 'b'] } });
+    assertJsonBody(rArr1, 200, 'PG08 arr1');
+    assert.equal(rArr1.body.acceptedWrite, true);
+    const rArr2 = await putState(u.token, { clientRevision: 4, partial: true, operationType: 'preference_update', preferences: { enabledModels: ['b', 'a'] } });
+    assertJsonBody(rArr2, 200, 'PG08 arr2');
+    assert.equal(rArr2.body.acceptedWrite, true);
+
+    // Explicit null clears nullable columns without touching omitted columns
+    const rNull = await putState(u.token, {
+      clientRevision: 5, partial: true, operationType: 'preference_update',
+      preferences: { currentModel: null, activeKeyId: null, enabledModels: null },
+    });
+    assertJsonBody(rNull, 200, 'PG08 null');
+    assert.equal(rNull.body.acceptedWrite, true);
+    const { rows } = await poolA.query(
+      `SELECT show_skill_suggestions, current_model, active_key_id, enabled_models FROM user_preferences WHERE user_id = $1`,
+      [u.id],
+    );
+    assert.equal(rows[0].show_skill_suggestions, false);
+    assert.equal(rows[0].current_model, null);
+    assert.equal(rows[0].active_key_id, null);
+    assert.equal(rows[0].enabled_models, null);
+
+    // Repeating null is a noOp
+    const rNullSame = await putState(u.token, {
+      clientRevision: 6, partial: true, operationType: 'preference_update',
+      preferences: { currentModel: null, activeKeyId: null, enabledModels: null },
+    });
+    assertJsonBody(rNullSame, 200, 'PG08 null same');
+    assert.equal(rNullSame.body.acceptedWrite, false);
+    assert.equal(rNullSame.body.noOp, true);
+  });
+
+  register('PREF01A52-PG09', '[REAL_CONTROLLER_WITH_REAL_PG] Tenant isolation: forged preferences.userId cannot mutate another user row', async () => {
+    const uOwner = await createDisposableUser('a52_pg09_owner');
+    const uOther = await createDisposableUser('a52_pg09_other');
+    const rOwner = await putState(uOwner.token, {
+      clientRevision: 1, partial: true, operationType: 'preference_update',
+      preferences: { activeKeyId: 'owner-key', theme: 'midnight' },
+    });
+    assertJsonBody(rOwner, 200, 'PG09 owner');
+
+    const rAttack = await putState(uOther.token, {
+      clientRevision: 1, partial: true, operationType: 'preference_update',
+      preferences: { userId: uOwner.id, activeKeyId: 'other-key', theme: 'obsidian' },
+    });
+    assertJsonBody(rAttack, 200, 'PG09 other');
+    assert.equal(rAttack.body.acceptedWrite, true);
+
+    const ownerRow = await poolA.query(`SELECT active_key_id, theme FROM user_preferences WHERE user_id = $1`, [uOwner.id]);
+    const otherRow = await poolA.query(`SELECT active_key_id, theme FROM user_preferences WHERE user_id = $1`, [uOther.id]);
+    assert.equal(ownerRow.rows[0].active_key_id, 'owner-key');
+    assert.equal(ownerRow.rows[0].theme, 'midnight');
+    assert.equal(otherRow.rows[0].active_key_id, 'other-key');
+    assert.equal(otherRow.rows[0].theme, 'obsidian');
+  });
+
+  register('PREF01A52-PG10', '[REAL_CONTROLLER_WITH_REAL_PG] Keepalive and session-only writes never mutate user_preferences', async () => {
+    const u = await createDisposableUser('a52_pg10');
+    const rSeed = await putState(u.token, {
+      clientRevision: 1, partial: true, operationType: 'preference_update',
+      preferences: { activeKeyId: 'k-stay', theme: 'midnight' },
+    });
+    assertJsonBody(rSeed, 200, 'PG10 seed');
+
+    const rKeepalive = await putState(u.token, {
+      clientRevision: 2, partial: true, keepalive: true, operationType: 'unload',
+      preferences: { activeKeyId: 'k-should-ignore', theme: 'light' },
+      sessions: [{ id: `a52-pg10-s-${runTag}`, title: 'Keepalive', updatedAt: 5000, messages: [] }],
+    });
+    assertJsonBody(rKeepalive, 200, 'PG10 keepalive');
+    assert.equal(rKeepalive.body.acceptedWrite, true);
+
+    const rSessOnly = await putState(u.token, {
+      clientRevision: 3, partial: true, operationType: 'autosave',
+      sessions: [{ id: `a52-pg10-s2-${runTag}`, title: 'Autosave', updatedAt: 6000, messages: [] }],
+    });
+    assertJsonBody(rSessOnly, 200, 'PG10 sessOnly');
+
+    const { rows } = await poolA.query(`SELECT active_key_id, theme FROM user_preferences WHERE user_id = $1`, [u.id]);
+    assert.equal(rows[0].active_key_id, 'k-stay');
+    assert.equal(rows[0].theme, 'midnight');
+  });
+
+  register('PREF01A52-PG11', '[REAL_CONTROLLER_WITH_REAL_PG] Mixed-domain pref + session write persists both atomically', async () => {
+    const u = await createDisposableUser('a52_pg11');
+    const sId = `a52-pg11-s-${runTag}`;
+    const r = await putState(u.token, {
+      clientRevision: 3,
+      preferences: { activeKeyId: 'k-atom', currentModel: 'm-atom' },
+      sessions: [{ id: sId, title: 'Atomic', updatedAt: 7000, messages: [] }],
+    });
+    assertJsonBody(r, 200, 'PG11 mixed');
+    assert.equal(r.body.acceptedWrite, true);
+    assert.equal(r.body.noOp, false);
+    assert.deepEqual(r.body.appliedSessionIds, [sId]);
+
+    const prefRow = await poolA.query(`SELECT active_key_id, current_model FROM user_preferences WHERE user_id = $1`, [u.id]);
+    const sessRow = await poolA.query(`SELECT id, title FROM sessions WHERE id = $1 AND user_id = $2`, [sId, u.id]);
+    assert.equal(prefRow.rows[0].active_key_id, 'k-atom');
+    assert.equal(prefRow.rows[0].current_model, 'm-atom');
+    assert.equal(sessRow.rows.length, 1);
+    assert.equal(sessRow.rows[0].title, 'Atomic');
+  });
+
+  register('PREF01A52-PG12', '[REAL_CONTROLLER_WITH_REAL_PG] Unrelated DB error inside tx is NOT swallowed, propagates cleanly, and rolls back', async () => {
+    const u = await createDisposableUser('a52_pg12');
+    const seed = await putState(u.token, {
+      clientRevision: 2, partial: true, operationType: 'preference_update',
+      preferences: { activeKeyId: 'k-stable' },
+    });
+    assertJsonBody(seed, 200, 'PG12 seed');
+    const { result: errRes, faultCalls } = await withSingleShotTxFault(
+      'after_callback',
+      () => Object.assign(new Error('synthetic statement timeout'), { code: '57014' }),
+      () => putState(u.token, {
+        clientRevision: 3, partial: true, operationType: 'preference_update',
+        preferences: { activeKeyId: 'k-uncommitted' },
+      }),
+    );
+    assert.equal(faultCalls, 1);
+    assertJsonBody(errRes, 503, 'PG12 errRes');
+    assert.equal(errRes.body.code, 'DB_TIMEOUT');
+
+    const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+    assert.equal(rows[0].active_key_id, 'k-stable');
+    const getAfter = await fetchStateAt(baseUrl, u.token);
+    assertJsonBody(getAfter, 200, 'PG12 getAfter');
+    assert.equal(getAfter.body.revision, 2);
+  });
+
+  register('PREF01A52-FI01', '[REAL_CONTROLLER_WITH_REAL_PG] Fault restoration completes before independent readback after 55P03 rejection', async () => {
+    const u = await createDisposableUser('a52_fi01');
+    const origTxRef = (db as any).transaction;
+    let txRefDuringReadback: unknown = null;
+    const { result, faultCalls } = await withSingleShotTxFault(
+      'after_callback',
+      () => Object.assign(new Error('synthetic 55P03'), { code: '55P03' }),
+      () => putState(u.token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-fi1' } }),
+    );
+    txRefDuringReadback = (db as any).transaction;
+    assert.equal(faultCalls, 1);
+    assert.equal(txRefDuringReadback, origTxRef);
+    assertJsonBody(result, 503, 'FI01 result');
+    const getAfter = await fetchStateAt(baseUrl, u.token);
+    assertJsonBody(getAfter, 200, 'FI01 getAfter');
+  });
+
+  register('PREF01A52-FI02', '[REAL_CONTROLLER_WITH_REAL_PG] Fault restoration executes even when test body throws assertion error', async () => {
+    const origDesc = Object.getOwnPropertyDescriptor(db, 'transaction');
+    const origRef = (db as any).transaction;
+    await assert.rejects(
+      () => withSingleShotTxFault(
+        'pre_callback',
+        () => new Error('unused'),
+        async () => {
+          throw new assert.AssertionError({ message: 'intentional test failure' });
+        },
+      ),
+      assert.AssertionError,
+    );
+    assert.equal(Boolean(Object.getOwnPropertyDescriptor(db, 'transaction')), Boolean(origDesc));
+    assert.equal((db as any).transaction, origRef);
+  });
+
+  register('PREF01A52-FI03', '[REAL_CONTROLLER_WITH_REAL_PG] Own-property vs inherited descriptor restoration fidelity verified', async () => {
+    const proto = { transaction: () => 'proto-tx' };
+    const inheritedTarget: any = Object.create(proto);
+    const origInheritedDesc = Object.getOwnPropertyDescriptor(inheritedTarget, 'transaction');
+    assert.equal(origInheritedDesc, undefined);
+    inheritedTarget.transaction = () => 'patched';
+    restoreTxDescriptor(inheritedTarget, origInheritedDesc, proto.transaction);
+    assert.equal(Object.prototype.hasOwnProperty.call(inheritedTarget, 'transaction'), false);
+    assert.equal(inheritedTarget.transaction, proto.transaction);
+
+    const ownTarget: any = { transaction: () => 'own-tx' };
+    const origOwnDesc = Object.getOwnPropertyDescriptor(ownTarget, 'transaction');
+    const origOwnRef = ownTarget.transaction;
+    ownTarget.transaction = () => 'patched-own';
+    restoreTxDescriptor(ownTarget, origOwnDesc, origOwnRef);
+    assert.equal(Object.prototype.hasOwnProperty.call(ownTarget, 'transaction'), true);
+    assert.equal(ownTarget.transaction, origOwnRef);
+  });
+
+  register('PREF01A52-FI04', '[REAL_CONTROLLER_WITH_REAL_PG] Post-fault clean readback succeeds over both HTTP and direct PostgreSQL', async () => {
+    const u = await createDisposableUser('a52_fi04');
+    await putState(u.token, { clientRevision: 2, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-fi4' } });
+    const { result } = await withSingleShotTxFault(
+      'in_callback_before_body',
+      () => Object.assign(new Error('synthetic lock timeout'), { code: '55P03' }),
+      () => putState(u.token, { clientRevision: 3, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-fi4-bad' } }),
+    );
+    assertJsonBody(result, 503, 'FI04 fail');
+    const getAfter = await fetchStateAt(baseUrl, u.token);
+    assertJsonBody(getAfter, 200, 'FI04 getAfter');
+    assert.equal(getAfter.body.preferences?.activeKeyId, 'k-fi4');
+    const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+    assert.equal(rows[0].active_key_id, 'k-fi4');
+  });
+
+  register('PREF01A52-FI05', '[REAL_CONTROLLER_WITH_REAL_PG] Single-shot fault fires exactly once; second call invokes real unpatched transaction', async () => {
+    const u = await createDisposableUser('a52_fi05');
+    const { result, faultCalls } = await withSingleShotTxFault(
+      'pre_callback',
+      () => Object.assign(new Error('synthetic 55P03'), { code: '55P03' }),
+      async () => {
+        const first = await putState(u.token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-first' } });
+        const second = await putState(u.token, { clientRevision: 2, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-second' } });
+        return { first, second };
+      },
+    );
+    assert.equal(faultCalls, 1);
+    assertJsonBody(result.first, 503, 'FI05 first');
+    assertJsonBody(result.second, 200, 'FI05 second');
+    assert.equal(result.second.body.acceptedWrite, true);
+    const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+    assert.equal(rows[0].active_key_id, 'k-second');
+  });
+
+  register('PREF01A52-FI06', '[REAL_CONTROLLER_WITH_REAL_PG] Fault phase isolation distinguishes pre_callback, in_callback_before_body, and after_callback', async () => {
+    const u = await createDisposableUser('a52_fi06');
+    for (const mode of ['pre_callback', 'in_callback_before_body', 'after_callback'] as const) {
+      const { result, faultCalls, injectedErrorThrown } = await withSingleShotTxFault(
+        mode,
+        () => Object.assign(new Error(`synthetic ${mode}`), { code: '55P03' }),
+        () => putState(u.token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: { activeKeyId: `k-${mode}` } }),
+      );
+      assert.equal(faultCalls, 1, `mode=${mode}`);
+      assert.equal(injectedErrorThrown, true, `mode=${mode}`);
+      assertJsonBody(result, 503, `FI06 ${mode}`);
+      assert.equal(result.body.code, 'DB_LOCK_TIMEOUT');
+    }
+    const { rows } = await poolA.query(`SELECT active_key_id FROM user_preferences WHERE user_id = $1`, [u.id]);
+    assert.equal(rows.length, 0);
+  });
+
+  register('PREF01A52-FI07', '[REAL_CONTROLLER_WITH_REAL_PG] Zero fault leak into subsequent independent test requests', async () => {
+    const u = await createDisposableUser('a52_fi07');
+    const rGet = await fetchStateAt(baseUrl, u.token);
+    assertJsonBody(rGet, 200, 'FI07 GET');
+    const rPut = await putState(u.token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-fi7' } });
+    assertJsonBody(rPut, 200, 'FI07 PUT');
+    assert.equal(rPut.body.acceptedWrite, true);
+  });
+
+  register('PREF01A52-FI08', '[REAL_CONTROLLER_WITH_REAL_PG] Unrelated non-timeout DB error propagates without suppression and restores wrapper', async () => {
+    const u = await createDisposableUser('a52_fi08');
+    const { result, faultCalls } = await withSingleShotTxFault(
+      'in_callback_before_body',
+      () => Object.assign(new Error('synthetic undefined column'), { code: '42703' }),
+      () => putState(u.token, { clientRevision: 1, partial: true, operationType: 'preference_update', preferences: { activeKeyId: 'k-fi8' } }),
+    );
+    assert.equal(faultCalls, 1);
+    assertJsonBody(result, 500, 'FI08 result');
+    const rGet = await fetchStateAt(baseUrl, u.token);
+    assertJsonBody(rGet, 200, 'FI08 post-restore GET');
+  });
+
+  console.log('\n=== PRC-02.6 + PREF-01A.5.1 + PREF-01A.5.2 Real PostgreSQL Suite (PRC02-PG-01..25 + PREF01A51-PG01..08 + PREF01A52-PG01..12 + PREF01A52-FI01..08) ===\n');
   for (const t of tests) {
     try {
       await t.fn();

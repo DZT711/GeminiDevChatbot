@@ -489,6 +489,43 @@ function sanitizePreferencesPatch(raw: unknown): Partial<typeof userPreferences.
   return patch;
 }
 
+type UserPreferencesPatch = Partial<typeof userPreferences.$inferInsert>;
+type MutableUserPreferenceKey = 'theme' | 'currentModel' | 'activeKeyId' | 'showSkillSuggestions' | 'enabledModels';
+
+function buildUserPreferencesConflictUpdate(
+  prefKeys: Array<keyof UserPreferencesPatch>,
+): {
+  set: Partial<Record<MutableUserPreferenceKey, ReturnType<typeof sql>>>;
+  setWhere: ReturnType<typeof sql> | null;
+} {
+  const set: Partial<Record<MutableUserPreferenceKey, ReturnType<typeof sql>>> = {};
+  const distinctChecks: Array<ReturnType<typeof sql>> = [];
+
+  for (const key of prefKeys) {
+    if (key === 'theme') {
+      set.theme = sql`excluded.theme`;
+      distinctChecks.push(sql`${userPreferences.theme} IS DISTINCT FROM excluded.theme`);
+    } else if (key === 'currentModel') {
+      set.currentModel = sql`excluded.current_model`;
+      distinctChecks.push(sql`${userPreferences.currentModel} IS DISTINCT FROM excluded.current_model`);
+    } else if (key === 'activeKeyId') {
+      set.activeKeyId = sql`excluded.active_key_id`;
+      distinctChecks.push(sql`${userPreferences.activeKeyId} IS DISTINCT FROM excluded.active_key_id`);
+    } else if (key === 'showSkillSuggestions') {
+      set.showSkillSuggestions = sql`excluded.show_skill_suggestions`;
+      distinctChecks.push(sql`${userPreferences.showSkillSuggestions} IS DISTINCT FROM excluded.show_skill_suggestions`);
+    } else if (key === 'enabledModels') {
+      set.enabledModels = sql`excluded.enabled_models`;
+      distinctChecks.push(sql`${userPreferences.enabledModels} IS DISTINCT FROM excluded.enabled_models`);
+    }
+  }
+
+  return {
+    set,
+    setWhere: distinctChecks.length > 0 ? sql.join(distinctChecks, sql` OR `) : null,
+  };
+}
+
 function toSafeDate(value: unknown, fallbackMs: number): Date {
   if (value instanceof Date && Number.isFinite(value.getTime())) return value;
   if (typeof value === 'string' || typeof value === 'number') {
@@ -1280,8 +1317,21 @@ router.put('/user/state', async (req, res) => {
               nonSessionMutated = true;
             }
           } else {
-            await tx.insert(userPreferences).values({ userId, ...sanitizedPrefs });
-            nonSessionMutated = true;
+            const { set, setWhere } = buildUserPreferencesConflictUpdate(prefKeys);
+            if (setWhere) {
+              const upserted = await tx
+                .insert(userPreferences)
+                .values({ userId, ...sanitizedPrefs })
+                .onConflictDoUpdate({
+                  target: userPreferences.userId,
+                  set,
+                  setWhere,
+                })
+                .returning({ userId: userPreferences.userId });
+              if (upserted.length > 0) {
+                nonSessionMutated = true;
+              }
+            }
           }
         }
       }

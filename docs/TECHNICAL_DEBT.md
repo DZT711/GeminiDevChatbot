@@ -515,3 +515,15 @@ Single-sample observations (not averages, SLOs, or percentiles). Browser perform
   - **`PREF01A51-PG08`**: **`OPEN — TEST HARNESS DEFECT`** (`TEST_HARNESS_DEFECT`, `FAULT_INJECTION_SCOPE_CONTAMINATION`) — `fetchStateAt(baseUrl, u.token)` runs inside `try` before `finally` restores the fault-injecting `db.transaction` `Proxy` (`prc02Postgres.test.ts:1823-1854`) and asserts `getAfter.body.revision === 5` without asserting `getAfter.status === 200` (`undefined !== 5`).
   - **`PREF-01A.5.2`**: **`PROPOSED ONLY — NOT AUTHORIZED`**.
 - **Governance Prevention Baseline**: Canonical policies created in [`docs/engineering/DATABASE_TESTING_RULES.md`](./engineering/DATABASE_TESTING_RULES.md) (`DB-01`–`DB-15`) and [`docs/engineering/CI_FAILURE_TRIAGE.md`](./engineering/CI_FAILURE_TRIAGE.md) (`CI-TRIAGE-01`–`CI-TRIAGE-12`, `CASE 01`–`CASE 08`). `ENG-04` status: **`IMPLEMENTED LOCALLY — PENDING INDEPENDENT REVIEW`**. (`PROD-05` remains tracked above without duplication.)
+
+---
+
+## `PREF-01A.5.2` — Atomic Preference First-Write Correction & Fault Injection Isolation (`2027-01-02`)
+
+- **Hosted CI Reference (`OWNER_SUPPLIED_INDEPENDENT_REVIEWER_EVIDENCE`)**: **`CI #63`** (run `53276839834`, commit `014eaaed27c6c748207e1d21434581e2e79de932`, `ENG-04`) **`FAILURE`** — Verify `164990165601` **`SUCCESS`** (`518/518`, `210/210`); Persistence integration `164990165400` **`FAILURE`** (`31 passed, 2 failed`: `PG05`/`PG08`; DB PW `NOT_REACHED`).
+- **Issue Separation (A / B / C Distinct)**:
+  - **Issue A (`PREF01A51-PG05`)**: **`IMPLEMENTED — REAL POSTGRESQL VERIFICATION PENDING`** — atomic `onConflictDoUpdate` + `IS DISTINCT FROM` + `returning({ userId })` in `UserController.ts` (`buildUserPreferencesConflictUpdate`).
+  - **Issue B (`PREF01A51-PG08`)**: **`IMPLEMENTED — REAL POSTGRESQL VERIFICATION PENDING`** — single-shot `DB-03` `withSingleShotTxFault` / `restoreTxDescriptor` / `assertJsonBody` restoring `db.transaction` strictly before independent `GET` and direct PG readback.
+  - **Issue C (`PROD-05`)**: **`OPEN`** — process-local `userStateRevisions` `Map` remains untouched (`PREF-01B/C/D: HOLD`).
+- **Pre-Existing Link Debt Disclosed (`ENG04-V15`, Untouched Out-of-Allowlist)**: `docs/engineering/skills/skill-routing.md:30` contains 2 pre-existing `ENG-02B` broken relative links (`../docs/engineering/SELF_LEARNING_SKILL.md`, `../docs/brain/pages/Lessons.md`).
+- **Remaining Open Debt**: `PREF-01A.5.2` (`PENDING_INDEPENDENT_REVIEW`, real PG `BLOCKED_ENVIRONMENT`), `PREF-01A.5.1` (`CORRECTIVE_REVIEW_PENDING`), `ENG-04` (`PENDING_MASTER_ACCEPTANCE`), `PREF-01B/C/D` (`HOLD`), `PRC-02`/`PROD-05`/`A05` (`OPEN`), `SEC-CTX-01/02`, `OPENROUTER_POLICY_DECISION_REQUIRED`, `TD-07`, `NOTION_READ_UNAVAILABLE` / `NOTION_SYNC_SKIPPED`, `EXPORT_PERSISTENCE_UNCONFIRMED`.

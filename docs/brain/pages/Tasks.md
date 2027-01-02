@@ -518,3 +518,13 @@ type:: [[type/task]]
   - `PREF01A51-PG05` (`OPEN — RUNTIME CONCURRENCY DEFECT`: first-write `user_preferences_pkey` race).
   - `PREF01A51-PG08` (`OPEN — TEST HARNESS DEFECT`: un-restored fault-injection `Proxy` & missing HTTP status assertion).
   - `PREF-01A.5.2` (`PROPOSED ONLY — NOT AUTHORIZED`).
+
+---
+
+## `PREF-01A.5.2` — Atomic Preference First-Write Correction & Fault Injection Isolation (`2027-01-02`)
+
+- [x] `PREF-01A.5.2-R0` (`LOCALLY_VERIFIED`): Revalidated original `ENG04-V01..V22` matrix without editing ENG-04 policy docs; `ENG04-V15` flagged 2 pre-existing `skill-routing.md:30` broken relative links.
+- [x] `PREF-01A.5.2-F01` (`LOCALLY_VERIFIED` on `REAL_CONTROLLER_WITH_CONTROLLED_DB`; real PG `BLOCKED_ENVIRONMENT`): Replaced unprotected missing-row `user_preferences` insert in `UserController.ts` with atomic `onConflictDoUpdate` + `IS DISTINCT FROM` + `returning({ userId })` via private `buildUserPreferencesConflictUpdate`.
+- [x] `PREF-01A.5.2-F02` (`LOCALLY_VERIFIED` on controlled/static guards; real PG `BLOCKED_ENVIRONMENT`): Fixed `PREF01A51-PG08` (`withSingleShotTxFault`, `restoreTxDescriptor`, `assertJsonBody`, direct PG readback); preserved unseeded concurrent `PG05`; added `PREF01A52-PG01..12`, `PREF01A52-FI01..08`, `PREF01A52-RC01..12`, `PREF01A52-FIU01..08`.
+- [x] **Local Verification**: `typecheck`/`lint` **`PASS`**, `test:prc02-reliability` **`538/538 PASS`**, 18 unit/security/sandbox/regression/R* suites + `verify-ci-coverage.mjs` + `verify-playwright-ci-partitions.mjs --self-test` **`PASS`**, isolated `/tmp/pref01a52-ci-verify` `verify:ci` **`PASS`** (`api/index.js` untouched), partitioned mocked PW **`210/210 PASS`** (`70/70/70`: `208.8s` / `248.4s` / `293.9s`).
+- [ ] **Remaining Gates**: Real PostgreSQL hosted CI verification (`IMPLEMENTED — REAL POSTGRESQL VERIFICATION PENDING`), independent review (`PREF-01A.5.2: PENDING_INDEPENDENT_REVIEW`, `PREF-01A.5.1: CORRECTIVE_REVIEW_PENDING`), Master acceptance (`ENG-04: PENDING_MASTER_ACCEPTANCE`), `PREF-01B/C/D: HOLD`, `PRC-02`/`PROD-05`/`A05: OPEN`, `NOTION_READ_UNAVAILABLE` / `NOTION_SYNC_SKIPPED`.
